@@ -95,6 +95,23 @@ SQLITE_WASM_ABI int32_t keel_sqlite_blob_write(int64_t blob, int64_t offset, int
 }
 STUB1(int32_t, blob_close, blob, KEEL_SQLITE_UNAVAILABLE)
 
+/* The SQLite backend is unavailable in WASM, including batch operations. */
+STUB2(int64_t, batch_create, count, capacity, 0)
+STUB1(void, batch_destroy, batch, (void)0)
+STUB2(int32_t, start_batch_scan, stmt, count, KEEL_SQLITE_UNAVAILABLE)
+STUB2(int32_t, scan_batch, stmt, batch, KEEL_SQLITE_UNAVAILABLE)
+BIND_STUB(batch_text, int64_t)
+SQLITE_WASM_ABI int32_t keel_sqlite_batch_field(int64_t batch, int64_t index, int32_t kind,
+    int32_t nullable, const char* name, int64_t len, int32_t precision, int32_t scale) {
+    (void)batch; (void)index; (void)kind; (void)nullable;
+    (void)name; (void)len; (void)precision; (void)scale;
+    return KEEL_SQLITE_UNAVAILABLE;
+}
+SQLITE_WASM_ABI int32_t keel_sqlite_batch_publish(int64_t batch, void* schema, void* array) {
+    (void)batch; (void)schema; (void)array;
+    return 0;
+}
+
 #else
 
 #include <limits.h>
@@ -1571,5 +1588,7 @@ BLOB_CALL(int32_t, read, (int64_t handle, int64_t offset, int64_t size, int64_t 
 BLOB_CALL(int32_t, write, (int64_t handle, int64_t offset, int64_t buffer), KEEL_SQLITE_CLOSED,
           write_blob(db, blob, offset, buffer))
 BLOB_CALL(int32_t, close, (int64_t handle), KEEL_SQLITE_CLOSED, close_blob(db, blob))
+
+#include "batch.inc"
 
 #endif

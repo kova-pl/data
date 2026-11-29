@@ -1,0 +1,48 @@
+//! A streamed CopyData frame may exceed the buffered-message cap.
+
+import std.fmt.{fmt_i64}
+import std.mem.{UnsafeCell}
+import std.os.{env_get}
+import std.text.{parse_i64}
+import x.columnar.{ColumnType, ColumnValue, FieldSpec, RecordBatch, Schema}
+import x.pg.{PgClient, PgConfig, PgError}
+
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+
+const FIELD_BYTES: i64 = 16777216
+
+fn main() -> void {
+    let port = parse_i64(env_get("KDATA_PG_BATCH_PORT") orelse "") orelse 0
+    run(port) catch |error| { println(error.message); assert(false) }
+    assert(unsafe { keel_rt_audit_live_bytes() } == 0)
+    println("PostgreSQL 16 MiB COPY OUT bytea PASS")
+}
+
+fn run(port: i64) -> Result[void, PgError] {
+    let config = PgConfig.create("postgres", "postgres", "")
+    let pg = try PgClient.connect("127.0.0.1", port, config)
+    defer { pg.close() catch |_| {} }
+    let fields = [FieldSpec { name: "payload", data_type: ColumnType.BinaryView, nullable: false }]
+    let schema = Schema { fields: fields }
+    let sql = "COPY (SELECT decode(repeat('ab', " ++ fmt_i64(FIELD_BYTES) ++ "), 'hex')) TO STDOUT BINARY"
+    let seen = UnsafeCell[i64].create(0)
+    try pg.copy_out_batches(sql, schema, 1, |batch: RecordBatch| {
+        let column = batch.column(0) orelse { assert(false); return Ok(void) }
+        assert(column.field().name == "payload")
+        for row in 0..batch.num_rows() {
+            let value = column.value(row) orelse { assert(false); continue }
+            match value {
+                ColumnValue.BinaryView(bytes) => {
+                    assert(bytes.len() == FIELD_BYTES)
+                    assert(bytes.at(0) == Some(171 as u8))
+                    assert(bytes.at(FIELD_BYTES - 1) == Some(171 as u8))
+                },
+                _ => { assert(false) },
+            }
+            seen.set(seen.get() + 1)
+        }
+        return Ok(void)
+    })
+    assert(seen.get() == 1)
+    return Ok(void)
+}

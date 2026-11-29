@@ -29,21 +29,32 @@ impl PgResponse {
     fn next(mut self, notifications: bool) -> Result[PgMessage, PgError] {
         while self.frames_left > 0 {
             let message = try self.conn.reader.message(self.conn.wire)
-            self.frames_left -= 1
-            self.bytes_left -= message.body.len() + 5
-            if self.bytes_left < 0 {
+            self.count_frame(message.body.len()) catch |error| {
                 message.body.destroy()
-                return Err(pg_limit())
+                return Err(error)
             }
-            if message.tag != 78 && message.tag != 83 && (notifications || message.tag != 65) {
-                return Ok(message)
-            }
-            let body = message.body
-            defer body.destroy()
-            if message.tag == 83 { try self.conn.update_parameter(body) }
-            if message.tag == 65 { try self.conn.accept_notification(body) }
+            if !try self.side_message(message, notifications) { return Ok(message) }
         }
         return Err(pg_limit())
+    }
+
+    fn count_frame(mut self, size: i64) -> Result[void, PgError] {
+        self.frames_left -= 1
+        self.bytes_left -= size + 5
+        if self.frames_left < 0 || self.bytes_left < 0 { return Err(pg_limit()) }
+        return Ok(void)
+    }
+
+    // Consumes the body only when this is a side message.
+    fn side_message(self, message: PgMessage, notifications: bool) -> Result[bool, PgError] {
+        if message.tag != 78 && message.tag != 83 && (notifications || message.tag != 65) {
+            return Ok(false)
+        }
+        let body = message.body
+        defer body.destroy()
+        if message.tag == 83 { try self.conn.update_parameter(body) }
+        if message.tag == 65 { try self.conn.accept_notification(body) }
+        return Ok(true)
     }
 
     fn checked_message(mut self) -> Result[PgMessage, PgError] {

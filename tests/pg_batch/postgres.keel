@@ -1,0 +1,172 @@
+//! PostgreSQL binary COPY round trip and row-oriented benchmark baseline.
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.mem.{UnsafeCell}
+import std.os.{env_get}
+import std.task.{monotonic_now_ns}
+import std.text.{byte_len, parse_i64}
+import x.columnar.{ColumnType, ColumnValue, DecimalType, FieldSpec, RecordBatch, Schema}
+import x.pg.{PgClient, PgConfig, PgError, PgErrorKind, PgParam}
+import x.sql.{SqlValue}
+
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
+extern "c" fn getrusage(who: i32, usage: *mut u8) -> i32
+
+const COPY_OUT: String = "COPY (SELECT * FROM pg_batch_input ORDER BY id) TO STDOUT WITH (FORMAT BINARY)"
+const COPY_IN: String = "COPY pg_batch_output FROM STDIN WITH (FORMAT BINARY)"
+
+struct Metrics {
+    count: i64,
+    checksum: i64,
+    live: i64,
+    elapsed: i64,
+}
+
+fn main() -> void {
+    let mode = env_get("KDATA_PG_BATCH_MODE") orelse "roundtrip"
+    let port = parse_i64(env_get("KDATA_PG_BATCH_PORT") orelse "") orelse 0
+    let metrics = run(port, mode) catch |error| {
+        println(error.sqlstate ++ " " ++ error.message)
+        assert(false)
+        return
+    }
+    let rss = peak_rss()
+    let live = unsafe { keel_rt_audit_live_bytes() }
+    assert_msg(live == 0, "audited live bytes after benchmark: " ++ fmt_i64(live))
+    assert_msg(unsafe { keel_rt_audit_live_handles() } == 0, "audited live handles after benchmark")
+    assert_msg(metrics.count == 100000, "benchmark row count: " ++ fmt_i64(metrics.count))
+    println(mode ++ " " ++ fmt_i64(metrics.count) ++ " " ++ fmt_i64(metrics.checksum) ++
+        " " ++ fmt_i64(metrics.elapsed) ++ " " ++ fmt_i64(metrics.live) ++ " " ++ fmt_i64(rss) ++ " " ++ fmt_i64(live))
+}
+
+// Darwin and Linux 64-bit rusage begin with two timeval structures,
+// followed by ru_maxrss. The runner targets little-endian hosts and
+// converts the platform's units.
+fn peak_rss() -> i64 {
+    let buf = Bytes.owned_with_capacity(256) catch |_| { assert(false); return 0 }
+    defer buf.destroy()
+    assert(unsafe { getrusage(0, buf.as_mut_ptr()) } == 0)
+    buf.set_len(40)
+    let mut usage = 0
+    for i in 0..8 {
+        usage |= ((buf.at(32 + i) orelse 0) as i64) << (i * 8)
+    }
+    return usage
+}
+
+fn run(port: i64, mode: String) -> Result[Metrics, PgError] {
+    let config = PgConfig.create("postgres", "postgres", "")
+    let source = try PgClient.connect("127.0.0.1", port, config)
+    defer { source.close() catch |_| {} }
+    if mode == "rows" { return read_rows(source) }
+
+    let fields = [
+        FieldSpec { name: "id", data_type: ColumnType.Int64, nullable: false },
+        FieldSpec { name: "flag", data_type: ColumnType.Bool, nullable: true },
+        FieldSpec { name: "ratio", data_type: ColumnType.Float64, nullable: true },
+        FieldSpec { name: "amount", data_type: ColumnType.Decimal128(DecimalType { precision: 38, scale: 3 }), nullable: true },
+        FieldSpec { name: "stamp", data_type: ColumnType.TimestampNs, nullable: true },
+        FieldSpec { name: "label", data_type: ColumnType.Utf8View, nullable: true },
+        FieldSpec { name: "data", data_type: ColumnType.BinaryView, nullable: true },
+    ]
+    let schema = Schema { fields: fields }
+    if mode == "copy" { return read_batches(source, schema, None) }
+
+    assert(mode == "roundtrip")
+    let target = try PgClient.connect("127.0.0.1", port, config)
+    defer { target.close() catch |_| {} }
+    let _created = try target.exec("CREATE TEMP TABLE pg_batch_output (LIKE pg_batch_input INCLUDING ALL)")
+    let _begin = try target.exec("BEGIN")
+    let metrics = try read_batches(source, schema, Some(target))
+    let _commit = try target.exec("COMMIT")
+    let outcome = try target.query("SELECT count(*) FROM pg_batch_input a FULL JOIN pg_batch_output b USING (id) WHERE ROW(a.*) IS DISTINCT FROM ROW(b.*) OR float8send(a.ratio) IS DISTINCT FROM float8send(b.ratio)")
+    defer outcome.destroy()
+    assert(outcome.get_i64(0, 0) == Some(0))
+    return Ok(metrics)
+}
+
+fn read_rows(source: PgClient) -> Result[Metrics, PgError] {
+    let params = Vec[PgParam].create()
+    defer params.destroy()
+    let start = monotonic_now_ns()
+    let mut count = 0
+    let mut checksum = 0
+    let mut live = 0
+    // PgRows bounds each result to 262,144 cells. Read the same ordered
+    // seven columns in the fewest disjoint queries that fit this limit.
+    let queries = [
+        "SELECT * FROM pg_batch_input WHERE id <= 37000 ORDER BY id",
+        "SELECT * FROM pg_batch_input WHERE id > 37000 AND id <= 74000 ORDER BY id",
+        "SELECT * FROM pg_batch_input WHERE id > 74000 ORDER BY id",
+    ]
+    for sql in queries {
+        let part = try read_row_range(source, sql, params)
+        count += part.count
+        checksum += part.checksum
+        if part.live > live { live = part.live }
+    }
+    return Ok(Metrics { count: count, checksum: checksum, live: live, elapsed: monotonic_now_ns() - start })
+}
+
+fn read_row_range(source: PgClient, sql: String, params: Vec[PgParam]) -> Result[Metrics, PgError] {
+    let rows = try source.query_binary(sql, params)
+    defer rows.destroy()
+    let live = unsafe { keel_rt_audit_live_bytes() }
+    let mut checksum = 0
+    for i in 0..rows.row_count() {
+        let row = rows.sql_row(i) orelse { assert_msg(false, "missing row " ++ fmt_i64(i)); break }
+        for column in 0..rows.col_count() {
+            let value = row.value_at(column) catch |_| {
+                return Err(PgError { kind: PgErrorKind.Protocol, sqlstate: "", message: "row-wise binary decode failed" })
+            }
+            checksum += match value {
+                SqlValue.Null => -1,
+                SqlValue.Int(value) => value,
+                SqlValue.Bool(value) => if value { 2 } else { 1 },
+                SqlValue.Text(value) => byte_len(value),
+                SqlValue.Bytes(value) => value.len(),
+                SqlValue.Float(_) | SqlValue.Decimal(_) | SqlValue.Timestamp(_) => 3,
+                _ => { assert_msg(false, "unexpected SqlValue at column " ++ fmt_i64(column)); 0 },
+            }
+        }
+    }
+    let final = unsafe { keel_rt_audit_live_bytes() }
+    return Ok(Metrics { count: rows.row_count(), checksum: checksum,
+        elapsed: 0, live: if final > live { final } else { live } })
+}
+
+fn read_batches(source: PgClient, schema: Schema, target: Option[PgClient]) -> Result[Metrics, PgError] {
+    let count = UnsafeCell[i64].create(0)
+    let checksum = UnsafeCell[i64].create(0)
+    let peak = UnsafeCell[i64].create(0)
+    let start = monotonic_now_ns()
+    try source.copy_out_batches(COPY_OUT, schema, 1024, |batch: RecordBatch| {
+        let live = unsafe { keel_rt_audit_live_bytes() }
+        if live > peak.get() { peak.set(live) }
+        let mut sum = 0
+        for i in 0..batch.num_columns() {
+            let column = batch.column(i) orelse { assert(false); break }
+            for row in 0..batch.num_rows() {
+                sum += match column.value(row) {
+                    None => -1,
+                    Some(ColumnValue.Int64(value)) => value,
+                    Some(ColumnValue.Bool(value)) => if value { 2 } else { 1 },
+                    Some(ColumnValue.Utf8View(value)) | Some(ColumnValue.BinaryView(value)) => value.len(),
+                    Some(ColumnValue.Float64(_)) | Some(ColumnValue.Decimal128(_)) | Some(ColumnValue.TimestampNs(_)) => 3,
+                }
+            }
+        }
+        count.set(count.get() + batch.num_rows())
+        checksum.set(checksum.get() + sum)
+        if let Some(dest) = target {
+            let tag = try dest.copy_in_batch(COPY_IN, batch)
+            assert(tag == "COPY " ++ fmt_i64(batch.num_rows()))
+        }
+        return Ok(void)
+    })
+    return Ok(Metrics { count: count.get(), checksum: checksum.get(), live: peak.get(),
+        elapsed: monotonic_now_ns() - start })
+}

@@ -1,0 +1,52 @@
+//! SQLite columnar scan, binding, and RETURNING rollback fixture.
+
+import x.sqlite.{SqliteDb, SqliteError, SqliteErrorKind}
+import x.columnar.{ColumnType, DecimalType, FieldSpec, RecordBatch, Schema}
+
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+
+fn main() -> void {
+    run() catch |error| { println(error.message); assert(false) }
+    assert(unsafe { keel_rt_audit_live_bytes() } == 0)
+    println("SQLite columnar bridge PASS")
+}
+
+fn run() -> Result[void, SqliteError] {
+    let db = try SqliteDb.open_memory()
+    defer { db.close() catch |_| {} }
+    let source = try db.prepare("SELECT 1, -9, 1.25, X'F1FFFFFFFFFFFFFFFFFFFFFFFFFFFFFF', 42, 'héllo' || char(0) || '0123456789', X'FF00' UNION ALL SELECT 0, -8, 2.5, NULL, 45, '', X''")
+    defer { source.close() catch |_| {} }
+    let _table = try db.exec("CREATE TABLE output (b INTEGER, n INTEGER, f REAL, d BLOB, ts INTEGER, t TEXT, p BLOB)")
+    let target = try db.prepare("INSERT INTO output VALUES (?, ?, ?, ?, ?, ?, ?)")
+    defer { target.close() catch |_| {} }
+    let fields = [
+        FieldSpec { name: "b", data_type: ColumnType.Bool, nullable: false },
+        FieldSpec { name: "n", data_type: ColumnType.Int64, nullable: false },
+        FieldSpec { name: "f", data_type: ColumnType.Float64, nullable: false },
+        FieldSpec { name: "d", data_type: ColumnType.Decimal128(DecimalType { precision: 38, scale: 3 }), nullable: true },
+        FieldSpec { name: "ts", data_type: ColumnType.TimestampNs, nullable: false },
+        FieldSpec { name: "t", data_type: ColumnType.Utf8View, nullable: false },
+        FieldSpec { name: "p", data_type: ColumnType.BinaryView, nullable: false },
+    ]
+    try source.scan_batches(Schema { fields: fields }, 1, |batch: RecordBatch| {
+        try target.bind_batch_row(batch, 0)
+        assert(!try target.step())
+        return target.reset()
+    })
+    let rows = try db.query("SELECT count(*) FROM output WHERE (b = 1 AND hex(d) = 'F1FFFFFFFFFFFFFFFFFFFFFFFFFFFFFF' AND hex(t) = '68C3A96C6C6F0030313233343536373839' AND hex(p) = 'FF00') OR (b = 0 AND d IS NULL AND t = '' AND typeof(p) = 'blob' AND length(p) = 0)")
+    defer rows.destroy()
+    assert(rows.get_i64(0, 0) == Some(2))
+
+    let writer = try db.prepare("INSERT INTO output(b) VALUES(1), (2) RETURNING b")
+    defer { writer.close() catch |_| {} }
+    let bool_field = [fields[0]]
+    let failed = writer.scan_batches(Schema { fields: bool_field }, 1, |_| Ok(void))
+    match failed {
+        Err(error) => { assert(error.kind == SqliteErrorKind.Mismatch) },
+        Ok(_) => { assert(false) },
+    }
+    let after = try db.query("SELECT count(*) FROM output")
+    defer after.destroy()
+    assert(after.get_i64(0, 0) == Some(2))
+    return Ok(void)
+}

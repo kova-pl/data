@@ -12,7 +12,6 @@ import wire
 
 import std.bytes.{ByteBuffer}
 import std.collections.{Vec}
-import std.encoding.{ByteString}
 import std.text.{byte_address, byte_at, byte_slice, ends_with, parse_i64}
 import x.sql.{Date, Decimal, DecimalErr, ScanErr, SqlRow, SqlRowView, SqlValue, Time, Timestamp, Uuid}
 
@@ -94,57 +93,6 @@ impl SqlRow for PgRow {
             },
         }
     }
-}
-
-// Cache bytea's decoded bytes so scans can borrow them like binary fields.
-// Keep the original text for the existing PgRows getters.
-fn pg_scan_cell(column: PgColumn, input: ByteBuffer, start: i64, end: i64) -> Result[PgCell, PgError] {
-    if column.binary {
-        let bytes = input.slice_owned(start, end) catch |_| { return Err(pg_memory()) }
-        return Ok(PgCell.Bytes(bytes))
-    }
-    let text = try pg_owned_text(input, start, end)
-    if column.oid != 17 { return Ok(PgCell.Text(text)) }
-    let decoded = pg_scan_bytea(text.text) catch |error| {
-        if error.kind == PgErrorKind.Protocol { return Ok(PgCell.Bytea(text, None)) }
-        text.destroy()
-        return Err(error)
-    }
-    return Ok(PgCell.Bytea(text, Some(decoded)))
-}
-
-fn pg_scan_bytea(text: String) -> Result[ByteBuffer, PgError] {
-    let bytes = ByteString.from_str(text)
-    let hex = bytes.at(0) == Some(92 as u8) && bytes.at(1) == Some(120 as u8)
-    if hex && bytes.len() % 2 != 0 { return Err(pg_protocol("invalid hexadecimal bytea")) }
-    let output = try pg_bytes(if hex { (bytes.len() - 2) / 2 } else { bytes.len() })
-    let decoded = if hex { pg_bytea_decode(bytes, output) } else { pg_scan_bytea_escape(bytes, output) }
-    decoded catch |error| {
-        output.destroy()
-        return Err(error)
-    }
-    return Ok(output)
-}
-
-fn pg_scan_bytea_escape(bytes: ByteString, out: ByteBuffer) -> Result[void, PgError] {
-    let mut i = 0
-    while i < bytes.len() {
-        let byte = bytes.at(i) orelse 0
-        if byte != 92 || bytes.at(i + 1) == Some(92 as u8) {
-            try pg_put(out, byte)
-            i += if byte == 92 { 2 } else { 1 }
-        } else {
-            let high = (bytes.at(i + 1) orelse 0) as i64 - 48
-            let middle = (bytes.at(i + 2) orelse 0) as i64 - 48
-            let low = (bytes.at(i + 3) orelse 0) as i64 - 48
-            if high < 0 || high > 3 || middle < 0 || middle > 7 || low < 0 || low > 7 {
-                return Err(pg_protocol("invalid escaped bytea"))
-            }
-            try pg_put(out, (high * 64 + middle * 8 + low) as u8)
-            i += 4
-        }
-    }
-    return Ok(void)
 }
 
 fn pg_scan_text(oid: u32, text: String) -> Result[SqlValue, ScanErr] {

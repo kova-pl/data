@@ -1,0 +1,109 @@
+//! Reuse, COPY response validation, and sliced/selected input against PostgreSQL.
+
+import std.collections.{Vec}
+import std.mem.{UnsafeCell}
+import std.os.{env_get}
+import std.text.{parse_i64}
+import x.columnar.{ColumnData, ColumnInput, ColumnType, ColumnValue, FieldSpec, RecordBatch, Schema}
+import x.pg.{PgClient, PgConfig, PgError, PgErrorKind}
+
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
+
+fn main() -> void {
+    let port = parse_i64(env_get("KDATA_PG_BATCH_PORT") orelse "") orelse 0
+    run(port) catch |error| { println(error.message); assert_msg(false, error.message) }
+    assert(unsafe { keel_rt_audit_live_bytes() } == 0)
+    assert(unsafe { keel_rt_audit_live_handles() } == 0)
+    println("PostgreSQL COPY connection and batch edge cases PASS")
+}
+
+fn run(port: i64) -> Result[void, PgError] {
+    let config = PgConfig.create("postgres", "postgres", "")
+    let pg = try PgClient.connect("127.0.0.1", port, config)
+    defer { pg.close() catch |_| {} }
+    let fields = [FieldSpec { name: "id", data_type: ColumnType.Int64, nullable: false }]
+    let schema = Schema { fields: fields }
+
+    let failed = pg.copy_out_batches("COPY missing_pg_batch_table TO STDOUT BINARY", schema, 2, |_| Ok(void))
+    match failed {
+        Err(error) => { assert(error.kind == PgErrorKind.Server && error.sqlstate == "42P01") },
+        Ok(_) => { assert(false) },
+    }
+    // The server error was drained and the connection can run another COPY.
+    let seen = UnsafeCell[i64].create(0)
+    let retained = UnsafeCell[Option[RecordBatch]].create(None)
+    defer { if let Some(batch) = retained.get() { batch.destroy() } }
+    try pg.copy_out_batches("COPY (SELECT i::bigint FROM generate_series(1, 9) AS i) TO STDOUT BINARY",
+        schema, 2, |batch: RecordBatch| {
+            if seen.get() == 0 {
+                let first = batch.slice(0, batch.num_rows()) catch |_| { assert(false); return Ok(void) }
+                retained.set(Some(first))
+            }
+            seen.set(seen.get() + batch.num_rows())
+            return Ok(void)
+        })
+    assert(seen.get() == 9)
+    let first = retained.get() orelse { assert(false); return Ok(void) }
+    let id = first.column(0) orelse { assert(false); return Ok(void) }
+    match id.value(0) {
+        Some(ColumnValue.Int64(n)) => { assert(n == 1) },
+        _ => { assert(false) },
+    }
+    let _created = try pg.exec("CREATE TEMP TABLE selected (id bigint)")
+    let empty = first.slice(0, 0) catch |_| { assert(false); return Ok(void) }
+    defer empty.destroy()
+    assert(try pg.copy_in_batch("COPY selected FROM STDIN BINARY", empty) == "COPY 0")
+    let selected = first.take([1, 0, 1]) catch |_| { assert(false); return Ok(void) }
+    defer selected.destroy()
+    assert(try pg.copy_in_batch("COPY selected FROM STDIN BINARY", selected) == "COPY 3")
+    let rows = try pg.query("SELECT string_agg(id::text, ',' ORDER BY ctid) FROM selected")
+    defer rows.destroy()
+    assert(rows.get_str(0, 0) == Some("2,1,2"))
+
+    for sql in [
+        "COPY (SELECT 1::bigint) TO STDOUT",
+        "COPY (SELECT 1::bigint, 2::bigint) TO STDOUT BINARY",
+        "COPY (SELECT NULL::bigint) TO STDOUT BINARY",
+        "COPY (SELECT 1::int) TO STDOUT BINARY",
+    ] {
+        let connection = try PgClient.connect("127.0.0.1", port, config)
+        defer { connection.close() catch |_| {} }
+        let invalid = connection.copy_out_batches(sql, schema, 2, |_| { assert(false); return Ok(void) })
+        match invalid {
+            Err(error) => { assert(error.kind == PgErrorKind.Protocol) },
+            Ok(_) => { assert(false) },
+        }
+    }
+
+    for kind in [PgErrorKind.Protocol, PgErrorKind.Server] {
+        let connection = try PgClient.connect("127.0.0.1", port, config)
+        defer { connection.close() catch |_| {} }
+        let aborted = connection.copy_out_batches(
+            "COPY (SELECT i::bigint FROM generate_series(1, 9) AS i) TO STDOUT BINARY",
+            schema, 2, |_| Err(PgError { kind: kind, sqlstate: "", message: "sink stopped" }))
+        match aborted {
+            Err(error) => { assert(error.kind == kind && error.message == "sink stopped") },
+            Ok(_) => { assert(false) },
+        }
+        match connection.query("SELECT 1") {
+            Err(error) => { assert(error.kind == PgErrorKind.Closed) },
+            Ok(unexpected) => { unexpected.destroy(); assert(false) },
+        }
+    }
+
+    let _timestamps = try pg.exec("CREATE TEMP TABLE stamps (value timestamp)")
+    let time_fields = [FieldSpec { name: "value", data_type: ColumnType.TimestampNs, nullable: false }]
+    let values = Vec[i64].with_capacity(2)
+    defer values.destroy()
+    values.push(0)
+    values.push(1)
+    let array = [ColumnInput { data: ColumnData.TimestampNs(values), validity: None }]
+    let invalid = RecordBatch.new(Schema { fields: time_fields }, array, 2) catch |_| { assert(false); return Ok(void) }
+    defer invalid.destroy()
+    match pg.copy_in_batch("COPY stamps FROM STDIN BINARY", invalid) {
+        Err(error) => { assert(error.kind == PgErrorKind.Protocol) },
+        Ok(_) => { assert(false) },
+    }
+    return Ok(void)
+}
