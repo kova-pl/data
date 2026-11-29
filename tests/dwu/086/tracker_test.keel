@@ -1,0 +1,274 @@
+//! Deterministic JetStream publish acknowledgement state transitions.
+
+import x.nats.publish_ack.{
+    PubAck,
+    PubAckError,
+    PubAckExpectation,
+    PubAckOutcome,
+    PubAckTracker,
+}
+
+fn fail[T](message: String) -> T {
+    assert_msg(false, message)
+    return fail[T](message)
+}
+
+fn tracker(window: i64) -> PubAckTracker {
+    return PubAckTracker.create(window) catch |_| {
+        return fail[PubAckTracker]("create tracker")
+    }
+}
+
+fn reservation(result: Result[i64, PubAckError]) -> i64 {
+    return result catch |_| { return fail[i64]("reserve publish") }
+}
+
+fn ack(stream: String, seq: i64, duplicate: bool) -> PubAck {
+    return PubAck { stream: stream, seq: seq, domain: None, duplicate: duplicate }
+}
+
+fn take(state: PubAckTracker, seq: i64, inbox: String) -> PubAckOutcome {
+    let result = state.take(seq, inbox) catch |_| {
+        return fail[PubAckOutcome]("known publish sequence")
+    }
+    return result orelse { return fail[PubAckOutcome]("settled publish sequence") }
+}
+
+fn test_window() -> void {
+    let mut state = tracker(2)
+    defer state.destroy()
+    assert_msg(state.next_publish_seqno() == 1, "publish sequence starts at one")
+    assert_msg(reservation(state.reserve("_INBOX.a.1", PubAckExpectation.none())) == 1,
+        "first inbox sequence",
+    )
+    assert_msg(reservation(state.reserve("_INBOX.a.2", PubAckExpectation.none())) == 2,
+        "second inbox sequence",
+    )
+    assert_msg(state.reserve("_INBOX.a.3", PubAckExpectation.none()) == Err(PubAckError.WindowFull),
+        "full window applies backpressure",
+    )
+    assert_msg(state.next_publish_seqno() == 3, "backpressure leaves the sequence unchanged")
+    assert_msg(state.take(1, "_INBOX.a.other") == Err(
+        PubAckError.UnknownInbox("_INBOX.a.other"),
+    ), "a token must match its inbox",
+    )
+
+    state.settle("_INBOX.a.2", ack("EVENTS", 22, false)) catch |_| {
+        fail[void]("settle second publish")
+    }
+    assert_msg(state.inflight() == 1, "out-of-order settlement releases a slot")
+    assert_msg(reservation(state.reserve("_INBOX.a.3", PubAckExpectation.none())) == 3,
+        "backpressure releases after an ack",
+    )
+    assert_msg(state.take(1, "_INBOX.a.1") == Ok(None), "older publish is still pending")
+    match take(state, 2, "_INBOX.a.2") {
+        PubAckOutcome.Acked(value) => {
+            assert_msg(value.stream == "EVENTS" && value.seq == 22, "settled publish ack")
+        },
+        _ => { fail[void]("expected ack outcome") },
+    }
+    assert_msg(state.take(2, "_INBOX.a.2") == Err(PubAckError.UnknownSequence(2)),
+        "consumed sequences are unknown",
+    )
+}
+
+fn test_validation() -> void {
+    let mut state = tracker(4)
+    defer state.destroy()
+    let expectation = PubAckExpectation {
+        stream: Some("ORDERS"), last_seq: Some(10),
+    }
+    assert_msg(reservation(state.reserve("_INBOX.b.1", expectation)) == 1,
+        "reserve expected stream",
+    )
+    state.settle("_INBOX.b.1", ack("OTHER", 11, false)) catch |_| {
+        fail[void]("settle stream mismatch")
+    }
+    assert_msg(take(state, 1, "_INBOX.b.1") == PubAckOutcome.Failed(
+        PubAckError.StreamMismatch("ORDERS", "OTHER"),
+    ), "stream mismatch is typed",
+    )
+
+    let sequence = PubAckExpectation {
+        stream: Some("ORDERS"), last_seq: Some(10),
+    }
+    assert_msg(reservation(state.reserve("_INBOX.b.2", sequence)) == 2, "reserve sequence")
+    state.settle("_INBOX.b.2", ack("ORDERS", 99, false)) catch |_| {
+        fail[void]("settle sequence mismatch")
+    }
+    assert_msg(take(state, 2, "_INBOX.b.2") == PubAckOutcome.Failed(
+        PubAckError.SequenceMismatch(11, 99),
+    ), "sequence mismatch is typed",
+    )
+
+    let subject_sequence = PubAckExpectation { stream: None, last_seq: None }
+    assert_msg(reservation(state.reserve("_INBOX.b.3", subject_sequence)) == 3,
+        "reserve without a client-side sequence expectation",
+    )
+    state.settle("_INBOX.b.3", ack("EVENTS", 9, false)) catch |_| {
+        fail[void]("settle unconstrained sequence")
+    }
+    match take(state, 3, "_INBOX.b.3") {
+        PubAckOutcome.Acked(value) => {
+            assert_msg(value.seq == 9, "expected subject sequence is broker-enforced")
+        },
+        _ => { fail[void]("unconstrained sequence is a success") },
+    }
+
+    let duplicate = PubAckExpectation {
+        stream: Some("ORDERS"), last_seq: Some(10),
+    }
+    assert_msg(reservation(state.reserve("_INBOX.b.4", duplicate)) == 4,
+        "reserve duplicate",
+    )
+    state.settle("_INBOX.b.4", ack("ORDERS", 3, true)) catch |_| {
+        fail[void]("settle duplicate")
+    }
+    match take(state, 4, "_INBOX.b.4") {
+        PubAckOutcome.Acked(value) => {
+            assert_msg(value.duplicate && value.seq == 3, "duplicate ack keeps original sequence")
+        },
+        _ => { fail[void]("duplicate ack is a clean success") },
+    }
+
+    assert_msg(reservation(state.reserve("_INBOX.b.5", PubAckExpectation.none())) == 5,
+        "reserve API error publish",
+    )
+    state.settle_error("_INBOX.b.5", PubAckError.Api(400, 10071, "wrong last sequence")) catch |_| {
+        fail[void]("settle API error")
+    }
+    assert_msg(take(state, 5, "_INBOX.b.5") == PubAckOutcome.Failed(
+        PubAckError.Api(400, 10071, "wrong last sequence"),
+    ), "API error is retained as a typed outcome",
+    )
+
+    assert_msg(state.settle("_INBOX.missing", ack("S", 1, false)) == Err(
+        PubAckError.UnknownInbox("_INBOX.missing"),
+    ), "unknown inbox is rejected",
+    )
+}
+
+fn test_results_and_failure() -> void {
+    let mut state = tracker(1)
+    defer state.destroy()
+    assert_msg(reservation(state.reserve("_INBOX.c.1", PubAckExpectation.none())) == 1,
+        "reserve first result",
+    )
+    state.settle("_INBOX.c.1", ack("S", 1, false)) catch |_| { fail[void]("settle first result") }
+    assert_msg(reservation(state.reserve("_INBOX.c.2", PubAckExpectation.none())) == 2,
+        "reserve second result",
+    )
+    state.settle("_INBOX.c.2", ack("S", 2, false)) catch |_| { fail[void]("settle second result") }
+    assert_msg(state.reserve("_INBOX.c.3", PubAckExpectation.none()) == Err(
+        PubAckError.ResultsFull,
+    ), "unread result storage is bounded",
+    )
+    let first = state.take_next() orelse { return fail[void]("take next result") }
+    assert_msg(first.seq == 1 && first.inbox == "_INBOX.c.1", "take next keeps publish order")
+    assert_msg(reservation(state.reserve("_INBOX.c.3", PubAckExpectation.none())) == 3,
+        "draining a result frees storage",
+    )
+    state.fail(PubAckError.Closed)
+    state.fail(PubAckError.TimedOut)
+    assert_msg(state.is_failed() && state.failure() == Some(PubAckError.Closed),
+        "first terminal failure wins",
+    )
+    assert_msg(state.inflight() == 0 && state.reserve(
+        "_INBOX.c.4",
+        PubAckExpectation.none(),
+    ) == Err(
+        PubAckError.Closed,
+    ), "terminal failure rejects new publishes",
+    )
+    match take(state, 2, "_INBOX.c.2") {
+        PubAckOutcome.Acked(value) => {
+            assert_msg(value.seq == 2, "settled ack survives terminal failure")
+        },
+        _ => { fail[void]("settled result survived") },
+    }
+    assert_msg(take(state, 3, "_INBOX.c.3") == PubAckOutcome.Failed(PubAckError.Closed),
+        "pending publish failed on close",
+    )
+    assert_msg(state.take_next() == None, "no results remain")
+}
+
+fn test_release() -> void {
+    let mut state = tracker(2)
+    defer state.destroy()
+    assert_msg(reservation(state.reserve("_INBOX.e.1", PubAckExpectation.none())) == 1,
+        "reserve released first publish",
+    )
+    assert_msg(reservation(state.reserve("_INBOX.e.2", PubAckExpectation.none())) == 2,
+        "reserve released second publish",
+    )
+    assert_msg(state.release(1, "_INBOX.e.other") == Err(
+        PubAckError.UnknownInbox("_INBOX.e.other"),
+    ), "release requires the matching inbox",
+    )
+    assert_msg(state.release(1, "_INBOX.e.1") == Ok(void), "release first reservation")
+    assert_msg(state.inflight() == 1 && state.next_publish_seqno() == 3,
+        "releasing an older reservation preserves the sequence",
+    )
+    assert_msg(state.release(2, "_INBOX.e.2") == Ok(void), "release latest reservation")
+    assert_msg(state.inflight() == 0 && state.next_publish_seqno() == 2,
+        "releasing the latest reservation reuses its sequence",
+    )
+    assert_msg(reservation(state.reserve("_INBOX.e.3", PubAckExpectation.none())) == 2,
+        "released sequence is reusable",
+    )
+    state.settle("_INBOX.e.3", ack("EVENTS", 3, false)) catch |_| {
+        fail[void]("settle reused sequence")
+    }
+    assert_msg(state.release(2, "_INBOX.e.3") == Err(
+        PubAckError.Protocol("JetStream publish reservation already settled"),
+    ), "a settled publish cannot be released",
+    )
+    assert_msg(take(state, 2, "_INBOX.e.3") == PubAckOutcome.Acked(
+        ack("EVENTS", 3, false),
+    ), "settled reservation remains available",
+    )
+}
+
+fn test_validation_and_all() -> void {
+    let mut state = tracker(2)
+    defer state.destroy()
+    assert_msg(state.reserve("bad inbox", PubAckExpectation.none()) == Err(
+        PubAckError.Invalid("invalid JetStream reply inbox"),
+    ), "invalid inbox",
+    )
+    assert_msg(state.reserve("_INBOX.d.1", PubAckExpectation.none()) == Ok(1),
+        "reserve first all result",
+    )
+    assert_msg(state.reserve("_INBOX.d.1", PubAckExpectation.none()) == Err(
+        PubAckError.Invalid("duplicate JetStream reply inbox"),
+    ), "duplicate inbox correlation",
+    )
+    assert_msg(state.reserve("_INBOX.d.2", PubAckExpectation.none()) == Ok(2),
+        "reserve second all result",
+    )
+    state.settle("_INBOX.d.2", ack("S", 2, false)) catch |_| { fail[void]("settle all second") }
+    state.settle("_INBOX.d.1", ack("S", 1, false)) catch |_| { fail[void]("settle all first") }
+    let all = state.take_all() catch |_| { return fail[void]("take all results") }
+    defer all.destroy()
+    assert_msg(all.len() == 2, "take all result count")
+    assert_msg(all.iter_get(0).seq == 1 && all.iter_get(1).seq == 2, "take all publish order")
+    match all.iter_get(0).outcome {
+        PubAckOutcome.Acked(value) => { assert_msg(value.seq == 1, "take all first ack") },
+        _ => { fail[void]("take all first outcome") },
+    }
+
+    assert_msg(PubAckTracker.create(0) == Err(
+        PubAckError.Invalid("invalid JetStream publish window"),
+    ), "invalid tracker window",
+    )
+}
+
+fn main() -> i64 {
+    test_window()
+    test_validation()
+    test_results_and_failure()
+    test_release()
+    test_validation_and_all()
+    println("x.nats.publish_ack tracker PASS")
+    return 0
+}

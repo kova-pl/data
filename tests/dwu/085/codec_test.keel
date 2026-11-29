@@ -1,0 +1,210 @@
+//! JetStream wire models, validation, and server error envelopes.
+
+import x.nats.jetstream_admin.{
+    AckPolicy, ConsumerConfig, ConsumerInfo, DeliverPolicy, DiscardPolicy, JsApiErrorKind,
+    JsError, PurgeRequest, PurgeResponse, ReplayPolicy, RetentionPolicy, StorageType,
+    StreamConfig, StreamInfo, parse_js_api_error,
+}
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.json.{json_get_bool, json_get_i64, json_get_raw, json_get_string}
+
+fn require(condition: bool, label: String) -> void {
+    if !condition { println("FAIL: " ++ label) }
+    assert_eq(if condition { 1 } else { 0 }, 1)
+}
+
+fn rejects[T](result: Result[T, JsError], label: String) -> void {
+    require(match result { Ok(_) => false, Err(_) => true }, label)
+}
+
+fn raw_i64(source: String, path: String) -> Option[i64] {
+    return json_get_i64(source, path) catch |_| { None }
+}
+
+fn raw_bool(source: String, path: String) -> Option[bool] {
+    return json_get_bool(source, path) catch |_| { None }
+}
+
+fn raw_string(source: String, path: String) -> Option[String] {
+    return json_get_string(source, path) catch |_| { None }
+}
+
+fn stream_codec() -> Result[void, JsError] {
+    let mut config = try StreamConfig.create("ORDERS")
+    defer config.destroy()
+    config.subjects.push("orders.*")
+    config.subjects.push("archive.>")
+    config.subjects.push("region.欧")
+    config.retention = RetentionPolicy.WorkQueue
+    config.storage = StorageType.Memory
+    config.discard = DiscardPolicy.New
+    config.max_msgs = 9223372036854775807
+    config.max_bytes = 1024
+    config.max_age_ns = 10000000000
+    config.max_msg_size = 2147483647
+    config.replicas = 3
+    config.duplicate_window_ns = 5000000000
+
+    let json = try config.to_json()
+    let decoded = try StreamConfig.from_json(json)
+    defer decoded.destroy()
+    require(decoded.name == "ORDERS" && decoded.subjects.len() == 3 &&
+        decoded.subjects.get(2) == Some("region.欧"), "stream name and subjects")
+    require(decoded.retention == RetentionPolicy.WorkQueue && decoded.storage == StorageType.Memory &&
+        decoded.discard == DiscardPolicy.New, "stream policies")
+    require(decoded.max_msgs == config.max_msgs && decoded.max_bytes == 1024 &&
+        decoded.max_age_ns == config.max_age_ns && decoded.max_msg_size == 2147483647 &&
+        decoded.replicas == 3 && decoded.duplicate_window_ns == config.duplicate_window_ns, "stream limits")
+
+    let info = try StreamInfo.from_json("{\"config\":" ++ json ++
+        ",\"state\":{\"messages\":5,\"bytes\":321,\"first_seq\":8,\"last_seq\":14," ++
+        "\"first_ts\":\"2026-01-01T00:00:00Z\",\"consumer_count\":2,\"num_deleted\":2}," ++
+        "\"created\":\"2026-01-01T00:00:00Z\",\"future\":{\"version\":[1,null]}}")
+    defer info.destroy()
+    require(info.state.messages == 5 && info.state.bytes == 321 && info.state.first_seq == 8 &&
+        info.state.last_seq == 14 && info.state.consumer_count == 2 && info.state.num_deleted == 2 &&
+        info.created == Some("2026-01-01T00:00:00Z"), "stream state")
+
+    config.subjects.push("orders.*")
+    rejects(config.to_json(), "duplicate subjects")
+    let _ = config.subjects.pop()
+    config.name = "orders.bad"
+    rejects(config.to_json(), "invalid stream name")
+    rejects(StreamConfig.from_json("{\"name\":\"S\",\"subjects\":[\"orders.>.late\"]}"), "mid-subject tail wildcard")
+    rejects(StreamConfig.from_json("{\"name\":\"S\",\"subjects\":[\"valid\",123]}"), "non-string subject")
+    rejects(StreamConfig.from_json("{\"name\":\"S\",\"name\":\"T\"}"), "duplicate field")
+    rejects(StreamConfig.from_json("{\"name\":\"S\",\"num_replicas\":6}"), "replica bound")
+    rejects(StreamConfig.from_json("{\"name\":\"S\",\"max_msgs\":9223372036854775808}"), "integer overflow")
+    rejects(StreamConfig.from_json("{\"name\":\"S\",\"retention\":\"wrong\"}"), "unknown retention")
+    rejects(StreamConfig.from_json("{\"name\":\"S\",\"max_age\":2,\"duplicate_window\":3}"), "duplicate window bound")
+    rejects(StreamConfig.from_json(json ++ "false"), "trailing document")
+    rejects(StreamInfo.from_json("{\"config\":" ++ json ++ ",\"state\":{}}"), "incomplete stream state")
+    return Ok(void)
+}
+
+fn stream_preservation() -> Result[void, JsError] {
+    let source = "{\"name\":\"ORDERS\",\"subjects\":[\"orders.*\"],\"max_msgs\":10," ++
+        "\"max_msgs_per_subject\":7,\"max_consumers\":9,\"no_ack\":true," ++
+        "\"meta\\u0064ata\": { \"owner\":\"ops\", \"ratio\":2.5e-1 } ," ++
+        "\"subject_transform\":{\"src\":\">\",\"dest\":\"$1\"}}"
+    let mut config = try StreamConfig.from_json(source)
+    defer config.destroy()
+    config.max_msgs = 55
+    let encoded = try config.to_json()
+    require(raw_i64(encoded, "$.max_msgs") == Some(55) &&
+        raw_i64(encoded, "$.max_msgs_per_subject") == Some(7) &&
+        raw_i64(encoded, "$.max_consumers") == Some(9) &&
+        raw_bool(encoded, "$.no_ack") == Some(true), "unmodeled stream config round trip")
+    require(json_get_raw(encoded, "$.metadata") catch |_| { None } ==
+        Some("{ \"owner\":\"ops\", \"ratio\":2.5e-1 }") &&
+        raw_string(encoded, "$.subject_transform.src") == Some(">"), "nested stream config round trip")
+    rejects(StreamConfig.from_json("{\"name\":\"S\",\"metadata\":{\"owner\":1,\"owner\":2}}"),
+        "duplicate nested stream config field")
+
+    let info = try StreamInfo.from_json("{\"config\":" ++ source ++
+        ",\"state\":{\"messages\":1,\"bytes\":2,\"first_seq\":1,\"last_seq\":1}}")
+    defer info.destroy()
+    let info_json = try info.config.to_json()
+    require(raw_i64(info_json, "$.max_msgs_per_subject") == Some(7), "stream info keeps config fields")
+
+    let mut oversized = "{\"name\":\"S\""
+    for i in 0..65 { oversized = oversized ++ ",\"field" ++ fmt_i64(i) ++ "\":0" }
+    oversized = oversized ++ "}"
+    rejects(StreamConfig.from_json(oversized), "unmodeled stream field bound")
+    return Ok(void)
+}
+
+fn consumer_codec() -> Result[void, JsError] {
+    let mut config = ConsumerConfig.create()
+    let filters = Vec[String].create()
+    filters.push("orders.*")
+    filters.push("archive.>")
+    config.filter_subjects = Some(filters)
+    defer config.destroy()
+    config.durable_name = Some("worker")
+    config.deliver_policy = DeliverPolicy.ByStartSeq
+    config.opt_start_seq = Some(12)
+    config.ack_policy = AckPolicy.All
+    config.ack_wait_ns = 2000000
+    config.max_deliver = -1
+    config.replay_policy = ReplayPolicy.Original
+    config.max_ack_pending = 23
+    config.max_waiting = 7
+
+    let json = try config.to_json()
+    let decoded = try ConsumerConfig.from_json(json)
+    defer decoded.destroy()
+    require(decoded.durable_name == Some("worker") && decoded.deliver_policy == DeliverPolicy.ByStartSeq &&
+        decoded.opt_start_seq == Some(12) && decoded.ack_policy == AckPolicy.All &&
+        decoded.ack_wait_ns == 2000000 && decoded.max_deliver == -1 &&
+        decoded.replay_policy == ReplayPolicy.Original && decoded.max_ack_pending == 23 &&
+        decoded.max_waiting == 7, "consumer config round trip")
+    let decoded_filters = decoded.filter_subjects orelse { return Err(JsError.InvalidResponse("missing filters")) }
+    require(decoded_filters.len() == 2 && decoded_filters.get(0) == Some("orders.*"), "consumer filter array")
+
+    let info = try ConsumerInfo.from_json("{\"stream_name\":\"ORDERS\",\"name\":\"worker\",\"config\":" ++ json ++
+        ",\"delivered\":{\"consumer_seq\":4,\"stream_seq\":20,\"last_active\":\"2026-01-01T00:00:00.123456789Z\"}," ++
+        "\"ack_floor\":{\"consumer_seq\":3,\"stream_seq\":15},\"num_ack_pending\":1,\"num_redelivered\":2," ++
+        "\"num_waiting\":3,\"num_pending\":4}")
+    defer info.destroy()
+    require(info.stream_name == "ORDERS" && info.name == "worker" && info.delivered.consumer_seq == 4 &&
+        info.delivered.stream_seq == 20 && info.delivered.last_active != None && info.ack_floor.stream_seq == 15 &&
+        info.num_ack_pending == 1 && info.num_redelivered == 2 && info.num_waiting == 3 && info.num_pending == 4,
+        "consumer state")
+    let timed = try ConsumerConfig.from_json("{\"deliver_policy\":\"by_start_time\",\"ack_policy\":\"none\"," ++
+        "\"opt_start_time\":\"2025-02-03T05:00:00+01:00\"}")
+    defer timed.destroy()
+    require(timed.deliver_policy == DeliverPolicy.ByStartTime && timed.ack_policy == AckPolicy.None, "start time policy")
+    rejects(ConsumerConfig.from_json("{\"deliver_policy\":\"by_start_sequence\"}"), "missing start sequence")
+    rejects(ConsumerConfig.from_json("{\"deliver_policy\":\"by_start_time\",\"opt_start_time\":\"2025-02-30T05:00:00Z\"}"),
+        "invalid start date")
+    rejects(ConsumerConfig.from_json("{\"deliver_policy\":\"last_per_subject\"}"), "missing last-per-subject filter")
+    rejects(ConsumerConfig.from_json("{\"filter_subjects\":[\"a\"],\"filter_subject\":\"b\"}"), "conflicting filters")
+    rejects(ConsumerConfig.from_json("{\"ack_wait\":-1}"), "negative ack wait")
+    rejects(ConsumerConfig.from_json("{\"max_waiting\":2147483648}"), "consumer integer bound")
+    return Ok(void)
+}
+
+fn purge_and_errors() -> Result[void, JsError] {
+    let mut purge = PurgeRequest.create()
+    require(try purge.to_json() == "{}", "unrestricted purge")
+    purge.filter = Some("orders.*")
+    purge.keep = Some(0)
+    require(try purge.to_json() == "{\"filter\":\"orders.*\",\"keep\":0}", "filtered purge")
+    purge.seq = Some(1)
+    rejects(purge.to_json(), "mutually exclusive purge bounds")
+    purge.keep = None
+    purge.seq = Some(0)
+    rejects(purge.to_json(), "zero sequence")
+
+    let purged = try PurgeResponse.from_json("{\"purged\":7,\"success\":true}")
+    require(purged.purged == 7 && purged.success, "purge reply")
+    rejects(PurgeResponse.from_json("{\"success\":true,\"purged\":-1}"), "negative purge count")
+    rejects(PurgeResponse.from_json("{\"success\":1,\"purged\":0}"), "non-boolean success")
+    require((try parse_js_api_error("{\"error\":null}")) == None, "empty error")
+    rejects(parse_js_api_error("{\"error\":{\"code\":400}}"), "missing error description")
+    rejects(parse_js_api_error("{\"error\":{\"code\":400.0,\"description\":\"bad\"}}"), "non-integer status")
+    rejects(parse_js_api_error("{\"error\":null,\"error\":null}"), "duplicate error")
+
+    let error = (try parse_js_api_error("{\"error\":{\"err_code\":10059,\"description\":\"stream missing\",\"code\":404}}")) orelse {
+        return Err(JsError.InvalidResponse("missing API error"))
+    }
+    require(error.code == 404 && error.err_code == 10059 && error.description == "stream missing" &&
+        error.kind() == JsApiErrorKind.StreamNotFound, "structured stream not found")
+    let kind = match StreamInfo.from_json("{\"error\":{\"code\":400,\"err_code\":10052,\"description\":\"bad stream\"}}") {
+        Err(JsError.Api(api)) => api.kind(),
+        _ => JsApiErrorKind.Other,
+    }
+    require(kind == JsApiErrorKind.InvalidConfig, "server error before missing success fields")
+    return Ok(void)
+}
+
+fn main() -> i32 {
+    stream_codec() catch |_| { require(false, "stream codec") }
+    stream_preservation() catch |_| { require(false, "stream preservation") }
+    consumer_codec() catch |_| { require(false, "consumer codec") }
+    purge_and_errors() catch |_| { require(false, "purge and errors") }
+    println("DWU 085 JetStream codec OK")
+    return 0
+}

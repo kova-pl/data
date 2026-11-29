@@ -1,0 +1,114 @@
+//! JetStream publish acknowledgement JSON decoding.
+
+package x.nats.publish_ack
+
+import errors
+
+import std.json.{JsonCursor, JsonDecodeErr, decode}
+
+pub struct PubAck {
+    pub stream: String,
+    pub seq: i64,
+    pub domain: Option[String],
+    pub duplicate: bool,
+}
+
+struct JsApiError {
+    code: i64,
+    err_code: i64,
+    description: String,
+}
+
+struct JsPubAck {
+    stream: Option[String],
+    seq: Option[i64],
+    domain: Option[String],
+    duplicate: Option[bool],
+    error: Option[JsApiError],
+}
+
+fn js_read_api_error(cursor: JsonCursor) -> Result[JsApiError, JsonDecodeErr] {
+    try cursor.expect_object_start()
+    let mut code: Option[i64] = None
+    let mut err_code: Option[i64] = None
+    let mut description: Option[String] = None
+    while true {
+        let key = (try cursor.next_object_field()) orelse { break }
+        if key == "code" {
+            code = Some(try cursor.read_i64())
+        } else if key == "err_code" {
+            err_code = Some(try cursor.read_i64())
+        } else if key == "description" {
+            description = Some(try cursor.read_string())
+        } else {
+            try cursor.skip_value()
+        }
+    }
+    return Ok(JsApiError {
+        code: code orelse { return Err(JsonDecodeErr.MissingField) },
+        err_code: err_code orelse { return Err(JsonDecodeErr.MissingField) },
+        description: description orelse { return Err(JsonDecodeErr.MissingField) },
+    })
+}
+
+fn js_read_pub_ack(cursor: JsonCursor) -> Result[JsPubAck, JsonDecodeErr] {
+    try cursor.expect_object_start()
+    let mut stream: Option[String] = None
+    let mut seq: Option[i64] = None
+    let mut domain: Option[String] = None
+    let mut duplicate: Option[bool] = None
+    let mut error: Option[JsApiError] = None
+    while true {
+        let key = (try cursor.next_object_field()) orelse { break }
+        if key == "stream" {
+            stream = Some(try cursor.read_string())
+        } else if key == "seq" {
+            seq = Some(try cursor.read_i64())
+        } else if key == "domain" {
+            if cursor.is_null() {
+                try cursor.read_null()
+                domain = None
+            } else {
+                domain = Some(try cursor.read_string())
+            }
+        } else if key == "duplicate" {
+            duplicate = Some(try cursor.read_bool())
+        } else if key == "error" {
+            if cursor.is_null() {
+                try cursor.read_null()
+            } else {
+                error = Some(try js_read_api_error(cursor))
+            }
+        } else {
+            try cursor.skip_value()
+        }
+    }
+    return Ok(JsPubAck {
+        stream: stream, seq: seq, domain: domain, duplicate: duplicate, error: error,
+    })
+}
+
+pub fn parse_pub_ack(source: String) -> Result[PubAck, PubAckError] {
+    let parsed = decode[JsPubAck](source, js_read_pub_ack) catch |_| {
+        return Err(PubAckError.Protocol("invalid JetStream PubAck JSON"))
+    }
+    if let Some(error) = parsed.error {
+        if error.code < 1 || error.err_code < 0 || error.description == "" {
+            return Err(PubAckError.Protocol("invalid JetStream PubAck error"))
+        }
+        return Err(PubAckError.Api(error.code, error.err_code, error.description))
+    }
+    let stream = parsed.stream orelse {
+        return Err(PubAckError.Protocol("JetStream PubAck is missing stream"))
+    }
+    let seq = parsed.seq orelse {
+        return Err(PubAckError.Protocol("JetStream PubAck is missing seq"))
+    }
+    if stream == "" || seq < 1 {
+        return Err(PubAckError.Protocol("invalid JetStream PubAck stream or sequence"))
+    }
+    return Ok(PubAck {
+        stream: stream, seq: seq, domain: parsed.domain,
+        duplicate: parsed.duplicate orelse false,
+    })
+}

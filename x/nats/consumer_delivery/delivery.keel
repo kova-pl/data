@@ -1,0 +1,195 @@
+//! JetStream deliveries and acknowledgment state.
+
+package x.nats.consumer_delivery
+
+import errors
+import meta
+import transport
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.sync.{CoMutex}
+import std.task.{is_canceled, monotonic_now_ns}
+import std.text.scan.{starts_with}
+
+const ACK_PENDING: i64 = 0
+const ACK_RESERVED: i64 = 1
+const ACK_ACKED: i64 = 2
+const NAK_RESERVED: i64 = 3
+const NAK_DONE: i64 = 4
+const TERM_RESERVED: i64 = 5
+const TERM_DONE: i64 = 6
+const ACK_INDETERMINATE: i64 = 7
+
+struct DeliveryAckGuard {
+    gate: CoMutex,
+    state: Vec[i64],
+}
+
+impl DeliveryAckGuard {
+    fn create() -> DeliveryAckGuard {
+        let state = Vec[i64].with_capacity(1)
+        state.push(ACK_PENDING)
+        return DeliveryAckGuard { gate: CoMutex.create(), state: state }
+    }
+
+    fn pending(self) -> bool {
+        self.gate.lock()
+        defer self.gate.unlock()
+        return self.state.index_get(0) == ACK_PENDING
+    }
+
+    fn reserve(self, reserved: i64) -> bool {
+        self.gate.lock()
+        defer self.gate.unlock()
+        if self.state.index_get(0) != ACK_PENDING { return false }
+        let _ = self.state.set(0, reserved)
+        return true
+    }
+
+    fn complete(self, reserved: i64, final_state: i64) -> bool {
+        self.gate.lock()
+        defer self.gate.unlock()
+        if self.state.index_get(0) != reserved { return false }
+        let _ = self.state.set(0, final_state)
+        return true
+    }
+
+    fn release(self, reserved: i64) -> bool {
+        return self.complete(reserved, ACK_PENDING)
+    }
+
+    fn destroy(self) -> void {
+        let gate = self.gate
+        let state = self.state
+        gate.destroy()
+        state.destroy()
+    }
+}
+
+pub struct Delivery {
+    pub meta: Option[DeliveryMeta],
+    pub payload: ByteBuffer,
+    pub reply_subject: Option[String],
+    client: Option[DeliveryClient],
+    guard: DeliveryAckGuard,
+}
+
+impl Delivery {
+    pub fn from_parts(client: Option[DeliveryClient],
+        meta: Option[DeliveryMeta],
+        payload: ByteBuffer,
+        reply_subject: Option[String],
+    ) -> Delivery {
+        return Delivery {
+            meta: meta,
+            payload: payload,
+            reply_subject: reply_subject,
+            client: client,
+            guard: DeliveryAckGuard.create(),
+        }
+    }
+
+    pub fn from_message(client: DeliveryClient,
+        message: DeliveryMessage,
+    ) -> Result[Delivery, DeliveryError] {
+        let mut meta: Option[DeliveryMeta] = None
+        let mut reply: Option[String] = None
+        if let Some(subject) = message.reply_to {
+            if starts_with(subject, "$JS.ACK.") {
+                meta = Some(parse_delivery_meta(subject) catch |error| {
+                    message.destroy()
+                    return Err(error)
+                })
+                reply = Some(subject)
+            }
+        }
+        if let Some(headers) = message.headers { headers.destroy() }
+        return Ok(Delivery.from_parts(Some(client), meta, message.payload, reply))
+    }
+
+    pub fn metadata(self) -> Option[DeliveryMeta] {
+        return self.meta
+    }
+
+    pub fn ack(mut self, confirm: bool) -> Result[void, DeliveryError] {
+        let block = delivery_control_bytes("+ACK") catch |error| { return Err(error) }
+        defer block.destroy()
+        return self.terminal(block, ACK_RESERVED, ACK_ACKED, confirm)
+    }
+
+    pub fn nak(mut self, delay_ns: Option[i64]) -> Result[void, DeliveryError] {
+        if delay_ns != None && (delay_ns orelse 0) < 0 {
+            return Err(DeliveryError.Invalid("NAK delay must not be negative"))
+        }
+        let text = if delay_ns == None {
+            "-NAK"
+        } else {
+            "-NAK {\"delay\":" ++ fmt_i64(delay_ns orelse 0) ++ "}"
+        }
+        let block = delivery_control_bytes(text) catch |error| { return Err(error) }
+        defer block.destroy()
+        return self.terminal(block, NAK_RESERVED, NAK_DONE, false)
+    }
+
+    pub fn term(mut self) -> Result[void, DeliveryError] {
+        let block = delivery_control_bytes("+TERM") catch |error| { return Err(error) }
+        defer block.destroy()
+        return self.terminal(block, TERM_RESERVED, TERM_DONE, false)
+    }
+
+    pub fn in_progress(mut self) -> Result[void, DeliveryError] {
+        if is_canceled() { return Err(DeliveryError.Canceled) }
+        let reply = self.reply_subject orelse { return Err(DeliveryError.NoReplySubject) }
+        let mut client = self.client orelse {
+            return Err(DeliveryError.Unsupported("delivery has no connection"))
+        }
+        if !self.guard.pending() { return Err(DeliveryError.AlreadySettled) }
+        let block = delivery_control_bytes("+WPI") catch |error| { return Err(error) }
+        defer block.destroy()
+        let deadline = monotonic_now_ns().saturating_add(client.ack_timeout_ns())
+        return match client.send_control(reply, block, false, deadline) {
+            ControlStatus.Sent => Ok(void),
+            ControlStatus.NotSent(error) => Err(error),
+            ControlStatus.Indeterminate(_) => Err(DeliveryError.AckIndeterminate),
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        let payload = self.payload
+        let guard = self.guard
+        payload.destroy()
+        guard.destroy()
+    }
+
+    fn terminal(mut self, block: ByteBuffer, reserved: i64, final_state: i64,
+        confirm: bool,
+    ) -> Result[void, DeliveryError] {
+        if is_canceled() { return Err(DeliveryError.Canceled) }
+        let reply = self.reply_subject orelse { return Err(DeliveryError.NoReplySubject) }
+        let mut client = self.client orelse {
+            return Err(DeliveryError.Unsupported("delivery has no connection"))
+        }
+        if !self.guard.reserve(reserved) { return Err(DeliveryError.AlreadySettled) }
+        let deadline = monotonic_now_ns().saturating_add(client.ack_timeout_ns())
+        return match client.send_control(reply, block, confirm, deadline) {
+            ControlStatus.Sent => {
+                let _ = self.guard.complete(reserved, final_state)
+                Ok(void)
+            },
+            ControlStatus.NotSent(error) => {
+                let _ = self.guard.release(reserved)
+                Err(error)
+            },
+            ControlStatus.Indeterminate(_) => {
+                let _ = self.guard.complete(reserved, ACK_INDETERMINATE)
+                Err(DeliveryError.AckIndeterminate)
+            },
+        }
+    }
+}
+
+fn delivery_control_bytes(text: String) -> Result[ByteBuffer, DeliveryError] {
+    return Ok(Bytes.owned_from_str(text) catch |error| { return Err(delivery_bytes(error)) })
+}

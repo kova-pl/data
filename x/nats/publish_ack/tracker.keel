@@ -1,0 +1,276 @@
+//! Bounded, transport-independent JetStream publish acknowledgement state.
+
+package x.nats.publish_ack
+
+import ack
+import errors
+import headers
+
+import std.collections.{Vec}
+import std.text.scan.{byte_at, byte_len}
+
+pub enum PubAckOutcome {
+    Acked(PubAck),
+    Failed(PubAckError),
+}
+
+pub struct TrackedPubAck {
+    pub seq: i64,
+    pub inbox: String,
+    pub outcome: PubAckOutcome,
+}
+
+struct PubAckEntry {
+    seq: i64,
+    inbox: String,
+    expectation: PubAckExpectation,
+    outcome: Option[PubAckOutcome],
+}
+
+impl PubAckEntry {
+    fn track(self) -> Option[TrackedPubAck] {
+        let outcome = self.outcome orelse { return None }
+        return Some(TrackedPubAck { seq: self.seq, inbox: self.inbox, outcome: outcome })
+    }
+}
+
+// Serialize access on a single mutable owner. Call destroy once.
+// Pending and unread results share a bounded buffer of twice the window size.
+// Acked entries release window slots immediately; taking results frees buffer
+// slots so a caller that drains them can keep publishing indefinitely.
+pub struct PubAckTracker {
+    entries: Vec[PubAckEntry],
+    window: i64,
+    pending: i64,
+    next_seq: i64,
+    failure: Option[PubAckError],
+}
+
+impl PubAckTracker {
+    pub fn create(max_inflight: i64) -> Result[PubAckTracker, PubAckError] {
+        if max_inflight < 1 || max_inflight > 4611686018427387903 {
+            return Err(PubAckError.Invalid("invalid JetStream publish window"))
+        }
+        let entries = Vec[PubAckEntry].try_owned_with_capacity(0) orelse {
+            return Err(PubAckError.OutOfMemory)
+        }
+        return Ok(PubAckTracker {
+            entries: entries, window: max_inflight, pending: 0, next_seq: 1, failure: None,
+        })
+    }
+
+    pub fn destroy(self) -> void { self.entries.destroy() }
+    pub fn next_publish_seqno(self) -> i64 { return self.next_seq }
+    pub fn inflight(self) -> i64 { return self.pending }
+    pub fn failure(self) -> Option[PubAckError] { return self.failure }
+    pub fn is_failed(self) -> bool { return self.failure != None }
+
+    pub fn check_capacity(self) -> Result[void, PubAckError] {
+        if let Some(error) = self.failure { return Err(error) }
+        if self.next_seq == 9223372036854775807 {
+            return Err(PubAckError.SequenceExhausted)
+        }
+        if self.entries.len() == self.window * 2 { return Err(PubAckError.ResultsFull) }
+        if self.pending == self.window { return Err(PubAckError.WindowFull) }
+        return Ok(void)
+    }
+
+    // Reserve before emitting any publish bytes. The owner must fail the
+    // tracker if the transport fails after reservation.
+    pub fn reserve(mut self, inbox: String,
+        expectation: PubAckExpectation,
+    ) -> Result[i64, PubAckError] {
+        try self.check_capacity()
+        try expectation.validate()
+        if !js_inbox_valid(inbox) {
+            return Err(PubAckError.Invalid("invalid JetStream reply inbox"))
+        }
+        for i in 0..self.entries.len() {
+            if self.entries.iter_get(i).inbox == inbox {
+                return Err(PubAckError.Invalid("duplicate JetStream reply inbox"))
+            }
+        }
+        let seq = self.next_seq
+        let count = self.entries.len()
+        if count == self.entries.capacity() && !self.entries.try_reserve(count + 1) {
+            return Err(PubAckError.OutOfMemory)
+        }
+        self.entries.push(PubAckEntry {
+            seq: seq, inbox: inbox, expectation: expectation, outcome: None,
+        })
+        self.next_seq += 1
+        self.pending += 1
+        return Ok(seq)
+    }
+
+    // Drop a reservation whose publish emitted no bytes. The connection stays
+    // usable and every other pending publish keeps its correlation state.
+    pub fn release(mut self, seq: i64, inbox: String) -> Result[void, PubAckError] {
+        if let Some(error) = self.failure { return Err(error) }
+        let index = self.index_of_seq(seq) orelse {
+            return Err(PubAckError.UnknownSequence(seq))
+        }
+        let entry = self.entries.iter_get(index)
+        if entry.inbox != inbox {
+            return Err(PubAckError.UnknownInbox(inbox))
+        }
+        if entry.outcome != None {
+            return Err(PubAckError.Protocol("JetStream publish reservation already settled"))
+        }
+        self.entries.remove(index)
+        self.pending -= 1
+        if self.next_seq == seq + 1 { self.next_seq = seq }
+        return Ok(void)
+    }
+
+    fn index_of(self, inbox: String) -> Option[i64] {
+        for i in 0..self.entries.len() {
+            if self.entries.iter_get(i).inbox == inbox { return Some(i) }
+        }
+        return None
+    }
+
+    fn index_of_seq(self, seq: i64) -> Option[i64] {
+        let mut first = 0
+        let mut end = self.entries.len()
+        while first < end {
+            let index = first + (end - first) / 2
+            let current = self.entries.iter_get(index).seq
+            if current == seq { return Some(index) }
+            if current < seq { first = index + 1 }
+            else { end = index }
+        }
+        return None
+    }
+
+    // The inbox is the unique correlation key. A mismatched stream or
+    // sequence is retained as that publish's typed failed outcome.
+    pub fn settle(mut self, inbox: String, ack: PubAck) -> Result[void, PubAckError] {
+        if let Some(error) = self.failure { return Err(error) }
+        let index = self.index_of(inbox) orelse {
+            return Err(PubAckError.UnknownInbox(inbox))
+        }
+        let entry = self.entries.iter_get(index)
+        if entry.outcome != None {
+            return Err(PubAckError.Protocol("duplicate JetStream PubAck for inbox"))
+        }
+        let outcome = match js_validate_ack(entry.expectation, ack) {
+            Some(error) => PubAckOutcome.Failed(error),
+            None => PubAckOutcome.Acked(ack),
+        }
+        self.complete(index, outcome)
+        return Ok(void)
+    }
+
+    // Used for an API error object or a no-responders status reply.
+    pub fn settle_error(mut self, inbox: String,
+        error: PubAckError,
+    ) -> Result[void, PubAckError] {
+        if let Some(failure) = self.failure { return Err(failure) }
+        let index = self.index_of(inbox) orelse {
+            return Err(PubAckError.UnknownInbox(inbox))
+        }
+        let entry = self.entries.iter_get(index)
+        if entry.outcome != None {
+            return Err(PubAckError.Protocol("duplicate JetStream PubAck for inbox"))
+        }
+        self.complete(index, PubAckOutcome.Failed(error))
+        return Ok(void)
+    }
+
+    fn complete(mut self, index: i64, outcome: PubAckOutcome) -> bool {
+        let mut entry = self.entries.iter_get(index)
+        if entry.outcome != None { return false }
+        entry.outcome = Some(outcome)
+        self.entries.set(index, entry)
+        self.pending -= 1
+        return true
+    }
+
+    // Keep settled outcomes available after a terminal failure. The first
+    // failure is authoritative and drains every still-pending publish.
+    pub fn fail(mut self, error: PubAckError) -> void {
+        if self.failure != None { return }
+        self.failure = Some(error)
+        for index in 0..self.entries.len() {
+            self.complete(index, PubAckOutcome.Failed(error))
+        }
+    }
+
+    // None means the publish is still pending. A token must match both its
+    // sequence and inbox; consumed sequences are unknown.
+    pub fn take(self, seq: i64, inbox: String) -> Result[Option[PubAckOutcome], PubAckError] {
+        let index = self.index_of_seq(seq) orelse {
+            return Err(PubAckError.UnknownSequence(seq))
+        }
+        if self.entries.iter_get(index).inbox != inbox {
+            return Err(PubAckError.UnknownInbox(inbox))
+        }
+        let result = self.entries.iter_get(index).track()
+        let outcome: Option[PubAckOutcome] = match result {
+            Some(tracked) => Some(tracked.outcome),
+            None => None,
+        }
+        if outcome != None { self.entries.remove(index) }
+        return Ok(outcome)
+    }
+
+    // Take the earliest settled entry in publish order, skipping pending ones.
+    pub fn take_next(self) -> Option[TrackedPubAck] {
+        for index in 0..self.entries.len() {
+            if let Some(result) = self.entries.iter_get(index).track() {
+                self.entries.remove(index)
+                return Some(result)
+            }
+        }
+        return None
+    }
+
+    // Called after every pending acknowledgement has settled.
+    pub fn take_all(self) -> Result[Vec[TrackedPubAck], PubAckError] {
+        if self.pending > 0 {
+            return Err(PubAckError.Protocol("JetStream publish acks still pending"))
+        }
+        let results = Vec[TrackedPubAck].try_owned_with_capacity(self.entries.len()) orelse {
+            return Err(PubAckError.OutOfMemory)
+        }
+        for index in 0..self.entries.len() {
+            let result = self.entries.iter_get(index).track() orelse {
+                results.destroy()
+                return Err(PubAckError.Protocol("JetStream publish ack result missing"))
+            }
+            results.push(result)
+        }
+        self.entries.clear()
+        return Ok(results)
+    }
+}
+
+fn js_inbox_valid(inbox: String) -> bool {
+    if inbox == "" { return false }
+    for i in 0..byte_len(inbox) {
+        let ch = byte_at(inbox, i)
+        if ch <= 32 || ch == 127 { return false }
+    }
+    return true
+}
+
+fn js_validate_ack(expectation: PubAckExpectation, ack: PubAck) -> Option[PubAckError] {
+    if let Some(stream) = expectation.stream {
+        if stream != ack.stream {
+            return Some(PubAckError.StreamMismatch(stream, ack.stream))
+        }
+    }
+    // A duplicate ack reports the original stream sequence, not the next one.
+    if !ack.duplicate {
+        if let Some(last) = expectation.last_seq {
+            let expected = last.checked_add(1) orelse {
+                return Some(PubAckError.Invalid("invalid expected last sequence"))
+            }
+            if ack.seq != expected {
+                return Some(PubAckError.SequenceMismatch(expected, ack.seq))
+            }
+        }
+    }
+    return None
+}

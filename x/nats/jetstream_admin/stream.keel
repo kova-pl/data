@@ -1,0 +1,333 @@
+//! Stream configuration, state, and purge JSON.
+
+package x.nats.jetstream_admin
+
+import json
+import x.nats.jetstream_admin.json_raw.{jetstream_read_raw}
+
+import std.collections.{Vec}
+import std.json.{JsonBuilder, JsonCursor}
+import std.text.scan.{byte_len}
+
+const JS_UNMODELED_FIELDS_LIMIT: i64 = 64
+const JS_UNMODELED_BYTES_LIMIT: i64 = 1048576
+
+struct JsRawField {
+    name: String,
+    value: String,
+}
+
+pub enum RetentionPolicy { Limits, Interest, WorkQueue }
+pub enum StorageType { File, Memory }
+pub enum DiscardPolicy { Old, New }
+
+// The config owns its subjects vector. Create or decode a config, then
+// destroy it after the last use. Copies share the vector.
+pub struct StreamConfig {
+    pub name: String,
+    pub subjects: Vec[String],
+    pub retention: RetentionPolicy,
+    pub storage: StorageType,
+    pub discard: DiscardPolicy,
+    pub max_msgs: i64,
+    pub max_bytes: i64,
+    pub max_age_ns: i64,
+    pub max_msg_size: i64,
+    pub replicas: i64,
+    pub duplicate_window_ns: i64,
+    unmodeled_fields: Vec[JsRawField],
+}
+
+impl StreamConfig {
+    pub fn create(name: String) -> Result[StreamConfig, JsError] {
+        let subjects = try js_vec[String]()
+        errdefer subjects.destroy()
+        let unmodeled = try js_vec[JsRawField]()
+        return Ok(StreamConfig {
+            name: name, subjects: subjects, retention: RetentionPolicy.Limits,
+            storage: StorageType.File, discard: DiscardPolicy.Old, max_msgs: -1,
+            max_bytes: -1, max_age_ns: 0, max_msg_size: -1, replicas: 1, duplicate_window_ns: 0,
+            unmodeled_fields: unmodeled,
+        })
+    }
+
+    pub fn destroy(self) -> void {
+        let subjects = self.subjects
+        let unmodeled = self.unmodeled_fields
+        subjects.destroy()
+        unmodeled.destroy()
+    }
+
+    pub fn validate(self) -> Result[void, JsError] {
+        if !js_name_valid(self.name) { return Err(JsError.Invalid("invalid stream name")) }
+        if !js_subjects_valid(self.subjects) { return Err(JsError.Invalid("invalid stream subjects")) }
+        if self.max_msgs < -1 || self.max_bytes < -1 || self.max_age_ns < 0 ||
+            self.max_msg_size < -1 || self.max_msg_size > JS_I32_MAX || self.replicas < 1 ||
+            self.replicas > 5 || self.duplicate_window_ns < 0 ||
+            (self.max_age_ns > 0 && self.duplicate_window_ns > self.max_age_ns) {
+            return Err(JsError.Invalid("invalid stream limits"))
+        }
+        return Ok(void)
+    }
+
+    pub fn to_json(self) -> Result[String, JsError] {
+        try self.validate()
+        let mut out = JsonBuilder.create()
+        defer out.close()
+        out.begin_object()
+        out.field_str("name", self.name)
+        if !self.subjects.is_empty() { js_write_strings(out, "subjects", self.subjects) }
+        out.field_str("retention", match self.retention {
+            RetentionPolicy.Limits => "limits",
+            RetentionPolicy.Interest => "interest",
+            RetentionPolicy.WorkQueue => "workqueue",
+        })
+        out.field_str("storage", if self.storage == StorageType.File { "file" } else { "memory" })
+        out.field_str("discard", if self.discard == DiscardPolicy.Old { "old" } else { "new" })
+        out.field_i64("max_msgs", self.max_msgs)
+        out.field_i64("max_bytes", self.max_bytes)
+        out.field_i64("max_age", self.max_age_ns)
+        out.field_i64("max_msg_size", self.max_msg_size)
+        out.field_i64("num_replicas", self.replicas)
+        if self.duplicate_window_ns != 0 { out.field_i64("duplicate_window", self.duplicate_window_ns) }
+        for i in 0..self.unmodeled_fields.len() {
+            let field = self.unmodeled_fields.iter_get(i)
+            out.field_raw(field.name, field.value)
+        }
+        out.end_object()
+        return Ok(out.finish())
+    }
+
+    pub fn from_json(source: String) -> Result[StreamConfig, JsError] {
+        let cursor = try js_json(source)
+        let config = try js_read_stream_config(cursor)
+        errdefer config.destroy()
+        try js_end(cursor)
+        return Ok(config)
+    }
+}
+
+fn js_write_strings(mut out: JsonBuilder, field: String, values: Vec[String]) -> void {
+    out.begin_field_array(field)
+    for i in 0..values.len() { out.elem_str(values.iter_get(i)) }
+    out.end_array()
+}
+
+fn js_retention(value: String) -> Result[RetentionPolicy, JsError] {
+    if value == "limits" { return Ok(RetentionPolicy.Limits) }
+    if value == "interest" { return Ok(RetentionPolicy.Interest) }
+    if value == "workqueue" { return Ok(RetentionPolicy.WorkQueue) }
+    return Err(JsError.InvalidResponse("invalid retention policy"))
+}
+
+fn js_storage(value: String) -> Result[StorageType, JsError] {
+    if value == "file" { return Ok(StorageType.File) }
+    if value == "memory" { return Ok(StorageType.Memory) }
+    return Err(JsError.InvalidResponse("invalid storage type"))
+}
+
+fn js_discard(value: String) -> Result[DiscardPolicy, JsError] {
+    if value == "old" { return Ok(DiscardPolicy.Old) }
+    if value == "new" { return Ok(DiscardPolicy.New) }
+    return Err(JsError.InvalidResponse("invalid discard policy"))
+}
+
+fn js_read_stream_config(cursor: JsonCursor) -> Result[StreamConfig, JsError] {
+    let object = try JsObject.read(cursor)
+    defer object.destroy()
+    let mut config = try StreamConfig.create("")
+    errdefer config.destroy()
+    let mut remaining = JS_UNMODELED_BYTES_LIMIT
+    while let Some(key) = try object.next(cursor) {
+        if key == "name" {
+            config.name = try js_string(cursor, key, 255)
+        } else if key == "subjects" {
+            try js_read_strings(cursor, 4096, config.subjects)
+        } else if key == "retention" {
+            config.retention = try js_retention(try js_string(cursor, key, 16))
+        } else if key == "storage" {
+            config.storage = try js_storage(try js_string(cursor, key, 16))
+        } else if key == "discard" {
+            config.discard = try js_discard(try js_string(cursor, key, 16))
+        } else if key == "max_msgs" {
+            config.max_msgs = try js_int(cursor, key, -1, JS_I64_MAX)
+        } else if key == "max_bytes" {
+            config.max_bytes = try js_int(cursor, key, -1, JS_I64_MAX)
+        } else if key == "max_age" {
+            config.max_age_ns = try js_int(cursor, key, 0, JS_I64_MAX)
+        } else if key == "max_msg_size" {
+            config.max_msg_size = try js_int(cursor, key, -1, JS_I32_MAX)
+        } else if key == "num_replicas" {
+            config.replicas = try js_int(cursor, key, 1, 5)
+        } else if key == "duplicate_window" {
+            config.duplicate_window_ns = try js_int(cursor, key, 0, JS_I64_MAX)
+        } else {
+            if config.unmodeled_fields.len() >= JS_UNMODELED_FIELDS_LIMIT {
+                return Err(JsError.InvalidResponse("unmodeled stream config fields exceed limit"))
+            }
+            let raw = jetstream_read_raw(cursor, remaining) catch |error| { return Err(JsError.Json(error)) }
+            let value = raw orelse { return Err(JsError.InvalidResponse("unmodeled stream config fields exceed limit")) }
+            remaining -= byte_len(value)
+            try js_push(config.unmodeled_fields, JsRawField { name: key, value: value })
+        }
+    }
+    config.validate() catch |error| { return Err(js_config_response_error(error)) }
+    return Ok(config)
+}
+
+fn js_config_response_error(error: JsError) -> JsError {
+    return match error {
+        JsError.Invalid(message) => JsError.InvalidResponse(message),
+        _ => error,
+    }
+}
+
+fn js_skip_stream_value(cursor: JsonCursor) -> Result[void, JsError] {
+    // Keep validating nested keys in skipped stream fields.
+    jetstream_read_raw(cursor, 0) catch |error| { return Err(JsError.Json(error)) }
+    return Ok(void)
+}
+
+pub struct StreamState {
+    pub messages: i64,
+    pub bytes: i64,
+    pub first_seq: i64,
+    pub last_seq: i64,
+    pub first_ts: Option[String],
+    pub last_ts: Option[String],
+    pub consumer_count: i64,
+    pub num_subjects: i64,
+    pub num_deleted: i64,
+}
+
+fn js_read_stream_state(cursor: JsonCursor) -> Result[StreamState, JsError] {
+    let object = try JsObject.read(cursor)
+    defer object.destroy()
+    let mut state = StreamState {
+        messages: -1, bytes: -1, first_seq: -1, last_seq: -1, first_ts: None, last_ts: None,
+        consumer_count: 0, num_subjects: 0, num_deleted: 0,
+    }
+    while let Some(key) = try object.next(cursor) {
+        if key == "messages" {
+            state.messages = try js_int(cursor, key, 0, JS_I64_MAX)
+        } else if key == "bytes" {
+            state.bytes = try js_int(cursor, key, 0, JS_I64_MAX)
+        } else if key == "first_seq" {
+            state.first_seq = try js_int(cursor, key, 0, JS_I64_MAX)
+        } else if key == "last_seq" {
+            state.last_seq = try js_int(cursor, key, 0, JS_I64_MAX)
+        } else if key == "first_ts" {
+            state.first_ts = Some(try js_timestamp(cursor, key))
+        } else if key == "last_ts" {
+            state.last_ts = Some(try js_timestamp(cursor, key))
+        } else if key == "consumer_count" {
+            state.consumer_count = try js_int(cursor, key, 0, JS_I64_MAX)
+        } else if key == "num_subjects" {
+            state.num_subjects = try js_int(cursor, key, 0, JS_I64_MAX)
+        } else if key == "num_deleted" {
+            state.num_deleted = try js_int(cursor, key, 0, JS_I64_MAX)
+        } else { try js_skip_stream_value(cursor) }
+    }
+    if state.messages < 0 || state.bytes < 0 || state.first_seq < 0 || state.last_seq < 0 {
+        return Err(JsError.InvalidResponse("incomplete stream state"))
+    }
+    return Ok(state)
+}
+
+pub struct StreamInfo {
+    pub config: StreamConfig,
+    pub state: StreamState,
+    pub created: Option[String],
+}
+
+impl StreamInfo {
+    pub fn destroy(self) -> void { self.config.destroy() }
+
+    pub fn from_json(source: String) -> Result[StreamInfo, JsError] {
+        let cursor = try js_response(source)
+        let info = try js_read_stream_info(cursor)
+        errdefer info.destroy()
+        try js_end(cursor)
+        return Ok(info)
+    }
+}
+
+fn js_read_stream_info(cursor: JsonCursor) -> Result[StreamInfo, JsError] {
+    let object = try JsObject.read(cursor)
+    defer object.destroy()
+    let mut config: Option[StreamConfig] = None
+    errdefer { if let Some(value) = config { value.destroy() } }
+    let mut state: Option[StreamState] = None
+    let mut created: Option[String] = None
+    while let Some(key) = try object.next(cursor) {
+        if key == "config" {
+            config = Some(try js_read_stream_config(cursor))
+        } else if key == "state" {
+            state = Some(try js_read_stream_state(cursor))
+        } else if key == "created" {
+            created = Some(try js_timestamp(cursor, key))
+        } else { try js_skip_stream_value(cursor) }
+    }
+    return Ok(StreamInfo {
+        config: config orelse { return Err(JsError.InvalidResponse("missing stream config")) },
+        state: state orelse { return Err(JsError.InvalidResponse("missing stream state")) },
+        created: created,
+    })
+}
+
+pub struct PurgeRequest {
+    pub filter: Option[String],
+    pub seq: Option[i64],
+    pub keep: Option[i64],
+}
+
+impl PurgeRequest {
+    pub fn create() -> PurgeRequest {
+        return PurgeRequest { filter: None, seq: None, keep: None }
+    }
+
+    pub fn to_json(self) -> Result[String, JsError] {
+        if self.seq != None && self.keep != None {
+            return Err(JsError.Invalid("purge seq and keep are mutually exclusive"))
+        }
+        if let Some(filter) = self.filter {
+            if !js_subject_valid(filter) { return Err(JsError.Invalid("invalid purge filter subject")) }
+        }
+        if (self.seq orelse 1) < 1 || (self.keep orelse 0) < 0 {
+            return Err(JsError.Invalid("invalid purge sequence or keep count"))
+        }
+        let mut out = JsonBuilder.create()
+        defer out.close()
+        out.begin_object()
+        if let Some(filter) = self.filter { out.field_str("filter", filter) }
+        if let Some(seq) = self.seq { out.field_i64("seq", seq) }
+        if let Some(keep) = self.keep { out.field_i64("keep", keep) }
+        out.end_object()
+        return Ok(out.finish())
+    }
+}
+
+pub struct PurgeResponse {
+    pub success: bool,
+    pub purged: i64,
+}
+
+impl PurgeResponse {
+    pub fn from_json(source: String) -> Result[PurgeResponse, JsError] {
+        let cursor = try js_response(source)
+        let object = try JsObject.read(cursor)
+        defer object.destroy()
+        let mut success: Option[bool] = None
+        let mut purged = -1
+        while let Some(key) = try object.next(cursor) {
+            if key == "success" {
+                success = Some(try js_bool(cursor))
+            } else if key == "purged" {
+                purged = try js_int(cursor, key, 0, JS_I64_MAX)
+            } else { try js_skip(cursor) }
+        }
+        if success == None || purged < 0 { return Err(JsError.InvalidResponse("incomplete purge response")) }
+        try js_end(cursor)
+        return Ok(PurgeResponse { success: success orelse false, purged: purged })
+    }
+}

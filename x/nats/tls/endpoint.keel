@@ -1,0 +1,75 @@
+//! NATS connection URLs and secure-scheme selection.
+
+package x.nats.tls
+
+import std.fmt.{fmt_i64}
+import std.text.scan.{byte_at, byte_len}
+import std.url.{Url, percent_decode}
+
+pub const NATS_DEFAULT_PORT: i64 = 4222
+pub const NATS_TLS_DEFAULT_PORT: i64 = 4443
+
+pub struct NatsEndpoint {
+    pub secure: bool,
+    pub host: String,
+    pub port: i64,
+    pub username: String,
+    pub password: Option[String],
+}
+
+fn nats_endpoint_has_colon(text: String) -> bool {
+    for i in 0..byte_len(text) {
+        if byte_at(text, i) == 58 { return true }
+    }
+    return false
+}
+
+fn nats_endpoint_decode(text: String, field: String) -> Result[String, NatsTlsError] {
+    if text == "" { return Ok("") }
+    return Ok(percent_decode(text) catch |_| {
+        return Err(nats_tls_invalid("NATS URL has an invalid percent escape in " ++ field))
+    })
+}
+
+impl NatsEndpoint {
+    // nats:// is plaintext. nats+tls:// (and tls://) require a verified TLS
+    // upgrade before the NATS CONNECT line is sent.
+    pub fn parse(raw: String) -> Result[NatsEndpoint, NatsTlsError] {
+        if raw == "" { return Err(nats_tls_invalid("NATS URL is empty")) }
+        let parsed = Url.parse(raw) catch |error| { return Err(NatsTlsError.Url(error)) }
+        let secure = if parsed.scheme == "nats+tls" || parsed.scheme == "tls" {
+            true
+        } else if parsed.scheme == "nats" {
+            false
+        } else {
+            return Err(nats_tls_invalid("NATS URL scheme must be nats, nats+tls, or tls"))
+        }
+        if parsed.host == "" { return Err(nats_tls_invalid("NATS URL requires a host")) }
+        if parsed.raw_query != "" {
+            return Err(nats_tls_invalid("NATS URL query parameters are not supported"))
+        }
+        if parsed.fragment != None { return Err(nats_tls_invalid("NATS URL does not accept a fragment")) }
+        if parsed.path != "" && parsed.path != "/" {
+            return Err(nats_tls_invalid("NATS URL does not accept a path"))
+        }
+        let username = try nats_endpoint_decode(parsed.username, "username")
+        let password: Option[String] = match parsed.password {
+            Some(value) => Some(try nats_endpoint_decode(value, "password")),
+            None => None,
+        }
+        let port = parsed.port orelse NatsEndpoint.default_port(secure)
+        return Ok(NatsEndpoint {
+            secure: secure, host: parsed.host, port: port, username: username, password: password,
+        })
+    }
+
+    pub fn default_port(secure: bool) -> i64 {
+        return if secure { NATS_TLS_DEFAULT_PORT } else { NATS_DEFAULT_PORT }
+    }
+
+    pub fn authority(self) -> String {
+        let host = if nats_endpoint_has_colon(self.host) { "[" ++ self.host ++ "]" } else { self.host }
+        if self.port == NatsEndpoint.default_port(self.secure) { return host }
+        return host ++ ":" ++ fmt_i64(self.port)
+    }
+}

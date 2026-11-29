@@ -1,0 +1,177 @@
+//! NATS URL, INFO capability, and TLS configuration selection.
+
+import x.nats.tls.{
+    NATS_DEFAULT_PORT,
+    NATS_TLS_DEFAULT_PORT,
+    NatsEndpoint,
+    NatsTlsConfig,
+    NatsTlsError,
+    nats_select_tls,
+    parse_nats_tls_info,
+}
+
+import std.url.{UrlErr}
+
+fn require(condition: bool, label: String) -> void {
+    if !condition { println("FAIL: " ++ label) }
+    assert_eq(if condition { 1 } else { 0 }, 1)
+}
+
+fn expect_invalid(result: Result[NatsEndpoint, NatsTlsError], label: String) -> void {
+    match result {
+        Ok(_) => { require(false, label) },
+        Err(error) => {
+            match error {
+                NatsTlsError.Invalid(_) => {},
+                NatsTlsError.Url(_) => {},
+                _ => { require(false, label ++ " returned the wrong error") },
+            }
+        },
+    }
+}
+
+fn main() -> i64 {
+    require(NATS_DEFAULT_PORT == 4222 && NATS_TLS_DEFAULT_PORT == 4443, "NATS default ports")
+
+    let secure = NatsEndpoint.parse("nats+tls://alice:p%40ss@broker.example:4443") catch |_| {
+        require(false, "parse nats+tls URL")
+        return 1
+    }
+    require(secure.secure && secure.host == "broker.example" && secure.port == 4443 &&
+        secure.username == "alice" && secure.password == Some("p@ss"),
+        "nats+tls scheme and decoded credentials",
+    )
+    require(secure.authority() == "broker.example", "default TLS authority")
+
+    let default_tls = NatsEndpoint.parse("nats+tls://[::1]") catch |_| {
+        require(false, "parse default TLS URL")
+        return 2
+    }
+    require(default_tls.secure && default_tls.host == "::1" &&
+        default_tls.port == NATS_TLS_DEFAULT_PORT &&
+        default_tls.authority() == "[::1]", "IPv6 TLS default port",
+    )
+
+    let secure_alias = NatsEndpoint.parse("tls://localhost") catch |_| {
+        require(false, "parse tls alias")
+        return 3
+    }
+    require(secure_alias.secure && secure_alias.port == 4443, "tls scheme alias")
+
+    let plain = NatsEndpoint.parse("nats://guest:secret@127.0.0.1:6000/") catch |_| {
+        require(false, "parse plain URL")
+        return 4
+    }
+    require(!plain.secure && plain.host == "127.0.0.1" && plain.port == 6000 &&
+        plain.username == "guest" && plain.password == Some("secret"),
+        "plain NATS URL",
+    )
+
+    expect_invalid(NatsEndpoint.parse(""), "empty URL")
+    expect_invalid(NatsEndpoint.parse("redis://localhost"), "unsupported scheme")
+    expect_invalid(NatsEndpoint.parse("nats:///jobs"), "missing host")
+    expect_invalid(NatsEndpoint.parse("nats://localhost:0"), "zero port")
+    expect_invalid(NatsEndpoint.parse("nats://localhost/subject"), "NATS path rejected")
+    expect_invalid(NatsEndpoint.parse("nats://localhost?ttl=1"), "query rejected")
+    expect_invalid(NatsEndpoint.parse("nats://localhost#fragment"), "fragment rejected")
+
+    match NatsEndpoint.parse("nats://localhost:not-a-port") {
+        Ok(_) => { require(false, "invalid port was accepted") },
+        Err(error) => {
+            match error {
+                NatsTlsError.Url(UrlErr.InvalidPort) => {},
+                _ => { require(false, "invalid port returned the wrong error") },
+            }
+        },
+    }
+
+    let ca = "tests/dwu/058/certs/ca.pem"
+    match nats_select_tls(secure, None) {
+        Ok(_) => { require(false, "secure URL accepted missing TLS configuration") },
+        Err(error) => {
+            match error {
+                NatsTlsError.Invalid(message) => {
+                    require(message == "nats+tls:// URL requires TLS configuration",
+                        "missing TLS message",
+                    )
+                },
+                _ => { require(false, "missing TLS returned the wrong error") },
+            }
+        },
+    }
+    let selected = nats_select_tls(secure, Some(NatsTlsConfig.create(ca))) catch |_| {
+        require(false, "select TLS configuration")
+        return 5
+    }
+    let selected_tls = selected orelse { require(
+        false,
+        "secure URL lost TLS configuration",
+    ); return 6 }
+    require(selected_tls.hostname == "broker.example" && selected_tls.ca_file == ca,
+        "TLS hostname follows endpoint host",
+    )
+
+    let overridden = nats_select_tls(secure,
+        Some(NatsTlsConfig.create(ca).with_server_name("nats.internal").with_deadline_ns(77)),
+    ) catch |_| {
+        require(false, "select overridden TLS configuration")
+        return 7
+    }
+    let overridden_tls = overridden orelse { require(
+        false,
+        "secure URL lost TLS override",
+    ); return 8 }
+    require(overridden_tls.hostname == "nats.internal" && overridden_tls.deadline_ns == 77,
+        "TLS server name and deadline override",
+    )
+
+    let plain_tls = nats_select_tls(plain, None) catch |_| {
+        require(false, "select plain transport")
+        return 9
+    }
+    require(plain_tls == None, "plain URL does not select TLS")
+    match nats_select_tls(plain, Some(NatsTlsConfig.create(ca))) {
+        Ok(_) => { require(false, "plain URL accepted TLS configuration") },
+        Err(error) => {
+            match error {
+                NatsTlsError.Invalid(message) => {
+                    require(message == "nats:// URL cannot use TLS configuration",
+                        "unexpected plain TLS message",
+                    )
+                },
+                _ => { require(false, "plain TLS mismatch returned the wrong error") },
+            }
+        },
+    }
+
+    let info = parse_nats_tls_info(
+        "{\"server_id\":\"fixture\",\"max_payload\":1048576,\"tls_required\":true,\"headers\":true}",
+    ) catch |_| {
+        require(false, "parse NATS INFO")
+        return 10
+    }
+    require(info.max_payload == Some(1048576) && info.tls_required && !info.tls_available &&
+        info.headers, "NATS INFO TLS fields",
+    )
+    let available = parse_nats_tls_info(
+        "{\"tls_available\":true,\"max_payload\":9}",
+    ) catch |_| {
+        require(false, "parse optional NATS INFO")
+        return 11
+    }
+    require(available.tls_available && !available.tls_required &&
+        available.max_payload == Some(9), "optional NATS INFO fields",
+    )
+    match parse_nats_tls_info("{\"tls_required\":1}") {
+        Ok(_) => { require(false, "invalid INFO boolean was accepted") },
+        Err(error) => {
+            match error {
+                NatsTlsError.Protocol(_) => {},
+                _ => { require(false, "invalid INFO returned the wrong error") },
+            }
+        },
+    }
+
+    println("NATS TLS endpoint PASS")
+    return 0
+}

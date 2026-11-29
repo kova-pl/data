@@ -1,0 +1,222 @@
+//! JetStream publish headers and optimistic-concurrency expectations.
+
+package x.nats.publish_ack
+
+import errors
+
+import std.bytes.{Bytes, BytesErr, ByteBuffer}
+import std.fmt.{fmt_i64}
+import std.text.scan.{byte_at, byte_len}
+
+pub const NATS_MSG_ID_HEADER: String = "Nats-Msg-Id"
+pub const NATS_EXPECTED_STREAM_HEADER: String = "Nats-Expected-Stream"
+pub const NATS_EXPECTED_LAST_SEQ_HEADER: String = "Nats-Expected-Last-Seq"
+pub const NATS_EXPECTED_LAST_SUBJECT_SEQ_HEADER: String = "Nats-Expected-Last-Subject-Seq"
+pub const NATS_EXPECTED_LAST_MSG_ID_HEADER: String = "Nats-Expected-Last-Msg-Id"
+pub const NATS_TTL_HEADER: String = "Nats-TTL"
+
+pub struct PubAckExpectation {
+    pub stream: Option[String],
+    pub last_seq: Option[i64],
+}
+
+impl PubAckExpectation {
+    pub fn none() -> PubAckExpectation {
+        return PubAckExpectation { stream: None, last_seq: None }
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.stream == None && self.last_seq == None
+    }
+
+    pub fn validate(self) -> Result[void, PubAckError] {
+        if let Some(stream) = self.stream {
+            if !js_header_value(stream) { return Err(PubAckError.Invalid("invalid expected stream")) }
+        }
+        if let Some(seq) = self.last_seq {
+            if seq < 0 { return Err(PubAckError.Invalid("invalid expected last sequence")) }
+        }
+        return Ok(void)
+    }
+}
+
+pub struct PublishOptions {
+    pub msg_id: Option[String],
+    pub expected_stream: Option[String],
+    pub expected_last_seq: Option[i64],
+    pub expected_last_subject_seq: Option[i64],
+    pub expected_last_msg_id: Option[String],
+    pub ttl: Option[String],
+}
+
+impl PublishOptions {
+    pub fn create() -> PublishOptions {
+        return PublishOptions {
+            msg_id: None, expected_stream: None, expected_last_seq: None,
+            expected_last_subject_seq: None, expected_last_msg_id: None, ttl: None,
+        }
+    }
+
+    pub fn with_msg_id(self, msg_id: String) -> PublishOptions {
+        return PublishOptions {
+            msg_id: Some(msg_id), expected_stream: self.expected_stream,
+            expected_last_seq: self.expected_last_seq,
+            expected_last_subject_seq: self.expected_last_subject_seq,
+            expected_last_msg_id: self.expected_last_msg_id, ttl: self.ttl,
+        }
+    }
+
+    pub fn with_expected_stream(self, stream: String) -> PublishOptions {
+        return PublishOptions {
+            msg_id: self.msg_id, expected_stream: Some(stream),
+            expected_last_seq: self.expected_last_seq,
+            expected_last_subject_seq: self.expected_last_subject_seq,
+            expected_last_msg_id: self.expected_last_msg_id, ttl: self.ttl,
+        }
+    }
+
+    pub fn with_expected_last_seq(self, seq: i64) -> PublishOptions {
+        return PublishOptions {
+            msg_id: self.msg_id, expected_stream: self.expected_stream,
+            expected_last_seq: Some(seq),
+            expected_last_subject_seq: self.expected_last_subject_seq,
+            expected_last_msg_id: self.expected_last_msg_id, ttl: self.ttl,
+        }
+    }
+
+    pub fn with_expected_last_subject_seq(self, seq: i64) -> PublishOptions {
+        return PublishOptions {
+            msg_id: self.msg_id, expected_stream: self.expected_stream,
+            expected_last_seq: self.expected_last_seq,
+            expected_last_subject_seq: Some(seq),
+            expected_last_msg_id: self.expected_last_msg_id, ttl: self.ttl,
+        }
+    }
+
+    pub fn with_expected_last_msg_id(self, msg_id: String) -> PublishOptions {
+        return PublishOptions {
+            msg_id: self.msg_id, expected_stream: self.expected_stream,
+            expected_last_seq: self.expected_last_seq,
+            expected_last_subject_seq: self.expected_last_subject_seq,
+            expected_last_msg_id: Some(msg_id), ttl: self.ttl,
+        }
+    }
+
+    pub fn with_ttl(self, ttl: String) -> PublishOptions {
+        return PublishOptions {
+            msg_id: self.msg_id, expected_stream: self.expected_stream,
+            expected_last_seq: self.expected_last_seq,
+            expected_last_subject_seq: self.expected_last_subject_seq,
+            expected_last_msg_id: self.expected_last_msg_id, ttl: Some(ttl),
+        }
+    }
+
+    pub fn with_ttl_ms(self, milliseconds: i64) -> Result[PublishOptions, PubAckError] {
+        if milliseconds < 1 { return Err(PubAckError.Invalid("invalid Nats-TTL duration")) }
+        return Ok(self.with_ttl(fmt_i64(milliseconds) ++ "ms"))
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.msg_id == None && self.expected_stream == None &&
+        self.expected_last_seq == None && self.expected_last_subject_seq == None &&
+        self.expected_last_msg_id == None && self.ttl == None
+    }
+
+    pub fn expectation(self) -> PubAckExpectation {
+        return PubAckExpectation {
+            stream: self.expected_stream, last_seq: self.expected_last_seq,
+        }
+    }
+
+    pub fn validate(self) -> Result[void, PubAckError] {
+        if let Some(value) = self.msg_id {
+            if !js_header_value(value) { return Err(PubAckError.Invalid("invalid Nats-Msg-Id")) }
+        }
+        if let Some(value) = self.expected_stream {
+            if !js_header_value(value) {
+                return Err(PubAckError.Invalid("invalid Nats-Expected-Stream"))
+            }
+        }
+        if let Some(value) = self.expected_last_seq {
+            if value < 0 { return Err(PubAckError.Invalid("invalid Nats-Expected-Last-Seq")) }
+        }
+        if let Some(value) = self.expected_last_subject_seq {
+            if value < 0 {
+                return Err(PubAckError.Invalid("invalid Nats-Expected-Last-Subject-Seq"))
+            }
+        }
+        if let Some(value) = self.expected_last_msg_id {
+            if !js_header_value(value) {
+                return Err(PubAckError.Invalid("invalid Nats-Expected-Last-Msg-Id"))
+            }
+        }
+        if let Some(value) = self.ttl {
+            if !js_header_value(value) { return Err(PubAckError.Invalid("invalid Nats-TTL")) }
+        }
+        return Ok(void)
+    }
+
+    // The returned header block includes the NATS/1.0 status line and the
+    // terminating empty line. The caller owns and destroys the buffer.
+    pub fn header_block(self) -> Result[ByteBuffer, PubAckError] {
+        try self.validate()
+        let out = Bytes.owned_with_capacity(192) catch |error| {
+            return Err(js_bytes_error(error))
+        }
+        try js_append(out, "NATS/1.0\r\n")
+        if let Some(value) = self.msg_id {
+            try js_header(out, NATS_MSG_ID_HEADER, value)
+        }
+        if let Some(value) = self.expected_stream {
+            try js_header(out, NATS_EXPECTED_STREAM_HEADER, value)
+        }
+        if let Some(value) = self.expected_last_seq {
+            try js_header(out, NATS_EXPECTED_LAST_SEQ_HEADER, fmt_i64(value))
+        }
+        if let Some(value) = self.expected_last_subject_seq {
+            try js_header(out, NATS_EXPECTED_LAST_SUBJECT_SEQ_HEADER, fmt_i64(value))
+        }
+        if let Some(value) = self.expected_last_msg_id {
+            try js_header(out, NATS_EXPECTED_LAST_MSG_ID_HEADER, value)
+        }
+        if let Some(value) = self.ttl {
+            try js_header(out, NATS_TTL_HEADER, value)
+        }
+        try js_append(out, "\r\n")
+        return Ok(out)
+    }
+}
+
+pub fn encode_publish_headers(options: PublishOptions) -> Result[ByteBuffer, PubAckError] {
+    return options.header_block()
+}
+
+fn js_header_value(value: String) -> bool {
+    if value == "" { return false }
+    for i in 0..byte_len(value) {
+        let ch = byte_at(value, i)
+        if ch == 13 || ch == 10 || ch == 127 || (ch < 32 && ch != 9) { return false }
+    }
+    return true
+}
+
+fn js_bytes_error(error: BytesErr) -> PubAckError {
+    if error == BytesErr.OutOfMemory { return PubAckError.OutOfMemory }
+    return PubAckError.Bytes(error)
+}
+
+fn js_append(out: ByteBuffer, value: String) -> Result[void, PubAckError] {
+    out.append_str(value) catch |error| {
+        out.destroy()
+        return Err(js_bytes_error(error))
+    }
+    return Ok(void)
+}
+
+fn js_header(out: ByteBuffer, name: String, value: String) -> Result[void, PubAckError] {
+    try js_append(out, name)
+    try js_append(out, ": ")
+    try js_append(out, value)
+    try js_append(out, "\r\n")
+    return Ok(void)
+}

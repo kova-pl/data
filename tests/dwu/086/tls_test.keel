@@ -1,0 +1,357 @@
+//! JetStream publish acknowledgements over a verified loopback TLS broker.
+
+import x.nats.publish_ack.{
+    JetStreamPublisher,
+    PubAckError,
+    PubAckOutcome,
+    PublishOptions,
+}
+import x.nats.tls.{NatsTlsConfig}
+import x.nats.{NatsConfig}
+import x.write_fault.{arm_write_fault, write_faults_available}
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.fmt.{fmt_i64}
+import std.io.{Reactor}
+import std.net.{NetErr, TcpListener, TcpStream, tcp_listen_loopback}
+import std.sync.{Channel}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.text.scan.{byte_len, contains, starts_with}
+import std.text.{parse_i64, split_vec}
+import std.tls.{TlsErr, TlsServerConfig, TlsStream, backend_available}
+
+const CERT_DIR: String = "tests/dwu/086/certs/"
+
+fn require(condition: bool, label: String) -> void {
+    if !condition { eprintln("FAIL: " ++ label) }
+    assert_eq(if condition { 1 } else { 0 }, 1)
+}
+
+fn fixture_bytes(text: String) -> ByteBuffer {
+    return Bytes.owned_from_str(text) catch |_| {
+        require(false, "fixture allocation")
+        return fixture_bytes("")
+    }
+}
+
+fn tcp_send(stream: TcpStream, text: String) -> Result[void, NetErr] {
+    let data = fixture_bytes(text)
+    defer data.destroy()
+    let mut sent = 0
+    while sent < data.len() {
+        let part = data.slice_owned(sent, data.len()) catch |_| { return Err(NetErr.OutOfMemory) }
+        defer part.destroy()
+        let count = try stream.send_bytes(part)
+        if count <= 0 { return Err(NetErr.IoFailed) }
+        sent += count
+    }
+    return Ok(void)
+}
+
+fn tls_send(stream: TlsStream, text: String) -> Result[void, TlsErr] {
+    let data = fixture_bytes(text)
+    defer data.destroy()
+    let mut sent = 0
+    while sent < data.len() {
+        let part = data.slice_owned(sent, data.len()) catch |_| { return Err(TlsErr.OutOfMemory) }
+        defer part.destroy()
+        let count = try stream.send_bytes(part)
+        if count <= 0 { return Err(TlsErr.IoFailed) }
+        sent += count
+    }
+    return Ok(void)
+}
+
+fn tls_exact(stream: TlsStream, count: i64) -> Result[ByteBuffer, TlsErr] {
+    let out = fixture_bytes("")
+    while out.len() < count {
+        let part = stream.recv_owned_bytes(count - out.len()) catch |error| {
+            out.destroy()
+            return Err(error)
+        }
+        defer part.destroy()
+        if part.is_empty() {
+            out.destroy()
+            return Err(TlsErr.IoFailed)
+        }
+        out.append_bytes(part) catch |_| {
+            out.destroy()
+            return Err(TlsErr.OutOfMemory)
+        }
+    }
+    return Ok(out)
+}
+
+fn tls_line(stream: TlsStream) -> Result[String, TlsErr] {
+    let out = fixture_bytes("")
+    defer out.destroy()
+    while out.len() < 4096 {
+        let part = try tls_exact(stream, 1)
+        defer part.destroy()
+        out.append_bytes(part) catch |_| { return Err(TlsErr.OutOfMemory) }
+        if out.at(out.len() - 1) == Some(10 as u8) {
+            if out.len() < 2 || out.at(out.len() - 2) != Some(13 as u8) {
+                return Err(TlsErr.IoFailed)
+            }
+            out.set_len(out.len() - 2)
+            return Ok(out.to_str() catch |_| { return Err(TlsErr.IoFailed) })
+        }
+    }
+    return Err(TlsErr.IoFailed)
+}
+
+fn tls_expect(stream: TlsStream, expected: String) -> Result[void, TlsErr] {
+    let actual = try tls_line(stream)
+    require(actual == expected, "TLS mock expected " ++ expected ++ " got " ++ actual)
+    return Ok(void)
+}
+
+struct TlsPublish {
+    subject: String,
+    inbox: String,
+    headers: String,
+    payload: ByteBuffer,
+}
+
+impl TlsPublish {
+    fn destroy(self) -> void {
+        let payload = self.payload
+        payload.destroy()
+    }
+}
+
+fn tls_publish(stream: TlsStream) -> Result[TlsPublish, TlsErr] {
+    let line = try tls_line(stream)
+    let fields = split_vec(line, " ")
+    defer fields.destroy()
+    require(fields.len() == 5 && fields.iter_get(0) == "HPUB", "TLS mock HPUB")
+    let header_size = parse_i64(fields.iter_get(3)) orelse { return Err(TlsErr.IoFailed) }
+    let total = parse_i64(fields.iter_get(4)) orelse { return Err(TlsErr.IoFailed) }
+    let header_bytes = try tls_exact(stream, header_size)
+    defer header_bytes.destroy()
+    let payload = try tls_exact(stream, total - header_size)
+    let terminator = tls_exact(stream, 2) catch |error| {
+        payload.destroy()
+        return Err(error)
+    }
+    defer terminator.destroy()
+    if terminator.at(0) != Some(13 as u8) || terminator.at(1) != Some(10 as u8) {
+        payload.destroy()
+        return Err(TlsErr.IoFailed)
+    }
+    let headers = header_bytes.to_str() catch |_| {
+        payload.destroy()
+        return Err(TlsErr.IoFailed)
+    }
+    return Ok(TlsPublish {
+        subject: fields.iter_get(1), inbox: fields.iter_get(2),
+        headers: headers, payload: payload,
+    })
+}
+
+fn tls_ack(stream: TlsStream, inbox: String, json: String) -> Result[void, TlsErr] {
+    return tls_send(stream, "MSG " ++ inbox ++ " 1 " ++ fmt_i64(byte_len(json)) ++
+        "\r\n" ++ json ++ "\r\n",
+    )
+}
+
+fn tls_session(listener: TcpListener) -> Result[TlsStream, TlsErr] {
+    let mut tcp = listener.accept() catch |_| { return Err(TlsErr.IoFailed) }
+    let greeting = "INFO {\"server_id\":\"loopback\",\"max_payload\":4096," ++
+    "\"tls_required\":true,\"headers\":true}\r\n"
+    tcp_send(tcp, greeting) catch |_| {
+        let mut failed = tcp
+        failed.close()
+        return Err(TlsErr.IoFailed)
+    }
+    let deadline = monotonic_now_ns() + 8000000000
+    let tls = TlsStream.accept(tcp, TlsServerConfig {
+        cert_file: CERT_DIR ++ "server.pem", key_file: CERT_DIR ++ "server.key",
+        deadline_ns: deadline as u64,
+    },
+    ) catch |_| {
+        let mut failed = tcp
+        failed.close()
+        return Err(TlsErr.IoFailed)
+    }
+    let connect = tls_line(tls) catch |_| { return Err(TlsErr.IoFailed) }
+    require(starts_with(connect, "CONNECT {") && contains(connect, "\"headers\":true"),
+        "TLS CONNECT capability",
+    )
+    try tls_expect(tls, "PING")
+    try tls_send(tls, "+OK\r\nPING\r\nPONG\r\n")
+    try tls_expect(tls, "PONG")
+    let sub = tls_line(tls) catch |_| { return Err(TlsErr.IoFailed) }
+    let fields = split_vec(sub, " ")
+    defer fields.destroy()
+    require(fields.len() == 3 && fields.iter_get(0) == "SUB" &&
+        starts_with(fields.iter_get(1), "_INBOX.") && fields.iter_get(2) == "1",
+        "TLS inbox subscription",
+    )
+    return Ok(tls)
+}
+
+fn broker(listener: TcpListener) -> Result[void, TlsErr] {
+    let tls = try tls_session(listener)
+    defer tls.abort()
+
+    let first = tls_publish(tls) catch |_| { return Err(TlsErr.IoFailed) }
+    defer first.destroy()
+    require(first.subject == "events.tls" && contains(first.headers, "Nats-Msg-Id: tls-1\r\n") &&
+        contains(first.headers, "Nats-Expected-Stream: EVENTS\r\n") &&
+        contains(first.headers, "Nats-Expected-Last-Seq: 1\r\n") &&
+        contains(first.headers, "Nats-TTL: 2s\r\n"), "TLS publish headers",
+    )
+    try tls_ack(tls, first.inbox, "{\"stream\":\"EVENTS\",\"seq\":2}")
+
+    let replay = tls_publish(tls) catch |_| { return Err(TlsErr.IoFailed) }
+    defer replay.destroy()
+    require(contains(replay.headers, "Nats-Msg-Id: tls-1\r\n"), "TLS replay message id")
+    try tls_ack(tls, replay.inbox, "{\"stream\":\"EVENTS\",\"seq\":2,\"duplicate\":true}")
+
+    let stalled = tls_publish(tls) catch |_| { return Err(TlsErr.IoFailed) }
+    defer stalled.destroy()
+    require(contains(stalled.headers, "Nats-Msg-Id: tls-2\r\n"), "TLS stalled publish")
+    let reactor = Reactor.create()
+    defer reactor.destroy()
+    reactor.sleep_ns(300000000) catch |_| { return Err(TlsErr.IoFailed) }
+    return Ok(void)
+}
+
+fn write_fault_broker(listener: TcpListener) -> Result[void, TlsErr] {
+    let tls = try tls_session(listener)
+    defer tls.abort()
+    let pending = try tls_publish(tls)
+    defer pending.destroy()
+    require(pending.subject == "events.pending", "TLS write fault pending publish")
+    let next = tls.recv_owned_bytes(1) catch |error| {
+        if error == TlsErr.IoFailed { return Ok(void) }
+        return Err(error)
+    }
+    defer next.destroy()
+    require(next.is_empty(), "interrupted TLS write sends no publish bytes")
+    return Ok(void)
+}
+
+fn keel_vthread_entry(entry: i64, arg: i64) -> void {
+    if entry != 1 { return }
+    let port = Channel.from_task_arg(arg) orelse {
+        require(false, "TLS broker port channel")
+        return
+    }
+    let mut listener = tcp_listen_loopback() catch |_| {
+        require(false, "bind TLS broker")
+        return
+    }
+    port.send(listener.port) catch |_| { require(false, "send TLS broker port") }
+    broker(listener) catch |_| { require(false, "TLS broker I/O") }
+    if write_faults_available() {
+        write_fault_broker(listener) catch |_| { require(false, "TLS timeout broker I/O") }
+        write_fault_broker(listener) catch |_| { require(false, "TLS cancellation broker I/O") }
+    }
+    listener.close()
+}
+
+fn client(port: i64) -> Result[void, PubAckError] {
+    let url = "nats+tls://localhost:" ++ fmt_i64(port)
+    let tls = NatsTlsConfig.create(CERT_DIR ++ "ca.pem")
+    let mut publisher = try JetStreamPublisher.connect_url(url, NatsConfig.create(), Some(tls))
+    defer publisher.destroy()
+    let payload = fixture_bytes("tls")
+    defer payload.destroy()
+    let options = PublishOptions.create()
+    .with_msg_id("tls-1")
+    .with_expected_stream("EVENTS")
+    .with_expected_last_seq(1)
+    .with_ttl("2s")
+    let first = try publisher.publish("events.tls", payload, options)
+    let ack = try publisher.wait_for(first, monotonic_now_ns() + 5000000000)
+    require(ack.stream == "EVENTS" && ack.seq == 2 && !ack.duplicate, "TLS publish ack")
+    let replay = try publisher.publish("events.tls", payload,
+        PublishOptions.create().with_msg_id("tls-1"),
+    )
+    let duplicate = try publisher.wait_for(replay, monotonic_now_ns() + 5000000000)
+    require(duplicate.stream == "EVENTS" && duplicate.seq == 2 && duplicate.duplicate,
+        "TLS duplicate replay ack",
+    )
+    let stalled = try publisher.publish("events.tls", payload,
+        PublishOptions.create().with_msg_id("tls-2"),
+    )
+    let timed_out = publisher.wait_all(monotonic_now_ns() + 100000000) catch |_| {
+        return Err(PubAckError.Protocol("TLS wait_all returned a wait error"))
+    }
+    defer timed_out.destroy()
+    require(timed_out.len() == 1, "TLS wait_all timeout result count")
+    match timed_out.iter_get(0).outcome {
+        PubAckOutcome.Failed(error) => {
+            require(error == PubAckError.TimedOut, "TLS wait_all timeout outcome")
+        },
+        _ => { return Err(PubAckError.Protocol("TLS wait_all timeout returned an ack")) },
+    }
+    require(!publisher.is_open(), "TLS wait_all timeout fails pending publishes")
+    return Ok(void)
+}
+
+fn write_fault_client(port: i64, tasks: TaskMgr, timed_out: bool) -> Result[void, PubAckError] {
+    let tls = NatsTlsConfig.create(CERT_DIR ++ "ca.pem")
+    let mut publisher = try JetStreamPublisher.connect_tls("localhost", port, NatsConfig.create(), tls)
+    let data = fixture_bytes("tls")
+    defer data.destroy()
+    let options = PublishOptions.create().with_msg_id("write-fault")
+    let pending = try publisher.publish("events.pending", data, options)
+    let scope = TaskScope.create(tasks, 0)
+    defer scope.destroy()
+    scope.spawn(move || {
+        let mut current = publisher
+        defer current.destroy()
+        let expected = if timed_out { PubAckError.TimedOut } else { PubAckError.Tls(TlsErr.Canceled) }
+        let deadline = if timed_out { monotonic_now_ns() + 500000000 } else { 0 }
+        arm_write_fault(deadline)
+        match current.publish_sync("events.interrupted", data, options, deadline) {
+            Ok(_) => { require(false, "interrupted TLS write returned an ack") },
+            Err(error) => { require(error == expected, "interrupted TLS write error") },
+        }
+        require(!current.is_open() && current.inflight() == 0,
+            "interrupted TLS write closes the publisher and settles pending publishes",
+        )
+        match current.wait_for(pending, 0) {
+            Ok(_) => { require(false, "pending TLS publish returned an ack") },
+            Err(error) => { require(error == expected, "pending TLS publish gets the write error") },
+        }
+    }) catch |_| { return Err(PubAckError.Closed) }
+    scope.join()
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    if !backend_available() {
+        println("x.nats.publish_ack TLS SKIP (backend unavailable)")
+        return 0
+    }
+    let port_channel = Channel.create(1)
+    defer port_channel.destroy()
+    let manager = TaskMgr.isolated(1, 2)
+    defer manager.destroy()
+    manager.spawn(1, port_channel.task_arg()) catch |_| {
+        require(false, "start TLS broker")
+        return 1
+    }
+    let port = port_channel.recv() catch |_| {
+        require(false, "receive TLS broker port")
+        return 2
+    }
+    client(port) catch |_| {
+        require(false, "TLS JetStream publish flow")
+    }
+    if write_faults_available() {
+        let writers = TaskMgr.isolated(1, 1)
+        defer writers.destroy()
+        write_fault_client(port, writers, true) catch |_| { require(false, "TLS write timeout flow") }
+        write_fault_client(port, writers, false) catch |_| { require(false, "TLS write cancellation flow") }
+    }
+    require(manager.join(monotonic_now_ns() + 10000000000) && manager.completed() == 1,
+        "join TLS broker",
+    )
+    println("x.nats.publish_ack TLS PASS")
+    return 0
+}

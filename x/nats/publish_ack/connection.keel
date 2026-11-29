@@ -1,0 +1,936 @@
+//! A JetStream publish connection over plain or INFO-negotiated TLS NATS.
+
+package x.nats.publish_ack
+
+import errors
+import headers
+
+import x.nats.tls.{
+    NatsEndpoint,
+    NatsTlsConfig,
+    NatsTlsError,
+    NatsTlsInfo,
+    nats_select_tls,
+    nats_tls_connect_line,
+    parse_nats_tls_info,
+}
+import x.nats.{NatsConfig}
+
+import std.bytes.{Bytes, BytesErr, ByteBuffer}
+import std.collections.{Vec}
+import std.crypto.{random_hex}
+import std.fmt.{fmt_i64}
+import std.io.{IoErr}
+import std.net.{NetErr, TcpStream}
+import std.task.{TaskMgr, TaskScope, is_canceled, monotonic_now_ns}
+import std.text.scan.{byte_at, byte_len, byte_slice, ends_with, starts_with}
+import std.text.{trim_ascii}
+import std.tls.{TlsClientConfig, TlsErr, TlsStream, backend_available}
+
+extern "c" fn keel_default_reactor() -> i64
+extern "c" fn keel_cancel_current() -> i64
+extern "c" fn keel_reactor_wait_fd(
+    reactor: i64,
+    fd: i64,
+    events: i64,
+    cancel: i64,
+    deadline_ns: u64,
+) -> i32
+extern "c" fn keel_tls_send_buffer(handle: i64, data: i64, deadline_ns: u64) -> i64
+
+// Prefix of the runtime's keel_cancel_state layout. Only the effective
+// deadline is read, matching the deadline the reactor applies to this task.
+@repr(.c)
+struct JsCancelState {
+    canceled: bool,
+    shielded: bool,
+    deadline_ns: i64,
+}
+
+@cfg(target_os: "macos")
+extern "c" fn send(fd: i32, data: *mut u8, size: usize, flags: i32) -> i64
+@cfg(target_os: "linux")
+extern "c" fn send(fd: i32, data: *mut u8, size: usize, flags: i32) -> i64
+@cfg(target_os: "windows")
+extern "c" fn send(fd: usize, data: *mut u8, size: i32, flags: i32) -> i32
+
+@cfg(target_os: "macos")
+extern "c" fn __error() -> *mut i32
+@cfg(target_os: "linux")
+extern "c" fn __errno_location() -> *mut i32
+@cfg(target_os: "windows")
+extern "c" fn WSAGetLastError() -> i32
+
+// TcpStream.connect sets nonblocking mode and, on macOS, SO_NOSIGPIPE.
+// Retry interrupted or backpressured sends through the reactor.
+@cfg(target_os: "macos")
+fn js_send_once(fd: i64, data: ByteBuffer) -> Result[Option[i64], PubAckError] {
+    let count = unsafe { send(fd as i32, data.as_mut_ptr(), data.len() as usize, 0) }
+    if count >= 0 { return Ok(Some(count)) }
+    let error = unsafe { *__error() }
+    if error == 4 || error == 35 { return Ok(None) } // EINTR or EWOULDBLOCK
+    return Err(PubAckError.Network(NetErr.IoFailed))
+}
+
+@cfg(target_os: "linux")
+fn js_send_once(fd: i64, data: ByteBuffer) -> Result[Option[i64], PubAckError] {
+    let count = unsafe { send(fd as i32, data.as_mut_ptr(), data.len() as usize, 16384) } // MSG_NOSIGNAL
+    if count >= 0 { return Ok(Some(count)) }
+    let error = unsafe { *__errno_location() }
+    if error == 4 || error == 11 { return Ok(None) } // EINTR or EWOULDBLOCK
+    return Err(PubAckError.Network(NetErr.IoFailed))
+}
+
+@cfg(target_os: "windows")
+fn js_send_once(fd: i64, data: ByteBuffer) -> Result[Option[i64], PubAckError] {
+    let count = unsafe { send(fd as usize, data.as_mut_ptr(), data.len() as i32, 0) }
+    if count >= 0 { return Ok(Some(count as i64)) }
+    let error = unsafe { WSAGetLastError() }
+    if error == 10004 || error == 10035 { return Ok(None) } // WSAEINTR or WSAEWOULDBLOCK
+    return Err(PubAckError.Network(NetErr.IoFailed))
+}
+
+struct JsSpan {
+    first: i64,
+    last: i64,
+}
+
+struct JsTlsRead {
+    stream: TlsStream,
+    chunk: Result[ByteBuffer, TlsErr],
+}
+
+struct JsPartialFrame {
+    subject: String,
+    headers: Option[ByteBuffer],
+    payload: ByteBuffer,
+    terminator: ByteBuffer,
+    head_size: i64,
+    payload_size: i64,
+}
+
+impl JsPartialFrame {
+    fn destroy(self) -> void {
+        let payload = self.payload
+        let terminator = self.terminator
+        if let Some(headers) = self.headers { headers.destroy() }
+        payload.destroy()
+        terminator.destroy()
+    }
+}
+
+pub struct JsAckMessage {
+    pub subject: String,
+    pub headers: Option[ByteBuffer],
+    pub payload: ByteBuffer,
+}
+
+impl JsAckMessage {
+    pub fn destroy(self) -> void {
+        let payload = self.payload
+        if let Some(headers) = self.headers { headers.destroy() }
+        payload.destroy()
+    }
+}
+
+// One mutable owner. The single wildcard subscription correlates every
+// in-flight publish by its unique reply subject.
+pub struct JsConnection {
+    plain: Option[TcpStream],
+    tls: Option[TlsStream],
+    chunk: Option[ByteBuffer],
+    line_buf: Option[ByteBuffer],
+    frame: Option[JsPartialFrame],
+    offset: i64,
+    max_message_bytes: i64,
+    server_max_payload: i64,
+    headers: bool,
+    sid: i64,
+    inbox_prefix: String,
+    next_inbox: i64,
+    reader: TaskMgr,
+    write_progress: i64,
+    write_interrupted: bool,
+    closed: bool,
+}
+
+impl JsConnection {
+    pub fn connect(
+        host: String,
+        port: i64,
+        config: NatsConfig,
+    ) -> Result[JsConnection, PubAckError] {
+        return JsConnection.connect_resolved(host, port, config, None)
+    }
+
+    pub fn connect_tls(host: String, port: i64, config: NatsConfig,
+        tls_config: NatsTlsConfig,
+    ) -> Result[JsConnection, PubAckError] {
+        let endpoint = NatsEndpoint {
+            secure: true, host: host, port: port, username: "", password: None,
+        }
+        let client_config = tls_config.resolve(endpoint) catch |error| {
+            return Err(js_nats_tls_error(error))
+        }
+        return JsConnection.connect_resolved(host, port, config, Some(client_config))
+    }
+
+    pub fn connect_url(url: String, config: NatsConfig,
+        tls: Option[NatsTlsConfig],
+    ) -> Result[JsConnection, PubAckError] {
+        let endpoint = NatsEndpoint.parse(url) catch |error| {
+            return Err(js_nats_tls_error(error))
+        }
+        let selected = nats_select_tls(endpoint, tls) catch |error| {
+            return Err(js_nats_tls_error(error))
+        }
+        let mut settings = config
+        if endpoint.username != "" {
+            settings.user = Some(endpoint.username)
+            settings.pass = endpoint.password
+            settings.auth_token = None
+        } else if endpoint.password != None {
+            return Err(PubAckError.Invalid("NATS URL password requires a username"))
+        }
+        return JsConnection.connect_resolved(endpoint.host, endpoint.port, settings, selected)
+    }
+
+    fn connect_resolved(host: String, port: i64, config: NatsConfig,
+        tls_config: Option[TlsClientConfig],
+    ) -> Result[JsConnection, PubAckError] {
+        try js_validate_settings(host, port, config)
+        let reader = TaskMgr.isolated(1, 1)
+        let stream = TcpStream.connect(host, port) catch |error| {
+            reader.destroy()
+            if error == NetErr.OutOfMemory { return Err(PubAckError.OutOfMemory) }
+            return Err(PubAckError.Network(error))
+        }
+        let mut connection = JsConnection {
+            plain: Some(stream), tls: None, chunk: None, line_buf: None, frame: None, offset: 0,
+            max_message_bytes: config.max_message_bytes,
+            server_max_payload: 1048576, headers: false, sid: 1,
+            inbox_prefix: "", next_inbox: 1, reader: reader, write_progress: 0,
+            write_interrupted: false, closed: false,
+        }
+        if let Some(client_config) = tls_config {
+            connection.upgrade_tls(client_config) catch |error| {
+                connection.destroy()
+                return Err(error)
+            }
+        } else {
+            connection.read_initial_info(config.request_timeout_ms) catch |error| {
+                connection.destroy()
+                return Err(error)
+            }
+        }
+        connection.handshake(config) catch |error| {
+            connection.destroy()
+            return Err(error)
+        }
+        connection.subscribe_inbox() catch |error| {
+            connection.destroy()
+            return Err(error)
+        }
+        return Ok(connection)
+    }
+
+    fn upgrade_tls(mut self, client_config: TlsClientConfig) -> Result[void, PubAckError] {
+        if !backend_available() {
+            return Err(PubAckError.Tls(TlsErr.BackendUnavailable))
+        }
+        let stream = self.plain orelse { return Err(PubAckError.Closed) }
+        let info_line = js_read_info_line(stream, client_config.deadline_ns) catch |error| {
+            return Err(error)
+        }
+        if !starts_with(info_line, "INFO ") {
+            return Err(PubAckError.Protocol("expected initial NATS INFO"))
+        }
+        let info = parse_nats_tls_info(byte_slice(
+            info_line,
+            5,
+            byte_len(info_line),
+        )) catch |error| {
+            return Err(js_nats_tls_error(error))
+        }
+        if !info.tls_required && !info.tls_available {
+            return Err(PubAckError.Protocol("NATS server did not advertise TLS"))
+        }
+        let tls = TlsStream.connect(stream, client_config) catch |error| {
+            if error == TlsErr.OutOfMemory { return Err(PubAckError.OutOfMemory) }
+            return Err(PubAckError.Tls(error))
+        }
+        self.plain = None
+        self.tls = Some(tls)
+        try self.apply_info(info)
+        return Ok(void)
+    }
+
+    fn read_initial_info(mut self, timeout_ms: i64) -> Result[void, PubAckError] {
+        let line = try self.read_line(js_deadline_after_ms(timeout_ms))
+        if !starts_with(line, "INFO ") {
+            return Err(PubAckError.Protocol("expected initial NATS INFO"))
+        }
+        let info = parse_nats_tls_info(byte_slice(line, 5, byte_len(line))) catch |error| {
+            return Err(js_nats_tls_error(error))
+        }
+        return self.apply_info(info)
+    }
+
+    fn handshake(mut self, config: NatsConfig) -> Result[void, PubAckError] {
+        let connect = nats_tls_connect_line(config, self.headers) catch |error| {
+            return Err(js_nats_tls_error(error))
+        }
+        try self.send_text(connect)
+        try self.send_text("PING\r\n")
+        let deadline = js_deadline_after_ms(config.request_timeout_ms)
+        while true {
+            let line = try self.read_line(deadline)
+            if line == "PONG" { return Ok(void) }
+            if line == "PING" {
+                try self.send_text_until("PONG\r\n", deadline)
+            } else if line == "+OK" {
+            } else if starts_with(line, "INFO ") {
+                let info = parse_nats_tls_info(byte_slice(line, 5, byte_len(line))) catch |error| {
+                    return Err(js_nats_tls_error(error))
+                }
+                try self.apply_info(info)
+            } else if line == "-ERR" || starts_with(line, "-ERR ") {
+                let message = trim_ascii(byte_slice(line, 4, byte_len(line)))
+                return Err(PubAckError.Server(js_quote_strip(message)))
+            } else {
+                return Err(PubAckError.Protocol("unexpected NATS command during handshake"))
+            }
+        }
+        return Err(PubAckError.Protocol("missing NATS PONG"))
+    }
+
+    fn apply_info(mut self, info: NatsTlsInfo) -> Result[void, PubAckError] {
+        if info.max_payload != None { self.server_max_payload = info.max_payload orelse self.server_max_payload }
+        self.headers = self.headers || info.headers
+        if self.plain != None && info.tls_required {
+            return Err(PubAckError.Protocol("NATS server requires TLS"))
+        }
+        return Ok(void)
+    }
+
+    fn subscribe_inbox(mut self) -> Result[void, PubAckError] {
+        let token = random_hex(16) catch |error| { return Err(PubAckError.Random(error)) }
+        self.inbox_prefix = "_INBOX." ++ token
+        let command = "SUB " ++ self.inbox_prefix ++ ".* " ++ fmt_i64(self.sid) ++ "\r\n"
+        try self.send_text(command)
+        return Ok(void)
+    }
+
+    pub fn is_open(self) -> bool { return !self.closed && (self.plain != None || self.tls != None) }
+    pub fn inbox_prefix(self) -> String { return self.inbox_prefix }
+    pub fn write_progress(self) -> i64 { return self.write_progress }
+    pub fn can_release_write_reservation(self) -> bool {
+        return self.write_interrupted && self.write_progress == 0 && self.is_open()
+    }
+
+    pub fn next_inbox_subject(mut self) -> Result[String, PubAckError] {
+        if self.next_inbox == 9223372036854775807 {
+            return Err(PubAckError.SequenceExhausted)
+        }
+        let subject = self.inbox_prefix ++ "." ++ fmt_i64(self.next_inbox)
+        self.next_inbox += 1
+        return Ok(subject)
+    }
+
+    pub fn validate_publish(self, subject: String, payload: ByteBuffer,
+        options: PublishOptions,
+    ) -> Result[void, PubAckError] {
+        if !self.is_open() { return Err(PubAckError.Closed) }
+        if !js_subject(subject) { return Err(PubAckError.Invalid("invalid JetStream publish subject")) }
+        try options.validate()
+        let mut header_len = 0
+        if !options.is_empty() {
+            if !self.headers { return Err(PubAckError.HeadersUnsupported) }
+            let block = try options.header_block()
+            header_len = block.len()
+            block.destroy()
+        }
+        let total = header_len + payload.len()
+        if total > self.server_max_payload || total > self.max_message_bytes {
+            return Err(PubAckError.Invalid("NATS payload exceeds configured or server limit"))
+        }
+        let reply_len = byte_len(self.inbox_prefix) + 21
+        if byte_len(subject) + reply_len > 4020 {
+            return Err(PubAckError.Invalid("invalid JetStream publish subject"))
+        }
+        return Ok(void)
+    }
+
+    pub fn write_publish(mut self, subject: String, reply: String,
+        payload: ByteBuffer, options: PublishOptions, deadline_ns: i64,
+    ) -> Result[void, PubAckError] {
+        self.write_progress = 0
+        self.write_interrupted = false
+        if options.is_empty() {
+            let command = "PUB " ++ subject ++ " " ++ reply ++ " " ++ fmt_i64(payload.len()) ++ "\r\n"
+            try self.send_text_until(command, deadline_ns)
+            try self.send_bytes_until(payload, deadline_ns)
+            return self.send_text_until("\r\n", deadline_ns)
+        }
+        let block = try options.header_block()
+        defer block.destroy()
+        let total = block.len() + payload.len()
+        let command = "HPUB " ++ subject ++ " " ++ reply ++ " " ++
+        fmt_i64(block.len()) ++ " " ++ fmt_i64(total) ++ "\r\n"
+        try self.send_text_until(command, deadline_ns)
+        try self.send_bytes_until(block, deadline_ns)
+        try self.send_bytes_until(payload, deadline_ns)
+        return self.send_text_until("\r\n", deadline_ns)
+    }
+
+    // Read control traffic until one acknowledgement message arrives. PING is
+    // answered and INFO capability updates are retained. A deadline that
+    // expires between frames is safe to retry.
+    pub fn next_ack(mut self, deadline_ns: i64) -> Result[JsAckMessage, PubAckError] {
+        if !self.is_open() { return Err(PubAckError.Closed) }
+        while true {
+            if self.frame != None {
+                let message = try self.read_frame(deadline_ns)
+                let own_inbox = self.inbox_prefix ++ "."
+                if starts_with(message.subject, own_inbox) {
+                    return Ok(message)
+                }
+                message.destroy()
+                continue
+            }
+            let line = try self.read_line(deadline_ns)
+            if starts_with(line, "MSG ") || starts_with(line, "MSG\t") ||
+            starts_with(line, "HMSG ") || starts_with(line, "HMSG\t") {
+                try self.begin_frame(line)
+            } else if line == "PING" {
+                self.send_text_until("PONG\r\n", deadline_ns) catch |error| {
+                    if error == PubAckError.TimedOut { self.release(false) }
+                    return Err(error)
+                }
+            } else if line == "PONG" || line == "+OK" {
+            } else if starts_with(line, "INFO ") {
+                let info = parse_nats_tls_info(byte_slice(line, 5, byte_len(line))) catch |error| {
+                    return Err(js_nats_tls_error(error))
+                }
+                try self.apply_info(info)
+            } else if line == "-ERR" || starts_with(line, "-ERR ") {
+                let message = trim_ascii(byte_slice(line, 4, byte_len(line)))
+                return Err(PubAckError.Server(js_quote_strip(message)))
+            } else {
+                return Err(PubAckError.Protocol("unknown NATS command"))
+            }
+        }
+        return Err(PubAckError.Protocol("missing NATS server event"))
+    }
+
+    fn begin_frame(mut self, line: String) -> Result[void, PubAckError] {
+        if self.frame != None {
+            return Err(PubAckError.Protocol("overlapping NATS message frames"))
+        }
+        let fields = Vec[JsSpan].with_capacity(7)
+        defer fields.destroy()
+        try js_fields(line, fields)
+        let hmsg = byte_at(line, 0) == 72
+        let minimum = if hmsg { 5 } else { 4 }
+        if fields.len() < minimum || fields.len() > minimum + 1 {
+            return Err(PubAckError.Protocol("invalid NATS message fields"))
+        }
+        let subject_field = fields.iter_get(1)
+        let subject = byte_slice(line, subject_field.first, subject_field.last)
+        let sid = try js_number(line, fields.iter_get(2))
+        let has_reply = fields.len() > minimum
+        let reply_field = if has_reply {
+            fields.iter_get(3)
+        } else {
+            JsSpan { first: 0, last: 0 }
+        }
+        let total = try js_number(line, fields.iter_get(fields.len() - 1))
+        let head_size = if hmsg {
+            try js_number(line, fields.iter_get(fields.len() - 2))
+        } else {
+            0
+        }
+        if sid != self.sid || !js_subject(subject) || total > self.max_message_bytes ||
+        head_size > total || (hmsg && (head_size == 0 || total == 0)) ||
+        (has_reply && !js_subject(byte_slice(line, reply_field.first, reply_field.last))) {
+            return Err(PubAckError.Protocol("invalid NATS message metadata"))
+        }
+        self.frame = Some(try js_partial_frame(subject, hmsg, head_size, total))
+        return Ok(void)
+    }
+
+    fn read_frame(mut self, deadline_ns: i64) -> Result[JsAckMessage, PubAckError] {
+        let frame = self.frame orelse {
+            return Err(PubAckError.Protocol("missing NATS message frame"))
+        }
+        self.frame = None
+        if let Some(headers) = frame.headers {
+            self.bytes_into(headers, frame.head_size, deadline_ns) catch |error| {
+                return Err(self.retain_frame(frame, error))
+            }
+        }
+        self.bytes_into(frame.payload, frame.payload_size, deadline_ns) catch |error| {
+            return Err(self.retain_frame(frame, error))
+        }
+        self.bytes_into(frame.terminator, 2, deadline_ns) catch |error| {
+            return Err(self.retain_frame(frame, error))
+        }
+        let message = JsAckMessage {
+            subject: frame.subject, headers: frame.headers, payload: frame.payload,
+        }
+        let terminator = frame.terminator
+        if terminator.at(0) != Some(13 as u8) || terminator.at(1) != Some(10 as u8) {
+            terminator.destroy()
+            message.destroy()
+            return Err(PubAckError.Protocol("invalid NATS payload delimiter"))
+        }
+        terminator.destroy()
+        return Ok(message)
+    }
+
+    fn retain_frame(mut self, frame: JsPartialFrame,
+        error: PubAckError,
+    ) -> PubAckError {
+        if error == PubAckError.TimedOut && self.is_open() {
+            self.frame = Some(frame)
+        } else {
+            frame.destroy()
+        }
+        return error
+    }
+
+    fn read_line(mut self, deadline_ns: i64) -> Result[String, PubAckError] {
+        if self.line_buf == None {
+            self.line_buf = Some(try js_buffer(0))
+        }
+        let out = self.line_buf orelse { return Err(PubAckError.Closed) }
+        while true {
+            let chunk = try self.available(deadline_ns)
+            let newline = chunk.index_of_byte(10, self.offset)
+            let last = newline orelse chunk.len()
+            if last - self.offset > 65536 - out.len() {
+                return Err(PubAckError.Protocol("NATS control line exceeds limit"))
+            }
+            try js_copy(out, chunk, self.offset, last)
+            self.offset = if newline == None { last } else { last + 1 }
+            if newline != None {
+                if out.len() < 1 || out.at(out.len() - 1) != Some(13 as u8) {
+                    return Err(PubAckError.Protocol("expected NATS control line CRLF"))
+                }
+                out.set_len(out.len() - 1)
+                let text = out.to_str() catch |error| { return Err(js_connection_bytes_error(error)) }
+                out.clear()
+                return Ok(text)
+            }
+        }
+        return Err(PubAckError.Protocol("truncated NATS control line"))
+    }
+
+    fn bytes_into(mut self, out: ByteBuffer, size: i64,
+        deadline_ns: i64,
+    ) -> Result[void, PubAckError] {
+        while out.len() < size {
+            let chunk = try self.available(deadline_ns)
+            let remaining = size - out.len()
+            let last = if remaining < chunk.len() - self.offset {
+                self.offset + remaining
+            } else {
+                chunk.len()
+            }
+            try js_copy(out, chunk, self.offset, last)
+            self.offset = last
+        }
+        return Ok(void)
+    }
+
+    fn available(mut self, deadline_ns: i64) -> Result[ByteBuffer, PubAckError] {
+        if let Some(chunk) = self.chunk {
+            if self.offset < chunk.len() { return Ok(chunk) }
+            chunk.destroy()
+            self.chunk = None
+        }
+        if deadline_ns > 0 && monotonic_now_ns() >= deadline_ns {
+            return Err(PubAckError.TimedOut)
+        }
+        if self.plain != None { try self.wait_readable(deadline_ns) }
+        let chunk = try self.recv_chunk(deadline_ns)
+        if chunk.is_empty() {
+            chunk.destroy()
+            return Err(PubAckError.Closed)
+        }
+        self.chunk = Some(chunk)
+        self.offset = 0
+        return Ok(chunk)
+    }
+
+    fn wait_readable(self, deadline_ns: i64) -> Result[void, PubAckError] {
+        let stream = self.plain orelse { return Err(PubAckError.Closed) }
+        js_wait_fd(stream.fd, 1, deadline_ns) catch |error| { return Err(js_wait_error(error)) }
+        return Ok(void)
+    }
+
+    fn recv_chunk(mut self, deadline_ns: i64) -> Result[ByteBuffer, PubAckError] {
+        if let Some(stream) = self.plain {
+            let chunk = stream.recv_owned_bytes(32768) catch |error| {
+                if error == NetErr.OutOfMemory { return Err(PubAckError.OutOfMemory) }
+                return Err(PubAckError.Network(error))
+            }
+            return Ok(chunk)
+        }
+        return self.recv_tls_chunk(deadline_ns)
+    }
+
+    fn recv_tls_chunk(mut self, deadline_ns: i64) -> Result[ByteBuffer, PubAckError] {
+        let stream = self.tls orelse { return Err(PubAckError.Closed) }
+        if deadline_ns == 0 {
+            let chunk = stream.recv_owned_bytes(32768) catch |error| {
+                return Err(js_tls_read_error(error))
+            }
+            return Ok(chunk)
+        }
+        if monotonic_now_ns() >= deadline_ns { return Err(PubAckError.TimedOut) }
+        let result = Vec[JsTlsRead].try_owned_with_capacity(1) orelse {
+            return Err(PubAckError.OutOfMemory)
+        }
+        defer result.destroy()
+        let scope = TaskScope.create(self.reader, deadline_ns)
+        scope.spawn(move || {
+            let chunk = stream.recv_owned_bytes(32768)
+            result.push(JsTlsRead { stream: stream, chunk: move chunk })
+        }) catch |_| {
+            scope.destroy()
+            return Err(PubAckError.Closed)
+        }
+        scope.join()
+        scope.destroy()
+        let read = result.first() orelse {
+            self.release(false)
+            if deadline_ns != 0 && monotonic_now_ns() >= deadline_ns {
+                return Err(PubAckError.TimedOut)
+            }
+            return Err(PubAckError.Closed)
+        }
+        self.tls = Some(read.stream)
+        let chunk = read.chunk catch |error| {
+            self.release(false)
+            if error == TlsErr.TimedOut { return Err(PubAckError.TimedOut) }
+            if error == TlsErr.Canceled && monotonic_now_ns() >= deadline_ns {
+                return Err(PubAckError.TimedOut)
+            }
+            return Err(js_tls_read_error(error))
+        }
+        return Ok(chunk)
+    }
+
+    fn send_text(mut self, text: String) -> Result[void, PubAckError] {
+        return self.send_text_until(text, 0)
+    }
+
+    fn send_text_until(mut self, text: String,
+        deadline_ns: i64,
+    ) -> Result[void, PubAckError] {
+        let data = Bytes.owned_from_str(text) catch |error| {
+            return Err(js_connection_bytes_error(error))
+        }
+        defer data.destroy()
+        return self.send_bytes_until(data, deadline_ns)
+    }
+
+    fn send_bytes(mut self, data: ByteBuffer) -> Result[void, PubAckError] {
+        return self.send_bytes_until(data, 0)
+    }
+
+    fn send_bytes_until(mut self, data: ByteBuffer,
+        deadline_ns: i64,
+    ) -> Result[void, PubAckError] {
+        try self.check_before_send(deadline_ns)
+        let mut sent = 0
+        while sent < data.len() {
+            let last = if data.len() - sent > 65536 { sent + 65536 } else { data.len() }
+            let part = data.slice_owned(sent, last) catch |error| {
+                return Err(js_connection_bytes_error(error))
+            }
+            defer part.destroy()
+            let count = self.send_part_until(part, deadline_ns) catch |error| { return Err(error) }
+            if count <= 0 { return Err(PubAckError.Closed) }
+            sent += count
+            self.write_progress += count
+        }
+        return Ok(void)
+    }
+
+    pub fn check_write_deadline(self, deadline_ns: i64) -> Result[void, PubAckError] {
+        if deadline_ns < 0 {
+            return Err(PubAckError.Invalid("invalid JetStream publish deadline"))
+        }
+        if is_canceled() {
+            if self.tls != None { return Err(PubAckError.Tls(TlsErr.Canceled)) }
+            return Err(PubAckError.Network(NetErr.IoFailed))
+        }
+        let effective_deadline = js_effective_deadline(deadline_ns)
+        if effective_deadline != 0 && monotonic_now_ns() >= effective_deadline {
+            return Err(PubAckError.TimedOut)
+        }
+        return Ok(void)
+    }
+
+    fn check_before_send(mut self, deadline_ns: i64) -> Result[void, PubAckError] {
+        self.check_write_deadline(deadline_ns) catch |error| {
+            // With a valid deadline this check fails only on interruption.
+            self.write_interrupted = deadline_ns >= 0
+            return Err(error)
+        }
+        return Ok(void)
+    }
+
+    fn send_part_until(mut self, data: ByteBuffer,
+        deadline_ns: i64,
+    ) -> Result[i64, PubAckError] {
+        try self.check_before_send(deadline_ns)
+        if let Some(stream) = self.plain {
+            while true {
+                // The reactor also checks the task's inherited deadline,
+                // even when the socket is already writable.
+                js_wait_fd(stream.fd, 2, deadline_ns) catch |error| {
+                    self.write_interrupted = error == IoErr.Canceled || error == IoErr.TimedOut
+                    return Err(js_wait_error(error))
+                }
+                try self.check_before_send(deadline_ns)
+                let progress = try js_send_once(stream.fd, data)
+                if let Some(count) = progress { return Ok(count) }
+            }
+        }
+        if let Some(stream) = self.tls {
+            let count = unsafe {
+                keel_tls_send_buffer(stream.runtime_handle(), data.runtime_handle(), deadline_ns as u64)
+            }
+            if count >= 0 { return Ok(count) }
+            // The TLS runtime invalidates the stream on a failed transfer,
+            // even if it did not report any bytes written.
+            self.release(false)
+            if count == -7 { return Err(PubAckError.TimedOut) }
+            if count == -6 { return Err(PubAckError.Tls(TlsErr.Canceled)) }
+            return Err(PubAckError.Tls(TlsErr.IoFailed))
+        }
+        return Err(PubAckError.Closed)
+    }
+
+    fn release(mut self, graceful: bool) -> void {
+        if self.closed { return }
+        self.closed = true
+        if let Some(chunk) = self.chunk { chunk.destroy(); self.chunk = None }
+        if let Some(line) = self.line_buf { line.destroy(); self.line_buf = None }
+        if let Some(frame) = self.frame { self.frame = None; frame.destroy() }
+        if let Some(stream) = self.plain {
+            let mut current = stream
+            self.plain = None
+            current.close()
+        }
+        if let Some(stream) = self.tls {
+            let mut current = stream
+            self.tls = None
+            if graceful {
+                current.close() catch |_| {}
+            } else {
+                current.abort()
+            }
+        }
+    }
+
+    pub fn close(mut self) -> void { self.release(true) }
+    pub fn shutdown(mut self) -> void { self.release(false) }
+
+    pub fn destroy(mut self) -> void {
+        self.release(false)
+        self.reader.destroy()
+    }
+}
+
+fn js_validate_settings(host: String, port: i64, config: NatsConfig) -> Result[void, PubAckError] {
+    if host == "" || port < 1 || port > 65535 || config.max_message_bytes < 1 ||
+    config.max_message_bytes > 2147483647 ||
+    (config.auth_token != None && (config.user != None || config.pass != None)) ||
+    (config.pass != None && config.user == None) || config.request_timeout_ms < 1 ||
+    config.request_timeout_ms > 2147483647 {
+        return Err(PubAckError.Invalid("invalid NATS connection settings"))
+    }
+    return Ok(void)
+}
+
+fn js_deadline_after_ms(milliseconds: i64) -> i64 {
+    let delta = milliseconds * 1000000
+    return monotonic_now_ns().checked_add(delta) orelse 1
+}
+
+fn js_effective_deadline(deadline_ns: i64) -> i64 {
+    let cancel = unsafe { keel_cancel_current() }
+    if cancel == 0 { return deadline_ns }
+    let task_deadline = unsafe { ptr_load[JsCancelState](cancel, 0) }.deadline_ns
+    if task_deadline <= 0 { return deadline_ns }
+    if deadline_ns == 0 || task_deadline < deadline_ns { return task_deadline }
+    return deadline_ns
+}
+
+fn js_buffer(size: i64) -> Result[ByteBuffer, PubAckError] {
+    return Ok(Bytes.owned_with_capacity(size) catch |error| {
+        return Err(js_connection_bytes_error(error))
+    })
+}
+
+fn js_partial_frame(subject: String, hmsg: bool, head_size: i64,
+    total: i64,
+) -> Result[JsPartialFrame, PubAckError] {
+    let headers: Option[ByteBuffer] = if hmsg {
+        Some(try js_buffer(head_size))
+    } else {
+        None
+    }
+    let payload = js_buffer(total - head_size) catch |error| {
+        if let Some(bytes) = headers { bytes.destroy() }
+        return Err(error)
+    }
+    let terminator = js_buffer(2) catch |error| {
+        payload.destroy()
+        if let Some(bytes) = headers { bytes.destroy() }
+        return Err(error)
+    }
+    return Ok(JsPartialFrame {
+        subject: subject, headers: headers, payload: payload, terminator: terminator,
+        head_size: head_size, payload_size: total - head_size,
+    })
+}
+
+fn js_copy(out: ByteBuffer, source: ByteBuffer, first: i64,
+    last: i64,
+) -> Result[void, PubAckError] {
+    if first == last { return Ok(void) }
+    let part = source.slice_owned(first, last) catch |error| {
+        return Err(js_connection_bytes_error(error))
+    }
+    defer part.destroy()
+    out.append_bytes(part) catch |error| { return Err(js_connection_bytes_error(error)) }
+    return Ok(void)
+}
+
+fn js_connection_bytes_error(error: BytesErr) -> PubAckError {
+    if error == BytesErr.OutOfMemory { return PubAckError.OutOfMemory }
+    return PubAckError.Bytes(error)
+}
+
+fn js_nats_tls_error(error: NatsTlsError) -> PubAckError {
+    return match error {
+        NatsTlsError.Invalid(message) => PubAckError.Invalid(message),
+        NatsTlsError.Protocol(message) => PubAckError.Protocol(message),
+        NatsTlsError.Server(message) => PubAckError.Server(message),
+        NatsTlsError.Url(value) => PubAckError.Url(value),
+        NatsTlsError.Network(value) => PubAckError.Network(value),
+        NatsTlsError.Tls(value) => PubAckError.Tls(value),
+        NatsTlsError.Bytes(value) => PubAckError.Bytes(value),
+        NatsTlsError.Closed => PubAckError.Closed,
+        NatsTlsError.OutOfMemory => PubAckError.OutOfMemory,
+    }
+}
+
+fn js_tls_read_error(error: TlsErr) -> PubAckError {
+    return match error {
+        TlsErr.OutOfMemory => PubAckError.OutOfMemory,
+        _ => PubAckError.Tls(error),
+    }
+}
+
+fn js_quote_strip(message: String) -> String {
+    if byte_len(message) >= 2 && starts_with(message, "'") && ends_with(message, "'") {
+        return byte_slice(message, 1, byte_len(message) - 1)
+    }
+    return message
+}
+
+fn js_subject(value: String) -> bool {
+    if value == "" || byte_len(value) > 4000 { return false }
+    let size = byte_len(value)
+    let mut first = 0
+    for i in 0..size {
+        let ch = byte_at(value, i)
+        if ch <= 32 || ch == 127 || ch == 42 || ch == 62 { return false }
+        if ch == 46 {
+            if first == i || i == size - 1 { return false }
+            first = i + 1
+        }
+    }
+    return true
+}
+
+fn js_fields(text: String, fields: Vec[JsSpan]) -> Result[void, PubAckError] {
+    let size = byte_len(text)
+    let mut i = 0
+    while i < size {
+        let first = i
+        while i < size && byte_at(text, i) != 32 && byte_at(text, i) != 9 { i += 1 }
+        if first != i { fields.push(JsSpan { first: first, last: i }) }
+        if fields.len() > 6 { return Err(PubAckError.Protocol("too many NATS message fields")) }
+        while i < size && (byte_at(text, i) == 32 || byte_at(text, i) == 9) { i += 1 }
+    }
+    return Ok(void)
+}
+
+fn js_number(text: String, field: JsSpan) -> Result[i64, PubAckError] {
+    let mut value = 0
+    for i in field.first..field.last {
+        let digit = byte_at(text, i) - 48
+        if digit < 0 || digit > 9 || value > (9223372036854775807 - digit) / 10 {
+            return Err(PubAckError.Protocol("invalid NATS sid or size"))
+        }
+        value = value * 10 + digit
+    }
+    return Ok(value)
+}
+
+fn js_read_info_line(stream: TcpStream, deadline_ns: u64) -> Result[String, PubAckError] {
+    let out = try js_buffer(0)
+    defer out.destroy()
+    let deadline = if deadline_ns > 9223372036854775807 { 9223372036854775807 } else { deadline_ns as i64 }
+    while out.len() <= 65536 {
+        if deadline > 0 {
+            js_wait_fd(stream.fd, 1, deadline) catch |error| { return Err(js_wait_error(error)) }
+        }
+        let chunk = stream.recv_owned_bytes(32768) catch |error| {
+            if error == NetErr.OutOfMemory { return Err(PubAckError.OutOfMemory) }
+            return Err(PubAckError.Network(error))
+        }
+        defer chunk.destroy()
+        if chunk.is_empty() { return Err(PubAckError.Closed) }
+        if chunk.len() > 65537 - out.len() {
+            return Err(PubAckError.Protocol("NATS INFO exceeds control line limit"))
+        }
+        out.append_bytes(chunk) catch |error| { return Err(js_connection_bytes_error(error)) }
+        if let Some(newline) = out.index_of_byte(10, 0) {
+            if newline + 1 != out.len() {
+                return Err(PubAckError.Protocol("unexpected plaintext after NATS INFO"))
+            }
+            if newline < 1 || out.at(newline - 1) != Some(13 as u8) {
+                return Err(PubAckError.Protocol("expected NATS INFO CRLF"))
+            }
+            let text = out.to_str() catch |error| { return Err(js_connection_bytes_error(error)) }
+            return Ok(byte_slice(text, 0, newline - 1))
+        }
+    }
+    return Err(PubAckError.Protocol("NATS INFO exceeds control line limit"))
+}
+
+// The reactor's event bits are 1 for read and 2 for write.
+fn js_wait_fd(fd: i64, events: i64, deadline_ns: i64) -> Result[void, IoErr] {
+    let reactor = unsafe { keel_default_reactor() }
+    if reactor == 0 { return Err(IoErr.Other) }
+    let ready = unsafe {
+        keel_reactor_wait_fd(reactor, fd, events, keel_cancel_current(), deadline_ns as u64)
+    }
+    if ready == 0 { return Ok(void) }
+    if ready == 4 { return Err(IoErr.Canceled) }
+    if ready == 9 { return Err(IoErr.TimedOut) }
+    return Err(IoErr.Other)
+}
+
+fn js_wait_error(error: IoErr) -> PubAckError {
+    if error == IoErr.TimedOut { return PubAckError.TimedOut }
+    return PubAckError.Network(NetErr.IoFailed)
+}

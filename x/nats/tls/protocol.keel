@@ -1,0 +1,68 @@
+//! NATS CONNECT serialization shared by the TLS transport.
+
+package x.nats.tls
+
+import x.nats.{NatsConfig}
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.text.scan.{byte_at, byte_len, byte_slice}
+
+fn nats_tls_buffer(size: i64) -> Result[ByteBuffer, NatsTlsError] {
+    return Ok(Bytes.owned_with_capacity(size) catch |error| { return Err(nats_tls_bytes(error)) })
+}
+
+fn nats_tls_put(out: ByteBuffer, value: u8) -> Result[void, NatsTlsError] {
+    out.push_byte(value) catch |error| { return Err(nats_tls_bytes(error)) }
+    return Ok(void)
+}
+
+fn nats_tls_append(out: ByteBuffer, value: String) -> Result[void, NatsTlsError] {
+    out.append_str(value) catch |error| { return Err(nats_tls_bytes(error)) }
+    return Ok(void)
+}
+
+fn nats_tls_json_field(
+    out: ByteBuffer,
+    name: String,
+    value: Option[String],
+) -> Result[void, NatsTlsError] {
+    if let Some(text) = value {
+        try nats_tls_append(out, ",\"" ++ name ++ "\":\"")
+        let digits = "0123456789abcdef"
+        for i in 0..byte_len(text) {
+            let ch = byte_at(text, i)
+            if ch == 34 || ch == 92 { try nats_tls_put(out, 92) }
+            if ch < 32 {
+                let high = ch / 16
+                let low = ch % 16
+                try nats_tls_append(out, "\\u00" ++ byte_slice(digits, high, high + 1) ++
+                    byte_slice(digits, low, low + 1),
+                )
+            } else {
+                try nats_tls_put(out, ch as u8)
+            }
+        }
+        try nats_tls_put(out, 34)
+    }
+    return Ok(void)
+}
+
+pub fn nats_tls_connect_line(config: NatsConfig, headers: bool) -> Result[String, NatsTlsError] {
+    let out = try nats_tls_buffer(128)
+    defer out.destroy()
+    try nats_tls_append(out,
+        "CONNECT {\"verbose\":" ++ (if config.verbose { "true" } else { "false" }) ++
+        ",\"pedantic\":" ++ (if config.pedantic { "true" } else { "false" }) ++
+        ",\"lang\":\"keel\",\"version\":\"0.1\",\"protocol\":1",
+    )
+    if headers { try nats_tls_append(out, ",\"headers\":true,\"no_responders\":true") }
+    try nats_tls_json_field(out, "user", config.user)
+    try nats_tls_json_field(out, "pass", config.pass)
+    try nats_tls_json_field(out, "auth_token", config.auth_token)
+    try nats_tls_json_field(out, "name", config.name)
+    try nats_tls_append(out, "}\r\n")
+    if out.len() > 4096 {
+        return Err(nats_tls_invalid("NATS CONNECT exceeds control line limit"))
+    }
+    return Ok(out.to_str() catch |error| { return Err(nats_tls_bytes(error)) })
+}

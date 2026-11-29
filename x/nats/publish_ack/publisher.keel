@@ -1,0 +1,281 @@
+//! Caller-driven JetStream publisher with asynchronous PubAck tracking.
+
+package x.nats.publish_ack
+
+import ack
+import connection
+import errors
+import headers
+import tracker
+
+import x.nats.tls.{NatsTlsConfig}
+import x.nats.{NatsConfig}
+
+import std.bytes.{BytesErr, ByteBuffer}
+import std.collections.{Vec}
+import std.task.{monotonic_now_ns}
+import std.text.scan.{byte_at, byte_len}
+
+pub struct PublishToken {
+    pub seq: i64,
+    pub inbox: String,
+}
+
+pub struct JetStreamPublisher {
+    connection: JsConnection,
+    tracker: PubAckTracker,
+    closed: bool,
+}
+
+impl JetStreamPublisher {
+    pub fn connect(host: String, port: i64,
+        config: NatsConfig,
+    ) -> Result[JetStreamPublisher, PubAckError] {
+        return JetStreamPublisher.connect_with_window(host, port, config, 1024)
+    }
+
+    pub fn connect_with_window(host: String, port: i64, config: NatsConfig,
+        max_inflight: i64,
+    ) -> Result[JetStreamPublisher, PubAckError] {
+        let connection = try JsConnection.connect(host, port, config)
+        return js_publisher(connection, max_inflight)
+    }
+
+    pub fn connect_tls(host: String, port: i64, config: NatsConfig,
+        tls_config: NatsTlsConfig,
+    ) -> Result[JetStreamPublisher, PubAckError] {
+        return JetStreamPublisher.connect_tls_with_window(host, port, config, tls_config, 1024)
+    }
+
+    pub fn connect_tls_with_window(host: String, port: i64, config: NatsConfig,
+        tls_config: NatsTlsConfig, max_inflight: i64,
+    ) -> Result[JetStreamPublisher, PubAckError] {
+        let connection = try JsConnection.connect_tls(host, port, config, tls_config)
+        return js_publisher(connection, max_inflight)
+    }
+
+    pub fn connect_url(url: String, config: NatsConfig,
+        tls: Option[NatsTlsConfig],
+    ) -> Result[JetStreamPublisher, PubAckError] {
+        return JetStreamPublisher.connect_url_with_window(url, config, tls, 1024)
+    }
+
+    pub fn connect_url_with_window(url: String, config: NatsConfig,
+        tls: Option[NatsTlsConfig], max_inflight: i64,
+    ) -> Result[JetStreamPublisher, PubAckError] {
+        let connection = try JsConnection.connect_url(url, config, tls)
+        return js_publisher(connection, max_inflight)
+    }
+
+    pub fn is_open(self) -> bool {
+        return !self.closed && self.tracker.failure() == None && self.connection.is_open()
+    }
+
+    pub fn inflight(self) -> i64 { return self.tracker.inflight() }
+    pub fn next_publish_seqno(self) -> i64 { return self.tracker.next_publish_seqno() }
+
+    // Reserves one correlation slot and writes the publish. Use wait_for or
+    // wait_all to drive broker replies. WindowFull leaves the sequence intact.
+    pub fn publish(mut self, subject: String, payload: ByteBuffer,
+        options: PublishOptions,
+    ) -> Result[PublishToken, PubAckError] {
+        return self.publish_until(subject, payload, options, 0)
+    }
+
+    fn publish_until(mut self, subject: String, payload: ByteBuffer,
+        options: PublishOptions, deadline_ns: i64,
+    ) -> Result[PublishToken, PubAckError] {
+        try self.connection.check_write_deadline(deadline_ns)
+        if !self.is_open() { return Err(self.js_closed_error()) }
+        try self.connection.validate_publish(subject, payload, options)
+        try self.tracker.check_capacity()
+        let inbox = try self.connection.next_inbox_subject()
+        let seq = self.tracker.reserve(inbox, options.expectation()) catch |error| {
+            return Err(error)
+        }
+        self.connection.write_publish(subject, inbox, payload, options, deadline_ns) catch |error| {
+            if self.connection.can_release_write_reservation() {
+                self.tracker.release(seq, inbox) catch |release_error| {
+                    self.fail(release_error)
+                    return Err(release_error)
+                }
+                return Err(error)
+            }
+            self.fail(error)
+            return Err(error)
+        }
+        return Ok(PublishToken { seq: seq, inbox: inbox })
+    }
+
+    // deadline_ns is absolute monotonic time in nanoseconds; zero waits
+    // without a deadline.
+    pub fn publish_sync(mut self, subject: String, payload: ByteBuffer,
+        options: PublishOptions, deadline_ns: i64,
+    ) -> Result[PubAck, PubAckError] {
+        let token = try self.publish_until(subject, payload, options, deadline_ns)
+        return self.wait_for(token, deadline_ns)
+    }
+
+    // Read one server event. An expired deadline before the next frame leaves
+    // every pending correlation in place, so a later wait can resume. A zero
+    // deadline reads without a time limit.
+    pub fn poll(mut self, deadline_ns: i64) -> Result[void, PubAckError] {
+        if let Some(error) = self.tracker.failure() { return Err(error) }
+        try js_check_deadline(deadline_ns)
+        let message = self.connection.next_ack(deadline_ns) catch |error| {
+            if error == PubAckError.TimedOut && self.connection.is_open() {
+                return Err(error)
+            }
+            self.fail(error)
+            return Err(error)
+        }
+        defer message.destroy()
+        if js_no_responders(message.headers) {
+            self.tracker.settle_error(message.subject, PubAckError.NoResponders) catch |error| {
+                self.fail(error)
+                return Err(error)
+            }
+            return Ok(void)
+        }
+        let text = message.payload.to_str() catch |error| {
+            let failure = js_publisher_bytes_error(error)
+            self.fail(failure)
+            return Err(failure)
+        }
+        let parsed = parse_pub_ack(text) catch |error| {
+            match error {
+                PubAckError.Api(_, _, _) => {
+                    self.tracker.settle_error(message.subject, error) catch |settle_error| {
+                        self.fail(settle_error)
+                        return Err(settle_error)
+                    }
+                    return Ok(void)
+                },
+                _ => {
+                    self.fail(error)
+                    return Err(error)
+                },
+            }
+        }
+        self.tracker.settle(message.subject, parsed) catch |error| {
+            self.fail(error)
+            return Err(error)
+        }
+        return Ok(void)
+    }
+
+    // deadline_ns is absolute monotonic time in nanoseconds; zero waits
+    // without a deadline. The token stays pending across a TimedOut result.
+    pub fn wait_for(mut self, token: PublishToken,
+        deadline_ns: i64,
+    ) -> Result[PubAck, PubAckError] {
+        while true {
+            let settled = self.tracker.take(token.seq, token.inbox) catch |error| {
+                return Err(error)
+            }
+            if let Some(outcome) = settled { return js_outcome(outcome) }
+            if let Some(error) = self.tracker.failure() { return Err(error) }
+            self.poll(deadline_ns) catch |error| {
+                let after = self.tracker.take(token.seq, token.inbox) catch |_| { return Err(error) }
+                if let Some(outcome) = after { return js_outcome(outcome) }
+                return Err(error)
+            }
+        }
+        return Err(PubAckError.Closed)
+    }
+
+    // Drain every unconsumed outcome in publish order. Per-publish API errors
+    // and terminal transport failures remain typed in the returned outcomes.
+    // An error is returned only while entries are still pending. A zero
+    // deadline waits without a time limit.
+    pub fn wait_all(mut self,
+        deadline_ns: i64,
+    ) -> Result[Vec[TrackedPubAck], PubAckError] {
+        while self.tracker.inflight() > 0 {
+            self.poll(deadline_ns) catch |error| {
+                if self.tracker.inflight() > 0 { return Err(error) }
+            }
+        }
+        return self.tracker.take_all()
+    }
+
+    pub fn close(mut self) -> void {
+        if self.closed { return }
+        self.closed = true
+        self.tracker.fail(PubAckError.Closed)
+        self.connection.close()
+    }
+
+    pub fn destroy(mut self) -> void {
+        let mut tracker = self.tracker
+        if !self.closed {
+            self.closed = true
+            tracker.fail(PubAckError.Closed)
+        }
+        self.connection.destroy()
+        tracker.destroy()
+    }
+
+    fn js_closed_error(self) -> PubAckError {
+        if let Some(error) = self.tracker.failure() { return error }
+        return PubAckError.Closed
+    }
+
+    fn fail(mut self, error: PubAckError) -> void {
+        self.tracker.fail(error)
+        if !self.closed {
+            self.closed = true
+            self.connection.shutdown()
+        }
+    }
+}
+
+fn js_publisher(connection: JsConnection,
+    max_inflight: i64,
+) -> Result[JetStreamPublisher, PubAckError] {
+    let tracker = PubAckTracker.create(max_inflight) catch |error| {
+        let mut failed = connection
+        failed.destroy()
+        return Err(error)
+    }
+    return Ok(JetStreamPublisher {
+        connection: connection, tracker: tracker, closed: false,
+    })
+}
+
+fn js_check_deadline(deadline_ns: i64) -> Result[void, PubAckError] {
+    if deadline_ns < 0 {
+        return Err(PubAckError.Invalid("invalid JetStream publish deadline"))
+    }
+    if deadline_ns != 0 && monotonic_now_ns() >= deadline_ns {
+        return Err(PubAckError.TimedOut)
+    }
+    return Ok(void)
+}
+
+fn js_outcome(outcome: PubAckOutcome) -> Result[PubAck, PubAckError] {
+    return match outcome {
+        PubAckOutcome.Acked(ack) => Ok(ack),
+        PubAckOutcome.Failed(error) => Err(error),
+    }
+}
+
+fn js_no_responders(headers: Option[ByteBuffer]) -> bool {
+    let block = match headers {
+        Some(value) => value,
+        None => { return false },
+    }
+    let status = "NATS/1.0 503"
+    let end = byte_len(status)
+    if block.len() <= end { return false }
+    for i in 0..end {
+        if block.at(i) != Some(byte_at(status, i) as u8) { return false }
+    }
+    let separator = block.at(end) orelse 0
+    return separator == 32 || separator == 13
+}
+
+fn js_publisher_bytes_error(error: BytesErr) -> PubAckError {
+    if error == BytesErr.OutOfMemory { return PubAckError.OutOfMemory }
+    return PubAckError.Bytes(error)
+}

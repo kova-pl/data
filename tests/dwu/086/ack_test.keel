@@ -1,0 +1,241 @@
+//! Offline PubAck JSON and publish-header checks.
+
+import x.nats.publish_ack.{
+    PubAckError,
+    PublishOptions,
+    encode_publish_headers,
+    parse_pub_ack,
+}
+
+fn header_text(options: PublishOptions) -> String {
+    let block = encode_publish_headers(options) catch |_| {
+        assert_msg(false, "encode publish headers")
+        return ""
+    }
+    defer block.destroy()
+    return block.to_str() catch |_| {
+        assert_msg(false, "decode publish headers")
+        return ""
+    }
+}
+
+fn test_success_acks() -> void {
+    let basic = parse_pub_ack("{\"stream\":\"ORDERS\",\"seq\":7}") catch |_| {
+        assert_msg(false, "parse basic PubAck")
+        return
+    }
+    assert_msg(basic.stream == "ORDERS" && basic.seq == 7 && basic.domain == None &&
+        !basic.duplicate, "basic PubAck fields",
+    )
+
+    let full = parse_pub_ack(
+        " {\"seq\":42,\"domain\":\"edge\",\"duplicate\":true,\"stream\":\"ORDERS\",\"extra\":{\"a\":1}} ",
+    ) catch |_| {
+        assert_msg(false, "parse full PubAck")
+        return
+    }
+    assert_msg(full.stream == "ORDERS" && full.seq == 42 && full.domain == Some("edge") &&
+        full.duplicate, "full PubAck fields",
+    )
+
+    let null_error = parse_pub_ack("{\"stream\":\"S\",\"seq\":1,\"error\":null}") catch |_| {
+        assert_msg(false, "null error is ignored")
+        return
+    }
+    assert_msg(null_error.stream == "S" && null_error.seq == 1, "null error PubAck")
+
+    let null_domain = parse_pub_ack("{\"stream\":\"S\",\"seq\":1,\"domain\":null}") catch |_| {
+        assert_msg(false, "null domain is ignored")
+        return
+    }
+    assert_msg(null_domain.stream == "S" && null_domain.seq == 1 &&
+        null_domain.domain == None, "null domain PubAck",
+    )
+}
+
+fn test_api_errors() -> void {
+    let wrong_seq = parse_pub_ack(
+        "{\"error\":{\"code\":400,\"err_code\":10071,\"description\":\"wrong last sequence\"}}",
+    )
+    match wrong_seq {
+        Ok(_) => { assert_msg(false, "wrong last sequence was accepted") },
+        Err(error) => {
+            assert_msg(error == PubAckError.Api(400, 10071, "wrong last sequence"),
+                "wrong last sequence API error",
+            )
+            assert_msg(error.is_api() && error.is_wrong_last_sequence(), "wrong sequence helpers")
+        },
+    }
+
+    match parse_pub_ack(
+        "{\"error\":{\"code\":400,\"err_code\":10164,\"description\":\"wrong last sequence\"}}",
+    ) {
+        Ok(_) => { assert_msg(false, "replicated wrong last sequence was accepted") },
+        Err(error) => {
+            assert_msg(error.is_wrong_last_sequence(), "replicated wrong sequence helper")
+        },
+    }
+
+    match parse_pub_ack(
+        "{\"error\":{\"code\":400,\"err_code\":10058,\"description\":\"stream name already in use\"}}",
+    ) {
+        Ok(_) => { assert_msg(false, "stream name conflict was accepted") },
+        Err(error) => {
+            assert_msg(error.is_api() && !error.is_wrong_last_sequence(),
+                "unrelated API error is not a sequence conflict",
+            )
+        },
+    }
+
+    match parse_pub_ack(
+        "{\"error\":{\"code\":400,\"err_code\":10070,\"description\":\"wrong last msg id\"}}",
+    ) {
+        Ok(_) => { assert_msg(false, "wrong last msg id was accepted") },
+        Err(error) => {
+            assert_msg(error.is_api() && error.is_wrong_last_msg_id(), "wrong message-id helper")
+        },
+    }
+
+    let precedence = parse_pub_ack(
+        "{\"stream\":\"S\",\"seq\":1,\"error\":{\"code\":409,\"err_code\":10071,\"description\":\"conflict\"}}",
+    )
+    match precedence {
+        Ok(_) => { assert_msg(false, "API error was hidden by success fields") },
+        Err(error) => {
+            assert_msg(error == PubAckError.Api(409, 10071, "conflict"), "API error precedence")
+        },
+    }
+
+    let missing_code = parse_pub_ack(
+        "{\"error\":{\"code\":400,\"description\":\"missing err_code\"}}",
+    )
+    match missing_code {
+        Ok(_) => { assert_msg(false, "incomplete API error was accepted") },
+        Err(error) => {
+            assert_msg(error == PubAckError.Protocol("invalid JetStream PubAck JSON"),
+                "incomplete API error is a protocol error",
+            )
+        },
+    }
+
+    let empty_description = parse_pub_ack(
+        "{\"error\":{\"code\":400,\"err_code\":10058,\"description\":\"\"}}",
+    )
+    match empty_description {
+        Ok(_) => { assert_msg(false, "empty API description was accepted") },
+        Err(error) => {
+            assert_msg(error == PubAckError.Protocol("invalid JetStream PubAck error"),
+                "empty API description",
+            )
+        },
+    }
+}
+
+fn test_invalid_acks() -> void {
+    let cases = [
+        "",
+        "null",
+        "[]",
+        "{\"stream\":\"S\"}",
+        "{\"seq\":1}",
+        "{\"stream\":\"\",\"seq\":1}",
+        "{\"stream\":\"S\",\"seq\":0}",
+        "{\"stream\":\"S\",\"seq\":-1}",
+        "{\"stream\":\"S\",\"seq\":1,\"duplicate\":\"yes\"}",
+        "{\"stream\":\"S\",\"seq\":1} trailing",
+        "{\"stream\":\"S\",\"seq\":1,}",
+        "{\"error\":{\"code\":400,\"err_code\":-1,\"description\":\"bad\"}}",
+    ]
+    for i in 0..cases.len() {
+        match parse_pub_ack(cases[i]) {
+            Ok(_) => { assert_msg(false, "invalid PubAck was accepted") },
+            Err(error) => {
+                match error {
+                    PubAckError.Protocol(_) => {},
+                    _ => { assert_msg(false, "invalid PubAck error class") },
+                }
+            },
+        }
+    }
+}
+
+fn test_headers() -> void {
+    let empty = PublishOptions.create()
+    assert_msg(empty.is_empty() && empty.expectation().is_empty(), "empty publish options")
+    assert_msg(header_text(empty) == "NATS/1.0\r\n\r\n", "empty header block")
+
+    let options = PublishOptions.create()
+    .with_msg_id("msg-1")
+    .with_expected_stream("ORDERS")
+    .with_expected_last_seq(9)
+    .with_expected_last_subject_seq(4)
+    .with_expected_last_msg_id("msg-0")
+    .with_ttl("1500ms")
+    let text = header_text(options)
+    assert_msg(text ==
+        "NATS/1.0\r\n" ++
+        "Nats-Msg-Id: msg-1\r\n" ++
+        "Nats-Expected-Stream: ORDERS\r\n" ++
+        "Nats-Expected-Last-Seq: 9\r\n" ++
+        "Nats-Expected-Last-Subject-Seq: 4\r\n" ++
+        "Nats-Expected-Last-Msg-Id: msg-0\r\n" ++
+        "Nats-TTL: 1500ms\r\n\r\n", "canonical publish headers",
+    )
+    let expectation = options.expectation()
+    assert_msg(expectation.stream == Some("ORDERS") && expectation.last_seq == Some(9),
+        "publish expectation",
+    )
+    expectation.validate() catch |_| { assert_msg(false, "valid expectation rejected") }
+
+    let ttl = PublishOptions.create().with_ttl_ms(2500) catch |_| {
+        assert_msg(false, "TTL milliseconds")
+        return
+    }
+    assert_msg(header_text(ttl) == "NATS/1.0\r\nNats-TTL: 2500ms\r\n\r\n",
+        "TTL millisecond helper",
+    )
+
+    let zero = PublishOptions.create().with_expected_last_seq(0)
+    assert_msg(header_text(zero) == "NATS/1.0\r\nNats-Expected-Last-Seq: 0\r\n\r\n",
+        "zero expected last sequence",
+    )
+}
+
+fn test_invalid_headers() -> void {
+    let cases = [
+        PublishOptions.create().with_msg_id(""),
+        PublishOptions.create().with_msg_id("bad\r\nInjected: 1"),
+        PublishOptions.create().with_expected_stream("bad\nstream"),
+        PublishOptions.create().with_expected_last_seq(-1),
+        PublishOptions.create().with_expected_last_subject_seq(-1),
+        PublishOptions.create().with_expected_last_msg_id(""),
+        PublishOptions.create().with_ttl("1s\r\nInjected: 1"),
+    ]
+    for i in 0..cases.len() {
+        match encode_publish_headers(cases[i]) {
+            Ok(block) => {
+                block.destroy()
+                assert_msg(false, "invalid publish header was accepted")
+            },
+            Err(error) => {
+                assert_msg(error != PubAckError.OutOfMemory, "invalid publish header error")
+            },
+        }
+    }
+    match PublishOptions.create().with_ttl_ms(0) {
+        Ok(_) => { assert_msg(false, "zero TTL milliseconds was accepted") },
+        Err(error) => {
+            assert_msg(error == PubAckError.Invalid("invalid Nats-TTL duration"), "zero TTL error")
+        },
+    }
+}
+
+fn main() -> i64 {
+    test_success_acks()
+    test_api_errors()
+    test_invalid_acks()
+    test_headers()
+    test_invalid_headers()
+    println("x.nats.publish_ack offline ack PASS")
+    return 0
+}
