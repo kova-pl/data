@@ -1,0 +1,154 @@
+//! AMQP frame encoding and exact reads on a verified TLS stream.
+
+package x.amqp.tls
+
+import std.bytes.{ByteBuffer, Bytes}
+import std.text.scan.{byte_len}
+import std.tls.{TlsStream}
+
+// The payload is owned by the caller of read_frame and must be destroyed once.
+pub struct AmqpTlsFrame {
+    pub kind: i64,
+    pub channel: u16,
+    pub payload: ByteBuffer,
+}
+
+impl AmqpTlsFrame {
+    pub fn destroy(self) -> void { self.payload.destroy() }
+
+    pub fn is_method(self, class_id: u16, method_id: u16) -> bool {
+        return self.kind == 1 && self.payload.len() >= 4 &&
+            tls_word(self.payload, 0, 2) == class_id as u64 && tls_word(self.payload, 2, 2) == method_id as u64
+    }
+
+    fn fields(self) -> TlsAmqpFields { return TlsAmqpFields { data: self.payload, pos: 4 } }
+}
+
+fn tls_buffer(size: i64) -> Result[ByteBuffer, AmqpTlsError] {
+    return Ok(Bytes.owned_with_capacity(size) catch |e| { return Err(amqp_tls_bytes(e)) })
+}
+
+fn tls_word(data: ByteBuffer, pos: i64, width: i64) -> u64 {
+    let mut value: u64 = 0
+    for i in pos..(pos + width) { value = (value << 8) | ((data.at(i) orelse 0) as u64) }
+    return value
+}
+
+fn tls_write(out: ByteBuffer, value: u64, width: i64) -> Result[void, AmqpTlsError] {
+    let mut i = width
+    while i > 0 {
+        i -= 1
+        out.push_byte((value >> ((i * 8) as u64)) as u8) catch |e| { return Err(amqp_tls_bytes(e)) }
+    }
+    return Ok(void)
+}
+
+fn tls_text(out: ByteBuffer, value: String) -> Result[void, AmqpTlsError] {
+    out.append_str(value) catch |e| { return Err(amqp_tls_bytes(e)) }
+    return Ok(void)
+}
+
+fn tls_shortstr(out: ByteBuffer, value: String) -> Result[void, AmqpTlsError] {
+    try tls_write(out, byte_len(value) as u64, 1)
+    return tls_text(out, value)
+}
+
+fn tls_method(method_id: u16) -> Result[ByteBuffer, AmqpTlsError] {
+    let out = try tls_buffer(32)
+    tls_write(out, (10 << 16) | method_id as u64, 4) catch |e| { out.destroy(); return Err(e) }
+    return Ok(out)
+}
+
+struct TlsAmqpFields {
+    data: ByteBuffer,
+    pos: i64,
+}
+
+impl TlsAmqpFields {
+    fn skip(mut self, size: i64) -> Result[void, AmqpTlsError] {
+        if size > self.data.len() - self.pos { return Err(amqp_tls_protocol("truncated AMQP fields")) }
+        self.pos += size
+        return Ok(void)
+    }
+
+    fn number(mut self, width: i64) -> Result[u64, AmqpTlsError] {
+        let start = self.pos
+        try self.skip(width)
+        return Ok(tls_word(self.data, start, width))
+    }
+
+    fn string(mut self, width: i64) -> Result[String, AmqpTlsError] {
+        let size = (try self.number(width)) as i64
+        let start = self.pos
+        try self.skip(size)
+        let text = self.data.slice_owned(start, self.pos) catch |e| { return Err(amqp_tls_bytes(e)) }
+        defer text.destroy()
+        return Ok(text.to_str() catch |e| { return Err(amqp_tls_bytes(e)) })
+    }
+
+    fn skip_string(mut self, width: i64) -> Result[void, AmqpTlsError] {
+        let size = (try self.number(width)) as i64
+        return self.skip(size)
+    }
+
+    fn done(self) -> Result[void, AmqpTlsError] {
+        if self.pos != self.data.len() { return Err(amqp_tls_protocol("unexpected trailing AMQP fields")) }
+        return Ok(void)
+    }
+}
+
+fn tls_frame_header(kind: i64, channel: u16, size: i64, frame_max: i64,
+    channel_max: u16,
+) -> Result[void, AmqpTlsError] {
+    if size > frame_max - 8 { return Err(AmqpTlsError.FrameTooLarge) }
+    if channel > channel_max || (kind != 1 && kind != 2 && kind != 3 && kind != 8) ||
+        (kind == 8 && (channel != 0 || size != 0)) || (kind == 1 && size < 4) ||
+        ((kind == 2 || kind == 3) && channel == 0) {
+        return Err(amqp_tls_protocol("invalid AMQP frame header"))
+    }
+    return Ok(void)
+}
+
+fn tls_send_all(stream: TlsStream, data: ByteBuffer) -> Result[void, AmqpTlsError] {
+    let mut offset = stream.send_bytes(data) catch |e| { return Err(AmqpTlsError.Tls(e)) }
+    if offset == 0 { return Err(AmqpTlsError.Closed) }
+    while offset < data.len() {
+        let end = if data.len() - offset > 16384 { offset + 16384 } else { data.len() }
+        let chunk = data.slice_owned(offset, end) catch |e| { return Err(amqp_tls_bytes(e)) }
+        defer chunk.destroy()
+        let count = stream.send_bytes(chunk) catch |e| { return Err(AmqpTlsError.Tls(e)) }
+        if count == 0 { return Err(AmqpTlsError.Closed) }
+        offset += count
+    }
+    return Ok(void)
+}
+
+fn tls_recv_into(stream: TlsStream, out: ByteBuffer, size: i64) -> Result[void, AmqpTlsError] {
+    while out.len() < size {
+        let remaining = size - out.len()
+        let chunk = stream.recv_owned_bytes(if remaining > 16384 { 16384 } else { remaining })
+            catch |e| { return Err(AmqpTlsError.Tls(e)) }
+        defer chunk.destroy()
+        if chunk.is_empty() { return Err(AmqpTlsError.Closed) }
+        out.append_bytes(chunk) catch |e| { return Err(amqp_tls_bytes(e)) }
+    }
+    return Ok(void)
+}
+
+fn tls_recv_frame(stream: TlsStream, frame_max: i64, channel_max: u16) -> Result[AmqpTlsFrame, AmqpTlsError] {
+    let header = try tls_buffer(7)
+    defer header.destroy()
+    try tls_recv_into(stream, header, 7)
+    let kind = tls_word(header, 0, 1) as i64
+    let channel = tls_word(header, 1, 2) as u16
+    let size = tls_word(header, 3, 4) as i64
+    try tls_frame_header(kind, channel, size, frame_max, channel_max)
+    let data = try tls_buffer(0)
+    tls_recv_into(stream, data, size + 1) catch |e| { data.destroy(); return Err(e) }
+    if data.at(size) != Some(206 as u8) {
+        data.destroy()
+        return Err(amqp_tls_protocol("invalid AMQP frame end"))
+    }
+    data.set_len(size)
+    return Ok(AmqpTlsFrame { kind: kind, channel: channel, payload: data })
+}

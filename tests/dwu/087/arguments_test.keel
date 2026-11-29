@@ -1,0 +1,108 @@
+//! Offline exchange argument validation and ownership tests.
+
+import std.bytes.{ByteBuffer, Bytes}
+import std.encoding.{hex_decode}
+import x.amqp.exchange.{exchange_alternate_exchange, exchange_validate_arguments}
+import x.amqp.tls.{AmqpTlsError}
+
+fn fail[T](message: String) -> T {
+    assert_msg(false, message)
+    return fail[T](message)
+}
+
+fn from_hex(text: String) -> ByteBuffer {
+    let decoded = hex_decode(text) catch |_| { return fail[ByteBuffer]("decode fixture hex") }
+    return decoded.to_bytes() catch |_| { return fail[ByteBuffer]("allocate fixture bytes") }
+}
+
+fn expect_invalid(result: Result[void, AmqpTlsError], label: String) -> void {
+    match result {
+        Err(AmqpTlsError.Invalid(_)) => {},
+        _ => { fail[void](label) },
+    }
+}
+
+fn invalid_table(hex: String, label: String) -> void {
+    let table = from_hex(hex)
+    defer table.destroy()
+    expect_invalid(exchange_validate_arguments(table), label)
+}
+
+fn nested(depth: i64) -> ByteBuffer {
+    let table = Bytes.owned_with_capacity(3 + 5 * depth) catch |_| { return fail[ByteBuffer]("allocate nested table") }
+    let top = from_hex("016141")
+    defer top.destroy()
+    table.append_bytes(top) catch |_| { fail[void]("append array field") }
+    let mut remaining = depth
+    while remaining > 0 {
+        for _ in 0..3 { table.push_byte(0) catch |_| { fail[void]("append array length") } }
+        remaining -= 1
+        table.push_byte((5 * remaining) as u8) catch |_| { fail[void]("append array length") }
+        if remaining > 0 { table.push_byte(65) catch |_| { fail[void]("append array tag") } }
+    }
+    return table
+}
+
+fn append_key(table: ByteBuffer, index: i64) -> void {
+    table.push_byte(2) catch |_| { fail[void]("write key length") }
+    table.push_byte((97 + index / 26) as u8) catch |_| { fail[void]("write key prefix") }
+    table.push_byte((97 + index % 26) as u8) catch |_| { fail[void]("write key suffix") }
+    table.push_byte(86) catch |_| { fail[void]("write void value tag") }
+}
+
+fn main() -> i64 {
+    // Nested table and array plus all fixed-width type families.
+    let arguments = from_hex("016146000000080162410000000156" ++
+        "016242ff016373ffff016449ffffffff01654402ffffffff" ++
+        "016654ffffffffffffffff016774010168780000000200ff")
+    defer arguments.destroy()
+    exchange_validate_arguments(arguments) catch |_| { fail[void]("valid nested RabbitMQ field table") }
+    invalid_table("00", "reject empty key")
+    invalid_table("010056", "reject NUL in key")
+    invalid_table("0261", "reject truncated key")
+    invalid_table("0161", "reject missing type")
+    invalid_table("01617f", "reject unknown type")
+    invalid_table("01617402", "reject invalid boolean")
+    invalid_table("016153ffffffff", "reject overflowing long-string length")
+    invalid_table("016149ffffff", "reject truncated integer")
+    invalid_table("016146000000020162015a56", "nested table cannot consume bytes outside its length")
+    invalid_table("0161410000000274", "reject truncated array")
+    invalid_table("016156016156", "reject duplicate keys")
+    invalid_table("01614600000006016256016256", "reject nested duplicate keys")
+    let boundary = nested(8)
+    defer boundary.destroy()
+    exchange_validate_arguments(boundary) catch |_| { fail[void]("accept nesting limit") }
+    let too_deep = nested(9)
+    defer too_deep.destroy()
+    expect_invalid(exchange_validate_arguments(too_deep), "reject nesting beyond limit")
+    let oversized = Bytes.owned_with_capacity(65537) catch |_| { return fail[i64]("allocate oversized table") }
+    defer oversized.destroy()
+    oversized.set_len(65537)
+    expect_invalid(exchange_validate_arguments(oversized), "reject argument byte limit")
+    let many_fields = Bytes.owned_with_capacity(1028) catch |_| { return fail[i64]("allocate field-count fixture") }
+    defer many_fields.destroy()
+    for i in 0..256 { append_key(many_fields, i) }
+    exchange_validate_arguments(many_fields) catch |_| { fail[void]("accept maximum field count") }
+    append_key(many_fields, 256)
+    expect_invalid(exchange_validate_arguments(many_fields), "reject field count above limit")
+
+    let alternate = exchange_alternate_exchange("fallback", None) catch |_| {
+        return fail[i64]("construct alternate-exchange")
+    }
+    defer alternate.destroy()
+    let expected = from_hex("12616c7465726e6174652d65786368616e6765530000000866616c6c6261636b")
+    defer expected.destroy()
+    assert_msg(alternate.eq(expected), "alternate-exchange encoded as an AMQP long string")
+    let combined = exchange_alternate_exchange("fallback", Some(arguments)) catch |_| {
+        return fail[i64]("append alternate-exchange to existing arguments")
+    }
+    defer combined.destroy()
+    assert_msg(combined.starts_with(arguments) && combined.ends_with(expected), "preserve existing argument bytes")
+    match exchange_alternate_exchange("another", Some(combined)) {
+        Err(AmqpTlsError.Invalid(_)) => {},
+        Ok(data) => { data.destroy(); fail[void]("reject duplicate alternate-exchange") },
+        Err(_) => { fail[void]("duplicate alternate-exchange error type") },
+    }
+    println("AMQP exchange arguments PASS")
+    return 0
+}

@@ -1,0 +1,421 @@
+//! Synchronous exchange RPCs and channel lifecycle.
+
+package x.amqp.exchange
+
+import arguments
+import fields
+import wire
+import std.bytes.{ByteBuffer}
+import std.mem.{ArenaMgr, ArenaRef}
+import std.task.{TaskMgr, TaskScope, is_canceled, monotonic_now_ns}
+import std.tls.{TlsErr}
+import x.amqp.tls.{AmqpTlsConfig, AmqpTlsError, AmqpTlsFrame, AmqpTlsSession}
+
+// The runtime returns a pointer; its address also fits ptr_load's i64 operand.
+extern "c" fn keel_cancel_current() -> i64
+
+// Bound each exchange operation, including replies and acknowledgements.
+pub const EXCHANGE_OPERATION_TIMEOUT_MS: i64 = 30000
+
+struct ExchangeSessionState {
+    tls: AmqpTlsSession,
+    channel: Option[u16],
+}
+
+// Prefix of the runtime's keel_cancel_state_t used to read the caller deadline.
+@repr(.c)
+struct ExchangeTaskCancel {
+    canceled: bool,
+    shielded: bool,
+    deadline_ns: i64,
+}
+
+struct ExchangeOutcome[T] {
+    result: Result[T, AmqpTlsError],
+    completed: bool,
+}
+
+struct ExchangeSlot[T] {
+    storage: ByteBuffer,
+}
+
+impl[T] ExchangeSlot[T] {
+    fn create(value: T) -> Result[ExchangeSlot[T], AmqpTlsError] {
+        let slot = ExchangeSlot[T] { storage: try exchange_buffer(sizeof[T]()) }
+        slot.set(value)
+        return Ok(slot)
+    }
+
+    fn get(self) -> T {
+        let address = unsafe { self.storage.as_mut_ptr() as *mut T }
+        return unsafe { *address }
+    }
+
+    fn set(self, value: T) -> void {
+        let address = unsafe { self.storage.as_mut_ptr() as *mut T }
+        unsafe { *address = value }
+    }
+
+    fn destroy(self) -> void { self.storage.destroy() }
+}
+
+// Keep mutable state in an arena owned by the session so it has a stable
+// address and a generation-checked liveness token. Copies share the session;
+// destroying it invalidates all of them.
+pub struct ExchangeSession {
+    state: ArenaRef[ExchangeSessionState],
+    arena: ArenaMgr,
+    operation_timeout_ms: i64,
+}
+
+impl ExchangeSession {
+    pub fn connect(url: String, config: Option[AmqpTlsConfig]) -> Result[ExchangeSession, AmqpTlsError] {
+        return ExchangeSession.connect_with_timeout(url, config, EXCHANGE_OPERATION_TIMEOUT_MS)
+    }
+
+    // The timeout bounds every post-connect exchange operation.
+    pub fn connect_with_timeout(url: String, config: Option[AmqpTlsConfig],
+        timeout_ms: i64,
+    ) -> Result[ExchangeSession, AmqpTlsError] {
+        if timeout_ms < 1 || timeout_ms > 2147483647 {
+            return Err(AmqpTlsError.Invalid("invalid AMQP exchange operation timeout"))
+        }
+        let arena = ArenaMgr.try_create(4096) orelse {
+            return Err(AmqpTlsError.OutOfMemory)
+        }
+        let state = ArenaRef[ExchangeSessionState].try_alloc(arena) orelse {
+            arena.destroy()
+            return Err(AmqpTlsError.OutOfMemory)
+        }
+        let tls = AmqpTlsSession.connect(url, config) catch |e| {
+            arena.destroy()
+            return Err(e)
+        }
+        exchange_state_store(state, ExchangeSessionState { tls: tls, channel: None })
+        return Ok(ExchangeSession {
+            state: state, arena: arena, operation_timeout_ms: timeout_ms,
+        })
+    }
+
+    pub fn is_open(self) -> bool {
+        if !self.state.is_valid() { return false }
+        let state = exchange_state_load(self.state)
+        return state.tls.is_open()
+    }
+
+    pub fn channel_id(self) -> Option[u16] {
+        if !self.state.is_valid() { return None }
+        let state = exchange_state_load(self.state)
+        return state.channel
+    }
+
+    pub fn heartbeat_secs(self) -> u16 {
+        if !self.state.is_valid() { return 0 }
+        let state = exchange_state_load(self.state)
+        return state.tls.heartbeat_secs()
+    }
+
+    pub fn channel_open(self, channel: u16) -> Result[void, AmqpTlsError] {
+        if !self.state.is_valid() { return Err(AmqpTlsError.Closed) }
+        let slot = self.state
+        return exchange_operation(self.operation_timeout_ms, || {
+            let mut state = exchange_state_load(slot)
+            defer { exchange_state_store(slot, state) }
+            return state.channel_open(channel)
+        })
+    }
+
+    pub fn channel_close(self) -> Result[void, AmqpTlsError] {
+        if !self.state.is_valid() { return Err(AmqpTlsError.Closed) }
+        let slot = self.state
+        return exchange_operation(self.operation_timeout_ms, || {
+            let mut state = exchange_state_load(slot)
+            defer { exchange_state_store(slot, state) }
+            return state.channel_close()
+        })
+    }
+
+    pub fn close(self) -> Result[void, AmqpTlsError] {
+        if !self.state.is_valid() { return Err(AmqpTlsError.Closed) }
+        let slot = self.state
+        return exchange_operation(self.operation_timeout_ms, || {
+            let mut state = exchange_state_load(slot)
+            defer { exchange_state_store(slot, state) }
+            return state.close()
+        })
+    }
+
+    pub fn destroy(self) -> void {
+        if !self.state.is_valid() { return }
+        let mut state = exchange_state_load(self.state)
+        state.destroy()
+        self.arena.destroy()
+    }
+
+    // Send at the negotiated interval when the connection is idle.
+    pub fn heartbeat(self) -> Result[void, AmqpTlsError] {
+        if !self.state.is_valid() { return Err(AmqpTlsError.Closed) }
+        let slot = self.state
+        return exchange_operation(self.operation_timeout_ms, || {
+            let mut state = exchange_state_load(slot)
+            defer { exchange_state_store(slot, state) }
+            return state.heartbeat()
+        })
+    }
+
+    pub fn declare(self, name: String, kind: ExchangeType,
+        opts: ExchangeDeclareOpts,
+    ) -> Result[void, AmqpTlsError] {
+        return self.rpc(ExchangeRequest.Declare(name, kind, opts))
+    }
+
+    pub fn delete(self, name: String, opts: ExchangeDeleteOpts) -> Result[void, AmqpTlsError] {
+        return self.rpc(ExchangeRequest.Delete(name, opts))
+    }
+
+    // Routes matching messages from source to destination.
+    pub fn bind(self, destination: String, source: String, routing_key: String,
+        opts: ExchangeBindOpts,
+    ) -> Result[void, AmqpTlsError] {
+        return self.rpc(ExchangeRequest.Bind(destination, source, routing_key, opts))
+    }
+
+    pub fn unbind(self, destination: String, source: String, routing_key: String,
+        opts: ExchangeBindOpts,
+    ) -> Result[void, AmqpTlsError] {
+        return self.rpc(ExchangeRequest.Unbind(destination, source, routing_key, opts))
+    }
+
+    // For nowait methods, success means the frame was sent. A broker error
+    // from that request can surface at the next reply, including channel_close.
+    fn rpc(self, request: ExchangeRequest) -> Result[void, AmqpTlsError] {
+        if !self.state.is_valid() { return Err(AmqpTlsError.Closed) }
+        let slot = self.state
+        return exchange_operation(self.operation_timeout_ms, || {
+            let mut state = exchange_state_load(slot)
+            defer { exchange_state_store(slot, state) }
+            return state.rpc(request)
+        })
+    }
+}
+
+impl ExchangeSessionState {
+    fn channel_open(mut self, channel: u16) -> Result[void, AmqpTlsError] {
+        if !self.tls.is_open() { return Err(AmqpTlsError.Closed) }
+        if self.channel != None || channel == 0 || channel > self.tls.channel_max() {
+            return Err(AmqpTlsError.Invalid("invalid or already open AMQP exchange channel"))
+        }
+        let data = try exchange_method(CHANNEL_CLASS, 10)
+        defer data.destroy()
+        try exchange_write(data, 0, 1) // Reserved empty short string.
+        try self.send(1, channel, data)
+        let frame = try self.reply(channel, false)
+        defer frame.destroy()
+        let size = frame.payload.len()
+        if !frame.is_method(CHANNEL_CLASS, 11) || size < 8 ||
+            exchange_word(frame.payload, 4, 4) != (size - 8) as u64 {
+            return Err(self.protocol_failure("invalid AMQP Channel.Open-Ok"))
+        }
+        self.channel = Some(channel)
+        return Ok(void)
+    }
+
+    fn channel_close(mut self) -> Result[void, AmqpTlsError] {
+        let channel = self.channel orelse { return Ok(void) }
+        let data = try exchange_method(CHANNEL_CLASS, 40)
+        defer data.destroy()
+        try exchange_write(data, 200, 2)
+        try exchange_write(data, 0, 5) // Empty reply text, class ID, and method ID.
+        try self.send(1, channel, data)
+        let frame = try self.reply(channel, true)
+        defer frame.destroy()
+        try self.check_close_ok(frame)
+        self.channel = None
+        return Ok(void)
+    }
+
+    fn close(mut self) -> Result[void, AmqpTlsError] {
+        self.channel_close() catch |e| {
+            self.tls.close() catch |_| {}
+            self.channel = None
+            return Err(e)
+        }
+        return self.tls.close()
+    }
+
+    fn destroy(mut self) -> void {
+        self.channel = None
+        self.tls.destroy()
+    }
+
+    fn heartbeat(mut self) -> Result[void, AmqpTlsError] {
+        if !self.tls.is_open() { return Err(AmqpTlsError.Closed) }
+        if self.tls.heartbeat_secs() == 0 { return Ok(void) }
+        let empty = try exchange_buffer(0)
+        defer empty.destroy()
+        return self.send(8, 0, empty)
+    }
+
+    fn rpc(mut self, request: ExchangeRequest) -> Result[void, AmqpTlsError] {
+        if !self.tls.is_open() { return Err(AmqpTlsError.Closed) }
+        let channel = self.channel orelse { return Err(AmqpTlsError.ChannelClosed(0)) }
+        let data = try request.encode()
+        defer data.destroy()
+        try self.send(1, channel, data)
+        if request.nowait() { return Ok(void) }
+        let frame = try self.reply(channel, false)
+        defer frame.destroy()
+        request.validate_ok(channel, frame) catch |e| { self.destroy(); return Err(e) }
+        return Ok(void)
+    }
+
+    fn send(mut self, kind: i64, channel: u16, data: ByteBuffer) -> Result[void, AmqpTlsError] {
+        self.tls.send_frame(kind, channel, data) catch |e| {
+            if !self.tls.is_open() { self.channel = None }
+            return Err(e)
+        }
+        return Ok(void)
+    }
+
+    fn channel_method(mut self, channel: u16, closing: bool) -> Result[AmqpTlsFrame, AmqpTlsError] {
+        while true {
+            let frame = self.tls.read_frame() catch |e| { self.destroy(); return Err(e) }
+            if frame.kind == 8 {
+                defer frame.destroy()
+                if self.tls.heartbeat_secs() != 0 {
+                    self.send(8, 0, frame.payload) catch |e| { self.destroy(); return Err(e) }
+                }
+                continue
+            }
+            // In-flight methods can still arrive after sending Channel.Close.
+            if closing && (frame.channel != channel ||
+                (!frame.is_method(CHANNEL_CLASS, 40) && !frame.is_method(CHANNEL_CLASS, 41))) {
+                frame.destroy()
+                continue
+            }
+            if frame.channel != channel || frame.kind != 1 {
+                frame.destroy()
+                return Err(self.protocol_failure("unexpected AMQP exchange channel frame"))
+            }
+            if self.channel == Some(channel) && frame.is_method(CHANNEL_CLASS, 20) {
+                defer frame.destroy()
+                self.ack_flow(frame) catch |e| { self.destroy(); return Err(e) }
+                continue
+            }
+            return Ok(frame)
+        }
+        return Err(AmqpTlsError.Closed)
+    }
+
+    fn ack_flow(mut self, frame: AmqpTlsFrame) -> Result[void, AmqpTlsError] {
+        let flag = frame.payload.at(4) orelse { return Err(AmqpTlsError.Protocol("missing AMQP Channel.Flow flag")) }
+        if frame.payload.len() != 5 || flag > 1 {
+            return Err(AmqpTlsError.Protocol("invalid AMQP Channel.Flow"))
+        }
+        let data = try exchange_method(CHANNEL_CLASS, 21)
+        defer data.destroy()
+        try exchange_write(data, flag as u64, 1)
+        return self.send(1, frame.channel, data)
+    }
+
+    fn reply(mut self, channel: u16, closing: bool) -> Result[AmqpTlsFrame, AmqpTlsError] {
+        let frame = try self.channel_method(channel, closing)
+        if !frame.is_method(CHANNEL_CLASS, 40) { return Ok(frame) }
+        defer frame.destroy()
+        let error = self.ack_close(frame) catch |e| { self.destroy(); return Err(e) }
+        self.channel = None
+        if closing {
+            // Both sides sent Channel.Close. Consume our Close-Ok before reusing the ID.
+            let confirmation = try self.channel_method(channel, true)
+            defer confirmation.destroy()
+            try self.check_close_ok(confirmation)
+        }
+        return Err(error)
+    }
+
+    fn ack_close(mut self, frame: AmqpTlsFrame) -> Result[AmqpTlsError, AmqpTlsError] {
+        let error = try exchange_decode_channel_close(frame)
+        let data = try exchange_method(CHANNEL_CLASS, 41)
+        defer data.destroy()
+        try self.send(1, frame.channel, data)
+        return Ok(error)
+    }
+
+    fn check_close_ok(mut self, frame: AmqpTlsFrame) -> Result[void, AmqpTlsError] {
+        if !frame.is_method(CHANNEL_CLASS, 41) || frame.payload.len() != 4 {
+            return Err(self.protocol_failure("invalid AMQP Channel.Close-Ok"))
+        }
+        return Ok(void)
+    }
+
+    fn protocol_failure(mut self, message: String) -> AmqpTlsError {
+        self.destroy()
+        return AmqpTlsError.Protocol(message)
+    }
+}
+
+fn exchange_state_load(slot: ArenaRef[ExchangeSessionState]) -> ExchangeSessionState {
+    return unsafe { ptr_load[ExchangeSessionState](slot.address() as i64, 0) }
+}
+
+fn exchange_state_store(slot: ArenaRef[ExchangeSessionState], state: ExchangeSessionState) -> void {
+    unsafe { ptr_store[ExchangeSessionState](slot.address() as i64, 0, state) }
+}
+
+fn exchange_caller_deadline_ns() -> i64 {
+    let address = unsafe { keel_cancel_current() }
+    if address == 0 { return 0 }
+    return unsafe { ptr_load[ExchangeTaskCancel](address, 0).deadline_ns }
+}
+
+// Run one exchange operation under a bounded task scope. A completed
+// operation result wins over a join that observes cancellation or timeout
+// after the operation finished.
+pub fn exchange_operation[T](timeout_ms: i64,
+    operation: fn() -> Result[T, AmqpTlsError],
+) -> Result[T, AmqpTlsError] {
+    // Socket calls inherit deadlines from a Keel task. Enter one for every
+    // caller; TaskScope keeps the earlier ambient deadline and cancellation.
+    let outcome = ExchangeSlot[ExchangeOutcome[T]].create(ExchangeOutcome[T] {
+        result: Err(AmqpTlsError.Tls(TlsErr.TimedOut)), completed: false,
+    }) catch |e| { return Err(e) }
+    defer outcome.destroy()
+    let manager = TaskMgr.isolated(1, 1)
+    defer manager.destroy()
+    let operation_deadline = monotonic_now_ns() + timeout_ms * 1000000
+    let caller_deadline = exchange_caller_deadline_ns()
+    let deadline = if caller_deadline > 0 && caller_deadline < operation_deadline {
+        caller_deadline
+    } else {
+        operation_deadline
+    }
+    let scope = TaskScope.create(manager, deadline)
+    scope.spawn(move || {
+        outcome.set(ExchangeOutcome[T] { result: operation(), completed: true })
+    }) catch |_| {
+        scope.destroy()
+        if monotonic_now_ns() >= deadline {
+            return Err(AmqpTlsError.Tls(TlsErr.TimedOut))
+        }
+        return Err(AmqpTlsError.Tls(TlsErr.Canceled))
+    }
+    let status = scope.join()
+    scope.destroy()
+    let completed = outcome.get()
+    let keep_completed = match completed.result {
+        Ok(_) => completed.completed,
+        Err(AmqpTlsError.Tls(TlsErr.TimedOut)) => completed.completed && status == 0,
+        Err(AmqpTlsError.Tls(TlsErr.Canceled)) => completed.completed && status == 0,
+        Err(_) => completed.completed,
+    }
+    if keep_completed {
+        return completed.result
+    }
+    if status != 0 {
+        if is_canceled() && monotonic_now_ns() < deadline {
+            return Err(AmqpTlsError.Tls(TlsErr.Canceled))
+        }
+        return Err(AmqpTlsError.Tls(TlsErr.TimedOut))
+    }
+    return Err(AmqpTlsError.Tls(TlsErr.TimedOut))
+}

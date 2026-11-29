@@ -1,0 +1,178 @@
+//! AMQP connection URLs and TLS configuration selection.
+
+package x.amqp.tls
+
+import std.text.scan.{byte_at, byte_len, byte_slice, contains}
+import std.tls.{TlsClientConfig}
+import std.url.{Url, percent_decode}
+
+pub const AMQP_DEFAULT_PORT: i64 = 5672
+pub const AMQPS_DEFAULT_PORT: i64 = 5671
+
+pub struct AmqpEndpoint {
+    pub secure: bool,
+    pub host: String,
+    pub port: i64,
+    pub username: String,
+    pub password: String,
+    pub vhost: String,
+}
+
+impl AmqpEndpoint {
+    // The scheme selects TLS and the default port. Credentials and vhost are
+    // percent-decoded; the root path and an omitted path both mean "/".
+    pub fn parse(url: String) -> Result[AmqpEndpoint, AmqpTlsError] {
+        if url == "" { return Err(amqp_tls_invalid("AMQP URL is empty")) }
+        let parsed = Url.parse(url) catch |error| { return Err(AmqpTlsError.Url(error)) }
+        let secure = if parsed.scheme == "amqps" {
+            true
+        } else if parsed.scheme == "amqp" {
+            false
+        } else {
+            return Err(amqp_tls_invalid("AMQP URL scheme must be amqp or amqps"))
+        }
+        let host = try amqp_endpoint_host(parsed.host)
+        if parsed.raw_query != "" { return Err(amqp_tls_invalid("AMQP URL query parameters are not supported")) }
+        if parsed.fragment != None { return Err(amqp_tls_invalid("AMQP URL does not accept a fragment")) }
+        let username = try amqp_endpoint_decode(parsed.username, "username")
+        let password = match parsed.password {
+            Some(value) => try amqp_endpoint_decode(value, "password"),
+            None => "",
+        }
+        let port = match parsed.port {
+            Some(value) => value,
+            None => AmqpEndpoint.default_port(secure),
+        }
+        let path = parsed.path
+        if path != "" && byte_at(path, 0) != 47 {
+            return Err(amqp_tls_invalid("AMQP URL vhost must be a path"))
+        }
+        let encoded_vhost = if path == "" || path == "/" {
+            ""
+        } else {
+            byte_slice(path, 1, byte_len(path))
+        }
+        if contains(encoded_vhost, "/") {
+            return Err(amqp_tls_invalid("AMQP URL vhost must be a single path segment"))
+        }
+        let decoded_vhost = try amqp_endpoint_decode(encoded_vhost, "vhost")
+        let vhost = if decoded_vhost == "" { "/" } else { decoded_vhost }
+        return Ok(AmqpEndpoint {
+            secure: secure, host: host, port: port,
+            username: username, password: password, vhost: vhost,
+        })
+    }
+
+    pub fn default_port(secure: bool) -> i64 {
+        return if secure { AMQPS_DEFAULT_PORT } else { AMQP_DEFAULT_PORT }
+    }
+
+    pub fn authority(self) -> String {
+        let host = if contains(self.host, ":") { "[" ++ self.host ++ "]" } else { self.host }
+        let default_port = AmqpEndpoint.default_port(self.secure)
+        if self.port == default_port { return host }
+        return host ++ ":" ++ amqp_endpoint_i64(self.port)
+    }
+}
+
+// Validate IPv6 before decoding, so a registered name cannot decode into a
+// bracketed literal or an authority delimiter. IPv4 uses the same ASCII
+// character rules as a DNS name and std.tls recognizes it as an IP identity.
+fn amqp_endpoint_host(host: String) -> Result[String, AmqpTlsError] {
+    if contains(host, ":") {
+        let literal = Url.parse("amqps://[" ++ host ++ "]") catch |error| { return Err(AmqpTlsError.Url(error)) }
+        if literal.host == host && byte_at(host, 0) != 118 && byte_at(host, 0) != 86 { return Ok(host) }
+        return Err(amqp_tls_invalid("invalid AMQP IPv6 host"))
+    }
+    let decoded = try amqp_endpoint_decode(host, "host")
+    let size = byte_len(decoded)
+    let end = if byte_at(decoded, size - 1) == 46 { size - 1 } else { size }
+    if end < 1 || end > 253 { return Err(amqp_tls_invalid("invalid AMQP DNS hostname")) }
+    let mut label_size = 0
+    let mut previous = 0
+    for i in 0..end {
+        let ch = byte_at(decoded, i)
+        if ch == 46 {
+            if label_size == 0 || previous == 45 { return Err(amqp_tls_invalid("invalid AMQP DNS label")) }
+            label_size = 0
+        } else {
+            let alnum = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57)
+            if (!alnum && (ch != 45 || label_size == 0)) || label_size == 63 {
+                return Err(amqp_tls_invalid("invalid AMQP DNS label"))
+            }
+            label_size += 1
+        }
+        previous = ch
+    }
+    if label_size == 0 || previous == 45 { return Err(amqp_tls_invalid("invalid AMQP DNS label")) }
+    return Ok(decoded)
+}
+
+fn amqp_endpoint_i64(value: i64) -> String {
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    unsafe { keel_buf_push_i64(buffer, value) }
+    return unsafe { keel_buf_as_str(buffer) } ++ ""
+}
+
+fn amqp_endpoint_decode(text: String, field: String) -> Result[String, AmqpTlsError] {
+    if text == "" { return Ok("") }
+    return Ok(percent_decode(text) catch |_| {
+        return Err(amqp_tls_invalid("AMQP URL has an invalid percent escape in " ++ field))
+    })
+}
+
+// Supplied only for amqps URLs. The endpoint host is the default SNI and
+// certificate identity; server_name can override it for a different DNS name
+// or a virtual-hosted deployment.
+pub struct AmqpTlsConfig {
+    pub ca_file: String,
+    pub server_name: String,
+    pub deadline_ns: u64,
+}
+
+impl AmqpTlsConfig {
+    pub fn create(ca_file: String) -> AmqpTlsConfig {
+        return AmqpTlsConfig { ca_file: ca_file, server_name: "", deadline_ns: 0 }
+    }
+
+    pub fn with_server_name(self, server_name: String) -> AmqpTlsConfig {
+        return AmqpTlsConfig {
+            ca_file: self.ca_file, server_name: server_name, deadline_ns: self.deadline_ns,
+        }
+    }
+
+    pub fn with_deadline_ns(self, deadline_ns: u64) -> AmqpTlsConfig {
+        return AmqpTlsConfig {
+            ca_file: self.ca_file, server_name: self.server_name, deadline_ns: deadline_ns,
+        }
+    }
+
+    fn resolve(self, endpoint: AmqpEndpoint) -> Result[TlsClientConfig, AmqpTlsError] {
+        let host = try amqp_endpoint_host(if self.server_name == "" { endpoint.host } else { self.server_name })
+        // Keep the root dot for DNS resolution, but omit it from the TLS identity.
+        let last = byte_len(host) - 1
+        let hostname = if byte_at(host, last) == 46 { byte_slice(host, 0, last) } else { host }
+        return Ok(TlsClientConfig {
+            hostname: hostname, ca_file: self.ca_file, deadline_ns: self.deadline_ns,
+        })
+    }
+}
+
+// Returns no TLS configuration for amqp:// and requires one for amqps://.
+// Supplying TLS configuration to a plain URL would silently disable the expected
+// transport security, so that mismatch is rejected too.
+pub fn amqp_select_tls(endpoint: AmqpEndpoint,
+    tls: Option[AmqpTlsConfig],
+) -> Result[Option[TlsClientConfig], AmqpTlsError] {
+    if !endpoint.secure {
+        if tls != None {
+            return Err(amqp_tls_invalid("amqp:// URL cannot use TLS configuration"))
+        }
+        return Ok(None)
+    }
+    let config = tls orelse {
+        return Err(amqp_tls_invalid("amqps:// URL requires TLS configuration"))
+    }
+    return Ok(Some(try config.resolve(endpoint)))
+}

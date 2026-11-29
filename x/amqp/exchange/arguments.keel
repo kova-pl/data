@@ -1,0 +1,133 @@
+//! Bounded validation of RabbitMQ-compatible AMQP field tables.
+
+package x.amqp.exchange
+
+import std.bytes.{ByteBuffer}
+import std.text.scan.{byte_len}
+import x.amqp.tls.{AmqpTlsError}
+
+pub const EXCHANGE_ARGUMENT_MAX_BYTES: i64 = 65536
+pub const EXCHANGE_ARGUMENT_MAX_DEPTH: i64 = 8
+pub const EXCHANGE_ARGUMENT_MAX_TABLE_FIELDS: i64 = 256
+
+// Argument buffers contain the table body without its four-byte length prefix.
+// The caller retains ownership and must keep the buffer stable during validation and encoding.
+pub fn exchange_validate_arguments(arguments: ByteBuffer) -> Result[void, AmqpTlsError] {
+    if arguments.len() > EXCHANGE_ARGUMENT_MAX_BYTES {
+        return Err(AmqpTlsError.Invalid("exchange arguments exceed the table byte limit"))
+    }
+    return validate_table(arguments, 0, arguments.len(), 0)
+}
+
+fn argument_error() -> AmqpTlsError {
+    return AmqpTlsError.Invalid("malformed AMQP exchange arguments")
+}
+
+fn argument_end(start: i64, size: i64, limit: i64) -> Result[i64, AmqpTlsError] {
+    if size > limit - start { return Err(argument_error()) }
+    return Ok(start + size)
+}
+
+fn same_key(data: ByteBuffer, first: i64, second: i64, size: i64) -> bool {
+    if data.at(first) != data.at(second) { return false }
+    for i in 1..(size + 1) {
+        if data.at(first + i) != data.at(second + i) { return false }
+    }
+    return true
+}
+
+fn validate_table(data: ByteBuffer, start: i64, end: i64, depth: i64) -> Result[void, AmqpTlsError] {
+    let mut offsets: [256]i64 = [0; 256]
+    let mut count = 0
+    let mut pos = start
+    while pos < end {
+        if count == EXCHANGE_ARGUMENT_MAX_TABLE_FIELDS {
+            return Err(AmqpTlsError.Invalid("exchange arguments exceed the table field limit"))
+        }
+        let size = (data.at(pos) orelse 0) as i64
+        let key_end = try argument_end(pos + 1, size, end)
+        if size == 0 { return Err(argument_error()) }
+        for i in (pos + 1)..key_end {
+            if data.at(i) == Some(0 as u8) { return Err(argument_error()) }
+        }
+        for i in 0..count {
+            if same_key(data, offsets[i], pos, size) {
+                return Err(AmqpTlsError.Invalid("duplicate AMQP exchange argument key"))
+            }
+        }
+        offsets[count] = pos
+        count += 1
+        pos = try argument_value(data, key_end, end, depth)
+    }
+    return Ok(void)
+}
+
+fn validate_array(data: ByteBuffer, start: i64, end: i64, depth: i64) -> Result[void, AmqpTlsError] {
+    let mut pos = start
+    while pos < end {
+        pos = try argument_value(data, pos, end, depth)
+    }
+    return Ok(void)
+}
+
+fn argument_value(data: ByteBuffer, start: i64, end: i64, depth: i64) -> Result[i64, AmqpTlsError] {
+    let pos = try argument_end(start, 1, end)
+    let tag = data.at(start) orelse 0
+    // RabbitMQ uses s/u for 16-bit integers and S for long strings.
+    return match tag {
+        86 => Ok(pos), // V
+        66 | 98 => argument_end(pos, 1, end), // B, b
+        115 | 117 => argument_end(pos, 2, end), // s, u
+        73 | 105 | 102 => argument_end(pos, 4, end), // I, i, f
+        68 => argument_end(pos, 5, end), // D
+        76 | 108 | 100 | 84 => argument_end(pos, 8, end), // L, l, d, T
+        116 => { // t
+            let next = try argument_end(pos, 1, end)
+            if (data.at(pos) orelse 0) > 1 { return Err(argument_error()) }
+            Ok(next)
+        },
+        83 | 120 | 70 | 65 => { // S, x, F, A
+            let body = try argument_end(pos, 4, end)
+            let next = try argument_end(body, exchange_word(data, pos, 4) as i64, end)
+            if tag == 70 || tag == 65 {
+                if depth == EXCHANGE_ARGUMENT_MAX_DEPTH {
+                    return Err(AmqpTlsError.Invalid("exchange arguments exceed the nesting limit"))
+                }
+                if tag == 70 { try validate_table(data, body, next, depth + 1) }
+                else { try validate_array(data, body, next, depth + 1) }
+            }
+            Ok(next)
+        },
+        _ => Err(argument_error()),
+    }
+}
+
+// Return a new owned argument body with an alternate-exchange long string.
+// Existing arguments are borrowed. A duplicate alternate-exchange key is invalid.
+pub fn exchange_alternate_exchange(name: String, arguments: Option[ByteBuffer]) -> Result[ByteBuffer, AmqpTlsError] {
+    try exchange_name(name)
+    let size = byte_len(name)
+    let mut previous = 0
+    if let Some(body) = arguments {
+        try exchange_validate_arguments(body)
+        previous = body.len()
+    }
+    let length = previous + 24 + size
+    if length > EXCHANGE_ARGUMENT_MAX_BYTES {
+        return Err(AmqpTlsError.Invalid("exchange arguments exceed the table byte limit"))
+    }
+    let out = try exchange_buffer(length)
+    append_alternate_exchange(out, name, size, arguments) catch |e| { out.destroy(); return Err(e) }
+    exchange_validate_arguments(out) catch |e| { out.destroy(); return Err(e) }
+    return Ok(out)
+}
+
+fn append_alternate_exchange(out: ByteBuffer, name: String, size: i64,
+    arguments: Option[ByteBuffer],
+) -> Result[void, AmqpTlsError] {
+    if let Some(body) = arguments { try exchange_append(out, body) }
+    try exchange_write(out, 18, 1)
+    try exchange_text(out, "alternate-exchangeS")
+    try exchange_write(out, size as u64, 4)
+    return exchange_text(out, name)
+}

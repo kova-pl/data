@@ -1,0 +1,247 @@
+//! Bounded, transport-independent publisher confirmation state.
+
+package x.amqp.confirms
+
+import std.bytes.{BytesErr}
+import std.collections.{Vec}
+import x.amqp.tls.{AmqpTlsError}
+
+pub enum ConfirmError {
+    Invalid(String),
+    Protocol(String),
+    Transport(AmqpTlsError),
+    Bytes(BytesErr),
+    OutOfMemory,
+    WindowFull,
+    ResultsFull,
+    ChannelPaused,
+    UnknownSequence,
+    SequenceExhausted,
+    TimedOut,
+    Closed,
+    Reset,
+}
+
+// Basic.Return precedes the settlement for an unroutable mandatory publish.
+// Return metadata is retained alongside the Ack or Nack.
+pub struct ReturnedPublish {
+    pub reply_code: u16,
+    pub reply_text: String,
+    pub exchange: String,
+    pub routing_key: String,
+    pub body_size: u64,
+}
+
+pub enum ConfirmOutcome {
+    Ack,
+    Nack,
+    Failed(ConfirmError),
+}
+
+pub struct PublishConfirmation {
+    pub seqno: u64,
+    pub outcome: ConfirmOutcome,
+    pub returned: Option[ReturnedPublish],
+}
+
+struct ConfirmEntry {
+    seqno: u64,
+    mandatory: bool,
+    outcome: Option[ConfirmOutcome],
+    returned: Option[ReturnedPublish],
+    owned_return: Option[OwnedReturn],
+}
+
+impl ConfirmEntry {
+    fn confirmation(self) -> Option[PublishConfirmation] {
+        let outcome = self.outcome orelse { return None }
+        let returned = match self.owned_return {
+            Some(value) => Some(value.materialize()),
+            None => self.returned,
+        }
+        return Some(PublishConfirmation { seqno: self.seqno, outcome: outcome, returned: returned })
+    }
+}
+
+// Serialize access on a single mutable owner. Call destroy once.
+// Pending and unread results share a bounded buffer of twice the window size.
+// Acknowledgements release window slots immediately. Taking results frees
+// buffer slots so a caller that drains them can keep publishing indefinitely.
+pub struct ConfirmTracker {
+    entries: Vec[ConfirmEntry],
+    window: i64,
+    pending: i64,
+    next_seqno: u64,
+    failure: Option[ConfirmError],
+}
+
+impl ConfirmTracker {
+    pub fn create(max_inflight: i64) -> Result[ConfirmTracker, ConfirmError] {
+        if max_inflight < 1 || max_inflight > 4611686018427387903 {
+            return Err(ConfirmError.Invalid("invalid publisher confirm window"))
+        }
+        let entries = Vec[ConfirmEntry].try_owned_with_capacity(0) orelse {
+            return Err(ConfirmError.OutOfMemory)
+        }
+        return Ok(ConfirmTracker {
+            entries: entries, window: max_inflight, pending: 0, next_seqno: 1, failure: None,
+        })
+    }
+
+    pub fn destroy(self) -> void {
+        for index in 0..self.entries.len() {
+            if let Some(returned) = self.entries.iter_get(index).owned_return { returned.destroy() }
+        }
+        self.entries.destroy()
+    }
+    pub fn next_publish_seqno(self) -> u64 { return self.next_seqno }
+    pub fn inflight(self) -> i64 { return self.pending }
+
+    pub fn check_capacity(self) -> Result[void, ConfirmError] {
+        if let Some(error) = self.failure { return Err(error) }
+        if self.next_seqno == 18446744073709551615 { return Err(ConfirmError.SequenceExhausted) }
+        // At least one completed result can be drained when storage is full.
+        if self.entries.len() == self.window * 2 { return Err(ConfirmError.ResultsFull) }
+        if self.pending == self.window { return Err(ConfirmError.WindowFull) }
+        return Ok(void)
+    }
+
+    // Reserve before emitting any publish bytes. The owner must fail the
+    // tracker if the transport fails after reservation.
+    pub fn reserve(mut self, mandatory: bool) -> Result[u64, ConfirmError] {
+        try self.check_capacity()
+        let seqno = self.next_seqno
+        let count = self.entries.len()
+        if count == self.entries.capacity() && !self.entries.try_reserve(count + 1) {
+            return Err(ConfirmError.OutOfMemory)
+        }
+        self.entries.push(ConfirmEntry {
+            seqno: seqno, mandatory: mandatory, outcome: None, returned: None, owned_return: None,
+        })
+        self.next_seqno += 1
+        self.pending += 1
+        return Ok(seqno)
+    }
+
+    // The entries remain in publish order even when the broker settles
+    // individual publishes out of order.
+    fn index_of(self, seqno: u64) -> Option[i64] {
+        let mut first = 0
+        let mut end = self.entries.len()
+        while first < end {
+            let index = first + (end - first) / 2
+            let current = self.entries.iter_get(index).seqno
+            if current == seqno { return Some(index) }
+            if current < seqno { first = index + 1 }
+            else { end = index }
+        }
+        return None
+    }
+
+    // Future tags, duplicates and an individual tag of zero are harmless.
+    // A bulk tag that was itself already settled can still cover older entries.
+    pub fn settle(mut self, delivery_tag: u64, multiple: bool, ack: bool) -> i64 {
+        if delivery_tag >= self.next_seqno || (delivery_tag == 0 && !multiple) { return 0 }
+        let outcome = if ack { ConfirmOutcome.Ack } else { ConfirmOutcome.Nack }
+        if !multiple {
+            let index = self.index_of(delivery_tag) orelse { return 0 }
+            return if self.complete(index, outcome) { 1 } else { 0 }
+        }
+
+        let mut settled = 0
+        for index in 0..self.entries.len() {
+            if delivery_tag != 0 && self.entries.iter_get(index).seqno > delivery_tag { break }
+            if self.complete(index, outcome) { settled += 1 }
+        }
+        return settled
+    }
+
+    fn complete(mut self, index: i64, outcome: ConfirmOutcome) -> bool {
+        let mut entry = self.entries.iter_get(index)
+        if entry.outcome != None { return false }
+        entry.outcome = Some(outcome)
+        self.entries.set(index, entry)
+        self.pending -= 1
+        return true
+    }
+
+    pub fn record_return(self, seqno: u64, returned: ReturnedPublish) -> bool {
+        let index = self.index_of(seqno) orelse { return false }
+        let mut entry = self.entries.iter_get(index)
+        if !entry.mandatory || entry.outcome != None || entry.returned != None || entry.owned_return != None {
+            return false
+        }
+        entry.returned = Some(returned)
+        self.entries.set(index, entry)
+        return true
+    }
+
+    fn record_owned_return(self, seqno: u64, returned: OwnedReturn) -> bool {
+        let index = self.index_of(seqno) orelse {
+            returned.destroy()
+            return false
+        }
+        let mut entry = self.entries.iter_get(index)
+        if !entry.mandatory || entry.outcome != None || entry.returned != None || entry.owned_return != None {
+            returned.destroy()
+            return false
+        }
+        entry.owned_return = Some(returned)
+        self.entries.set(index, entry)
+        return true
+    }
+
+    // Keep settled outcomes and any completed return metadata available after
+    // a terminal failure. The first failure is authoritative.
+    pub fn fail(mut self, error: ConfirmError) -> void {
+        if self.failure != None { return }
+        self.failure = Some(error)
+        for index in 0..self.entries.len() {
+            self.complete(index, ConfirmOutcome.Failed(error))
+        }
+    }
+
+    // None means the sequence is still pending. Consumed sequences are unknown.
+    pub fn take(self, seqno: u64) -> Result[Option[PublishConfirmation], ConfirmError] {
+        let index = self.index_of(seqno) orelse { return Err(ConfirmError.UnknownSequence) }
+        let result = self.entries.iter_get(index).confirmation()
+        if result != None { self.entries.remove(index) }
+        return Ok(result)
+    }
+
+    // Take the earliest settled entry in publish order, skipping pending ones.
+    pub fn take_next(self) -> Option[PublishConfirmation] {
+        for index in 0..self.entries.len() {
+            if let Some(result) = self.entries.iter_get(index).confirmation() {
+                self.entries.remove(index)
+                return Some(result)
+            }
+        }
+        return None
+    }
+
+    // Called by the channel after all pending entries have settled.
+    fn take_all(self) -> Result[Vec[PublishConfirmation], ConfirmError] {
+        let results = Vec[PublishConfirmation].try_owned_with_capacity(self.entries.len()) orelse {
+            return Err(ConfirmError.OutOfMemory)
+        }
+        let count = self.entries.len()
+        for _index in 0..count {
+            let entry = self.entries.remove(0) orelse {
+                results.destroy()
+                return Err(ConfirmError.Protocol("publisher confirms still pending"))
+            }
+            if entry.outcome == None {
+                if let Some(returned) = entry.owned_return { returned.destroy() }
+                results.destroy()
+                return Err(ConfirmError.Protocol("publisher confirms still pending"))
+            }
+            let result = entry.confirmation() orelse {
+                results.destroy()
+                return Err(ConfirmError.Protocol("publisher confirms still pending"))
+            }
+            results.push(result)
+        }
+        return Ok(results)
+    }
+}

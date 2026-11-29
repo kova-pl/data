@@ -1,0 +1,255 @@
+//! Typed AMQP field tables, with byte-exact values and order-independent keys.
+
+package x.amqp.binding
+
+import x.amqp.tls.{AmqpTlsError}
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
+import std.encoding.{ByteString}
+import std.text.scan.{byte_len}
+
+pub enum FieldValue {
+    Void,
+    Bool(bool),
+    Int8(i8),
+    UInt8(u8),
+    Int16(i16),
+    UInt16(u16),
+    Int32(i32),
+    UInt32(u32),
+    Int64(i64),
+    Float32Bits(u32),
+    Float64Bits(u64),
+    Decimal(u8, i32),
+    Timestamp(u64),
+    Text(String),
+    LongString(ByteString),
+    Binary(ByteString),
+    Table(FieldTable),
+    Array(Vec[FieldValue]),
+}
+
+struct FieldEntry {
+    key: ByteBuffer,
+    value: ByteBuffer,
+}
+
+// Owns its entries. Copies alias the table. Call destroy once after the last
+// use. set copies its input, including arrays, tables and borrowed byte strings.
+pub struct FieldTable {
+    entries: Vec[FieldEntry],
+}
+
+impl FieldTable {
+    pub fn create() -> Result[FieldTable, AmqpTlsError] {
+        let entries = Vec[FieldEntry].try_owned_with_capacity(0) orelse {
+            return Err(AmqpTlsError.OutOfMemory)
+        }
+        return Ok(FieldTable { entries: entries })
+    }
+
+    pub fn destroy(self) -> void {
+        for i in 0..self.len() {
+            let entry = self.entries.iter_get(i)
+            let key = entry.key
+            let value = entry.value
+            key.destroy()
+            value.destroy()
+        }
+        self.entries.destroy()
+    }
+
+    pub fn len(self) -> i64 { return self.entries.len() }
+
+    pub fn contains(self, name: String) -> bool {
+        return self.lookup(ByteString.from_str(name)) != None
+    }
+
+    pub fn set(self, name: String, value: FieldValue) -> Result[void, AmqpTlsError] {
+        let key = ByteString.from_str(name)
+        if key.len() == 0 || key.len() > 255 {
+            return Err(AmqpTlsError.Invalid("AMQP field name must contain 1 to 255 bytes"))
+        }
+        let encoded = try binding_buffer(0)
+        write_field_value(encoded, value, 0) catch |e| { encoded.destroy(); return Err(e) }
+        self.store(key, encoded) catch |e| { encoded.destroy(); return Err(e) }
+        return Ok(void)
+    }
+
+    // The caller retains value on failure.
+    fn store(self, key: ByteString, value: ByteBuffer) -> Result[void, AmqpTlsError] {
+        let index = self.lower_bound(key)
+        let len = self.len()
+        if index < len {
+            let old = self.entries.iter_get(index)
+            if compare_field_key(old.key, key) == 0 {
+                self.entries.set(index, FieldEntry { key: old.key, value: value })
+                old.value.destroy()
+                return Ok(void)
+            }
+        }
+        if len == self.entries.capacity() && !self.entries.try_reserve(len + 1) {
+            return Err(AmqpTlsError.OutOfMemory)
+        }
+        let owned_key = try binding_buffer(key.len())
+        write_field_bytes(owned_key, key) catch |e| { owned_key.destroy(); return Err(e) }
+        let entry = FieldEntry { key: owned_key, value: value }
+        self.entries.push(entry)
+        let inserted = self.entries.iter_get(len)
+        let mut cursor = len
+        while cursor > index {
+            self.entries.set(cursor, self.entries.iter_get(cursor - 1))
+            cursor -= 1
+        }
+        self.entries.set(index, inserted)
+        return Ok(void)
+    }
+
+    fn lower_bound(self, key: ByteString) -> i64 {
+        let mut first = 0
+        let mut last = self.len()
+        while first < last {
+            let middle = first + (last - first) / 2
+            if compare_field_key(self.entries.iter_get(middle).key, key) < 0 {
+                first = middle + 1
+            } else {
+                last = middle
+            }
+        }
+        return first
+    }
+
+    fn lookup(self, key: ByteString) -> Option[ByteBuffer] {
+        let index = self.lower_bound(key)
+        if index == self.len() { return None }
+        let entry = self.entries.iter_get(index)
+        if compare_field_key(entry.key, key) == 0 { return Some(entry.value) }
+        return None
+    }
+
+    fn snapshot(self) -> Result[FieldTable, AmqpTlsError] {
+        let copy = try FieldTable.create()
+        errdefer copy.destroy()
+        for i in 0..self.len() {
+            let entry = self.entries.iter_get(i)
+            let value = entry.value.slice_owned(0, entry.value.len()) catch |e| {
+                return Err(binding_bytes_error(e))
+            }
+            copy.store(ByteString.from_bytes(entry.key), value) catch |e| { value.destroy(); return Err(e) }
+        }
+        return Ok(copy)
+    }
+
+    fn same_entries(self, other: FieldTable) -> bool {
+        if self.len() != other.len() { return false }
+        for i in 0..self.len() {
+            let a = self.entries.iter_get(i)
+            let b = other.entries.iter_get(i)
+            if !a.key.eq(b.key) || !a.value.eq(b.value) { return false }
+        }
+        return true
+    }
+
+    fn wire_size(self) -> i64 {
+        let mut size = 4
+        for i in 0..self.len() {
+            let entry = self.entries.iter_get(i)
+            size += 1 + entry.key.len() + entry.value.len()
+        }
+        return size
+    }
+
+    fn write(self, out: ByteBuffer) -> Result[void, AmqpTlsError] {
+        try write_field_size(out, self.wire_size() - 4)
+        for i in 0..self.len() {
+            let entry = self.entries.iter_get(i)
+            try binding_write(out, entry.key.len() as u64, 1)
+            try binding_append(out, entry.key)
+            try binding_append(out, entry.value)
+        }
+        return Ok(void)
+    }
+}
+
+fn compare_field_key(left: ByteBuffer, right: ByteString) -> i64 {
+    let count = if left.len() < right.len() { left.len() } else { right.len() }
+    for i in 0..count {
+        let a = (left.at(i) orelse 0) as i64
+        let b = (right.at(i) orelse 0) as i64
+        if a != b { return a - b }
+    }
+    return left.len() - right.len()
+}
+
+fn write_field_size(out: ByteBuffer, size: i64) -> Result[void, AmqpTlsError] {
+    if size > 4294967295 { return Err(AmqpTlsError.FrameTooLarge) }
+    return binding_write(out, size as u64, 4)
+}
+
+fn write_field_bytes(out: ByteBuffer, value: ByteString) -> Result[void, AmqpTlsError] {
+    for i in 0..value.len() {
+        try binding_write(out, (value.at(i) orelse 0) as u64, 1)
+    }
+    return Ok(void)
+}
+
+fn tagged_word(out: ByteBuffer, tag: u64, value: u64, width: i64) -> Result[void, AmqpTlsError] {
+    try binding_write(out, tag, 1)
+    return binding_write(out, value, width)
+}
+
+fn tagged_bytes(out: ByteBuffer, tag: u64, value: ByteString) -> Result[void, AmqpTlsError] {
+    try binding_write(out, tag, 1)
+    try write_field_size(out, value.len())
+    return write_field_bytes(out, value)
+}
+
+fn write_field_value(out: ByteBuffer, value: FieldValue, depth: i64) -> Result[void, AmqpTlsError] {
+    return match value {
+        FieldValue.Void => binding_write(out, 0x56, 1), // V
+        FieldValue.Bool(v) => tagged_word(out, 0x74, if v { 1 } else { 0 }, 1), // t
+        FieldValue.Int8(v) => tagged_word(out, 0x62, v as u64, 1), // b
+        FieldValue.UInt8(v) => tagged_word(out, 0x42, v as u64, 1), // B
+        FieldValue.Int16(v) => tagged_word(out, 0x73, v as u64, 2), // s
+        FieldValue.UInt16(v) => tagged_word(out, 0x75, v as u64, 2), // u
+        FieldValue.Int32(v) => tagged_word(out, 0x49, v as u64, 4), // I
+        FieldValue.UInt32(v) => tagged_word(out, 0x69, v as u64, 4), // i
+        FieldValue.Int64(v) => tagged_word(out, 0x6c, v as u64, 8), // l
+        FieldValue.Float32Bits(v) => tagged_word(out, 0x66, v as u64, 4), // f
+        FieldValue.Float64Bits(v) => tagged_word(out, 0x64, v, 8), // d
+        FieldValue.Decimal(scale, v) => {
+            try tagged_word(out, 0x44, scale as u64, 1) // D
+            binding_write(out, v as u64, 4)
+        },
+        FieldValue.Timestamp(v) => tagged_word(out, 0x54, v, 8), // T
+        FieldValue.Text(v) => {
+            try binding_write(out, 0x53, 1) // S
+            try write_field_size(out, byte_len(v))
+            binding_text(out, v)
+        },
+        FieldValue.LongString(v) => tagged_bytes(out, 0x53, v), // S
+        FieldValue.Binary(v) => tagged_bytes(out, 0x78, v), // x
+        FieldValue.Table(v) => {
+            try binding_write(out, 0x46, 1) // F
+            v.write(out)
+        },
+        FieldValue.Array(v) => write_field_array(out, v, depth),
+    }
+}
+
+fn write_field_array(out: ByteBuffer, values: Vec[FieldValue], depth: i64) -> Result[void, AmqpTlsError] {
+    if depth == 32 { return Err(AmqpTlsError.Invalid("AMQP field array nesting exceeds 32 levels")) }
+    try binding_write(out, 0x41, 1) // A
+    let start = out.len()
+    try binding_write(out, 0, 4)
+    for i in 0..values.len() {
+        try write_field_value(out, values.iter_get(i), depth + 1)
+    }
+    let size = out.len() - start - 4
+    if size > 4294967295 { return Err(AmqpTlsError.FrameTooLarge) }
+    for i in 0..4 {
+        let byte = ((size as u64) >> ((3 - i) * 8) as u64) as u8
+        out.set(start + i, byte) catch |e| { return Err(AmqpTlsError.Bytes(e)) }
+    }
+    return Ok(void)
+}

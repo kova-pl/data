@@ -1,0 +1,80 @@
+//! Deterministic publisher confirmation state transitions.
+
+import x.amqp.confirms.{ConfirmError, ConfirmOutcome, ConfirmTracker, PublishConfirmation, ReturnedPublish}
+
+fn fail[T](message: String) -> T {
+    assert_msg(false, message)
+    return fail[T](message)
+}
+
+fn tracker(window: i64) -> ConfirmTracker {
+    return ConfirmTracker.create(window) catch |_| { return fail[ConfirmTracker]("create tracker") }
+}
+
+fn reserved(result: Result[u64, ConfirmError]) -> u64 {
+    return result catch |_| { return fail[u64]("reserve publish slot") }
+}
+
+fn take(state: ConfirmTracker, seqno: u64) -> PublishConfirmation {
+    let result = state.take(seqno) catch |_| { return fail[PublishConfirmation]("known sequence") }
+    return result orelse { return fail[PublishConfirmation]("settled sequence") }
+}
+
+fn test_window() -> void {
+    let mut state = tracker(2)
+    defer state.destroy()
+    assert_msg(state.next_publish_seqno() == 1, "publish sequence starts at one")
+    for seqno in 1..3 {
+        assert_msg(reserved(state.reserve(false)) == seqno as u64, "publish sequence increments")
+    }
+    assert_msg(state.reserve(false) == Err(ConfirmError.WindowFull), "full window applies backpressure")
+    assert_msg(state.next_publish_seqno() == 3, "backpressure leaves the sequence unchanged")
+    assert_msg(state.settle(2, false, true) == 1, "out-of-order Ack")
+    assert_msg(state.inflight() == 1 && reserved(state.reserve(false)) == 3, "Ack releases an in-flight slot")
+    assert_msg(state.take(1) == Ok(None), "older publish is still pending")
+    assert_msg(state.settle(2, false, false) == 0, "duplicate Nack is ignored")
+    assert_msg(state.settle(2, true, false) == 1, "bulk settlement covers older pending tags")
+    assert_msg(reserved(state.reserve(false)) == 4, "bulk settlement releases a slot")
+    assert_msg(state.inflight() == 2 && state.reserve(false) == Err(ConfirmError.ResultsFull),
+        "a full result buffer can be drained before waiting for another settlement")
+    assert_msg(state.settle(5, true, true) == 0 && state.settle(0, false, true) == 0, "invalid tags are ignored")
+    assert_msg(state.settle(0, true, true) == 2 && state.inflight() == 0, "zero bulk tag settles all")
+    assert_msg(state.reserve(false) == Err(ConfirmError.ResultsFull), "unread result storage is bounded")
+    assert_msg(take(state, 1).outcome == ConfirmOutcome.Nack, "bulk Nack result")
+    assert_msg(take(state, 2).outcome == ConfirmOutcome.Ack, "duplicate leaves the original result")
+    assert_msg(take(state, 3).outcome == ConfirmOutcome.Ack && take(state, 4).outcome == ConfirmOutcome.Ack,
+        "zero bulk Ack results")
+    assert_msg(state.take(2) == Err(ConfirmError.UnknownSequence), "returned outcomes are consumed")
+    assert_msg(reserved(state.reserve(false)) == 5, "draining outcomes makes room without reusing tags")
+}
+
+fn test_returns_and_failures() -> void {
+    let mut state = tracker(3)
+    defer state.destroy()
+    assert_msg(reserved(state.reserve(false)) == 1 && reserved(state.reserve(true)) == 2 && reserved(state.reserve(true)) == 3,
+        "mixed mandatory and ordinary publishes")
+    let returned = ReturnedPublish {
+        reply_code: 312, reply_text: "NO_ROUTE", exchange: "", routing_key: "key", body_size: 4,
+    }
+    assert_msg(!state.record_return(1, returned) && !state.record_return(4, returned),
+        "returns must match a known mandatory publish")
+    assert_msg(state.record_return(2, returned) && !state.record_return(2, returned), "record return once")
+    assert_msg(state.inflight() == 3 && state.take(2) == Ok(None), "return waits for settlement")
+    assert_msg(state.settle(2, false, true) == 1, "Ack after Return")
+    assert_msg(!state.record_return(2, returned), "settled result cannot be changed by a return")
+    state.fail(ConfirmError.TimedOut)
+    state.fail(ConfirmError.Reset)
+    assert_msg(state.inflight() == 0 && state.reserve(true) == Err(ConfirmError.TimedOut),
+        "first terminal failure wins")
+    assert_msg(state.settle(0, true, true) == 0, "late Ack has no effect after failure")
+    assert_msg(take(state, 1).outcome == ConfirmOutcome.Failed(ConfirmError.TimedOut), "pending publish times out")
+    let ack = take(state, 2)
+    assert_msg(ack.outcome == ConfirmOutcome.Ack && ack.returned == Some(returned), "return metadata survives failure")
+    assert_msg(take(state, 3).outcome == ConfirmOutcome.Failed(ConfirmError.TimedOut), "failure drains the window")
+    assert_msg(state.take_next() == None, "no results remain")
+}
+
+fn main() -> void {
+    test_window()
+    test_returns_and_failures()
+}

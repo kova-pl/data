@@ -1,0 +1,85 @@
+//! Bounded AMQP topic matching over byte-delimited words.
+
+package x.amqp.binding
+
+import x.amqp.tls.{AmqpTlsError}
+import std.encoding.{ByteString}
+
+pub const TOPIC_MAX_BYTES: i64 = 255
+
+// A nonempty shortstr can contain at most 256 dot-delimited words.
+// The empty string has zero words. Dots preserve empty words in nonempty keys.
+struct TopicWords {
+    text: ByteString,
+    ends: [256]u8,
+    count: i64,
+}
+
+impl TopicWords {
+    fn parse(text: ByteString) -> Result[TopicWords, AmqpTlsError] {
+        if text.len() > TOPIC_MAX_BYTES {
+            return Err(AmqpTlsError.Invalid("AMQP topic pattern or key exceeds 255 bytes"))
+        }
+        let mut words = TopicWords { text: text, ends: [0 as u8; 256], count: 0 }
+        if text.len() == 0 { return Ok(words) }
+        for i in 0..text.len() {
+            if text.at(i) == Some(46 as u8) {
+                words.ends[words.count] = i as u8
+                words.count += 1
+            }
+        }
+        words.ends[words.count] = text.len() as u8
+        words.count += 1
+        return Ok(words)
+    }
+
+    fn start(self, index: i64) -> i64 {
+        return if index == 0 { 0 } else { (self.ends[index - 1] as i64) + 1 }
+    }
+
+    fn is_wildcard(self, index: i64, symbol: u8) -> bool {
+        let start = self.start(index)
+        return self.ends[index] as i64 == start + 1 && self.text.at(start) == Some(symbol)
+    }
+
+    fn word_eq(self, index: i64, other: TopicWords, other_index: i64) -> bool {
+        let start = self.start(index)
+        let other_start = other.start(other_index)
+        let len = self.ends[index] as i64 - start
+        if len != other.ends[other_index] as i64 - other_start { return false }
+        for i in 0..len {
+            if self.text.at(start + i) != other.text.at(other_start + i) { return false }
+        }
+        return true
+    }
+}
+
+pub fn topic_matches(pattern: String, routing_key: String) -> Result[bool, AmqpTlsError] {
+    return match_topic(ByteString.from_str(pattern), ByteString.from_str(routing_key))
+}
+
+fn match_topic(pattern: ByteString, key: ByteString) -> Result[bool, AmqpTlsError] {
+    let pattern_words = try TopicWords.parse(pattern)
+    let key_words = try TopicWords.parse(key)
+    // reachable[j] is whether the pattern so far consumes the first j words.
+    let mut reachable: [257]bool = [false; 257]
+    reachable[0] = true
+    for i in 0..pattern_words.count {
+        if pattern_words.is_wildcard(i, 35 as u8) {
+            // Read the new row on the left to let # consume another word.
+            for j in 1..(key_words.count + 1) {
+                reachable[j] = reachable[j] || reachable[j - 1]
+            }
+        } else {
+            // Walk backwards so a literal or * reads the previous row.
+            let wildcard = pattern_words.is_wildcard(i, 42 as u8)
+            let mut j = key_words.count
+            while j > 0 {
+                reachable[j] = reachable[j - 1] && (wildcard || pattern_words.word_eq(i, key_words, j - 1))
+                j -= 1
+            }
+            reachable[0] = false
+        }
+    }
+    return Ok(reachable[key_words.count])
+}

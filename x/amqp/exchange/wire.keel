@@ -1,0 +1,201 @@
+//! Exchange class method payloads and broker replies.
+
+package x.amqp.exchange
+
+import std.bytes.{ByteBuffer, BytesErr}
+import std.text.scan.{byte_len}
+import x.amqp.tls.{AmqpTlsError, AmqpTlsFrame}
+
+const CHANNEL_CLASS: u16 = 20
+const EXCHANGE_CLASS: u16 = 40
+
+pub enum ExchangeType {
+    Direct,
+    Fanout,
+    Topic,
+    Headers,
+}
+
+impl ExchangeType {
+    fn wire_name(self) -> String {
+        return match self {
+            ExchangeType.Direct => "direct",
+            ExchangeType.Fanout => "fanout",
+            ExchangeType.Topic => "topic",
+            ExchangeType.Headers => "headers",
+        }
+    }
+}
+
+pub struct ExchangeDeclareOpts {
+    pub passive: bool,
+    pub durable: bool,
+    pub auto_delete: bool,
+    pub internal: bool,
+    pub nowait: bool,
+    pub arguments: Option[ByteBuffer],
+}
+
+impl ExchangeDeclareOpts {
+    pub fn create() -> ExchangeDeclareOpts {
+        return ExchangeDeclareOpts {
+            passive: false, durable: false, auto_delete: false, internal: false,
+            nowait: false, arguments: None,
+        }
+    }
+}
+
+pub struct ExchangeDeleteOpts {
+    pub if_unused: bool,
+    pub nowait: bool,
+}
+
+impl ExchangeDeleteOpts {
+    pub fn create() -> ExchangeDeleteOpts {
+        return ExchangeDeleteOpts { if_unused: false, nowait: false }
+    }
+}
+
+pub struct ExchangeBindOpts {
+    pub nowait: bool,
+    pub arguments: Option[ByteBuffer],
+}
+
+impl ExchangeBindOpts {
+    pub fn create() -> ExchangeBindOpts {
+        return ExchangeBindOpts { nowait: false, arguments: None }
+    }
+}
+
+// Bind and Unbind take destination, source, then routing key in wire order.
+// Argument buffers are borrowed table bodies without the length prefix.
+pub enum ExchangeRequest {
+    Declare(String, ExchangeType, ExchangeDeclareOpts),
+    Delete(String, ExchangeDeleteOpts),
+    Bind(String, String, String, ExchangeBindOpts),
+    Unbind(String, String, String, ExchangeBindOpts),
+}
+
+impl ExchangeRequest {
+    fn method_id(self) -> u16 {
+        return match self {
+            ExchangeRequest.Declare(_, _, _) => 10,
+            ExchangeRequest.Delete(_, _) => 20,
+            ExchangeRequest.Bind(_, _, _, _) => 30,
+            ExchangeRequest.Unbind(_, _, _, _) => 40,
+        }
+    }
+
+    fn nowait(self) -> bool {
+        return match self {
+            ExchangeRequest.Declare(_, _, opts) => opts.nowait,
+            ExchangeRequest.Delete(_, opts) => opts.nowait,
+            ExchangeRequest.Bind(_, _, _, opts) => opts.nowait,
+            ExchangeRequest.Unbind(_, _, _, opts) => opts.nowait,
+        }
+    }
+
+    // Encode a method payload for a frame of type 1. The caller owns the result.
+    pub fn encode(self) -> Result[ByteBuffer, AmqpTlsError] {
+        let out = try exchange_method(EXCHANGE_CLASS, self.method_id())
+        self.write_fields(out) catch |e| { out.destroy(); return Err(e) }
+        return Ok(out)
+    }
+
+    fn write_fields(self, out: ByteBuffer) -> Result[void, AmqpTlsError] {
+        try exchange_write(out, 0, 2) // Reserved ticket.
+        return match self {
+            ExchangeRequest.Declare(name, kind, opts) => {
+                try write_name(out, name)
+                try write_shortstr(out, kind.wire_name())
+                let flags = exchange_bit(opts.passive, 1) | exchange_bit(opts.durable, 2) |
+                    exchange_bit(opts.auto_delete, 4) | exchange_bit(opts.internal, 8) |
+                    exchange_bit(opts.nowait, 16)
+                try exchange_write(out, flags, 1)
+                write_arguments(out, opts.arguments)
+            },
+            ExchangeRequest.Delete(name, opts) => {
+                try write_name(out, name)
+                exchange_write(out, exchange_bit(opts.if_unused, 1) | exchange_bit(opts.nowait, 2), 1)
+            },
+            ExchangeRequest.Bind(destination, source, key, opts) => write_binding(out, destination, source, key, opts),
+            ExchangeRequest.Unbind(destination, source, key, opts) => write_binding(out, destination, source, key, opts),
+        }
+    }
+
+    // Validate the empty method-specific reply without taking ownership of the frame.
+    pub fn validate_ok(self, channel: u16, frame: AmqpTlsFrame) -> Result[void, AmqpTlsError] {
+        let method = self.method_id()
+        let reply = if method == 40 { 51 as u16 } else { method + 1 }
+        if channel == 0 || frame.channel != channel || !frame.is_method(EXCHANGE_CLASS, reply) ||
+            frame.payload.len() != 4 {
+            return Err(AmqpTlsError.Protocol("unexpected AMQP exchange reply"))
+        }
+        return Ok(void)
+    }
+}
+
+fn exchange_bit(enabled: bool, mask: u64) -> u64 {
+    return if enabled { mask } else { 0 }
+}
+
+fn exchange_method(class_id: u16, method_id: u16) -> Result[ByteBuffer, AmqpTlsError] {
+    let out = try exchange_buffer(32)
+    exchange_write(out, ((class_id as u64) << 16) | (method_id as u64), 4) catch |e| {
+        out.destroy()
+        return Err(e)
+    }
+    return Ok(out)
+}
+
+fn write_shortstr(out: ByteBuffer, text: String) -> Result[void, AmqpTlsError] {
+    try exchange_write(out, byte_len(text) as u64, 1)
+    return exchange_text(out, text)
+}
+
+fn write_name(out: ByteBuffer, name: String) -> Result[void, AmqpTlsError] {
+    try exchange_name(name)
+    return write_shortstr(out, name)
+}
+
+fn write_arguments(out: ByteBuffer, arguments: Option[ByteBuffer]) -> Result[void, AmqpTlsError] {
+    if let Some(body) = arguments {
+        try exchange_validate_arguments(body)
+        try exchange_write(out, body.len() as u64, 4)
+        return exchange_append(out, body)
+    }
+    return exchange_write(out, 0, 4)
+}
+
+fn write_binding(out: ByteBuffer, destination: String, source: String, key: String,
+    opts: ExchangeBindOpts,
+) -> Result[void, AmqpTlsError] {
+    try write_name(out, destination)
+    try write_name(out, source)
+    try exchange_shortstr(key)
+    try write_shortstr(out, key)
+    try exchange_write(out, exchange_bit(opts.nowait, 1), 1)
+    return write_arguments(out, opts.arguments)
+}
+
+// Preserve the broker reply code, text and failed method, including errors
+// from earlier nowait requests. The caller retains ownership of the frame.
+pub fn exchange_decode_channel_close(frame: AmqpTlsFrame) -> Result[AmqpTlsError, AmqpTlsError] {
+    let data = frame.payload
+    if frame.channel == 0 || !frame.is_method(CHANNEL_CLASS, 40) || data.len() < 11 {
+        return Err(AmqpTlsError.Protocol("invalid AMQP Channel.Close"))
+    }
+    let code = exchange_word(data, 4, 2) as u16
+    let end = 7 + exchange_word(data, 6, 1) as i64
+    if code == 0 || data.len() != end + 4 {
+        return Err(AmqpTlsError.Protocol("invalid AMQP Channel.Close fields"))
+    }
+    let text = data.slice_owned(7, end) catch |e| { return Err(exchange_bytes(e)) }
+    defer text.destroy()
+    let message = text.to_str() catch |e| {
+        if e == BytesErr.InvalidText { return Err(AmqpTlsError.Protocol("invalid AMQP Channel.Close reply text")) }
+        return Err(exchange_bytes(e))
+    }
+    return Ok(AmqpTlsError.Broker(frame.channel, code, message,
+        exchange_word(data, end, 2) as u16, exchange_word(data, end + 2, 2) as u16))
+}

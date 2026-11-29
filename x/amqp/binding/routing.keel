@@ -1,0 +1,218 @@
+//! Local AMQP bindings and deterministic destination selection.
+
+package x.amqp.binding
+
+import x.amqp.tls.{AmqpTlsError}
+import std.bytes.{ByteBuffer, Bytes}
+import std.collections.{Vec}
+import std.encoding.{ByteString}
+import std.text.scan.{byte_len}
+
+pub enum ExchangeKind {
+    Direct,
+    Fanout,
+    Topic,
+    Headers,
+}
+
+struct Binding {
+    queue: ByteBuffer,
+    exchange: ByteBuffer,
+    key: ByteBuffer,
+    kind: ExchangeKind,
+    arguments: FieldTable,
+}
+
+impl Binding {
+    fn create(queue: String, exchange: String, key: String, kind: ExchangeKind,
+        arguments: FieldTable,
+    ) -> Result[Binding, AmqpTlsError] {
+        let owned_queue = try owned_binding_text(queue)
+        errdefer owned_queue.destroy()
+        let owned_exchange = try owned_binding_text(exchange)
+        errdefer owned_exchange.destroy()
+        let owned_key = try owned_binding_text(key)
+        errdefer owned_key.destroy()
+        let copy = try arguments.snapshot()
+        return Ok(Binding { queue: owned_queue, exchange: owned_exchange, key: owned_key, kind: kind, arguments: copy })
+    }
+
+    fn destroy(self) -> void {
+        let queue = self.queue
+        let exchange = self.exchange
+        let key = self.key
+        let arguments = self.arguments
+        queue.destroy()
+        exchange.destroy()
+        key.destroy()
+        arguments.destroy()
+    }
+
+    fn has_identity(self, queue: ByteString, key: ByteString, arguments: FieldTable) -> bool {
+        return compare_field_key(self.queue, queue) == 0 && compare_field_key(self.key, key) == 0 &&
+            self.arguments.same_entries(arguments)
+    }
+
+    fn matches(self, key: ByteString, headers: FieldTable) -> Result[bool, AmqpTlsError] {
+        return match self.kind {
+            ExchangeKind.Direct => Ok(compare_field_key(self.key, key) == 0),
+            ExchangeKind.Fanout => Ok(true),
+            ExchangeKind.Topic => match_topic(ByteString.from_bytes(self.key), key),
+            ExchangeKind.Headers => headers_match(self.arguments, headers),
+        }
+    }
+}
+
+// Owns every routed queue name and the vector that backs them.
+pub struct RouteResult {
+    queues: Vec[ByteBuffer],
+}
+
+impl RouteResult {
+    pub fn len(self) -> i64 { return self.queues.len() }
+
+    // The returned view is valid while this result is alive and undestroyed.
+    pub fn get(self, index: i64) -> Option[ByteString] {
+        let name = self.queues.get(index) orelse { return None }
+        return Some(ByteString.from_bytes(name))
+    }
+
+    pub fn matches(self, index: i64, name: String) -> bool {
+        let routed = self.queues.get(index) orelse { return false }
+        return compare_field_key(routed, ByteString.from_str(name)) == 0
+    }
+
+    pub fn destroy(self) -> void { destroy_route_names(self.queues) }
+}
+
+// Owns its bindings and argument snapshots. Copies alias the same registry.
+// Serialize access and destroy the table once after its last use.
+pub struct BindingTable {
+    entries: Vec[Binding],
+}
+
+impl BindingTable {
+    pub fn create() -> Result[BindingTable, AmqpTlsError] {
+        let entries = Vec[Binding].try_owned_with_capacity(0) orelse {
+            return Err(AmqpTlsError.OutOfMemory)
+        }
+        return Ok(BindingTable { entries: entries })
+    }
+
+    pub fn len(self) -> i64 { return self.entries.len() }
+
+    pub fn destroy(self) -> void {
+        for i in 0..self.len() { self.entries.iter_get(i).destroy() }
+        self.entries.destroy()
+    }
+
+    // A binding is identified by exchange, queue, routing key and argument
+    // map. Return true only when a new binding is inserted.
+    pub fn bind(self, queue: String, exchange: String, kind: ExchangeKind, routing_key: String,
+        arguments: FieldTable,
+    ) -> Result[bool, AmqpTlsError] {
+        if queue == "" || byte_len(queue) > 255 || byte_len(exchange) > 255 || byte_len(routing_key) > 255 {
+            return Err(AmqpTlsError.Invalid("invalid local AMQP binding names or routing key"))
+        }
+        if kind == ExchangeKind.Headers { try headers_match_any(arguments) }
+        let exchange_name = ByteString.from_str(exchange)
+        let queue_name = ByteString.from_str(queue)
+        let key = ByteString.from_str(routing_key)
+        for i in 0..self.len() {
+            let entry = self.entries.iter_get(i)
+            if compare_field_key(entry.exchange, exchange_name) != 0 { continue }
+            if entry.kind != kind {
+                return Err(AmqpTlsError.Invalid("AMQP exchange already has a different routing kind"))
+            }
+            if entry.has_identity(queue_name, key, arguments) { return Ok(false) }
+        }
+        if self.len() == self.entries.capacity() && !self.entries.try_reserve(self.len() + 1) {
+            return Err(AmqpTlsError.OutOfMemory)
+        }
+        self.entries.push(try Binding.create(queue, exchange, routing_key, kind, arguments))
+        return Ok(true)
+    }
+
+    // Removing an absent binding returns false.
+    pub fn unbind(self, queue: String, exchange: String, routing_key: String, arguments: FieldTable) -> bool {
+        let exchange_name = ByteString.from_str(exchange)
+        let queue_name = ByteString.from_str(queue)
+        let key = ByteString.from_str(routing_key)
+        for i in 0..self.len() {
+            let entry = self.entries.iter_get(i)
+            if compare_field_key(entry.exchange, exchange_name) == 0 && entry.has_identity(queue_name, key, arguments) {
+                if let Some(removed) = self.entries.remove(i) { removed.destroy() }
+                return true
+            }
+        }
+        return false
+    }
+
+    // Return each destination once, in order of its first matching binding.
+    // The caller owns the result. Its names survive table changes.
+    pub fn route(self, exchange: String, routing_key: String, headers: FieldTable) -> Result[RouteResult, AmqpTlsError] {
+        let queues = Vec[ByteBuffer].try_owned_with_capacity(0) orelse { return Err(AmqpTlsError.OutOfMemory) }
+        errdefer destroy_route_names(queues)
+        let exchange_name = ByteString.from_str(exchange)
+        let key = ByteString.from_str(routing_key)
+        for i in 0..self.len() {
+            let entry = self.entries.iter_get(i)
+            if compare_field_key(entry.exchange, exchange_name) != 0 || !(try entry.matches(key, headers)) { continue }
+            if queue_is_routed(queues, entry.queue) { continue }
+            if queues.len() == queues.capacity() && !queues.try_reserve(queues.len() + 1) {
+                return Err(AmqpTlsError.OutOfMemory)
+            }
+            queues.push(try owned_route_name(entry.queue))
+        }
+        return Ok(RouteResult { queues: queues })
+    }
+}
+
+fn owned_route_name(name: ByteBuffer,
+) -> Result[ByteBuffer, AmqpTlsError] {
+    let copy = Bytes.owned_with_capacity(name.len()) catch |e| { return Err(binding_bytes_error(e)) }
+    copy.append_bytes(name) catch |e| { copy.destroy(); return Err(binding_bytes_error(e)) }
+    return Ok(copy)
+}
+
+fn destroy_route_names(queues: Vec[ByteBuffer]) -> void {
+    for i in 0..queues.len() { queues.iter_get(i).destroy() }
+    queues.destroy()
+}
+
+fn owned_binding_text(text: String) -> Result[ByteBuffer, AmqpTlsError] {
+    return Ok(Bytes.owned_from_str(text) catch |e| { return Err(binding_bytes_error(e)) })
+}
+
+fn queue_is_routed(queues: Vec[ByteBuffer], name: ByteBuffer) -> bool {
+    for i in 0..queues.len() {
+        if compare_field_key(name, ByteString.from_bytes(queues.iter_get(i))) == 0 { return true }
+    }
+    return false
+}
+
+fn headers_match_any(arguments: FieldTable) -> Result[bool, AmqpTlsError] {
+    let mode = arguments.lookup(ByteString.from_str("x-match")) orelse { return Ok(false) }
+    // One longstr type byte, four length bytes and three text bytes.
+    if mode.len() == 8 && mode.at(0) == Some(0x53 as u8) {
+        if binding_word(mode, 5, 3) == 0x616c6c { return Ok(false) } // all
+        if binding_word(mode, 5, 3) == 0x616e79 { return Ok(true) } // any
+    }
+    return Err(AmqpTlsError.Invalid("AMQP x-match must be the long string all or any"))
+}
+
+// Missing x-match defaults to all. A void criterion tests header presence.
+// Nonvoid values compare by AMQP type and value, with unordered table keys.
+pub fn headers_match(arguments: FieldTable, headers: FieldTable) -> Result[bool, AmqpTlsError] {
+    let match_any = try headers_match_any(arguments)
+    for i in 0..arguments.len() {
+        let entry = arguments.entries.iter_get(i)
+        if entry.key.at(0) == Some(120 as u8) && entry.key.at(1) == Some(45 as u8) { continue }
+        let mut matched = false
+        if let Some(actual) = headers.lookup(ByteString.from_bytes(entry.key)) {
+            matched = entry.value.at(0) == Some(0x56 as u8) || entry.value.eq(actual)
+        }
+        if matched == match_any { return Ok(match_any) }
+    }
+    return Ok(!match_any)
+}

@@ -1,0 +1,674 @@
+//! Queue binding RPCs against a verified TLS loopback broker.
+
+import x.amqp.binding.{BindingClient, FieldTable, FieldValue}
+import x.amqp.tls.{AmqpTlsConfig, AmqpTlsError, AmqpTlsSession}
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
+import std.encoding.{hex_decode}
+import std.fmt.{fmt_i64}
+import std.fs.{OsFs, ScopedTempFile}
+import std.net.{NetErr, TcpListener}
+import std.os.{env_get, run_process}
+import std.sync.{Channel}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns, with_cancel_shield}
+import std.tls.{TlsErr, TlsServerConfig, TlsStream, backend_available}
+
+extern "c" fn keel_net_egress_push_allowlist(policy: *mut EgressPolicy, entries: usize, count: usize) -> bool
+extern "c" fn keel_net_egress_pop(policy: *mut EgressPolicy) -> void
+extern "c" fn mkfifo(path: String, mode: u32) -> i32
+extern "c" fn open(path: String, flags: i32) -> i32
+extern "c" fn close(fd: i32) -> i32
+extern "c" fn truncate(path: String, length: i64) -> i32
+extern "c" fn setenv(name: String, value: String, overwrite: i32) -> i32
+extern "c" fn unsetenv(name: String) -> i32
+extern "c" fn unlink(path: String) -> i32
+extern "c" fn accept(fd: i32, address: usize, length: usize) -> i32
+extern "c" fn waitpid(pid: i32, status: usize, options: i32) -> i32
+
+// Runtime storage for keel_net_egress_policy_t from rt_net_public.h.
+@repr(.c)
+struct EgressPolicy {
+    cleanup_previous: *mut void,
+    cleanup_callback: *mut void,
+    cleanup_context: *mut void,
+    cleanup_kind: u32,
+    cleanup_armed: u32,
+    slot_id: i32,
+    slot_value: *mut void,
+    slot_dispose: *mut void,
+    outer: *mut void,
+    rules: *mut void,
+    count: usize,
+}
+
+const CERTS: String = "tests/dwu/059/certs/"
+const CA_HASH_FILENAME: String = "84f698f3.0"
+const SUCCESS: i64 = 1
+const CHANNEL_REJECT: i64 = 2
+const CONNECTION_REJECT: i64 = 3
+const INVALID_BIND_OK: i64 = 4
+const WRONG_CHANNEL_OK: i64 = 5
+const INVALID_CHANNEL_CLOSE: i64 = 6
+const STALLED_BIND: i64 = 7
+const OVERFLOW_DEADLINE: i64 = 8
+const INVALID_OPEN_TIMEOUT: i64 = 9
+const STALLED_CONNECT: i64 = 10
+
+const HEADERS_BIND: String = "01000700000038003200140000057175657565076865616465727300000000001e06726567696f6e5300000002657507782d6d617463685300000003616c6cce"
+const HEADERS_UNBIND: String = "010007000000370032003200000571756575650768656164657273000000001e06726567696f6e5300000002657507782d6d617463685300000003616c6cce"
+const NOWAIT_BIND: String = "0100070000001f003200140000057175657565066576656e7473066a6f62732e2a0100000000ce"
+const TOPIC_UNBIND: String = "0100070000001e003200320000057175657565066576656e7473066a6f62732e2a00000000ce"
+const CHANNEL_CLOSE: String = "0100070000000b0014002800c80000000000ce"
+const CHANNEL_CLOSE_OK: String = "0100070000000400140029ce"
+const REJECT_BIND: String = "0100070000001b00140028019410756e6b6e6f776e2065786368616e676500320014ce"
+
+fn fail[T](message: String) -> T {
+    assert_msg(false, message)
+    return fail[T](message)
+}
+
+fn deadline() -> i64 { return monotonic_now_ns() + 10000000000 }
+
+fn from_hex(text: String) -> ByteBuffer {
+    let decoded = hex_decode(text) catch |_| { return fail[ByteBuffer]("decode fixture hex") }
+    return decoded.to_bytes() catch |_| { return fail[ByteBuffer]("allocate fixture bytes") }
+}
+
+fn read_exact(stream: TlsStream, size: i64) -> Result[ByteBuffer, TlsErr] {
+    let data = Bytes.owned_with_capacity(size) catch |_| { return Err(TlsErr.OutOfMemory) }
+    while data.len() < size {
+        let chunk = stream.recv_owned_bytes(size - data.len()) catch |e| { data.destroy(); return Err(e) }
+        defer chunk.destroy()
+        if chunk.is_empty() { data.destroy(); return Err(TlsErr.IoFailed) }
+        data.append_bytes(chunk) catch |_| { data.destroy(); return Err(TlsErr.OutOfMemory) }
+    }
+    return Ok(data)
+}
+
+fn expect_bytes(stream: TlsStream, hex: String, label: String) -> void {
+    let expected = from_hex(hex)
+    defer expected.destroy()
+    let actual = read_exact(stream, expected.len()) catch |_| { return fail[void](label) }
+    defer actual.destroy()
+    assert_msg(actual.eq(expected), label)
+}
+
+fn send_bytes(stream: TlsStream, data: ByteBuffer) -> void {
+    let mut offset = 0
+    while offset < data.len() {
+        let chunk = data.slice_owned(offset, data.len()) catch |_| { return fail[void]("slice fixture TLS write") }
+        defer chunk.destroy()
+        let sent = stream.send_bytes(chunk) catch |_| { return fail[void]("fixture TLS write") }
+        assert_msg(sent > 0, "fixture TLS write made progress")
+        offset += sent
+    }
+}
+
+fn send_hex(stream: TlsStream, hex: String) -> void {
+    let data = from_hex(hex)
+    defer data.destroy()
+    send_bytes(stream, data)
+}
+
+fn broker_start(stream: TlsStream) -> void {
+    expect_bytes(stream, "414d515000000901", "AMQP protocol header arrived over TLS")
+    // Split Connection.Start across records, including inside its frame header.
+    send_hex(stream, "01000000")
+    send_hex(stream, "000025000a000a0009000000000000000e45585445524e414c20504c41494e00000005656e5f5553ce")
+    expect_bytes(stream, "01000000000023000a000b0000000005504c41494e0000000b00616c696365007040737305656e5f5553ce",
+        "Connection.Start-Ok with decoded PLAIN credentials and locale")
+}
+
+fn broker_finish_handshake(stream: TlsStream) -> void {
+    send_hex(stream, "0100000000000c000a001e002000008000000bce")
+    expect_bytes(stream, "0100000000000c000a001f002000008000000bce", "Connection.Tune-Ok limits")
+    expect_bytes(stream, "0100000000000c000a0028052f70726f640000ce", "Connection.Open decoded vhost")
+    send_hex(stream, "01000000000005000a002900ce")
+}
+
+fn broker_channel_open(stream: TlsStream) -> void {
+    expect_bytes(stream, "010007000000050014000a00ce", "Channel.Open on channel seven")
+    send_hex(stream, "010007000000080014000b00000000ce")
+}
+
+fn broker_expect_shutdown(stream: TlsStream) -> void {
+    let eof = stream.recv_owned_bytes(1) catch |_| { return fail[void]("read TLS close_notify") }
+    defer eof.destroy()
+    assert_msg(eof.is_empty(), "client completed the TLS close exchange")
+}
+
+fn broker_expect_abort(stream: TlsStream) -> void {
+    defer stream.abort()
+    match stream.recv_owned_bytes(1) {
+        Err(TlsErr.IoFailed) => {},
+        Ok(eof) => { defer eof.destroy(); assert_msg(eof.is_empty(), "client closed without another AMQP frame") },
+        Err(_) => { fail[void]("client did not release the transport") },
+    }
+}
+
+fn broker_connection_close(stream: TlsStream) -> void {
+    expect_bytes(stream, "0100000000000b000a003200c80000000000ce", "client Connection.Close")
+    send_hex(stream, "01000000000004000a0033ce")
+    broker_expect_shutdown(stream)
+}
+
+fn broker_success(stream: TlsStream) -> void {
+    expect_bytes(stream, "08000000000000ce", "client heartbeat")
+    expect_bytes(stream, HEADERS_BIND, "Queue.Bind with headers and nowait cleared")
+    send_hex(stream, "08000000000000ce0100070000000400320015ce")
+    expect_bytes(stream, NOWAIT_BIND, "Queue.Bind with nowait set")
+    // Withhold Bind-Ok and wait for the next method.
+    expect_bytes(stream, HEADERS_UNBIND, "Queue.Unbind carries the same arguments and no flag")
+    send_hex(stream, "0100070000000400320033ce")
+    expect_bytes(stream, CHANNEL_CLOSE, "client Channel.Close")
+    send_hex(stream, CHANNEL_CLOSE_OK)
+    broker_connection_close(stream)
+}
+
+fn broker_channel_reject(stream: TlsStream) -> void {
+    expect_bytes(stream, NOWAIT_BIND, "first asynchronous Queue.Bind")
+    send_hex(stream, REJECT_BIND)
+    expect_bytes(stream, TOPIC_UNBIND, "Queue.Unbind can be in flight before a Channel.Close is read")
+    expect_bytes(stream, CHANNEL_CLOSE_OK, "client acknowledged broker Channel.Close")
+    broker_channel_open(stream)
+    expect_bytes(stream, HEADERS_BIND, "Queue.Bind on reopened channel")
+    send_hex(stream, "0100070000000400320015ce")
+
+    expect_bytes(stream, NOWAIT_BIND, "second asynchronous Queue.Bind")
+    send_hex(stream, REJECT_BIND)
+    expect_bytes(stream, CHANNEL_CLOSE, "client close can be in flight before broker close is read")
+    send_hex(stream, CHANNEL_CLOSE_OK)
+    expect_bytes(stream, CHANNEL_CLOSE_OK, "client acknowledged queued close during shutdown")
+    broker_channel_open(stream)
+    expect_bytes(stream, CHANNEL_CLOSE, "clean close after reopening the binding channel")
+    send_hex(stream, CHANNEL_CLOSE_OK)
+    broker_connection_close(stream)
+}
+
+fn broker_connection_reject(stream: TlsStream) -> void {
+    expect_bytes(stream, TOPIC_UNBIND, "Queue.Unbind before broker shutdown")
+    send_hex(stream, "01000000000013000a003201400873687574646f776e00320032ce")
+    expect_bytes(stream, "01000000000004000a0033ce", "session acknowledged broker Connection.Close")
+    broker_expect_shutdown(stream)
+}
+
+fn broker_bad_reply(stream: TlsStream, mode: i64) -> void {
+    expect_bytes(stream, HEADERS_BIND, "Queue.Bind before malformed reply")
+    if mode == INVALID_BIND_OK {
+        send_hex(stream, "010007000000050032001500ce") // Unexpected trailing field.
+    } else if mode == WRONG_CHANNEL_OK {
+        send_hex(stream, "0100080000000400320015ce")
+    } else {
+        send_hex(stream, "0100070000000b0014002801940a00320014ce") // Missing reply text.
+    }
+    match stream.recv_owned_bytes(1) {
+        Err(TlsErr.IoFailed) => {},
+        Ok(eof) => { defer eof.destroy(); assert_msg(eof.is_empty(), "client did not send another frame") },
+        Err(_) => { fail[void]("unexpected TLS error after protocol failure") },
+    }
+}
+
+fn broker_stalled_bind(stream: TlsStream) -> void {
+    broker_channel_open(stream)
+    expect_bytes(stream, HEADERS_BIND, "Queue.Bind before the broker stalls")
+    match stream.recv_owned_bytes(1) {
+        Err(_) => {},
+        Ok(eof) => { defer eof.destroy(); assert_msg(eof.is_empty(), "client aborted the stalled binding") },
+    }
+    stream.abort()
+}
+
+fn keel_vthread_entry(mode: i64, arg: i64) -> void {
+    let ready = Channel.from_task_arg(arg) orelse { return fail[void]("borrow broker port channel") }
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| { return fail[void]("bind loopback broker") }
+    defer listener.close()
+    ready.send(listener.port) catch |_| { return fail[void]("publish loopback port") }
+    let mut tcp = listener.accept() catch |_| { return fail[void]("accept loopback client") }
+    let stream = TlsStream.accept(tcp, TlsServerConfig.create(CERTS ++ "server.pem", CERTS ++ "server.key")) catch |_| {
+        tcp.close()
+        return fail[void]("accept verified TLS")
+    }
+    broker_start(stream)
+    if mode == STALLED_CONNECT {
+        // Withhold Connection.Tune after TLS and Connection.Start have completed.
+        broker_expect_abort(stream)
+        return
+    }
+    broker_finish_handshake(stream)
+    if mode == INVALID_OPEN_TIMEOUT {
+        broker_expect_abort(stream)
+        return
+    }
+    if mode == STALLED_BIND {
+        broker_stalled_bind(stream)
+        return
+    }
+    broker_channel_open(stream)
+    if mode == SUCCESS || mode == OVERFLOW_DEADLINE {
+        broker_success(stream)
+    } else if mode == CHANNEL_REJECT {
+        broker_channel_reject(stream)
+    } else if mode == CONNECTION_REJECT {
+        broker_connection_reject(stream)
+    } else {
+        broker_bad_reply(stream, mode)
+        stream.abort()
+        return
+    }
+    stream.close() catch |_| { fail[void]("close broker TLS") }
+}
+
+fn broker_url(ready: Channel) -> String {
+    let port = ready.recv() catch |_| { return fail[String]("read broker port") }
+    return "amqps://alice:p%40ss@127.0.0.1:" ++ fmt_i64(port) ++ "/%2Fprod"
+}
+
+fn headers_arguments() -> Result[FieldTable, AmqpTlsError] {
+    let args = try FieldTable.create()
+    errdefer args.destroy()
+    try args.set("x-match", FieldValue.Text("all"))
+    try args.set("region", FieldValue.Text("eu"))
+    return Ok(args)
+}
+
+fn verify_local_errors(mut client: BindingClient, empty: FieldTable) -> Result[void, AmqpTlsError] {
+    match client.channel_open() {
+        Err(AmqpTlsError.Invalid(_)) => {},
+        _ => { fail[void]("existing binding channel opened twice") },
+    }
+    let mut long_key = "xxxxxxxx"
+    for _ in 0..5 { long_key = long_key ++ long_key }
+    match client.queue_bind("queue", "events", long_key, false, empty) {
+        Err(AmqpTlsError.Invalid(_)) => {},
+        _ => { fail[void]("oversized key reached the broker") },
+    }
+    match client.queue_bind("", "events", "", false, empty) {
+        Err(AmqpTlsError.Invalid(_)) => {},
+        _ => { fail[void]("empty binding queue reached the broker") },
+    }
+    match client.queue_unbind("", "events", "", empty) {
+        Err(AmqpTlsError.Invalid(_)) => {},
+        _ => { fail[void]("empty unbind queue reached the broker") },
+    }
+
+    let args = try FieldTable.create()
+    defer args.destroy()
+    for _ in 0..8 { long_key = long_key ++ long_key }
+    try args.set("large", FieldValue.Text(long_key))
+    match client.queue_unbind("queue", "events", "", args) {
+        Err(AmqpTlsError.FrameTooLarge) => {},
+        _ => { fail[void]("oversized method reached the broker") },
+    }
+    assert_msg(client.is_open() && client.is_channel_open(), "local validation preserves session and channel")
+    return Ok(void)
+}
+
+fn exercise_success(mut client: BindingClient, headers: FieldTable, empty: FieldTable) -> Result[void, AmqpTlsError] {
+    assert_msg(client.heartbeat_secs() == 11, "binding session retains the negotiated heartbeat")
+    try client.heartbeat()
+    try verify_local_errors(mut client, empty)
+    try client.queue_bind("queue", "headers", "", false, headers)
+    try client.queue_bind("queue", "events", "jobs.*", true, empty)
+    try client.queue_unbind("queue", "headers", "", headers)
+    try client.close()
+    assert_msg(!client.is_open() && !client.is_channel_open(), "graceful shutdown closed the binding session")
+    try client.close()
+    return Ok(void)
+}
+
+fn expect_binding_rejection(result: Result[void, AmqpTlsError]) -> void {
+    match result {
+        Err(AmqpTlsError.Broker(channel, code, message, class_id, method_id)) => {
+            assert_msg(channel == 7 && code == 404 && message == "unknown exchange" && class_id == 50 && method_id == 20,
+                "Channel.Close preserved Queue.Bind diagnostic fields")
+        },
+        _ => { fail[void]("expected Queue.Bind broker rejection") },
+    }
+}
+
+fn exercise_channel_reject(mut client: BindingClient, headers: FieldTable, empty: FieldTable) -> Result[void, AmqpTlsError] {
+    try client.queue_bind("queue", "events", "jobs.*", true, empty)
+    expect_binding_rejection(client.queue_unbind("queue", "events", "jobs.*", empty))
+    assert_msg(client.is_open() && !client.is_channel_open(), "broker closed only the channel")
+    match client.queue_bind("queue", "events", "jobs.*", true, empty) {
+        Err(AmqpTlsError.ChannelClosed(channel)) => { assert_msg(channel == 7, "closed channel id") },
+        _ => { fail[void]("request used a closed channel") },
+    }
+    try client.channel_open()
+    try client.queue_bind("queue", "headers", "", false, headers)
+    try client.queue_bind("queue", "events", "jobs.*", true, empty)
+    expect_binding_rejection(client.channel_close())
+    assert_msg(client.is_open() && !client.is_channel_open(), "crossed close drained its own Close-Ok")
+    try client.channel_open()
+    assert_msg(client.is_channel_open(), "binding channel reopened after a crossed close")
+    try client.close()
+    assert_msg(!client.is_open() && !client.is_channel_open(), "shutdown surfaced the pending broker error")
+    return Ok(void)
+}
+
+fn exercise_connection_reject(mut client: BindingClient, empty: FieldTable) -> void {
+    match client.queue_unbind("queue", "events", "jobs.*", empty) {
+        Err(AmqpTlsError.Broker(channel, code, message, class_id, method_id)) => {
+            assert_msg(channel == 0 && code == 320 && message == "shutdown" && class_id == 50 && method_id == 50,
+                "Connection.Close preserved Queue.Unbind diagnostic fields")
+        },
+        _ => { fail[void]("expected Queue.Unbind connection rejection") },
+    }
+    assert_msg(!client.is_open() && !client.is_channel_open(), "broker closed the entire connection")
+    match client.channel_open() {
+        Err(AmqpTlsError.Closed) => {},
+        _ => { fail[void]("closed connection reopened a channel") },
+    }
+}
+
+fn exercise_bad_reply(mut client: BindingClient, headers: FieldTable) -> void {
+    match client.queue_bind("queue", "headers", "", false, headers) {
+        Err(AmqpTlsError.Protocol(_)) => {},
+        _ => { fail[void]("expected the invalid reply to fail") },
+    }
+    assert_msg(!client.is_open() && !client.is_channel_open(), "protocol error invalidates the RPC stream")
+}
+
+fn exercise(mgr: TaskMgr, ready: Channel, mode: i64, config: AmqpTlsConfig) -> Result[void, AmqpTlsError] {
+    let scope = TaskScope.create(mgr, deadline())
+    defer scope.destroy()
+    scope.spawn(mode, ready.task_arg()) catch |_| { return fail[Result[void, AmqpTlsError]]("spawn fixture broker") }
+    let url = broker_url(ready)
+    if mode == STALLED_CONNECT {
+        let connect_deadline = monotonic_now_ns() + 1000000000
+        match BindingClient.connect(url, Some(config.with_deadline_ns(connect_deadline as u64)), 7, 0) {
+            Err(AmqpTlsError.Tls(TlsErr.TimedOut)) => {},
+            Ok(client) => { client.destroy(); fail[void]("stalled AMQP handshake connected") },
+            Err(_) => { fail[void]("stalled AMQP handshake returned the wrong error") },
+        }
+        let finished = monotonic_now_ns()
+        assert_msg(finished >= connect_deadline && finished < connect_deadline + 3000000000,
+            "connect returned at the configured AMQP handshake deadline")
+        assert_msg(scope.join() == 0, "broker observed the timed-out handshake close")
+        return Ok(void)
+    }
+    if mode == INVALID_OPEN_TIMEOUT {
+        let session = try AmqpTlsSession.connect(url, Some(config.with_deadline_ns(deadline() as u64)))
+        match BindingClient.open_with_timeout(move session, 7, 0) {
+            Err(AmqpTlsError.Invalid(_)) => {},
+            _ => { fail[void]("binding client did not reject a zero operation timeout") },
+        }
+        assert_msg(scope.join() == 0, "broker observed the rejected session close")
+        return Ok(void)
+    }
+    let client_deadline = if mode == STALLED_BIND {
+        monotonic_now_ns() + 2000000000
+    } else {
+        deadline()
+    }
+    let binding_deadline: u64 = if mode == OVERFLOW_DEADLINE {
+        18446744073709551615
+    } else {
+        client_deadline as u64
+    }
+    let connect_config = if mode == SUCCESS { config } else { config.with_deadline_ns(deadline() as u64) }
+    let mut client = try BindingClient.connect(url, Some(connect_config), 7, binding_deadline)
+    defer client.destroy()
+    let headers = try headers_arguments()
+    defer headers.destroy()
+    let empty = try FieldTable.create()
+    defer empty.destroy()
+    if mode == STALLED_BIND {
+        let started = monotonic_now_ns()
+        match client.queue_bind("queue", "headers", "", false, headers) {
+            Err(AmqpTlsError.Tls(TlsErr.TimedOut)) => {},
+            Ok(_) => { fail[void]("stalled binding did not time out") },
+            Err(_) => { fail[void]("stalled binding returned the wrong error") },
+        }
+        let elapsed = monotonic_now_ns() - started
+        assert_msg(elapsed >= 1000000000 && elapsed < 6000000000,
+            "binding timeout bounded the stalled reply")
+        assert_msg(!client.is_open() && !client.is_channel_open(), "binding timeout released the session")
+    } else if mode == SUCCESS || mode == OVERFLOW_DEADLINE {
+        try exercise_success(mut client, headers, empty)
+    } else if mode == CHANNEL_REJECT {
+        try exercise_channel_reject(mut client, headers, empty)
+    } else if mode == CONNECTION_REJECT {
+        exercise_connection_reject(mut client, empty)
+    } else {
+        exercise_bad_reply(mut client, headers)
+    }
+    assert_msg(scope.join() == 0, "broker completed its exchange")
+    return Ok(void)
+}
+
+fn verify_connect_egress() -> void {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| { return fail[void]("bind egress test listener") }
+    defer listener.close()
+    let url = "amqps://127.0.0.1:" ++ fmt_i64(listener.port)
+    let storage = Bytes.owned_with_capacity(sizeof[EgressPolicy]()) catch |_| {
+        return fail[void]("allocate scoped egress policy")
+    }
+    defer storage.destroy()
+    let policy = unsafe { storage.as_mut_ptr() as *mut EgressPolicy }
+    let config = AmqpTlsConfig.create(CERTS ++ "ca.pem").with_deadline_ns((monotonic_now_ns() + 500000000) as u64)
+    assert_msg(unsafe { keel_net_egress_push_allowlist(policy, 0, 0) }, "install empty egress allowlist")
+    let result = BindingClient.connect(url, Some(config), 7, 0)
+    unsafe { keel_net_egress_pop(policy) }
+    match result {
+        Err(AmqpTlsError.Network(NetErr.ConnectFailed)) => {},
+        Ok(client) => { client.destroy(); fail[void]("binding connect bypassed scoped egress") },
+        Err(_) => { fail[void]("binding connect reached TLS despite scoped egress denial") },
+    }
+}
+
+fn verify_tls_shield_deadline(mgr: TaskMgr) -> void {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| { return fail[void]("bind stalled TLS listener") }
+    defer listener.close()
+    let url = "amqps://127.0.0.1:" ++ fmt_i64(listener.port)
+    let scope = TaskScope.create(mgr, deadline())
+    defer scope.destroy()
+    scope.spawn(move || {
+        let config = AmqpTlsConfig.create(CERTS ++ "ca.pem").with_deadline_ns(deadline() as u64)
+        // The listening socket never answers the ClientHello. The outer
+        // shield expires before the TLS job's configured deadline.
+        match with_cancel_shield(1000, || { return BindingClient.connect(url, Some(config), 7, 0) }) {
+            Err(AmqpTlsError.Tls(TlsErr.TimedOut)) => {},
+            Ok(client) => { client.destroy(); fail[void]("stalled TLS handshake connected") },
+            Err(_) => { fail[void]("expired TLS shield returned the wrong error") },
+        }
+    }) catch |_| { return fail[void]("spawn TLS shield test") }
+    let mut peer = listener.accept() catch |_| { return fail[void]("accept stalled TLS client") }
+    defer peer.close()
+    verify_snapshot_cloexec()
+    assert_msg(scope.join() == 0, "TLS caller returned after its shield expired")
+}
+
+@cfg(target_os: "linux")
+fn verify_snapshot_cloexec() -> void {
+    // Keep TLS waiting while an unrelated child checks descriptor inheritance.
+    let args = Vec[String].create()
+    defer args.destroy()
+    args.push("-c")
+    args.push("for path in /proc/$PPID/fd/*; do\n" ++
+        "    target=$(/usr/bin/readlink \"$path\") || continue\n" ++
+        "    case $target in\n" ++
+        "        '/memfd:keel-amqp-ca (deleted)')\n" ++
+        "            inherited=$(/usr/bin/readlink \"/proc/$$/fd/${path##*/}\")\n" ++
+        "            [ \"$inherited\" != \"$target\" ] || exit 1\n" ++
+        "            exit 0 ;;\n" ++
+        "    esac\n" ++
+        "done\n" ++
+        "exit 2")
+    let output = run_process("/bin/sh", args, 1024, 1000000000) catch |_| {
+        return fail[void]("spawn snapshot descriptor probe")
+    }
+    defer output.destroy()
+    assert_msg(!output.timed_out && !output.signaled && output.exit_code == 0,
+        "active CA snapshot was present in parent and closed on child exec")
+}
+
+@cfg(target_os: "macos")
+fn verify_snapshot_cloexec() -> void {}
+
+fn verify_blocked_ca_deadline(mgr: TaskMgr) -> void {
+    let root = "tests/dwu/088"
+    let fs = OsFs.open(root) catch |_| { return fail[void]("open CA fixture directory root") }
+    defer fs.destroy()
+    let dir = fs.temp_dir() catch |_| { return fail[void]("create CA fixture directory") }
+    defer { fs.remove(dir) catch |_| { fail[void]("remove CA fixture directory") } }
+    let dir_path = root ++ "/" ++ dir
+    let fifo = dir_path ++ "/" ++ CA_HASH_FILENAME
+    assert_eq(unsafe { mkfifo(fifo, 384) }, 0) // Owner read and write.
+    defer { assert_eq(unsafe { unlink(fifo) }, 0) }
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| { return fail[void]("bind CA test listener") }
+    defer listener.close()
+    let url = "amqps://127.0.0.1:" ++ fmt_i64(listener.port)
+
+    // Without a writer the CA source blocks on open.
+    let connect_deadline = monotonic_now_ns() + 250000000
+    expect_ca_timeout(url, fifo, connect_deadline)
+    let finished = monotonic_now_ns()
+    assert_msg(finished >= connect_deadline && finished < connect_deadline + 1000000000,
+        "connect returned at the CA open deadline")
+
+    // With a writer and no data the CA source instead blocks on read.
+    let keeper = unsafe { open(fifo, 2) } // O_RDWR
+    assert_msg(keeper >= 0, "hold CA FIFO open")
+    defer { assert_eq(unsafe { close(keeper) }, 0) }
+    let scope = TaskScope.create(mgr, deadline())
+    defer scope.destroy()
+    scope.spawn(move || {
+        with_cancel_shield(250, || { expect_ca_timeout(url, fifo, deadline()) })
+    }) catch |_| { return fail[void]("spawn blocked CA reader") }
+    assert_msg(scope.join() == 0, "CA reader returned while the FIFO was still blocked")
+
+    verify_blocked_default_ca(url, fifo, dir_path)
+    assert_eq(unsafe { waitpid(-1, 0, 1) }, -1) // WNOHANG. All readers were reaped.
+
+    // The underlying listener is nonblocking. Every attempt must stop before dialing.
+    let peer = unsafe { accept(listener.fd as i32, 0, 0) }
+    if peer >= 0 {
+        let _ = unsafe { close(peer) }
+        fail[void]("blocked CA load opened a TCP connection")
+    }
+}
+
+fn expect_ca_timeout(url: String, ca_file: String, connect_deadline: i64) -> void {
+    let config = AmqpTlsConfig.create(ca_file).with_deadline_ns(connect_deadline as u64)
+    match BindingClient.connect(url, Some(config), 7, 0) {
+        Err(AmqpTlsError.Tls(TlsErr.TimedOut)) => {},
+        Ok(client) => { client.destroy(); fail[void]("empty CA FIFO connected") },
+        Err(_) => { fail[void]("blocked CA load returned the wrong error") },
+    }
+}
+
+fn restore_env(name: String, previous: Option[String]) -> void {
+    if let Some(value) = previous {
+        assert_eq(unsafe { setenv(name, value, 1) }, 0)
+    } else {
+        assert_eq(unsafe { unsetenv(name) }, 0)
+    }
+}
+
+fn verify_blocked_default_ca(url: String, fifo: String, dir: String) -> void {
+    let file = env_get("SSL_CERT_FILE")
+    let dirs = env_get("SSL_CERT_DIR")
+    defer restore_env("SSL_CERT_FILE", file)
+    defer restore_env("SSL_CERT_DIR", dirs)
+
+    assert_eq(unsafe { setenv("SSL_CERT_FILE", fifo, 1) }, 0)
+    assert_eq(unsafe { setenv("SSL_CERT_DIR", "", 1) }, 0)
+    expect_ca_timeout(url, "", monotonic_now_ns() + 250000000)
+
+    assert_eq(unsafe { setenv("SSL_CERT_FILE", "", 1) }, 0)
+    assert_eq(unsafe { setenv("SSL_CERT_DIR", dir, 1) }, 0)
+    expect_ca_timeout(url, "", monotonic_now_ns() + 250000000)
+}
+
+fn verify_default_ca_sources(mgr: TaskMgr, ready: Channel) -> void {
+    let file = env_get("SSL_CERT_FILE")
+    let dirs = env_get("SSL_CERT_DIR")
+    defer restore_env("SSL_CERT_FILE", file)
+    defer restore_env("SSL_CERT_DIR", dirs)
+
+    assert_eq(unsafe { setenv("SSL_CERT_FILE", CERTS ++ "ca.pem", 1) }, 0)
+    assert_eq(unsafe { setenv("SSL_CERT_DIR", "", 1) }, 0)
+    let config = AmqpTlsConfig.create("")
+    exercise(mgr, ready, SUCCESS, config.with_deadline_ns(deadline() as u64)) catch |_| {
+        return fail[void]("default CA file verified the broker")
+    }
+
+    let root = "tests/dwu/088"
+    let fs = OsFs.open(root) catch |_| { return fail[void]("open CA fixture directory root") }
+    defer fs.destroy()
+    let dir = fs.temp_dir() catch |_| { return fail[void]("create CA directory fixture") }
+    defer { fs.remove(dir) catch |_| { fail[void]("remove CA fixture directory") } }
+    let source = OsFs.open(CERTS) catch |_| { return fail[void]("open fixture certificates") }
+    defer source.destroy()
+    let ca = source.read_to_string("ca.pem", 4096) catch |_| { return fail[void]("read fixture CA") }
+    let entry = dir ++ "/" ++ CA_HASH_FILENAME
+    fs.write_atomic(entry, ca) catch |_| { return fail[void]("write hashed fixture CA") }
+    defer { fs.remove(entry) catch |_| { fail[void]("remove hashed fixture CA") } }
+    assert_eq(unsafe { setenv("SSL_CERT_FILE", "", 1) }, 0)
+    assert_eq(unsafe { setenv("SSL_CERT_DIR", root ++ "/" ++ dir, 1) }, 0)
+    exercise(mgr, ready, SUCCESS, config.with_deadline_ns(deadline() as u64)) catch |_| {
+        return fail[void]("default CA directory verified the broker")
+    }
+}
+
+fn expect_oversized_ca_rejected(path: String) -> void {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| {
+        return fail[void]("bind oversized CA test listener")
+    }
+    defer listener.close()
+    let url = "amqps://127.0.0.1:" ++ fmt_i64(listener.port)
+    match BindingClient.connect(url, Some(AmqpTlsConfig.create(path).with_deadline_ns(deadline() as u64)), 7, 0) {
+        Err(AmqpTlsError.Tls(TlsErr.BadConfig)) => {},
+        Ok(client) => { client.destroy(); fail[void]("oversized CA connected") },
+        Err(_) => { fail[void]("oversized CA returned the wrong error") },
+    }
+    let peer = unsafe { accept(listener.fd as i32, 0, 0) }
+    if peer >= 0 {
+        let _ = unsafe { close(peer) }
+        fail[void]("oversized CA opened a TCP connection")
+    }
+}
+
+fn verify_oversized_ca() -> void {
+    let root = "tests/dwu/088"
+    let file = ScopedTempFile.create(root) catch |_| { return fail[void]("create oversized CA fixture") }
+    defer file.close()
+    let path = root ++ "/" ++ file.relative_path()
+    assert_eq(unsafe { truncate(path, 16 * 1024 * 1024 + 1) }, 0)
+    expect_oversized_ca_rejected(path)
+    verify_ca_capture_with_diagnostics(path)
+}
+
+@cfg(target_os: "linux")
+fn verify_ca_capture_with_diagnostics(path: String) -> void {
+    // glibc reports a missing preload on stderr and still runs head successfully.
+    // That diagnostic shares the capture budget with the extra stdout byte.
+    let previous = env_get("LD_PRELOAD")
+    defer restore_env("LD_PRELOAD", previous)
+    assert_eq(unsafe { setenv("LD_PRELOAD", "/nonexistent/amqp-ca-fixture.so", 1) }, 0)
+    expect_oversized_ca_rejected(path)
+}
+
+@cfg(target_os: "macos")
+fn verify_ca_capture_with_diagnostics(path: String) -> void {}
+
+fn main() -> i64 {
+    assert_msg(backend_available(), "OpenSSL 3 backend available for the AMQPS fixture")
+    verify_connect_egress()
+    let mgr = TaskMgr.isolated(1, 1)
+    defer mgr.destroy()
+    verify_tls_shield_deadline(mgr)
+    verify_blocked_ca_deadline(mgr)
+    verify_oversized_ca()
+    let ready = Channel.create(1)
+    defer ready.destroy()
+    for mode in SUCCESS..(STALLED_CONNECT + 1) {
+        exercise(mgr, ready, mode, AmqpTlsConfig.create(CERTS ++ "ca.pem")) catch |_| {
+            return fail[i64]("loopback binding scenario " ++ fmt_i64(mode))
+        }
+    }
+    verify_default_ca_sources(mgr, ready)
+    println("AMQP binding client PASS")
+    return 0
+}

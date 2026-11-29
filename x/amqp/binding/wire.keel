@@ -1,0 +1,154 @@
+//! Queue binding method payloads for the AMQPS frame transport.
+
+package x.amqp.binding
+
+import fields
+import x.amqp.tls.{AmqpTlsError, AmqpTlsFrame}
+import std.bytes.{ByteBuffer, Bytes, BytesErr}
+import std.text.scan.{byte_len}
+
+const MAX_METHOD_PAYLOAD: i64 = 4294967295
+const QUEUE_CLASS: u16 = 50
+const QUEUE_BIND: u16 = 20
+const QUEUE_BIND_OK: u16 = 21
+const QUEUE_UNBIND: u16 = 50
+const QUEUE_UNBIND_OK: u16 = 51
+
+// The caller owns the returned method payload.
+pub fn encode_queue_bind(queue: String, exchange: String, routing_key: String, nowait: bool,
+    arguments: FieldTable,
+) -> Result[ByteBuffer, AmqpTlsError] {
+    return queue_binding_payload(QUEUE_BIND, queue, exchange, routing_key, nowait, arguments, MAX_METHOD_PAYLOAD)
+}
+
+pub fn encode_queue_unbind(queue: String, exchange: String, routing_key: String,
+    arguments: FieldTable,
+) -> Result[ByteBuffer, AmqpTlsError] {
+    return queue_binding_payload(QUEUE_UNBIND, queue, exchange, routing_key, false, arguments, MAX_METHOD_PAYLOAD)
+}
+
+pub fn encode_queue_bind_ok() -> Result[ByteBuffer, AmqpTlsError] {
+    return binding_method(QUEUE_CLASS, QUEUE_BIND_OK)
+}
+
+pub fn encode_queue_unbind_ok() -> Result[ByteBuffer, AmqpTlsError] {
+    return binding_method(QUEUE_CLASS, QUEUE_UNBIND_OK)
+}
+
+pub fn decode_queue_bind_ok(frame: AmqpTlsFrame, channel: u16) -> Result[void, AmqpTlsError] {
+    return expect_empty_method(frame, channel, QUEUE_CLASS, QUEUE_BIND_OK)
+}
+
+pub fn decode_queue_unbind_ok(frame: AmqpTlsFrame, channel: u16) -> Result[void, AmqpTlsError] {
+    return expect_empty_method(frame, channel, QUEUE_CLASS, QUEUE_UNBIND_OK)
+}
+
+fn expect_empty_method(frame: AmqpTlsFrame, channel: u16, class_id: u16, method: u16) -> Result[void, AmqpTlsError] {
+    if channel == 0 || frame.channel != channel || !frame.is_method(class_id, method) || frame.payload.len() != 4 {
+        return Err(AmqpTlsError.Protocol("unexpected AMQP method reply"))
+    }
+    return Ok(void)
+}
+
+fn queue_binding_payload(method: u16, queue: String, exchange: String, key: String, nowait: bool,
+    arguments: FieldTable, limit: i64,
+) -> Result[ByteBuffer, AmqpTlsError] {
+    let queue_len = byte_len(queue)
+    let exchange_len = byte_len(exchange)
+    let key_len = byte_len(key)
+    if queue_len > 255 || exchange_len > 255 || key_len > 255 {
+        return Err(AmqpTlsError.Invalid("AMQP short string exceeds 255 bytes"))
+    }
+    let size = 9 + queue_len + exchange_len + key_len + arguments.wire_size() +
+        (if method == QUEUE_BIND { 1 } else { 0 })
+    if size > limit || size > MAX_METHOD_PAYLOAD { return Err(AmqpTlsError.FrameTooLarge) }
+    let out = try binding_buffer(size)
+    errdefer out.destroy()
+    try write_queue_binding(out, method, queue, exchange, key, nowait, arguments)
+    return Ok(out)
+}
+
+fn write_queue_binding(out: ByteBuffer, method: u16, queue: String, exchange: String, key: String,
+    nowait: bool, arguments: FieldTable,
+) -> Result[void, AmqpTlsError] {
+    try binding_write(out, QUEUE_CLASS as u64, 2)
+    try binding_write(out, method as u64, 2)
+    try binding_write(out, 0, 2) // Reserved ticket.
+    try binding_shortstr(out, queue)
+    try binding_shortstr(out, exchange)
+    try binding_shortstr(out, key)
+    if method == QUEUE_BIND { try binding_write(out, if nowait { 1 } else { 0 }, 1) }
+    return arguments.write(out)
+}
+
+fn binding_method(class_id: u16, method: u16) -> Result[ByteBuffer, AmqpTlsError] {
+    let out = try binding_buffer(4)
+    binding_write(out, (class_id as u64) << 16 | (method as u64), 4) catch |e| {
+        out.destroy()
+        return Err(e)
+    }
+    return Ok(out)
+}
+
+fn binding_buffer(size: i64) -> Result[ByteBuffer, AmqpTlsError] {
+    return Ok(Bytes.owned_with_capacity(size) catch |e| { return Err(binding_bytes_error(e)) })
+}
+
+fn binding_bytes_error(error: BytesErr) -> AmqpTlsError {
+    if error == BytesErr.OutOfMemory { return AmqpTlsError.OutOfMemory }
+    return AmqpTlsError.Bytes(error)
+}
+
+fn binding_write(out: ByteBuffer, value: u64, width: i64) -> Result[void, AmqpTlsError] {
+    let mut remaining = width
+    while remaining > 0 {
+        remaining -= 1
+        out.push_byte((value >> ((remaining * 8) as u64)) as u8) catch |e| {
+            return Err(binding_bytes_error(e))
+        }
+    }
+    return Ok(void)
+}
+
+// Read a network-order word from a range already checked by the caller.
+fn binding_word(data: ByteBuffer, pos: i64, width: i64) -> u64 {
+    let mut value: u64 = 0
+    for i in pos..(pos + width) { value = (value << 8) | ((data.at(i) orelse 0) as u64) }
+    return value
+}
+
+fn binding_append(out: ByteBuffer, data: ByteBuffer) -> Result[void, AmqpTlsError] {
+    out.append_bytes(data) catch |e| { return Err(binding_bytes_error(e)) }
+    return Ok(void)
+}
+
+fn binding_text(out: ByteBuffer, text: String) -> Result[void, AmqpTlsError] {
+    out.append_str(text) catch |e| { return Err(binding_bytes_error(e)) }
+    return Ok(void)
+}
+
+fn binding_shortstr(out: ByteBuffer, text: String) -> Result[void, AmqpTlsError] {
+    try binding_write(out, byte_len(text) as u64, 1)
+    return binding_text(out, text)
+}
+
+fn decode_broker_close(frame: AmqpTlsFrame, method: String) -> Result[AmqpTlsError, AmqpTlsError] {
+    let payload = frame.payload
+    if payload.len() < 11 { return Err(AmqpTlsError.Protocol("truncated AMQP " ++ method)) }
+    let text_size = binding_word(payload, 6, 1) as i64
+    let text_end = 7 + text_size
+    if payload.len() != text_end + 4 { return Err(AmqpTlsError.Protocol("invalid AMQP " ++ method ++ " length")) }
+    let text_bytes = payload.slice_owned(7, text_end) catch |e| { return Err(binding_bytes_error(e)) }
+    defer text_bytes.destroy()
+    let text = text_bytes.to_str() catch |e| {
+        if e == BytesErr.InvalidText { return Err(AmqpTlsError.Protocol("invalid AMQP " ++ method ++ " text")) }
+        return Err(binding_bytes_error(e))
+    }
+    return Ok(AmqpTlsError.Broker(
+        frame.channel,
+        binding_word(payload, 4, 2) as u16,
+        text,
+        binding_word(payload, text_end, 2) as u16,
+        binding_word(payload, text_end + 2, 2) as u16,
+    ))
+}

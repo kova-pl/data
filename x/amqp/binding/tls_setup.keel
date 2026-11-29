@@ -1,0 +1,162 @@
+//! TLS setup on an already-authorized TCP socket.
+
+package x.amqp.binding
+
+import wire
+import tls_trust
+
+import std.bytes.{ByteBuffer}
+import std.net.{TcpStream}
+import std.sync.{Completion, SyncErr}
+import std.task.{monotonic_now_ns}
+import std.tls.{TlsClientConfig, TlsErr, TlsStream}
+import x.amqp.tls.{AmqpEndpoint, AmqpTlsError}
+
+extern "c" fn keel_os_thread_start(thread: *mut usize, entry: fn(*mut BindingTlsJob) -> void, job: *mut BindingTlsJob) -> bool
+extern "c" fn keel_os_thread_detach(thread: usize) -> void
+extern "c" fn keel_atomic_i64_fetch_add(address: *mut i64, delta: i64, order: i32) -> i64
+extern "c" fn keel_bytes_borrow_cstr(handle: i64, start: i64) -> String
+extern "c" fn shutdown(socket: i64, how: i32) -> i32
+
+const TLS_ACQ_REL_ORDER: i32 = 3
+const SOCKET_SHUT_RDWR: i32 = 2
+
+struct BindingOperationSlot[T] {
+    storage: ByteBuffer,
+}
+
+impl[T] BindingOperationSlot[T] {
+    fn create(value: T) -> Result[BindingOperationSlot[T], AmqpTlsError] {
+        let slot = BindingOperationSlot[T] { storage: try binding_buffer(sizeof[T]()) }
+        slot.set(value)
+        return Ok(slot)
+    }
+
+    fn get(self) -> T {
+        let address = unsafe { self.storage.as_mut_ptr() as *mut T }
+        return unsafe { *address }
+    }
+
+    fn set(self, value: T) -> void {
+        let address = unsafe { self.storage.as_mut_ptr() as *mut T }
+        unsafe { *address = value }
+    }
+
+    fn destroy(self) -> void { self.storage.destroy() }
+}
+
+struct BindingTlsJob {
+    storage: ByteBuffer,
+    hostname: ByteBuffer,
+    trust: BindingTlsTrust,
+    tcp: TcpStream,
+    deadline_ns: i64,
+    ready: Completion,
+    references: BindingOperationSlot[i64],
+    outcome: BindingOperationSlot[Option[Result[TlsStream, TlsErr]]],
+}
+
+fn binding_tls_connect(endpoint: AmqpEndpoint, config: TlsClientConfig, deadline_ns: i64) -> Result[TlsStream, AmqpTlsError] {
+    let job = try binding_tls_start(endpoint, config, deadline_ns)
+    defer job.release()
+    let error = binding_tls_wait_error(job.ready.wait_until(deadline_ns), deadline_ns)
+    if let Some(e) = error {
+        // Our reference keeps the descriptor alive until shutdown returns.
+        let _ = unsafe { shutdown(job.tcp.fd, SOCKET_SHUT_RDWR) }
+        return Err(e)
+    }
+    let outcome = job.outcome.get() orelse { return Err(AmqpTlsError.Tls(TlsErr.Canceled)) }
+    let stream = outcome catch |e| { return Err(AmqpTlsError.Tls(e)) }
+    job.outcome.set(None) // The caller now owns the TLS stream.
+    return Ok(stream)
+}
+
+fn binding_tls_wait_error(move waited: Result[void, SyncErr], deadline_ns: i64) -> Option[AmqpTlsError] {
+    let error: Option[TlsErr] = match waited {
+        Err(SyncErr.TimedOut) => Some(TlsErr.TimedOut),
+        Err(_) => Some(TlsErr.Canceled),
+        Ok(_) => None,
+    }
+    if monotonic_now_ns() >= deadline_ns { return Some(AmqpTlsError.Tls(TlsErr.TimedOut)) }
+    if let Some(e) = error { return Some(AmqpTlsError.Tls(e)) }
+    return None
+}
+
+fn binding_tls_start(endpoint: AmqpEndpoint, config: TlsClientConfig, deadline_ns: i64) -> Result[BindingTlsJob, AmqpTlsError] {
+    let trust = try binding_tls_trust(config.ca_file, deadline_ns)
+    errdefer trust.destroy()
+    if monotonic_now_ns() >= deadline_ns { return Err(AmqpTlsError.Tls(TlsErr.TimedOut)) }
+    // Dial in the caller's execution context to preserve its egress policy.
+    let mut tcp = TcpStream.connect(endpoint.host, endpoint.port) catch |e| {
+        if monotonic_now_ns() >= deadline_ns { return Err(AmqpTlsError.Tls(TlsErr.TimedOut)) }
+        return Err(AmqpTlsError.Network(e))
+    }
+    errdefer tcp.close()
+    if monotonic_now_ns() >= deadline_ns { return Err(AmqpTlsError.Tls(TlsErr.TimedOut)) }
+    let hostname = try binding_c_string(config.hostname)
+    errdefer hostname.destroy()
+    let ready = Completion.try_create() orelse { return Err(AmqpTlsError.OutOfMemory) }
+    errdefer ready.destroy()
+    let references = try BindingOperationSlot[i64].create(2)
+    errdefer references.destroy()
+    let outcome = try BindingOperationSlot[Option[Result[TlsStream, TlsErr]]].create(None)
+    errdefer outcome.destroy()
+    let storage = try binding_buffer(sizeof[BindingTlsJob]())
+    errdefer storage.destroy()
+    let job = BindingTlsJob {
+        storage: storage, hostname: hostname, trust: trust, tcp: tcp,
+        deadline_ns: deadline_ns, ready: ready, references: references, outcome: outcome,
+    }
+    let address = unsafe { storage.as_mut_ptr() as *mut BindingTlsJob }
+    unsafe { *address = job }
+    let thread_storage = try binding_buffer(sizeof[usize]())
+    defer thread_storage.destroy()
+    let thread = unsafe { thread_storage.as_mut_ptr() as *mut usize }
+    if !unsafe { keel_os_thread_start(thread, binding_tls_worker, address) } {
+        return Err(AmqpTlsError.Tls(TlsErr.IoFailed))
+    }
+    unsafe { keel_os_thread_detach(*thread) }
+    return Ok(job)
+}
+
+fn binding_tls_worker(address: *mut BindingTlsJob) -> void {
+    let job = unsafe { *address }
+    let config = TlsClientConfig {
+        hostname: unsafe { keel_bytes_borrow_cstr(job.hostname.runtime_handle(), 0) },
+        ca_file: unsafe { keel_bytes_borrow_cstr(job.trust.path.runtime_handle(), 0) },
+        deadline_ns: job.deadline_ns as u64,
+    }
+    job.outcome.set(Some(TlsStream.connect(job.tcp, config)))
+    job.ready.complete()
+    job.release()
+}
+
+impl BindingTlsJob {
+    fn release(self) -> void {
+        // Completion publishes the outcome. The last reference frees both
+        // the job and any transport the caller left behind.
+        let address = unsafe { self.references.storage.as_mut_ptr() as *mut i64 }
+        if unsafe { keel_atomic_i64_fetch_add(address, -1, TLS_ACQ_REL_ORDER) } != 1 { return }
+        if let Some(outcome) = self.outcome.get() {
+            match outcome {
+                Ok(stream) => { stream.abort() },
+                Err(_) => {
+                    let mut tcp = self.tcp
+                    tcp.close()
+                },
+            }
+        }
+        let ready = self.ready
+        let references = self.references
+        let outcome = self.outcome
+        let hostname = self.hostname
+        let trust = self.trust
+        let storage = self.storage
+        ready.destroy()
+        references.destroy()
+        outcome.destroy()
+        hostname.destroy()
+        trust.destroy()
+        storage.destroy()
+    }
+}

@@ -1,0 +1,354 @@
+//! Dedicated AMQPS publisher with caller-driven confirmation reads.
+
+package x.amqp.confirms
+
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.tls.{TlsErr}
+import x.amqp.tls.{AmqpTlsError, AmqpTlsFrame, AmqpTlsSession}
+
+struct ConfirmRead {
+    session: AmqpTlsSession,
+    frame: Result[AmqpTlsFrame, AmqpTlsError],
+}
+
+struct ConfirmWrite {
+    session: AmqpTlsSession,
+    result: Result[void, AmqpTlsError],
+}
+
+// Owns the TLS session and its single AMQP channel. Serialize calls on one
+// mutable owner. The caller drives incoming frames with poll or the waits.
+pub struct AmqpConfirmChannel {
+    session: AmqpTlsSession,
+    channel: u16,
+    active: bool,
+    tracker: ConfirmTracker,
+    returning: Option[PendingReturn],
+    reader: TaskMgr,
+}
+
+impl AmqpConfirmChannel {
+    // Takes ownership of an established, otherwise unused AMQPS session,
+    // including on failure. A deadline is absolute monotonic ns, or zero.
+    pub fn open(mut session: AmqpTlsSession, channel: u16, max_inflight: i64, nowait: bool,
+        deadline_ns: i64,
+    ) -> Result[AmqpConfirmChannel, ConfirmError] {
+        if !session.is_open() || channel == 0 || channel > session.channel_max() || deadline_ns < 0 {
+            session.destroy()
+            return Err(ConfirmError.Invalid("invalid publisher confirm channel settings"))
+        }
+        let tracker = ConfirmTracker.create(max_inflight) catch |e| { session.destroy(); return Err(e) }
+        let mut publisher = AmqpConfirmChannel {
+            session: session, channel: channel, active: true, tracker: tracker, returning: None,
+            reader: TaskMgr.isolated(1, 0),
+        }
+        publisher.select(nowait, deadline_ns) catch |e| { publisher.destroy(); return Err(e) }
+        return Ok(publisher)
+    }
+
+    pub fn next_publish_seqno(self) -> u64 { return self.tracker.next_publish_seqno() }
+    pub fn inflight(self) -> i64 { return self.tracker.inflight() }
+    pub fn is_open(self) -> bool { return self.tracker.failure == None }
+    pub fn is_active(self) -> bool { return self.active }
+
+    fn send(mut self, kind: i64, channel: u16, payload: ByteBuffer, deadline_ns: i64) -> Result[void, ConfirmError] {
+        try check_confirm_deadline(deadline_ns)
+        if deadline_ns == 0 {
+            return Ok(self.session.send_frame(kind, channel, payload) catch |e| {
+                return Err(confirm_session_error(e))
+            })
+        }
+        // A write can block on TLS backpressure. Run it under the absolute
+        // deadline so it cannot outlast the confirmation wait.
+        let result = Vec[ConfirmWrite].try_owned_with_capacity(1) orelse { return Err(ConfirmError.OutOfMemory) }
+        defer result.destroy()
+        let scope = TaskScope.create(self.reader, deadline_ns)
+        let session = self.session
+        scope.spawn(move || {
+            let mut current = session
+            let written: Result[void, AmqpTlsError] = match current.send_frame(kind, channel, payload) {
+                Ok(_) => Ok(void),
+                Err(error) => Err(error),
+            }
+            result.push(ConfirmWrite { session: current, result: move written })
+        }) catch |_| {
+            scope.destroy()
+            try check_confirm_deadline(deadline_ns)
+            return Err(ConfirmError.Closed)
+        }
+        scope.join()
+        scope.destroy()
+        let write = result.first() orelse {
+            try check_confirm_deadline(deadline_ns)
+            return Err(ConfirmError.Closed)
+        }
+        self.session = write.session
+        return Ok(write.result catch |e| {
+            if e == AmqpTlsError.Tls(TlsErr.TimedOut) || (e == AmqpTlsError.Tls(TlsErr.Canceled) &&
+                monotonic_now_ns() >= deadline_ns) {
+                return Err(ConfirmError.TimedOut)
+            }
+            return Err(confirm_session_error(e))
+        })
+    }
+
+    fn select(mut self, nowait: bool, deadline_ns: i64) -> Result[void, ConfirmError] {
+        try check_confirm_deadline(deadline_ns)
+        let method = try confirm_buffer(5)
+        defer method.destroy()
+        try confirm_method(method, 20, 10)
+        try confirm_write(method, 0, 1)
+        try self.send(1, self.channel, method, deadline_ns)
+        try self.expect_method(20, 11, deadline_ns)
+        method.set_len(0)
+        try confirm_method(method, 85, 10)
+        try confirm_write(method, if nowait { 1 } else { 0 }, 1)
+        try self.send(1, self.channel, method, deadline_ns)
+        if !nowait { try self.expect_method(85, 11, deadline_ns) }
+        return Ok(void)
+    }
+
+    fn expect_method(mut self, class_id: u16, method_id: u16, deadline_ns: i64) -> Result[void, ConfirmError] {
+        while true {
+            let frame = try self.read_frame(deadline_ns)
+            defer frame.destroy()
+            if frame.channel == self.channel && frame.is_method(class_id, method_id) {
+                let mut fields = ConfirmFields { data: frame.payload, pos: 4 }
+                if class_id == 20 { try fields.skip_string(4) }
+                return fields.done()
+            }
+            if frame.kind != 8 && !frame.is_method(20, 40) {
+                return Err(ConfirmError.Protocol("unexpected AMQP method while opening confirms channel"))
+            }
+            try self.dispatch(frame, deadline_ns)
+        }
+        return Err(ConfirmError.Closed)
+    }
+
+    // The caller retains body ownership. WindowFull and ResultsFull leave
+    // the sequence unchanged. A send failure after reservation fails all
+    // outstanding publishes because the broker may have received a prefix.
+    pub fn publish(mut self, exchange: String, routing_key: String, body: ByteBuffer, content_type: String,
+        mandatory: bool,
+    ) -> Result[u64, ConfirmError] {
+        if let Some(error) = self.tracker.failure { return Err(error) }
+        if !self.active { return Err(ConfirmError.ChannelPaused) }
+        try self.tracker.check_capacity()
+        let method = try confirm_buffer(32)
+        defer method.destroy()
+        let header = try confirm_buffer(32)
+        defer header.destroy()
+        try publish_method(method, exchange, routing_key, mandatory)
+        try publish_header(header, body.len(), content_type, mandatory, self.next_publish_seqno())
+
+        let seqno = try self.tracker.reserve(mandatory)
+        self.send_publish(method, header, body) catch |e| { self.fail(e); return Err(e) }
+        return Ok(seqno)
+    }
+
+    fn send_publish(mut self, method: ByteBuffer, header: ByteBuffer, body: ByteBuffer) -> Result[void, ConfirmError] {
+        try self.send(1, self.channel, method, 0)
+        try self.send(2, self.channel, header, 0)
+        let limit = self.session.frame_max() - 8
+        let mut offset = 0
+        while offset < body.len() {
+            let end = if body.len() - offset > limit { offset + limit } else { body.len() }
+            let part = body.slice_owned(offset, end) catch |e| { return Err(ConfirmError.Bytes(e)) }
+            defer part.destroy()
+            try self.send(3, self.channel, part, 0)
+            offset = end
+        }
+        return Ok(void)
+    }
+
+    // Process one broker frame. A deadline reached before reading leaves the
+    // channel usable. A TLS read that times out may have consumed part of the
+    // frame, so the session closes and all pending confirms fail.
+    pub fn poll(mut self, deadline_ns: i64) -> Result[void, ConfirmError] {
+        if let Some(error) = self.tracker.failure { return Err(error) }
+        try check_confirm_deadline(deadline_ns)
+        let frame = self.read_frame(deadline_ns) catch |e| { self.fail(e); return Err(e) }
+        defer frame.destroy()
+        self.dispatch(frame, deadline_ns) catch |e| { self.fail(e); return Err(e) }
+        return Ok(void)
+    }
+
+    // Read broker frames until a publish slot is available. Drain results with
+    // take_next or wait_for_seqno when the result buffer is full.
+    pub fn wait_for_capacity(mut self, deadline_ns: i64) -> Result[void, ConfirmError] {
+        while true {
+            match self.tracker.check_capacity() {
+                Ok(_) => { return Ok(void) },
+                Err(ConfirmError.WindowFull) => { try self.poll(deadline_ns) },
+                Err(e) => { return Err(e) },
+            }
+        }
+        return Err(ConfirmError.Closed)
+    }
+
+    pub fn take_next(self) -> Option[PublishConfirmation] { return self.tracker.take_next() }
+
+    pub fn wait_for_seqno(mut self, seqno: u64, deadline_ns: i64) -> Result[PublishConfirmation, ConfirmError] {
+        while true {
+            if let Some(result) = try self.tracker.take(seqno) { return Ok(result) }
+            self.poll(deadline_ns) catch |e| {
+                if let Some(result) = try self.tracker.take(seqno) { return Ok(result) }
+                return Err(e)
+            }
+        }
+        return Err(ConfirmError.Closed)
+    }
+
+    // Collect all unconsumed results in publish order, including Nacks, returns
+    // and terminal failures. The caller owns the vector and must destroy it.
+    pub fn wait_for_all(mut self, deadline_ns: i64) -> Result[Vec[PublishConfirmation], ConfirmError] {
+        while self.tracker.inflight() > 0 {
+            self.poll(deadline_ns) catch |e| {
+                if self.tracker.inflight() > 0 { return Err(e) }
+            }
+        }
+        return self.tracker.take_all()
+    }
+
+    fn read_frame(mut self, deadline_ns: i64) -> Result[AmqpTlsFrame, ConfirmError] {
+        if deadline_ns == 0 {
+            return Ok(self.session.read_frame() catch |e| { return Err(confirm_session_error(e)) })
+        }
+        // AMQPS reads inherit a task deadline. The scoped reader has exclusive
+        // access to the session until it joins, even on cancellation.
+        let result = Vec[ConfirmRead].try_owned_with_capacity(1) orelse { return Err(ConfirmError.OutOfMemory) }
+        defer result.destroy()
+        let scope = TaskScope.create(self.reader, deadline_ns)
+        let session = self.session
+        scope.spawn(move || {
+            let mut current = session
+            let frame = current.read_frame()
+            result.push(ConfirmRead { session: current, frame: move frame })
+        }) catch |_| {
+            scope.destroy()
+            try check_confirm_deadline(deadline_ns)
+            return Err(ConfirmError.Closed)
+        }
+        scope.join()
+        scope.destroy()
+        let read = result.first() orelse {
+            try check_confirm_deadline(deadline_ns)
+            return Err(ConfirmError.Closed)
+        }
+        self.session = read.session
+        return Ok(read.frame catch |e| {
+            if e == AmqpTlsError.Tls(TlsErr.TimedOut) || (e == AmqpTlsError.Tls(TlsErr.Canceled) &&
+                monotonic_now_ns() >= deadline_ns) {
+                return Err(ConfirmError.TimedOut)
+            }
+            return Err(confirm_session_error(e))
+        })
+    }
+
+    fn dispatch(mut self, frame: AmqpTlsFrame, deadline_ns: i64) -> Result[void, ConfirmError] {
+        if frame.kind == 8 { return self.send(8, 0, frame.payload, deadline_ns) }
+        if frame.channel != self.channel { return Err(ConfirmError.Protocol("unexpected AMQP channel")) }
+        if frame.is_method(20, 20) { return self.channel_flow(frame, deadline_ns) }
+        if frame.is_method(20, 40) {
+            let error = try confirm_broker_close(frame)
+            let reply = try confirm_buffer(4)
+            defer reply.destroy()
+            try confirm_method(reply, 20, 41)
+            self.send(1, self.channel, reply, deadline_ns) catch |_| {}
+            return Err(error)
+        }
+        if let Some(mut returning) = self.returning {
+            let remaining = returning.content(frame) catch |e| {
+                returning.metadata.destroy()
+                self.returning = None
+                return Err(e)
+            }
+            if remaining == 0 {
+                self.returning = None
+                if !self.tracker.record_owned_return(returning.seqno, returning.metadata) {
+                    return Err(ConfirmError.Protocol("Basic.Return has no matching mandatory publish"))
+                }
+            } else { self.returning = Some(returning) }
+            return Ok(void)
+        }
+        if frame.is_method(60, 50) {
+            self.returning = Some(try PendingReturn.parse(frame))
+            return Ok(void)
+        }
+        let ack = frame.is_method(60, 80)
+        if !ack && !frame.is_method(60, 120) {
+            return Err(ConfirmError.Protocol("unexpected AMQP publisher confirmation frame"))
+        }
+        let mut fields = ConfirmFields { data: frame.payload, pos: 4 }
+        let tag = try fields.number(8)
+        let flags = try fields.number(1)
+        try fields.done()
+        if flags > (if ack { 1 } else { 3 }) {
+            return Err(ConfirmError.Protocol("invalid AMQP publisher confirmation flags"))
+        }
+        self.tracker.settle(tag, (flags & 1) != 0, ack)
+        return Ok(void)
+    }
+
+    fn channel_flow(mut self, frame: AmqpTlsFrame, deadline_ns: i64) -> Result[void, ConfirmError] {
+        let mut fields = ConfirmFields { data: frame.payload, pos: 4 }
+        let enabled = try fields.number(1)
+        try fields.done()
+        if enabled > 1 { return Err(ConfirmError.Protocol("invalid Channel.Flow flag")) }
+        let reply = try confirm_buffer(4)
+        defer reply.destroy()
+        try confirm_method(reply, 20, 21)
+        try confirm_write(reply, enabled, 1)
+        try self.send(1, self.channel, reply, deadline_ns)
+        self.active = enabled == 1
+        return Ok(void)
+    }
+
+    fn clear_returning(mut self) -> void {
+        if let Some(returning) = self.returning {
+            returning.metadata.destroy()
+        }
+        self.returning = None
+    }
+
+    fn fail(mut self, error: ConfirmError) -> void {
+        if self.tracker.failure != None { return }
+        self.tracker.fail(error)
+        self.clear_returning()
+        self.session.destroy()
+    }
+
+    // Abort the connection and leave failed outcomes available for collection.
+    pub fn reset(mut self) -> void { self.fail(ConfirmError.Reset) }
+
+    // Close the owned AMQP connection gracefully under the caller's task
+    // deadline. Collect confirms before closing if their outcomes are needed.
+    pub fn close(mut self) -> Result[void, ConfirmError] {
+        if self.tracker.failure != None { return Ok(void) }
+        self.session.close() catch |e| {
+            let error = confirm_session_error(e)
+            self.fail(error)
+            return Err(error)
+        }
+        self.fail(ConfirmError.Closed)
+        return Ok(void)
+    }
+
+    // Release the session, reader and any unread outcomes. Call once.
+    pub fn destroy(mut self) -> void {
+        self.clear_returning()
+        let reader = self.reader
+        let tracker = self.tracker
+        self.session.destroy()
+        reader.destroy()
+        tracker.destroy()
+    }
+}
+
+fn check_confirm_deadline(deadline_ns: i64) -> Result[void, ConfirmError] {
+    if deadline_ns < 0 { return Err(ConfirmError.Invalid("invalid publisher confirm deadline")) }
+    if deadline_ns != 0 && monotonic_now_ns() >= deadline_ns { return Err(ConfirmError.TimedOut) }
+    return Ok(void)
+}

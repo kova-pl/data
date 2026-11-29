@@ -1,0 +1,149 @@
+//! Byte fixtures for Exchange requests, successful replies, and Channel.Close.
+
+import std.bytes.{ByteBuffer}
+import std.encoding.{hex_decode}
+import std.text.{repeat}
+import x.amqp.exchange.{ExchangeBindOpts, ExchangeDeclareOpts, ExchangeDeleteOpts, ExchangeRequest, ExchangeType,
+    exchange_alternate_exchange, exchange_decode_channel_close}
+import x.amqp.tls.{AmqpTlsError, AmqpTlsFrame}
+
+fn fail[T](message: String) -> T {
+    assert_msg(false, message)
+    return fail[T](message)
+}
+
+fn from_hex(text: String) -> ByteBuffer {
+    let decoded = hex_decode(text) catch |_| { return fail[ByteBuffer]("decode fixture hex") }
+    return decoded.to_bytes() catch |_| { return fail[ByteBuffer]("allocate fixture bytes") }
+}
+
+fn check_encoding(request: ExchangeRequest, hex: String) -> void {
+    let expected = from_hex(hex)
+    defer expected.destroy()
+    let data = request.encode() catch |_| { return fail[void]("encode Exchange method") }
+    defer data.destroy()
+    assert_msg(data.eq(expected), "Exchange method payload matches fixture")
+}
+
+fn check_invalid(request: ExchangeRequest, label: String) -> void {
+    match request.encode() {
+        Err(AmqpTlsError.Invalid(_)) => {},
+        Ok(data) => { data.destroy(); fail[void](label) },
+        Err(_) => { fail[void](label) },
+    }
+}
+
+fn check_reply(request: ExchangeRequest, kind: i64, channel: u16, hex: String, valid: bool) -> void {
+    let frame = AmqpTlsFrame { kind: kind, channel: channel, payload: from_hex(hex) }
+    defer frame.destroy()
+    match request.validate_ok(7, frame) {
+        Ok(_) => { assert_msg(valid, "accepted unexpected Exchange reply") },
+        Err(AmqpTlsError.Protocol(_)) => { assert_msg(!valid, "rejected matching Exchange reply") },
+        Err(_) => { fail[void]("unexpected Exchange reply error type") },
+    }
+}
+
+fn check_close(hex: String, code: u16, failed_method: u16, message: String) -> void {
+    let frame = AmqpTlsFrame { kind: 1, channel: 7, payload: from_hex(hex) }
+    defer frame.destroy()
+    let error = exchange_decode_channel_close(frame) catch |_| { return fail[void]("decode Channel.Close") }
+    match error {
+        AmqpTlsError.Broker(channel, reply_code, text, class_id, method_id) => {
+            assert_msg(channel == 7 && reply_code == code && text == message &&
+                class_id == 40 && method_id == failed_method, "preserve Channel.Close details")
+        },
+        _ => { fail[void]("Channel.Close broker error type") },
+    }
+}
+
+fn check_bad_close(kind: i64, channel: u16, hex: String) -> void {
+    let frame = AmqpTlsFrame { kind: kind, channel: channel, payload: from_hex(hex) }
+    defer frame.destroy()
+    match exchange_decode_channel_close(frame) {
+        Err(AmqpTlsError.Protocol(_)) => {},
+        _ => { fail[void]("reject malformed Channel.Close") },
+    }
+}
+
+fn main() -> i64 {
+    let default_declare = ExchangeDeclareOpts.create()
+    let direct = ExchangeRequest.Declare("a", ExchangeType.Direct, default_declare)
+    let fanout = ExchangeRequest.Declare("a", ExchangeType.Fanout, default_declare)
+    let headers = ExchangeRequest.Declare("a", ExchangeType.Headers, default_declare)
+    check_encoding(direct, "0028000a00000161066469726563740000000000")
+    check_encoding(fanout, "0028000a000001610666616e6f75740000000000")
+    check_encoding(headers, "0028000a0000016107686561646572730000000000")
+
+    let arguments = from_hex("017856")
+    defer arguments.destroy()
+    let declare = ExchangeRequest.Declare("a", ExchangeType.Topic, ExchangeDeclareOpts {
+        passive: true, durable: true, auto_delete: true, internal: true, nowait: true,
+        arguments: Some(arguments),
+    })
+    let delete = ExchangeRequest.Delete("a", ExchangeDeleteOpts { if_unused: true, nowait: true })
+    let bind = ExchangeRequest.Bind("dest", "src", "x.#", ExchangeBindOpts { nowait: true, arguments: Some(arguments) })
+    let unbind = ExchangeRequest.Unbind("dest", "src", "", ExchangeBindOpts.create())
+    check_encoding(declare, "0028000a0000016105746f7069631f00000003017856")
+    check_encoding(delete, "002800140000016103")
+    check_encoding(bind, "0028001e000004646573740373726303782e230100000003017856")
+    check_encoding(unbind, "002800280000046465737403737263000000000000")
+
+    let allowed = ExchangeRequest.Declare("aZ09-_.:", ExchangeType.Direct, default_declare).encode() catch |_| {
+        return fail[i64]("accept AMQP exchange-name characters")
+    }
+    defer allowed.destroy()
+    let max_name = repeat("a", 255)
+    let boundary = ExchangeRequest.Delete(max_name, ExchangeDeleteOpts.create()).encode() catch |_| {
+        return fail[i64]("accept 255-byte exchange name")
+    }
+    defer boundary.destroy()
+    assert_msg(boundary.len() == 263 && boundary.at(6) == Some(255 as u8), "shortstr length counts bytes")
+    check_invalid(ExchangeRequest.Declare("", ExchangeType.Direct, default_declare), "reject empty declaration name")
+    check_invalid(ExchangeRequest.Declare("bad name", ExchangeType.Direct, default_declare),
+        "reject space in declaration name")
+    check_invalid(ExchangeRequest.Declare("bad/name", ExchangeType.Direct, default_declare),
+        "reject slash in declaration name")
+    check_invalid(ExchangeRequest.Declare("bad!", ExchangeType.Direct, default_declare),
+        "reject punctuation in declaration name")
+    check_invalid(ExchangeRequest.Declare("café", ExchangeType.Direct, default_declare),
+        "reject non-ASCII declaration name")
+    check_invalid(ExchangeRequest.Delete(max_name ++ "b", ExchangeDeleteOpts.create()), "reject oversized name")
+    check_invalid(ExchangeRequest.Bind("", "src", "", ExchangeBindOpts.create()), "reject empty destination")
+    check_invalid(ExchangeRequest.Unbind("dest", "", "", ExchangeBindOpts.create()), "reject empty source")
+    check_invalid(ExchangeRequest.Delete("des\rt", ExchangeDeleteOpts.create()), "reject carriage return in name")
+    check_invalid(ExchangeRequest.Bind("dest", "sr\nc", "", ExchangeBindOpts.create()), "reject line feed in source")
+    check_invalid(ExchangeRequest.Bind("dest", "src", repeat("x", 256), ExchangeBindOpts.create()), "reject oversized key")
+    match exchange_alternate_exchange("fall\nback", None) {
+        Err(AmqpTlsError.Invalid(_)) => {},
+        Ok(data) => { data.destroy(); fail[void]("reject line feed in alternate-exchange name") },
+        Err(_) => { fail[void]("unexpected alternate-exchange error") },
+    }
+    let bad = from_hex("0178")
+    defer bad.destroy()
+    check_invalid(ExchangeRequest.Bind("dest", "src", "", ExchangeBindOpts { nowait: false, arguments: Some(bad) }),
+        "reject malformed arguments during encoding")
+
+    check_reply(direct, 1, 7, "0028000b", true)
+    check_reply(delete, 1, 7, "00280015", true)
+    check_reply(bind, 1, 7, "0028001f", true)
+    check_reply(unbind, 1, 7, "00280033", true)
+    check_reply(unbind, 1, 7, "00280029", false)
+    check_reply(direct, 1, 8, "0028000b", false)
+    check_reply(direct, 1, 7, "0028000b00", false)
+    check_reply(direct, 1, 7, "002800", false)
+    check_reply(direct, 2, 7, "0028000b", false)
+    check_reply(direct, 1, 7, "0014000b", false)
+    check_close("001400280194076d697373696e670028000a", 404, 10, "missing")
+    check_close("00140028019606696e2d75736500280014", 406, 20, "in-use")
+    check_close("0014002801930664656e6965640028001e", 403, 30, "denied")
+    check_bad_close(1, 0, "001400280194000028000a")
+    check_bad_close(2, 7, "001400280194000028000a")
+    check_bad_close(1, 7, "001400290194000028000a")
+    check_bad_close(1, 7, "00140028019400002800")
+    check_bad_close(1, 7, "001400280194000028000a00")
+    check_bad_close(1, 7, "001400280194ff0028000a")
+    check_bad_close(1, 7, "00140028019401000028000a")
+    check_bad_close(1, 7, "00140028019401ff0028000a")
+    println("AMQP exchange wire PASS")
+    return 0
+}

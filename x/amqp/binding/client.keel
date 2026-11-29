@@ -1,0 +1,485 @@
+//! Synchronous queue binding RPCs on a dedicated AMQPS channel.
+
+package x.amqp.binding
+
+import fields
+import wire
+import session
+import tls_setup
+import x.amqp.tls.{AmqpTlsConfig, AmqpTlsError, AmqpTlsFrame, AmqpTlsSession}
+import std.bytes.{ByteBuffer}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns, with_cancel_shield, worker_index}
+import std.tls.{TlsErr}
+
+extern "c" fn keel_current_frame() -> *mut BindingContextFrame
+extern "c" fn keel_cancel_init(state: *mut BindingCancelState, parent: *mut BindingCancelState, deadline_ns: i64) -> void
+
+// Native runtime layouts from rt_internal.h and rt_conc.h. The token lives in
+// owned storage while socket waits use it.
+@repr(.c)
+struct BindingContextFrame {
+    shared_write_lock_depth: i32,
+    domain: *mut void,
+    mem_mgr: *mut void,
+    cancel_state: *mut BindingCancelState,
+    deadline_ns: u64,
+}
+
+@repr(.c)
+struct BindingCancelState {
+    canceled: bool,
+    shielded: bool,
+    deadline_ns: i64,
+    parent: *mut BindingCancelState,
+    children: [16]usize,
+    child_count: usize,
+    wait_head: *mut void,
+    wait_tail: *mut void,
+    wait_count: usize,
+}
+
+const CHANNEL_CLASS: u16 = 20
+const CHANNEL_OPEN: u16 = 10
+const CHANNEL_OPEN_OK: u16 = 11
+const CHANNEL_CLOSE: u16 = 40
+const CHANNEL_CLOSE_OK: u16 = 41
+const I64_MAX: i64 = 9223372036854775807
+
+// Bound each binding operation, including its reply and close acknowledgement.
+pub const BINDING_OPERATION_TIMEOUT_MS: i64 = 30000
+
+struct BindingClientState {
+    session: BindingSession,
+    channel: u16,
+    active: bool,
+}
+
+struct BindingOperationOutcome[T] {
+    result: Result[T, AmqpTlsError],
+}
+
+// Owns an AMQPS session and uses one channel for binding RPCs. Supply a session
+// with no active channels or pending operations. Serialize calls on one owner.
+pub struct BindingClient {
+    state: ByteBuffer,
+    deadline_ns: i64,
+}
+
+impl BindingClient {
+    // The TLS config deadline bounds the TCP dial, TLS setup, AMQP handshake
+    // and channel setup. The binding deadline applies to channel setup and later RPCs.
+    pub fn connect(url: String, config: Option[AmqpTlsConfig], channel: u16,
+        binding_deadline_ns: u64,
+    ) -> Result[BindingClient, AmqpTlsError] {
+        let configured_ns = match config {
+            Some(tls) => tls.deadline_ns,
+            None => 0 as u64,
+        }
+        if configured_ns == 0 {
+            let session = try AmqpTlsSession.connect(url, config)
+            return BindingClient.open_with_deadline(move session, channel, binding_deadline_ns)
+        }
+
+        let connect_deadline = binding_clamp_deadline(configured_ns)
+        if monotonic_now_ns() >= connect_deadline { return Err(AmqpTlsError.Tls(TlsErr.TimedOut)) }
+        let session = try binding_on_caller(connect_deadline, || {
+            return binding_connect_session(url, config, connect_deadline)
+        })
+        let binding_deadline = binding_deadline_from_u64(binding_deadline_ns)
+        let open_deadline = if connect_deadline < binding_deadline { connect_deadline } else { binding_deadline }
+        let transport = BindingSession {
+            shared: None, direct: Some(session), heartbeat_secs: session.heartbeat_secs,
+        }
+        let mut client = try BindingClient.open_session(move transport, channel, open_deadline)
+        if monotonic_now_ns() >= connect_deadline {
+            client.destroy()
+            return Err(AmqpTlsError.Tls(TlsErr.TimedOut))
+        }
+        client.deadline_ns = binding_deadline
+        return Ok(client)
+    }
+
+    // Takes ownership of the session, including on failure.
+    pub fn open(move session: AmqpTlsSession, channel: u16) -> Result[BindingClient, AmqpTlsError] {
+        return BindingClient.open_with_timeout(move session, channel, BINDING_OPERATION_TIMEOUT_MS)
+    }
+
+    pub fn open_with_timeout(move session: AmqpTlsSession, channel: u16,
+        timeout_ms: i64,
+    ) -> Result[BindingClient, AmqpTlsError] {
+        if timeout_ms < 1 {
+            let mut owned_session = move session
+            owned_session.destroy()
+            return Err(AmqpTlsError.Invalid("invalid AMQP binding operation timeout"))
+        }
+        return BindingClient.open_with_deadline(
+            move session,
+            channel,
+            binding_deadline_after(timeout_ms) as u64,
+        )
+    }
+
+    // The absolute monotonic deadline bounds every post-open binding operation.
+    // Values above i64::MAX are clamped, and zero selects the default timeout.
+    pub fn open_with_deadline(move session: AmqpTlsSession, channel: u16,
+        deadline_ns: u64,
+    ) -> Result[BindingClient, AmqpTlsError] {
+        let transport = BindingSession {
+            shared: Some(session), direct: None, heartbeat_secs: session.heartbeat_secs(),
+        }
+        return BindingClient.open_session(move transport, channel, binding_deadline_from_u64(deadline_ns))
+    }
+
+    fn open_session(move session: BindingSession, channel: u16, deadline: i64) -> Result[BindingClient, AmqpTlsError] {
+        let state = binding_buffer(sizeof[BindingClientState]()) catch |e| {
+            let mut owned_session = move session
+            owned_session.destroy()
+            return Err(e)
+        }
+        binding_state_store(state, BindingClientState { session: session, channel: channel, active: false })
+        let client = BindingClient { state: state, deadline_ns: deadline }
+        client.channel_open() catch |e| {
+            client.destroy()
+            return Err(e)
+        }
+        return Ok(client)
+    }
+
+    pub fn is_open(self) -> bool {
+        let state = binding_state_load(self.state)
+        return state.session.is_open()
+    }
+
+    pub fn is_channel_open(self) -> bool {
+        let state = binding_state_load(self.state)
+        return state.active && state.session.is_open()
+    }
+
+    pub fn heartbeat_secs(self) -> u16 {
+        let state = binding_state_load(self.state)
+        return state.session.heartbeat_secs
+    }
+
+    // Use at the negotiated heartbeat interval when the connection is idle.
+    pub fn heartbeat(self) -> Result[void, AmqpTlsError] {
+        let slot = self.state
+        return binding_operation(self.deadline_ns, || {
+            let mut state = binding_state_load(slot)
+            defer { binding_state_store(slot, state) }
+            return state.heartbeat()
+        })
+    }
+
+    // Open the dedicated channel again after a broker Channel.Close.
+    pub fn channel_open(self) -> Result[void, AmqpTlsError] {
+        let slot = self.state
+        return binding_operation(self.deadline_ns, || {
+            let mut state = binding_state_load(slot)
+            defer { binding_state_store(slot, state) }
+            return state.channel_open()
+        })
+    }
+
+    // With nowait, success confirms the write. A broker rejection is delivered
+    // on the next operation that waits for a reply, including close().
+    pub fn queue_bind(self, queue: String, exchange: String, routing_key: String, nowait: bool,
+        arguments: FieldTable,
+    ) -> Result[void, AmqpTlsError] {
+        return self.queue_binding(QUEUE_BIND, QUEUE_BIND_OK, queue, exchange, routing_key, nowait, arguments)
+    }
+
+    pub fn queue_unbind(self, queue: String, exchange: String, routing_key: String,
+        arguments: FieldTable,
+    ) -> Result[void, AmqpTlsError] {
+        return self.queue_binding(QUEUE_UNBIND, QUEUE_UNBIND_OK, queue, exchange, routing_key, false, arguments)
+    }
+
+    fn queue_binding(self, method: u16, expected: u16, queue: String, exchange: String, key: String,
+        nowait: bool, arguments: FieldTable,
+    ) -> Result[void, AmqpTlsError] {
+        let slot = self.state
+        return binding_operation(self.deadline_ns, || {
+            let mut state = binding_state_load(slot)
+            defer { binding_state_store(slot, state) }
+            return state.queue_binding(method, expected, queue, exchange, key, nowait, arguments)
+        })
+    }
+
+    pub fn channel_close(self) -> Result[void, AmqpTlsError] {
+        let slot = self.state
+        return binding_operation(self.deadline_ns, || {
+            let mut state = binding_state_load(slot)
+            defer { binding_state_store(slot, state) }
+            return state.channel_close()
+        })
+    }
+
+    pub fn close(self) -> Result[void, AmqpTlsError] {
+        let slot = self.state
+        return binding_operation(self.deadline_ns, || {
+            let mut state = binding_state_load(slot)
+            defer { binding_state_store(slot, state) }
+            return state.close()
+        })
+    }
+
+    pub fn destroy(self) -> void {
+        let mut state = binding_state_load(self.state)
+        state.destroy()
+        self.state.destroy()
+    }
+}
+
+impl BindingClientState {
+    fn channel_open(mut self) -> Result[void, AmqpTlsError] {
+        if !self.session.is_open() { return Err(AmqpTlsError.Closed) }
+        let channel = self.channel
+        if self.active || channel == 0 || channel > self.session.channel_max() {
+            return Err(AmqpTlsError.Invalid("invalid or already open AMQP binding channel"))
+        }
+        let payload = try binding_buffer(5)
+        defer payload.destroy()
+        try binding_write(payload, 0x0014000a00, 5) // Channel.Open and an empty reserved shortstr.
+        try self.session.send_frame(1, channel, payload)
+        let reply = try self.await_method(CHANNEL_CLASS, CHANNEL_OPEN_OK)
+        defer reply.destroy()
+        // Channel.Open-Ok carries one reserved longstr.
+        if reply.payload.len() < 8 || binding_word(reply.payload, 4, 4) as i64 != reply.payload.len() - 8 {
+            self.destroy()
+            return Err(AmqpTlsError.Protocol("invalid AMQP Channel.Open-Ok"))
+        }
+        self.active = true
+        return Ok(void)
+    }
+
+    fn queue_binding(mut self, method: u16, expected: u16, queue: String, exchange: String, key: String,
+        nowait: bool, arguments: FieldTable,
+    ) -> Result[void, AmqpTlsError] {
+        if queue == "" { return Err(AmqpTlsError.Invalid("AMQP binding queue name is empty")) }
+        if !self.session.is_open() { return Err(AmqpTlsError.Closed) }
+        if !self.active { return Err(AmqpTlsError.ChannelClosed(self.channel)) }
+        let channel = self.channel
+        let payload = try queue_binding_payload(method, queue, exchange, key, nowait, arguments, self.session.frame_max() - 8)
+        defer payload.destroy()
+        try self.session.send_frame(1, channel, payload)
+        if nowait { return Ok(void) }
+        return self.await_empty_method(QUEUE_CLASS, expected)
+    }
+
+    fn channel_close(mut self) -> Result[void, AmqpTlsError] {
+        if !self.active || !self.session.is_open() { return Ok(void) }
+        let payload = try binding_buffer(11)
+        defer payload.destroy()
+        try binding_write(payload, (CHANNEL_CLASS as u64) << 16 | (CHANNEL_CLOSE as u64), 4)
+        try binding_write(payload, 200, 2)
+        try binding_write(payload, 0, 5) // Empty reply text, class ID and method ID.
+        try self.session.send_frame(1, self.channel, payload)
+        let broker = self.await_channel_close() catch |e| { self.destroy(); return Err(e) }
+        self.active = false
+        if let Some(error) = broker { return Err(error) }
+        return Ok(void)
+    }
+
+    fn close(mut self) -> Result[void, AmqpTlsError] {
+        self.channel_close() catch |e| {
+            self.session.close() catch |_| {}
+            return Err(e)
+        }
+        return self.session.close()
+    }
+
+    fn heartbeat(mut self) -> Result[void, AmqpTlsError] {
+        let payload = try binding_buffer(0)
+        defer payload.destroy()
+        return self.session.send_frame(8, 0, payload)
+    }
+
+    fn destroy(mut self) -> void {
+        self.active = false
+        self.session.destroy()
+    }
+
+    fn await_empty_method(mut self, class_id: u16, method: u16) -> Result[void, AmqpTlsError] {
+        let channel = self.channel
+        let frame = try self.await_method(class_id, method)
+        defer frame.destroy()
+        expect_empty_method(frame, channel, class_id, method) catch |e| {
+            self.destroy()
+            return Err(e)
+        }
+        return Ok(void)
+    }
+
+    // A simultaneous broker Channel.Close must be acknowledged without
+    // returning before this client's Channel.Close-Ok drains from the stream.
+    fn await_channel_close(mut self) -> Result[Option[AmqpTlsError], AmqpTlsError] {
+        let channel = self.channel
+        let mut broker: Option[AmqpTlsError] = None
+        while true {
+            let frame = self.session.read_frame() catch |e| { self.active = false; return Err(e) }
+            if frame.kind == 8 {
+                frame.destroy()
+                continue
+            }
+            if frame.channel != channel || frame.kind != 1 {
+                frame.destroy()
+                return Err(AmqpTlsError.Protocol("unexpected frame while closing AMQP binding channel"))
+            }
+            if frame.is_method(CHANNEL_CLASS, CHANNEL_CLOSE_OK) {
+                expect_empty_method(frame, channel, CHANNEL_CLASS, CHANNEL_CLOSE_OK) catch |e| {
+                    frame.destroy()
+                    self.destroy()
+                    return Err(e)
+                }
+                frame.destroy()
+                return Ok(broker)
+            }
+            defer frame.destroy()
+            if frame.is_method(CHANNEL_CLASS, CHANNEL_CLOSE) {
+                let next = self.remote_channel_close(frame) catch |e| { self.destroy(); return Err(e) }
+                if broker == None { broker = Some(next) }
+                continue
+            }
+            // Replies such as Queue.Bind-Ok can arrive before Channel.Close-Ok.
+            continue
+        }
+        return Err(AmqpTlsError.Closed)
+    }
+
+    fn await_method(mut self, class_id: u16, method: u16) -> Result[AmqpTlsFrame, AmqpTlsError] {
+        let channel = self.channel
+        while true {
+            // The session handles Connection.Close and its acknowledgement.
+            let frame = self.session.read_frame() catch |e| { self.active = false; return Err(e) }
+            if frame.kind == 8 {
+                frame.destroy()
+                continue
+            }
+            if frame.channel == channel && frame.is_method(class_id, method) { return Ok(frame) }
+            defer frame.destroy()
+            if frame.channel == channel && frame.is_method(CHANNEL_CLASS, CHANNEL_CLOSE) {
+                let broker = self.remote_channel_close(frame) catch |e| { self.destroy(); return Err(e) }
+                return Err(broker)
+            }
+            self.destroy()
+            return Err(AmqpTlsError.Protocol("unexpected frame while awaiting AMQP binding channel reply"))
+        }
+        return Err(AmqpTlsError.Closed)
+    }
+
+    fn remote_channel_close(mut self, frame: AmqpTlsFrame) -> Result[AmqpTlsError, AmqpTlsError] {
+        let broker = try decode_broker_close(frame, "Channel.Close")
+        let ack = try binding_method(CHANNEL_CLASS, CHANNEL_CLOSE_OK)
+        defer ack.destroy()
+        try self.session.send_frame(1, frame.channel, ack)
+        self.active = false
+        return Ok(broker)
+    }
+}
+
+fn binding_state_load(slot: ByteBuffer) -> BindingClientState {
+    let address = unsafe { slot.as_mut_ptr() as *mut BindingClientState }
+    return unsafe { *address }
+}
+
+fn binding_state_store(slot: ByteBuffer, state: BindingClientState) -> void {
+    let address = unsafe { slot.as_mut_ptr() as *mut BindingClientState }
+    unsafe { *address = state }
+}
+
+fn binding_deadline_from_u64(deadline_ns: u64) -> i64 {
+    if deadline_ns == 0 { return binding_deadline_after(BINDING_OPERATION_TIMEOUT_MS) }
+    return binding_clamp_deadline(deadline_ns)
+}
+
+fn binding_deadline_after(timeout_ms: i64) -> i64 {
+    if timeout_ms < 1 { return 1 }
+    let timeout_ns = (timeout_ms as u64).saturating_mul(1000000)
+    let now = monotonic_now_ns()
+    let now_ns: u64 = if now < 0 { 0 } else { now as u64 }
+    return binding_clamp_deadline(now_ns.saturating_add(timeout_ns))
+}
+
+fn binding_clamp_deadline(deadline_ns: u64) -> i64 {
+    if deadline_ns > I64_MAX as u64 { return I64_MAX }
+    let deadline = deadline_ns as i64
+    return if deadline < 1 { 1 } else { deadline }
+}
+
+fn binding_timeout_ms(deadline_ns: i64) -> i64 {
+    if deadline_ns <= 0 { return 1 }
+    let now = monotonic_now_ns()
+    let now_ns: u64 = if now < 0 { 0 } else { now as u64 }
+    let deadline = deadline_ns as u64
+    if deadline <= now_ns { return 1 }
+    let remaining = deadline - now_ns
+    let millis = remaining / 1000000 + (if remaining % 1000000 == 0 { 0 } else { 1 })
+    return if millis > I64_MAX as u64 { I64_MAX } else { millis as i64 }
+}
+
+fn binding_on_caller[T](deadline_ns: i64, operation: fn() -> Result[T, AmqpTlsError]) -> Result[T, AmqpTlsError] {
+    if worker_index() >= 0 {
+        return binding_deadline_result(with_cancel_shield(binding_timeout_ms(deadline_ns), operation), deadline_ns)
+    }
+    // Native callers have a runtime context but no task cancellation shield.
+    // Install a deadline on their current context, keeping the cleanup stack
+    // with the egress policy in effect for DNS and the TCP dial.
+    let storage = try binding_buffer(sizeof[BindingCancelState]())
+    defer storage.destroy()
+    let token = unsafe { storage.as_mut_ptr() as *mut BindingCancelState }
+    let frame = unsafe { keel_current_frame() }
+    let mut current = unsafe { *frame }
+    let previous = current.cancel_state
+    unsafe { keel_cancel_init(token, previous, deadline_ns) }
+    current.cancel_state = token
+    unsafe { *frame = current }
+    defer {
+        let mut restored = unsafe { *frame }
+        restored.cancel_state = previous
+        unsafe { *frame = restored }
+    }
+    return binding_deadline_result(operation(), deadline_ns)
+}
+
+fn binding_operation[T](deadline_ns: i64,
+    operation: fn() -> Result[T, AmqpTlsError],
+) -> Result[T, AmqpTlsError] {
+    if worker_index() >= 0 {
+        let result = with_cancel_shield(binding_timeout_ms(deadline_ns), operation)
+        return binding_deadline_result(result, deadline_ns)
+    }
+    // Socket calls inherit deadlines from a Keel task. Enter one when a
+    // synchronous caller has no scheduler worker of its own.
+    let outcome = BindingOperationSlot[BindingOperationOutcome[T]].create(BindingOperationOutcome[T] {
+        result: Err(AmqpTlsError.Tls(TlsErr.TimedOut)),
+    }) catch |e| { return Err(e) }
+    defer outcome.destroy()
+    let manager = TaskMgr.isolated(1, 1)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, deadline_ns)
+    scope.spawn(move || {
+        outcome.set(BindingOperationOutcome[T] { result: operation() })
+    }) catch |_| {
+        scope.destroy()
+        return Err(AmqpTlsError.Tls(TlsErr.Canceled))
+    }
+    let _status = scope.join()
+    scope.destroy()
+    return binding_deadline_result(outcome.get().result, deadline_ns)
+}
+
+fn binding_deadline_result[T](move result: Result[T, AmqpTlsError],
+    deadline_ns: i64,
+) -> Result[T, AmqpTlsError] {
+    return Ok(result catch |e| {
+        match e {
+            AmqpTlsError.Tls(TlsErr.Canceled) => {
+                if monotonic_now_ns() >= deadline_ns {
+                    return Err(AmqpTlsError.Tls(TlsErr.TimedOut))
+                }
+            },
+            _ => {},
+        }
+        return Err(e)
+    })
+}

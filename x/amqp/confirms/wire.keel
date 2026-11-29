@@ -1,0 +1,247 @@
+//! AMQP method fields and returned content on the confirms channel.
+
+package x.amqp.confirms
+
+import std.bytes.{ByteBuffer, Bytes}
+import std.fmt.{fmt_u64}
+import std.text.scan.{byte_at, byte_len}
+import x.amqp.tls.{AmqpTlsError, AmqpTlsFrame}
+
+extern "c" fn keel_bytes_valid_text(handle: i64) -> i32
+extern "c" fn keel_bytes_borrow_cstr(handle: i64, start: i64) -> String
+
+fn confirm_buffer(capacity: i64) -> Result[ByteBuffer, ConfirmError] {
+    return Ok(Bytes.owned_with_capacity(capacity) catch |e| { return Err(ConfirmError.Bytes(e)) })
+}
+
+fn confirm_write(out: ByteBuffer, value: u64, width: i64) -> Result[void, ConfirmError] {
+    let mut left = width
+    while left > 0 {
+        left -= 1
+        out.push_byte((value >> ((left * 8) as u64)) as u8) catch |e| { return Err(ConfirmError.Bytes(e)) }
+    }
+    return Ok(void)
+}
+
+fn confirm_shortstr(out: ByteBuffer, value: String) -> Result[void, ConfirmError] {
+    let size = byte_len(value)
+    if size > 255 { return Err(ConfirmError.Invalid("AMQP short string exceeds 255 bytes")) }
+    for i in 0..size {
+        if byte_at(value, i) == 0 { return Err(ConfirmError.Invalid("AMQP short string contains NUL")) }
+    }
+    try confirm_write(out, size as u64, 1)
+    out.append_str(value) catch |e| { return Err(ConfirmError.Bytes(e)) }
+    return Ok(void)
+}
+
+fn confirm_method(out: ByteBuffer, class_id: u16, method_id: u16) -> Result[void, ConfirmError] {
+    return confirm_write(out, ((class_id as u64) << 16) | method_id as u64, 4)
+}
+
+fn publish_method(out: ByteBuffer, exchange: String, routing_key: String, mandatory: bool) -> Result[void, ConfirmError] {
+    try confirm_method(out, 60, 40)
+    try confirm_write(out, 0, 2)
+    try confirm_shortstr(out, exchange)
+    try confirm_shortstr(out, routing_key)
+    return confirm_write(out, if mandatory { 1 } else { 0 }, 1)
+}
+
+fn publish_header(out: ByteBuffer, body_size: i64, content_type: String, mandatory: bool,
+    seqno: u64,
+) -> Result[void, ConfirmError] {
+    try confirm_write(out, 60, 2)
+    try confirm_write(out, 0, 2)
+    try confirm_write(out, body_size as u64, 8)
+    let flags = (if content_type == "" { 0 as u64 } else { 32768 as u64 }) | (if mandatory { 128 as u64 } else { 0 as u64 })
+    try confirm_write(out, flags, 2)
+    if content_type != "" { try confirm_shortstr(out, content_type) }
+    // Basic.Return carries no delivery tag. The broker echoes Basic properties.
+    if mandatory { try confirm_shortstr(out, fmt_u64(seqno)) }
+    return Ok(void)
+}
+
+struct ConfirmFields {
+    data: ByteBuffer,
+    pos: i64,
+}
+
+impl ConfirmFields {
+    fn skip(mut self, size: i64) -> Result[void, ConfirmError] {
+        if size > self.data.len() - self.pos { return Err(ConfirmError.Protocol("truncated AMQP fields")) }
+        self.pos += size
+        return Ok(void)
+    }
+
+    fn number(mut self, width: i64) -> Result[u64, ConfirmError] {
+        let start = self.pos
+        try self.skip(width)
+        let mut value: u64 = 0
+        for i in start..self.pos { value = (value << 8) | ((self.data.at(i) orelse 0) as u64) }
+        return Ok(value)
+    }
+
+    fn string(mut self) -> Result[String, ConfirmError] {
+        let size = (try self.number(1)) as i64
+        let start = self.pos
+        try self.skip(size)
+        let data = self.data.slice_owned(start, self.pos) catch |e| { return Err(ConfirmError.Bytes(e)) }
+        defer data.destroy()
+        return Ok(data.to_str() catch |e| { return Err(ConfirmError.Bytes(e)) })
+    }
+
+    // Copy one short string into caller-owned storage so it survives the
+    // active arena. The returned String borrows storage until materialized.
+    fn owned_string(mut self, storage: ByteBuffer) -> Result[String, ConfirmError] {
+        let size = (try self.number(1)) as i64
+        let start = self.pos
+        try self.skip(size)
+        let data = self.data.slice_owned(start, self.pos) catch |e| { return Err(ConfirmError.Bytes(e)) }
+        defer data.destroy()
+        if unsafe { keel_bytes_valid_text(data.runtime_handle()) } == 0 {
+            return Err(ConfirmError.Protocol("invalid AMQP text field"))
+        }
+        let offset = storage.len()
+        storage.append_bytes(data) catch |e| { return Err(ConfirmError.Bytes(e)) }
+        storage.push_byte(0) catch |e| { return Err(ConfirmError.Bytes(e)) }
+        return Ok(unsafe { keel_bytes_borrow_cstr(storage.runtime_handle(), offset) })
+    }
+
+    fn skip_string(mut self, width: i64) -> Result[void, ConfirmError] {
+        let size = (try self.number(width)) as i64
+        return self.skip(size)
+    }
+
+    fn done(self) -> Result[void, ConfirmError] {
+        if self.pos != self.data.len() { return Err(ConfirmError.Protocol("unexpected trailing AMQP fields")) }
+        return Ok(void)
+    }
+}
+
+fn return_seqno(message_id: String) -> Result[u64, ConfirmError] {
+    if byte_len(message_id) == 0 || byte_len(message_id) > 20 || byte_at(message_id, 0) == 48 {
+        return Err(ConfirmError.Protocol("invalid publisher confirm message-id"))
+    }
+    let mut value: u64 = 0
+    for i in 0..byte_len(message_id) {
+        let digit = byte_at(message_id, i) - 48
+        if digit < 0 || digit > 9 || value > (18446744073709551615 - digit as u64) / 10 {
+            return Err(ConfirmError.Protocol("invalid publisher confirm message-id"))
+        }
+        value = value * 10 + digit as u64
+    }
+    return Ok(value)
+}
+
+// Return metadata retained across polls. Text views point into storage, which
+// is destroyed only after materialize copies them into the caller's scope.
+struct OwnedReturn {
+    storage: ByteBuffer,
+    reply_code: u16,
+    reply_text: String,
+    exchange: String,
+    routing_key: String,
+    body_size: u64,
+}
+
+impl OwnedReturn {
+    fn parse(frame: AmqpTlsFrame) -> Result[OwnedReturn, ConfirmError] {
+        // Reserve the whole frame before taking borrowed text views so the
+        // three short-string appends cannot relocate their storage.
+        let storage = try confirm_buffer(frame.payload.len())
+        errdefer storage.destroy()
+        let mut fields = ConfirmFields { data: frame.payload, pos: 4 }
+        let code = (try fields.number(2)) as u16
+        let message = try fields.owned_string(storage)
+        let exchange = try fields.owned_string(storage)
+        let routing_key = try fields.owned_string(storage)
+        try fields.done()
+        return Ok(OwnedReturn {
+            storage: storage, reply_code: code, reply_text: message, exchange: exchange,
+            routing_key: routing_key, body_size: 0,
+        })
+    }
+
+    fn destroy(self) -> void {
+        let storage = self.storage
+        storage.destroy()
+    }
+
+    fn materialize(self) -> ReturnedPublish {
+        let reply_text = self.reply_text ++ ""
+        let exchange = self.exchange ++ ""
+        let routing_key = self.routing_key ++ ""
+        let body_size = self.body_size
+        let storage = self.storage
+        storage.destroy()
+        return ReturnedPublish {
+            reply_code: self.reply_code, reply_text: reply_text, exchange: exchange,
+            routing_key: routing_key, body_size: body_size,
+        }
+    }
+}
+
+struct PendingReturn {
+    metadata: OwnedReturn,
+    seqno: u64,
+    remaining: Option[u64],
+}
+
+impl PendingReturn {
+    fn parse(frame: AmqpTlsFrame) -> Result[PendingReturn, ConfirmError] {
+        return Ok(PendingReturn {
+            metadata: try OwnedReturn.parse(frame), seqno: 0, remaining: None,
+        })
+    }
+
+    fn content(mut self, frame: AmqpTlsFrame) -> Result[u64, ConfirmError] {
+        if let Some(remaining) = self.remaining {
+            if frame.kind != 3 || frame.payload.is_empty() || frame.payload.len() as u64 > remaining {
+                return Err(ConfirmError.Protocol("unexpected Basic.Return body frame"))
+            }
+            let left = remaining - frame.payload.len() as u64
+            self.remaining = Some(left)
+            return Ok(left)
+        }
+
+        if frame.kind != 2 { return Err(ConfirmError.Protocol("expected Basic.Return content header")) }
+        let mut fields = ConfirmFields { data: frame.payload, pos: 0 }
+        let class_id = try fields.number(2)
+        let weight = try fields.number(2)
+        let size = try fields.number(8)
+        let flags = try fields.number(2)
+        if class_id != 60 || weight != 0 || (flags & 3) != 0 || (flags & 128) == 0 {
+            return Err(ConfirmError.Protocol("invalid Basic.Return content header"))
+        }
+        for i in 0..14 {
+            let bit = 15 - i
+            if (flags & ((1 as u64) << (bit as u64))) != 0 {
+                if bit == 7 { self.seqno = try return_seqno(try fields.string()) }
+                else if bit == 13 { try fields.skip_string(4) }
+                else if bit == 12 || bit == 11 { try fields.skip(1) }
+                else if bit == 6 { try fields.skip(8) }
+                else { try fields.skip_string(1) }
+            }
+        }
+        try fields.done()
+        self.metadata.body_size = size
+        self.remaining = Some(size)
+        return Ok(size)
+    }
+}
+
+fn confirm_broker_close(frame: AmqpTlsFrame) -> Result[ConfirmError, ConfirmError] {
+    let mut fields = ConfirmFields { data: frame.payload, pos: 4 }
+    let code = (try fields.number(2)) as u16
+    let message = try fields.string()
+    let class_id = (try fields.number(2)) as u16
+    let method_id = (try fields.number(2)) as u16
+    try fields.done()
+    return Ok(ConfirmError.Transport(AmqpTlsError.Broker(frame.channel, code, message, class_id, method_id)))
+}
+
+fn confirm_session_error(error: AmqpTlsError) -> ConfirmError {
+    match error {
+        AmqpTlsError.Closed => { return ConfirmError.Closed },
+        _ => { return ConfirmError.Transport(error) },
+    }
+}

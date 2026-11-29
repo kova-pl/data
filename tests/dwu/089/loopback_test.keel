@@ -1,0 +1,466 @@
+//! Publisher confirms against a TLS loopback AMQP 0-9-1 broker.
+
+import x.amqp.confirms.{AmqpConfirmChannel, ConfirmError, ConfirmOutcome, PublishConfirmation, ReturnedPublish}
+import x.amqp.tls.{AmqpTlsConfig, AmqpTlsError, AmqpTlsSession}
+import std.bytes.{ByteBuffer, Bytes}
+import std.encoding.{hex_decode}
+import std.fmt.{fmt_i64}
+import std.mem.{ArenaMgr}
+import std.net.{TcpListener}
+import std.sync.{Channel}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.tls.{TlsErr, TlsServerConfig, TlsStream, backend_available}
+
+const CERTS: String = "tests/dwu/059/certs/"
+const ACK: i64 = 1
+const BATCH: i64 = 2
+const TIMEOUT: i64 = 3
+const CHANNEL_CLOSE: i64 = 4
+const DISCONNECT: i64 = 5
+const RESET: i64 = 6
+const BAD_RETURN: i64 = 7
+const CONNECTION_CLOSE: i64 = 8
+const OWNED_RETURN: i64 = 9
+const FLOW: i64 = 10
+const TRUNCATED_RETURN: i64 = 11
+const HEARTBEAT: String = "08000000000000ce"
+const ACK_ONE: String = "0100070000000d003c0050000000000000000100ce"
+const ACK_TWO: String = "0100070000000d003c0050000000000000000200ce"
+const RETURN: String = "01000700000014003c00320138084e4f5f524f55544500036b6579ce"
+const LONG_RETURN: String = "0100070000003d003c00320138184e4f5f524f5554455f4c4f4e475f5245504c595f544558540c72657475726e732e6c6f6e67106c6f6e672e726f7574696e672e6b6579ce"
+const TRUNCATED_RETURN_FRAME: String = "01000700000004003c0032ce"
+const FLOW_OFF: String = "010007000000050014001400ce"
+const FLOW_ON: String = "010007000000050014001401ce"
+const FLOW_OK_OFF: String = "010007000000050014001500ce"
+const FLOW_OK_ON: String = "010007000000050014001501ce"
+
+fn fail[T](message: String) -> T {
+    assert_msg(false, message)
+    return fail[T](message)
+}
+
+fn deadline() -> i64 { return monotonic_now_ns() + 10000000000 }
+
+fn from_hex(text: String) -> ByteBuffer {
+    let decoded = hex_decode(text) catch |_| { return fail[ByteBuffer]("decode fixture hex") }
+    return decoded.to_bytes() catch |_| { return fail[ByteBuffer]("allocate fixture bytes") }
+}
+
+fn read_exact(stream: TlsStream, size: i64) -> Result[ByteBuffer, TlsErr] {
+    let data = Bytes.owned_with_capacity(size) catch |_| { return Err(TlsErr.OutOfMemory) }
+    while data.len() < size {
+        let chunk = stream.recv_owned_bytes(size - data.len()) catch |e| { data.destroy(); return Err(e) }
+        defer chunk.destroy()
+        if chunk.is_empty() { data.destroy(); return Err(TlsErr.IoFailed) }
+        data.append_bytes(chunk) catch |_| { data.destroy(); return Err(TlsErr.OutOfMemory) }
+    }
+    return Ok(data)
+}
+
+fn expect_bytes(stream: TlsStream, hex: String, label: String) -> void {
+    let expected = from_hex(hex)
+    defer expected.destroy()
+    let actual = read_exact(stream, expected.len()) catch |_| { return fail[void](label) }
+    defer actual.destroy()
+    assert_msg(actual.eq(expected), label)
+}
+
+fn send_bytes(stream: TlsStream, data: ByteBuffer) -> void {
+    let mut offset = 0
+    while offset < data.len() {
+        let chunk = data.slice_owned(offset, data.len()) catch |_| { return fail[void]("slice fixture TLS write") }
+        defer chunk.destroy()
+        let sent = stream.send_bytes(chunk) catch |_| { return fail[void]("fixture TLS write") }
+        assert_msg(sent > 0, "fixture TLS write made progress")
+        offset += sent
+    }
+}
+
+fn send_hex(stream: TlsStream, hex: String) -> void {
+    let data = from_hex(hex)
+    defer data.destroy()
+    send_bytes(stream, data)
+}
+
+fn broker_handshake(stream: TlsStream) -> void {
+    expect_bytes(stream, "414d515000000901", "AMQP protocol header arrived over TLS")
+    // Split Connection.Start across records, including inside its frame header.
+    send_hex(stream, "01000000")
+    send_hex(stream, "000025000a000a0009000000000000000e45585445524e414c20504c41494e00000005656e5f5553ce")
+    expect_bytes(stream, "01000000000023000a000b0000000005504c41494e0000000b00616c696365007040737305656e5f5553ce",
+        "Connection.Start-Ok with decoded PLAIN credentials and locale")
+    send_hex(stream, "0100000000000c000a001e002000008000000bce")
+    expect_bytes(stream, "0100000000000c000a001f002000008000000bce", "Connection.Tune-Ok limits")
+    expect_bytes(stream, "0100000000000c000a0028052f70726f640000ce", "Connection.Open decoded vhost")
+    send_hex(stream, "01000000000005000a002900ce")
+}
+
+fn expect_publish(stream: TlsStream) -> void {
+    expect_bytes(stream, "0100070000000c003c0028000000036b657900ce", "Basic.Publish")
+    expect_bytes(stream, "0200070000000e003c000000000000000000010000ce", "Basic content header")
+    expect_bytes(stream, "0300070000000178ce", "Basic content body")
+}
+
+fn expect_mandatory(stream: TlsStream, header: String, body: String) -> void {
+    expect_bytes(stream, "0100070000000c003c0028000000036b657901ce", "mandatory Basic.Publish")
+    expect_bytes(stream, header, "Basic content header contains the publish sequence as message-id")
+    if body != "" { expect_bytes(stream, body, "mandatory Basic content body") }
+}
+
+fn broker_close(stream: TlsStream) -> void {
+    expect_bytes(stream, "0100000000000b000a003200c80000000000ce", "Connection.Close")
+    send_hex(stream, "01000000000004000a0033ce")
+    stream.close() catch |_| { fail[void]("broker TLS shutdown") }
+}
+
+fn broker_batch(stream: TlsStream) -> void {
+    let header_two = "0200070000001b003c0000000000000000000280800a746578742f706c61696e0132ce"
+    let header_three = "0200070000001b003c0000000000000000000280800a746578742f706c61696e0133ce"
+    let header_five = "02000700000010003c0000000000000000000000800135ce"
+    let body = "030007000000027879ce"
+    expect_publish(stream)
+    expect_mandatory(stream, header_two, body)
+    expect_mandatory(stream, header_three, body)
+
+    // Hold replies until the entire first window has been published.
+    send_hex(stream, HEARTBEAT)
+    expect_bytes(stream, HEARTBEAT, "client answers heartbeat while waiting for capacity")
+    send_hex(stream, "0100070000000d003c0050000000000000000401ce" ++ // Future bulk tag.
+        "0100070000000d003c0050000000000000000200ce") // Ack 2 out of order.
+    expect_publish(stream)
+
+    send_hex(stream, "0100070000000d003c0078000000000000000200ce" ++ // Duplicate Nack 2.
+        RETURN ++ header_three ++ "0300070000000178ce0300070000000179ce" ++
+        "0100070000000d003c0078000000000000000103ce" ++ // Nack through tag 1, multiple and requeue.
+        "0100070000000d003c0050000000000000000001ce") // Ack all remaining.
+    expect_mandatory(stream, header_five, "")
+    send_hex(stream, RETURN ++ header_five ++ "0100070000000d003c0050000000000000000500ce")
+    broker_close(stream)
+}
+
+fn expect_client_abort(stream: TlsStream) -> void {
+    match stream.recv_owned_bytes(1) {
+        Ok(data) => {
+            defer data.destroy()
+            assert_msg(data.is_empty(), "client closed the transport")
+        },
+        Err(TlsErr.IoFailed) => {},
+        Err(_) => { fail[void]("client did not close the transport") },
+    }
+    stream.abort()
+}
+
+fn broker_fault(stream: TlsStream, mode: i64) -> void {
+    if mode == BAD_RETURN {
+        expect_mandatory(stream, "02000700000010003c0000000000000000000100800131ce", "0300070000000178ce")
+        send_hex(stream, RETURN ++ "0200070000000e003c000000000000000000010000ce" ++ ACK_ONE)
+        expect_client_abort(stream)
+        return
+    }
+    if mode == TRUNCATED_RETURN {
+        expect_mandatory(stream, "02000700000010003c0000000000000000000100800131ce", "0300070000000178ce")
+        send_hex(stream, TRUNCATED_RETURN_FRAME)
+        expect_client_abort(stream)
+        return
+    }
+    expect_publish(stream)
+    if mode == TIMEOUT {
+        // Start an Ack frame but wait for the client to hit its own deadline.
+        send_hex(stream, "01000700")
+        expect_client_abort(stream)
+        return
+    }
+    if mode == RESET {
+        expect_client_abort(stream)
+        return
+    }
+    expect_publish(stream)
+    if mode == CHANNEL_CLOSE {
+        send_hex(stream, ACK_ONE ++ "01000700000014001400280194094e4f545f464f554e44003c0028ce")
+        expect_bytes(stream, "0100070000000400140029ce", "Channel.Close-Ok while a confirm is pending")
+        expect_client_abort(stream)
+        return
+    }
+    if mode == CONNECTION_CLOSE {
+        send_hex(stream, ACK_ONE ++ "01000000000013000a003201400853485554444f574e00000000ce")
+        expect_bytes(stream, "01000000000004000a0033ce", "Connection.Close-Ok while a confirm is pending")
+        expect_client_abort(stream)
+        return
+    }
+    assert_msg(mode == DISCONNECT, "known disconnect fixture")
+    send_hex(stream, ACK_ONE ++ "0100070000000d003c0050")
+    stream.abort()
+}
+
+fn broker_owned_return(stream: TlsStream) -> void {
+    let header = "02000700000010003c0000000000000000000200800131ce"
+    let body = "030007000000027879ce"
+    expect_mandatory(stream, header, body)
+    // The return metadata exceeds the parser's original 32-byte allocation.
+    send_hex(stream, LONG_RETURN ++ header ++ body ++ ACK_ONE)
+    broker_close(stream)
+}
+
+fn broker_flow(stream: TlsStream) -> void {
+    expect_publish(stream)
+    send_hex(stream, FLOW_OFF)
+    expect_bytes(stream, FLOW_OK_OFF, "Channel.Flow-Ok pauses the channel")
+    send_hex(stream, ACK_ONE ++ FLOW_ON)
+    expect_bytes(stream, FLOW_OK_ON, "Channel.Flow-Ok resumes the channel")
+    expect_publish(stream)
+    send_hex(stream, ACK_TWO)
+    broker_close(stream)
+}
+
+fn keel_vthread_entry(mode: i64, arg: i64) -> void {
+    let ready = Channel.from_task_arg(arg) orelse { return fail[void]("borrow broker port channel") }
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| { return fail[void]("bind local broker") }
+    defer listener.close()
+    ready.send(listener.port) catch |_| { return fail[void]("publish broker port") }
+    let mut tcp = listener.accept() catch |_| { return fail[void]("accept local broker connection") }
+    let stream = TlsStream.accept(tcp, TlsServerConfig.create(CERTS ++ "server.pem", CERTS ++ "server.key")) catch |_| {
+        tcp.close()
+        return fail[void]("loopback TLS handshake")
+    }
+    broker_handshake(stream)
+
+    expect_bytes(stream, "010007000000050014000a00ce", "Channel.Open")
+    send_hex(stream, "010007000000080014000b00000000ce")
+    if mode == BATCH {
+        expect_bytes(stream, "010007000000050055000a01ce", "Confirm.Select with nowait set")
+        broker_batch(stream)
+        return
+    }
+    expect_bytes(stream, "010007000000050055000a00ce", "Confirm.Select with nowait clear")
+    send_hex(stream, HEARTBEAT)
+    expect_bytes(stream, HEARTBEAT, "client handles heartbeat before Confirm.Select-Ok")
+    send_hex(stream, "010007000000040055000bce")
+    if mode == ACK {
+        expect_publish(stream)
+        send_hex(stream, ACK_ONE)
+        broker_close(stream)
+    } else if mode == OWNED_RETURN {
+        broker_owned_return(stream)
+    } else if mode == FLOW {
+        broker_flow(stream)
+    } else { broker_fault(stream, mode) }
+}
+
+fn launch(mgr: TaskMgr, ready: Channel, mode: i64) -> TaskScope {
+    let scope = TaskScope.create(mgr, deadline())
+    scope.spawn(mode, ready.task_arg()) catch |_| { return fail[TaskScope]("spawn broker") }
+    return scope
+}
+
+fn open_channel(ready: Channel, window: i64, nowait: bool) -> AmqpConfirmChannel {
+    let port = ready.recv() catch |_| { return fail[AmqpConfirmChannel]("read broker port") }
+    let url = "amqps://alice:p%40ss@127.0.0.1:" ++ fmt_i64(port) ++ "/%2Fprod"
+    let tls = AmqpTlsConfig.create(CERTS ++ "ca.pem").with_deadline_ns(deadline() as u64)
+    let session = AmqpTlsSession.connect(url, Some(tls)) catch |_| { return fail[AmqpConfirmChannel]("connect to broker") }
+    return AmqpConfirmChannel.open(session, 7, window, nowait, deadline()) catch |_| {
+        return fail[AmqpConfirmChannel]("open confirms channel")
+    }
+}
+
+fn sequence(result: Result[u64, ConfirmError]) -> u64 {
+    return result catch |_| { return fail[u64]("publish") }
+}
+
+fn confirmation(result: Result[PublishConfirmation, ConfirmError]) -> PublishConfirmation {
+    return result catch |_| { return fail[PublishConfirmation]("wait for confirmation") }
+}
+
+fn returned(body_size: u64) -> Option[ReturnedPublish] {
+    return Some(ReturnedPublish {
+        reply_code: 312, reply_text: "NO_ROUTE", exchange: "", routing_key: "key", body_size: body_size,
+    })
+}
+
+fn long_returned(body_size: u64) -> Option[ReturnedPublish] {
+    return Some(ReturnedPublish {
+        reply_code: 312, reply_text: "NO_ROUTE_LONG_REPLY_TEXT", exchange: "returns.long",
+        routing_key: "long.routing.key", body_size: body_size,
+    })
+}
+
+fn test_ack(mgr: TaskMgr, ready: Channel) -> void {
+    let scope = launch(mgr, ready, ACK)
+    defer scope.destroy()
+    let mut channel = open_channel(ready, 2, false)
+    defer channel.destroy()
+    assert_msg(channel.next_publish_seqno() == 1, "confirmation sequence starts at one")
+    let body = from_hex("78")
+    defer body.destroy()
+    let seqno = sequence(channel.publish("", "key", body, "", false))
+    let result = confirmation(channel.wait_for_seqno(seqno, deadline()))
+    assert_msg(result.seqno == 1 && result.outcome == ConfirmOutcome.Ack, "broker Ack settled the publish")
+    channel.close() catch |_| { return fail[void]("close confirms connection") }
+    assert_msg(scope.join() == 0, "broker completed Ack exchange")
+}
+
+fn test_batch(mgr: TaskMgr, ready: Channel) -> void {
+    let scope = launch(mgr, ready, BATCH)
+    defer scope.destroy()
+    let mut channel = open_channel(ready, 3, true)
+    defer channel.destroy()
+    let body = from_hex("78")
+    defer body.destroy()
+    let pair = from_hex("7879")
+    defer pair.destroy()
+    assert_msg(sequence(channel.publish("", "key", body, "", false)) == 1, "ordinary publish")
+    assert_msg(sequence(channel.publish("", "key", pair, "text/plain", true)) == 2, "first mandatory publish")
+    assert_msg(sequence(channel.publish("", "key", pair, "text/plain", true)) == 3, "second mandatory publish")
+    assert_msg(channel.publish("", "key", body, "", false) == Err(ConfirmError.WindowFull), "window applies backpressure")
+    assert_msg(channel.next_publish_seqno() == 4 && channel.inflight() == 3, "blocked publish makes no changes")
+    channel.wait_for_capacity(deadline()) catch |_| { return fail[void]("wait for window capacity") }
+    assert_msg(channel.inflight() == 2, "one Ack opened capacity despite a future bulk tag")
+    assert_msg(sequence(channel.publish("", "key", body, "", false)) == 4, "publish uses the freed slot")
+
+    // The duplicate Nack and all four Return frames leave the settlement pending.
+    for _index in 0..5 {
+        channel.poll(deadline()) catch |_| { return fail[void]("poll duplicate settlement or return") }
+        assert_msg(channel.inflight() == 3, "return does not retire an in-flight publish")
+    }
+    let results = channel.wait_for_all(deadline()) catch |_| { return fail[void]("wait for batch") }
+    defer results.destroy()
+    assert_msg(results.len() == 4, "wait-for-all collects every unconsumed result")
+    let first = results.iter_get(0)
+    let second = results.iter_get(1)
+    let third = results.iter_get(2)
+    let fourth = results.iter_get(3)
+    assert_msg(first.seqno == 1 && first.outcome == ConfirmOutcome.Nack, "multiple Nack through sequence one")
+    assert_msg(second.seqno == 2 && second.outcome == ConfirmOutcome.Ack && second.returned == None,
+        "the routed publish retains its Ack despite the duplicate Nack")
+    assert_msg(third.seqno == 3 && third.outcome == ConfirmOutcome.Ack && third.returned == returned(2),
+        "return matches the message-id for sequence three despite identical publish content")
+    assert_msg(fourth.seqno == 4 && fourth.outcome == ConfirmOutcome.Ack, "zero bulk tag acknowledges remaining publishes")
+    assert_msg(channel.take_next() == None, "wait-for-all drains the completed results")
+
+    let empty = from_hex("")
+    defer empty.destroy()
+    let seqno = sequence(channel.publish("", "key", empty, "", true))
+    let result = confirmation(channel.wait_for_seqno(seqno, deadline()))
+    assert_msg(result.seqno == 5 && result.outcome == ConfirmOutcome.Ack && result.returned == returned(0),
+        "empty return completes with its header")
+    channel.close() catch |_| { return fail[void]("close batch connection") }
+    assert_msg(scope.join() == 0, "broker completed batch exchange")
+}
+
+fn test_timeout(mgr: TaskMgr, ready: Channel) -> void {
+    let scope = launch(mgr, ready, TIMEOUT)
+    defer scope.destroy()
+    let mut channel = open_channel(ready, 2, false)
+    defer channel.destroy()
+    let body = from_hex("78")
+    defer body.destroy()
+    let seqno = sequence(channel.publish("", "key", body, "", false))
+    assert_msg(channel.wait_for_seqno(seqno, monotonic_now_ns() - 1) == Err(ConfirmError.TimedOut),
+        "expired wait exits before reading")
+    assert_msg(channel.is_open() && channel.inflight() == 1, "pre-read timeout leaves the pending publish intact")
+
+    let results = channel.wait_for_all(monotonic_now_ns() + 200000000) catch |_| {
+        return fail[void]("collect terminal timeout result")
+    }
+    defer results.destroy()
+    assert_msg(results.len() == 1 && results.iter_get(0).outcome == ConfirmOutcome.Failed(ConfirmError.TimedOut),
+        "TLS read deadline fails outstanding confirms")
+    assert_msg(!channel.is_open() && channel.inflight() == 0, "timed-out partial frame closes confirms channel")
+    assert_msg(scope.join() == 0, "broker observed timeout closure")
+}
+
+fn test_owned_return(mgr: TaskMgr, ready: Channel) -> void {
+    let scope = launch(mgr, ready, OWNED_RETURN)
+    defer scope.destroy()
+    let mut channel = open_channel(ready, 2, false)
+    defer channel.destroy()
+    let body = from_hex("7879")
+    defer body.destroy()
+    let seqno = sequence(channel.publish("", "key", body, "", true))
+
+    // The return method must not retain text in the caller's temporary arena.
+    let arena = ArenaMgr.create(4096)
+    with (mem: arena) {
+        channel.poll(deadline()) catch |_| { return fail[void]("poll Basic.Return in temporary arena") }
+    }
+    arena.destroy()
+
+    // Consume the content header, body and settlement after the arena is gone.
+    for _index in 0..3 {
+        channel.poll(deadline()) catch |_| { return fail[void]("poll Basic.Return content after arena teardown") }
+    }
+    let result = confirmation(channel.wait_for_seqno(seqno, deadline()))
+    assert_msg(result.seqno == seqno && result.outcome == ConfirmOutcome.Ack && result.returned == long_returned(2),
+        "long return metadata survives the temporary arena and buffer growth")
+    channel.close() catch |_| { return fail[void]("close owned-return connection") }
+    assert_msg(scope.join() == 0, "broker completed owned-return exchange")
+}
+
+fn test_flow(mgr: TaskMgr, ready: Channel) -> void {
+    let scope = launch(mgr, ready, FLOW)
+    defer scope.destroy()
+    let mut channel = open_channel(ready, 2, false)
+    defer channel.destroy()
+    let body = from_hex("78")
+    defer body.destroy()
+    let first = sequence(channel.publish("", "key", body, "", false))
+
+    // Wait-for-seqno processes Channel.Flow before the settlement arrives.
+    let ack = confirmation(channel.wait_for_seqno(first, deadline()))
+    assert_msg(ack.outcome == ConfirmOutcome.Ack, "settlement is processed while paused")
+    assert_msg(!channel.is_active(), "broker paused the confirms channel")
+    assert_msg(channel.publish("", "key", body, "", false) == Err(ConfirmError.ChannelPaused),
+        "paused channel rejects new publishes")
+    assert_msg(channel.next_publish_seqno() == 2 && channel.inflight() == 0,
+        "paused publish makes no sequence changes")
+
+    channel.poll(deadline()) catch |_| { return fail[void]("poll Channel.Flow active") }
+    assert_msg(channel.is_active(), "broker resumed the confirms channel")
+    let second = sequence(channel.publish("", "key", body, "", false))
+    let resumed = confirmation(channel.wait_for_seqno(second, deadline()))
+    assert_msg(resumed.outcome == ConfirmOutcome.Ack, "publish succeeds after Channel.Flow resumes")
+    channel.close() catch |_| { return fail[void]("close flow connection") }
+    assert_msg(scope.join() == 0, "broker completed Channel.Flow exchange")
+}
+
+fn test_failure(mgr: TaskMgr, ready: Channel, mode: i64, expected: ConfirmError) -> void {
+    let scope = launch(mgr, ready, mode)
+    defer scope.destroy()
+    let mut channel = open_channel(ready, 2, false)
+    defer channel.destroy()
+    let body = from_hex("78")
+    defer body.destroy()
+    let mandatory = mode == BAD_RETURN || mode == TRUNCATED_RETURN
+    let mut seqno = sequence(channel.publish("", "key", body, "", mandatory))
+    if mode == CHANNEL_CLOSE || mode == DISCONNECT || mode == CONNECTION_CLOSE {
+        seqno = sequence(channel.publish("", "key", body, "", false))
+    }
+    if mode == RESET { channel.reset() }
+    let failed = confirmation(channel.wait_for_seqno(seqno, deadline()))
+    assert_msg(failed.seqno == seqno && failed.outcome == ConfirmOutcome.Failed(expected), "pending publish failed")
+    assert_msg(!channel.is_open() && channel.inflight() == 0, "failure drains the in-flight window")
+    assert_msg(channel.publish("", "key", body, "", mandatory) == Err(expected), "terminal cause stays visible")
+    if seqno == 2 {
+        let earlier = channel.take_next() orelse { return fail[void]("settled Ack survives the closure") }
+        assert_msg(earlier.seqno == 1 && earlier.outcome == ConfirmOutcome.Ack, "settled result survives the closure")
+    }
+    assert_msg(scope.join() == 0, "broker completed failure exchange")
+}
+
+fn main() -> void {
+    assert_msg(backend_available(), "TLS backend available")
+    let mgr = TaskMgr.isolated(1, 0)
+    defer mgr.destroy()
+    let ready = Channel.create(1)
+    defer ready.destroy()
+    test_ack(mgr, ready)
+    test_batch(mgr, ready)
+    test_owned_return(mgr, ready)
+    test_flow(mgr, ready)
+    test_timeout(mgr, ready)
+    test_failure(mgr, ready, CHANNEL_CLOSE, ConfirmError.Transport(AmqpTlsError.Broker(7, 404, "NOT_FOUND", 60, 40)))
+    test_failure(mgr, ready, CONNECTION_CLOSE, ConfirmError.Transport(AmqpTlsError.Broker(0, 320, "SHUTDOWN", 0, 0)))
+    test_failure(mgr, ready, DISCONNECT, ConfirmError.Transport(AmqpTlsError.Tls(TlsErr.IoFailed)))
+    test_failure(mgr, ready, RESET, ConfirmError.Reset)
+    test_failure(mgr, ready, BAD_RETURN, ConfirmError.Protocol("invalid Basic.Return content header"))
+    test_failure(mgr, ready, TRUNCATED_RETURN, ConfirmError.Protocol("truncated AMQP fields"))
+}

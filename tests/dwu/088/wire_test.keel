@@ -1,0 +1,144 @@
+//! Independent method payload fixtures and reply validation.
+
+import x.amqp.binding.{
+    FieldTable, FieldValue, decode_queue_bind_ok, decode_queue_unbind_ok,
+    encode_queue_bind, encode_queue_bind_ok, encode_queue_unbind, encode_queue_unbind_ok,
+}
+import x.amqp.tls.{AmqpTlsError, AmqpTlsFrame}
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
+import std.encoding.{ByteString, hex_decode}
+import std.text.scan.{byte_len}
+
+const ARGUMENTS_HEX: String = "0000005d0662696e617279780000000200ff06636f6e666967460000000a07656e61626c65647401046c69737441000000185662ff73fffe643ff800000000000054000000000000007b016e49fffffffd07782d6d617463685300000003616c6c"
+
+fn fail[T](message: String) -> T {
+    assert_msg(false, message)
+    return fail[T](message)
+}
+
+fn fixture(hex: String) -> ByteBuffer {
+    let decoded = hex_decode(hex) catch |_| { return fail[ByteBuffer]("invalid hex fixture") }
+    return decoded.to_bytes() catch |_| { return fail[ByteBuffer]("fixture allocation failed") }
+}
+
+fn expect_hex(payload: ByteBuffer, hex: String) -> void {
+    let expected = fixture(hex)
+    defer expected.destroy()
+    assert_msg(payload.eq(expected), "exact AMQP method payload")
+}
+
+fn arguments() -> Result[FieldTable, AmqpTlsError] {
+    let args = try FieldTable.create()
+    populate(args) catch |e| { args.destroy(); return Err(e) }
+    return Ok(args)
+}
+
+fn populate(args: FieldTable) -> Result[void, AmqpTlsError] {
+    try args.set("x-match", FieldValue.Text("all"))
+    try args.set("n", FieldValue.Int32(42))
+    try args.set("n", FieldValue.Int32(-3))
+
+    let config = try FieldTable.create()
+    defer config.destroy()
+    try config.set("enabled", FieldValue.Bool(true))
+    try args.set("config", FieldValue.Table(config))
+    try config.set("enabled", FieldValue.Bool(false))
+
+    let binary = fixture("00ff")
+    defer binary.destroy()
+    try args.set("binary", FieldValue.Binary(ByteString.from_bytes(binary)))
+    binary.clear()
+
+    let list = Vec[FieldValue].with_capacity(5)
+    defer list.destroy()
+    list.push(FieldValue.Void)
+    list.push(FieldValue.Int8(-1))
+    list.push(FieldValue.Int16(-2))
+    list.push(FieldValue.Float64Bits(0x3ff8000000000000))
+    list.push(FieldValue.Timestamp(123))
+    try args.set("list", FieldValue.Array(list))
+    list.clear()
+    return Ok(void)
+}
+
+fn check_requests() -> Result[void, AmqpTlsError] {
+    let args = try arguments()
+    defer args.destroy()
+    assert_msg(args.len() == 5 && args.contains("n") && !args.contains("N"), "field map replacement and lookup")
+    let bind = try encode_queue_bind("q", "ex", "a.*", false, args)
+    defer bind.destroy()
+    expect_hex(bind, "003200140000017102657803612e2a00" ++ ARGUMENTS_HEX)
+
+    let nowait = try encode_queue_bind("q", "ex", "a.*", true, args)
+    defer nowait.destroy()
+    expect_hex(nowait, "003200140000017102657803612e2a01" ++ ARGUMENTS_HEX)
+
+    let unbind = try encode_queue_unbind("q", "ex", "a.*", args)
+    defer unbind.destroy()
+    expect_hex(unbind, "003200320000017102657803612e2a" ++ ARGUMENTS_HEX)
+
+    let empty = try FieldTable.create()
+    defer empty.destroy()
+    let implicit = try encode_queue_bind("", "ex", "", false, empty)
+    defer implicit.destroy()
+    expect_hex(implicit, "00320014000000026578000000000000")
+
+    let mut key = "é"
+    for _ in 0..126 { key = key ++ "é" }
+    key = key ++ "c"
+    assert_msg(byte_len(key) == 255, "boundary key has 255 UTF-8 bytes")
+    let boundary = try encode_queue_unbind("q", "ex", key, empty)
+    defer boundary.destroy()
+    assert_msg(boundary.at(11) == Some(255 as u8), "shortstr byte length uses the full unsigned octet")
+    match encode_queue_bind("q", "ex", key ++ "d", false, empty) {
+        Err(AmqpTlsError.Invalid(_)) => {},
+        Ok(payload) => { payload.destroy(); fail[void]("oversized routing key accepted") },
+        Err(_) => { fail[void]("incorrect routing key error") },
+    }
+    match args.set("", FieldValue.Void) {
+        Err(AmqpTlsError.Invalid(_)) => {},
+        _ => { fail[void]("empty field name accepted") },
+    }
+    return Ok(void)
+}
+
+fn protocol_error(result: Result[void, AmqpTlsError]) -> void {
+    match result {
+        Err(AmqpTlsError.Protocol(_)) => {},
+        _ => { fail[void]("malformed response accepted") },
+    }
+}
+
+fn check_replies() -> Result[void, AmqpTlsError] {
+    let bind = try encode_queue_bind_ok()
+    defer bind.destroy()
+    let unbind = try encode_queue_unbind_ok()
+    defer unbind.destroy()
+    expect_hex(bind, "00320015")
+    expect_hex(unbind, "00320033")
+    let bind_ok = AmqpTlsFrame { kind: 1, channel: 7, payload: bind }
+    let unbind_ok = AmqpTlsFrame { kind: 1, channel: 7, payload: unbind }
+    try decode_queue_bind_ok(bind_ok, 7)
+    try decode_queue_unbind_ok(unbind_ok, 7)
+    protocol_error(decode_queue_bind_ok(bind_ok, 0))
+    protocol_error(decode_queue_bind_ok(bind_ok, 8))
+    protocol_error(decode_queue_unbind_ok(bind_ok, 7))
+    protocol_error(decode_queue_bind_ok(unbind_ok, 7))
+    protocol_error(decode_queue_bind_ok(AmqpTlsFrame { kind: 2, channel: 7, payload: bind }, 7))
+
+    let malformed = fixture("0032001500")
+    defer malformed.destroy()
+    protocol_error(decode_queue_bind_ok(AmqpTlsFrame { kind: 1, channel: 7, payload: malformed }, 7))
+    let truncated = fixture("003200")
+    defer truncated.destroy()
+    protocol_error(decode_queue_unbind_ok(AmqpTlsFrame { kind: 1, channel: 7, payload: truncated }, 7))
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    check_requests() catch |_| { fail[void]("Queue.Bind / Queue.Unbind encoding failed") }
+    check_replies() catch |_| { fail[void]("Queue.Bind-Ok / Queue.Unbind-Ok decoding failed") }
+    println("AMQP binding wire PASS")
+    return 0
+}
