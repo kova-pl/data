@@ -1,0 +1,281 @@
+package main
+
+import std.bytes.{Bytes}
+import std.crypto.{sha256_hex}
+import std.fs.{OsFs}
+import std.io.{Reactor}
+import std.mem.{__alloc_state, __free_state}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import x.blob.{BlobErr, BlobOperator, BlobPolicy, BlobPolicyConfig, FsBlob}
+
+extern "c" fn getenv(name: String) -> i64
+extern "c" fn setenv(name: String, value: String, overwrite: i32) -> i32
+extern "c" fn unsetenv(name: String) -> i32
+extern "c" fn mkdir(path: i64, mode: i32) -> i32
+extern "c" fn access(path: i64, mode: i32) -> i32
+extern "c" fn opendir(path: i64) -> i64
+extern "c" fn dirfd(dir: i64) -> i32
+extern "c" fn closedir(dir: i64) -> i32
+extern "c" fn mkdirat(dir: i32, name: String, mode: i32) -> i32
+extern "c" fn faccessat(dir: i32, name: String, mode: i32, flags: i32) -> i32
+extern "c" fn usleep(microseconds: u32) -> i32
+extern "c" fn preadv(fd: i32, vector: i64, count: i32, offset: i64) -> i64
+
+@repr(c) struct IoVector {
+    base: *mut u8,
+    length: usize,
+}
+
+fn positional_read(fd: i32, out: *mut u8, count: usize, offset: i64) -> i64 {
+    let vector = __alloc_state(sizeof[IoVector]())
+    assert_msg(vector != 0, "allocate test iovec")
+    defer __free_state(vector)
+    unsafe { ptr_store[IoVector](vector, 0, IoVector { base: out, length: count }) }
+    return unsafe { preadv(fd, vector, 1, offset) }
+}
+
+fn saturated_pread(gates: i64, fd: i32, out: *mut u8, count: usize, offset: i64) -> i64 {
+    let handle = unsafe { opendir(gates) }
+    assert_msg(handle != 0, "open saturation gates")
+    defer { assert_eq(unsafe { closedir(handle) } as i64, 0) }
+    let dir = unsafe { dirfd(handle) }
+    assert_eq(unsafe { mkdirat(dir, f"entered-{offset}", 448) } as i64, 0)
+    let mut waits = 0
+    while unsafe { faccessat(dir, "release", 0, 0) } != 0 {
+        assert_msg(waits < 15000, "timed out waiting for the saturation gate to release")
+        let _ = unsafe { usleep(1000) }
+        waits += 1
+    }
+    let result = positional_read(fd, out, count, offset)
+    assert_eq(result, count as i64)
+    assert_eq(unsafe { mkdirat(dir, f"finished-{offset}", 448) } as i64, 0)
+    return result
+}
+
+// Interpose gated payload reads. The remaining reads use real positional I/O.
+@export(abi: .c, symbol: "pread")
+fn gated_pread(fd: i32, out: *mut u8, count: usize, offset: i64) -> i64 {
+    let gates = unsafe { getenv("KDATA_BLOB_TEST_SATURATION") }
+    // An empty content type and the seven-byte key "stalled" give offset 47.
+    if gates != 0 && count == 749 && offset >= 47 && offset < 111 {
+        return saturated_pread(gates, fd, out, count, offset)
+    }
+    let entered = unsafe { getenv("KDATA_BLOB_TEST_ENTERED") }
+    let blocked = entered != 0 && count == 733 && offset == 48 &&
+        unsafe { mkdir(entered, 448) } == 0
+    if blocked {
+        let release = unsafe { getenv("KDATA_BLOB_TEST_RELEASE") }
+        let mut waits = 0
+        while waits < 2000 && unsafe { access(release, 0) } != 0 {
+            let _ = unsafe { usleep(1000) }
+            waits += 1
+        }
+    }
+    let result = positional_read(fd, out, count, offset)
+    if blocked && result == count as i64 {
+        let finished = unsafe { getenv("KDATA_BLOB_TEST_FINISHED") }
+        let _ = unsafe { mkdir(finished, 448) }
+    }
+    return result
+}
+
+fn verify_winning_read(cwd: OsFs, root: String, entered: String, finished: String) -> Result[void, BlobErr] {
+    let fs = try FsBlob.open(root)
+    defer fs.destroy()
+    let data = Bytes.owned_with_capacity(733) catch |_| { return Err(BlobErr.Corrupt) }
+    defer data.destroy()
+    data.set_len(733)
+    data.set(732, 37) catch |_| { return Err(BlobErr.Corrupt) }
+    let _ = try fs.put("blocking", data)
+
+    let mut config = BlobPolicyConfig.create()
+    config.max_concurrent = 2
+    config.hedge_after_ns = 100000000
+    let policy = BlobPolicy.create(fs, config)
+    defer policy.destroy()
+    let output = try policy.read("blocking", 733)
+    defer output.destroy()
+    assert_msg(cwd.exists(entered), "primary must enter the gated pread")
+    assert_msg(!cwd.exists(finished), "winner waited for the blocked pread")
+    assert_msg(output.eq(data), "hedge must return the complete payload")
+    assert_eq(policy.stats().hedges_won, 1)
+    assert_eq(policy.stats().active, 0)
+    try fs.delete("blocking")
+    return Ok(void)
+}
+
+fn blocked_filesystem_read() -> void {
+    let cwd = OsFs.open(".") catch |_| { assert_msg(false, "open cwd"); return }
+    defer cwd.destroy()
+    let root = cwd.temp_dir() catch |_| { assert_msg(false, "create filesystem root"); return }
+    defer { cwd.remove(root) catch |_| { assert_msg(false, "remove filesystem root") } }
+    let entered = root ++ "/entered"
+    let release = root ++ "/release"
+    let finished = root ++ "/finished"
+    assert_eq(unsafe { setenv("KDATA_BLOB_TEST_ENTERED", entered, 1) } as i64, 0)
+    assert_eq(unsafe { setenv("KDATA_BLOB_TEST_RELEASE", release, 1) } as i64, 0)
+    assert_eq(unsafe { setenv("KDATA_BLOB_TEST_FINISHED", finished, 1) } as i64, 0)
+    defer {
+        let _ = unsafe { unsetenv("KDATA_BLOB_TEST_ENTERED") }
+        let _ = unsafe { unsetenv("KDATA_BLOB_TEST_RELEASE") }
+        let _ = unsafe { unsetenv("KDATA_BLOB_TEST_FINISHED") }
+    }
+
+    verify_winning_read(cwd, root, entered, finished) catch |_| { assert_msg(false, "hedged filesystem read") }
+    assert_msg(!cwd.exists(finished), "destroying the policy or filesystem waited for the loser")
+    cwd.mkdir_all(release) catch |_| { assert_msg(false, "release blocked pread"); return }
+    let reactor = Reactor.create()
+    defer reactor.destroy()
+    let deadline = monotonic_now_ns() + 2000000000
+    while !cwd.exists(finished) && monotonic_now_ns() < deadline {
+        reactor.sleep_ns(1000000) catch |_| { assert_msg(false, "wait for worker to finish"); return }
+    }
+    assert_msg(cwd.exists(finished), "abandoned pread must finish using its retained descriptor")
+    cwd.remove(finished) catch |_| { assert_msg(false, "remove finished gate") }
+    cwd.remove(release) catch |_| { assert_msg(false, "remove release gate") }
+    cwd.remove(entered) catch |_| { assert_msg(false, "remove entered gate") }
+    assert_msg(!cwd.exists(root ++ "/.keel-blob-object-" ++ sha256_hex("blocking")),
+               "delete must unlink the blocking record")
+}
+
+fn wait_for_gates(cwd: OsFs, gates: String, stage: String) -> Result[void, BlobErr] {
+    let reactor = Reactor.create()
+    defer reactor.destroy()
+    let deadline = monotonic_now_ns() + 5000000000
+    let mut offset = 47
+    while offset < 111 {
+        let path = f"{gates}/{stage}-{offset}"
+        while !cwd.exists(path) {
+            if monotonic_now_ns() >= deadline { return Err(BlobErr.TimedOut) }
+            reactor.sleep_ns(1000000) catch |_| { return Err(BlobErr.Corrupt) }
+        }
+        offset += 1
+    }
+    return Ok(void)
+}
+
+fn abandon_saturated_reads(cwd: OsFs, root: String, gates: String) -> Result[void, BlobErr] {
+    let fs = try FsBlob.open(root)
+    defer fs.destroy()
+    let workers = TaskMgr.isolated(4, 64)
+    defer workers.destroy()
+    let scope = TaskScope.create(workers, 0)
+    defer {
+        scope.cancel()
+        scope.destroy()
+    }
+    let mut index = 0
+    while index < 64 {
+        let offset = index
+        scope.spawn(move || {
+            match fs.read_range("stalled", offset, 749) {
+                Err(error) => assert_msg(error == BlobErr.Canceled, "abandon a gated read"),
+                Ok(data) => {
+                    data.destroy()
+                    assert_msg(false, "gated read returned before release")
+                },
+            }
+        }) catch |_| { return Err(BlobErr.Corrupt) }
+        index += 1
+    }
+    try wait_for_gates(cwd, gates, "entered")
+    scope.cancel()
+    assert_eq(scope.join(), -1)
+    return Ok(void)
+}
+
+fn verify_root_isolation(cwd: OsFs, root: String, healthy_root: String, gates: String) -> Result[void, BlobErr] {
+    // Keep only the snapshot alive across cancellation and root teardown.
+    using let mut reader = {
+        let fs = try FsBlob.open(root)
+        defer fs.destroy()
+        let data = Bytes.owned_with_capacity(900) catch |_| { return Err(BlobErr.Corrupt) }
+        defer data.destroy()
+        data.set_len(900)
+        let _ = try fs.put("stalled", data)
+        try fs.get_reader("stalled")
+    }
+    let healthy = try FsBlob.open(healthy_root)
+    defer healthy.destroy()
+    let input = Bytes.owned_from_str("healthy") catch |_| { return Err(BlobErr.Corrupt) }
+    defer input.destroy()
+    let tag = try healthy.put_with("healthy", input, PutOpts.create_only("text/plain"))
+
+    try abandon_saturated_reads(cwd, root, gates)
+    match reader.read_all(900) {
+        Err(error) => assert_msg(error == BlobErr.RateLimited, "snapshot shares its original root's worker limit"),
+        Ok(data) => {
+            data.destroy()
+            assert_msg(false, "saturated root admitted another payload read")
+        },
+    }
+    reader.close()
+    let reopened = try FsBlob.open(root ++ "/.")
+    defer reopened.destroy()
+    match reopened.stat("stalled") {
+        Err(error) => assert_msg(error == BlobErr.RateLimited, "reopened root shares the worker limit"),
+        Ok(_) => assert_msg(false, "saturated root admitted another snapshot open"),
+    }
+    let info = try healthy.stat("healthy")
+    assert_eq(info.etag, tag)
+    assert_eq(info.content_type, "text/plain")
+    let output = try healthy.read("healthy", 7)
+    defer output.destroy()
+    assert_msg(output.eq(input), "healthy root must read while the first root is saturated")
+    assert_msg(!cwd.exists(gates ++ "/finished-47"), "stalled workers must still hold their slots")
+
+    cwd.mkdir_all(gates ++ "/release") catch |_| { return Err(BlobErr.Corrupt) }
+    try wait_for_gates(cwd, gates, "finished")
+    let reactor = Reactor.create()
+    defer reactor.destroy()
+    let deadline = monotonic_now_ns() + 5000000000
+    while true {
+        match reopened.stat("stalled") {
+            Ok(info) => {
+                assert_eq(info.size, 900)
+                return Ok(void)
+            },
+            Err(error) => {
+                if error != BlobErr.RateLimited { return Err(error) }
+            },
+        }
+        if monotonic_now_ns() >= deadline { return Err(BlobErr.TimedOut) }
+        reactor.sleep_ns(1000000) catch |_| { return Err(BlobErr.Corrupt) }
+    }
+    return Err(BlobErr.Corrupt)
+}
+
+fn filesystem_worker_isolation() -> void {
+    let cwd = OsFs.open(".") catch |_| { assert_msg(false, "open cwd"); return }
+    defer cwd.destroy()
+    let root = cwd.temp_dir() catch |_| { assert_msg(false, "create stalled root"); return }
+    let healthy = cwd.temp_dir() catch |_| { assert_msg(false, "create healthy root"); return }
+    let gates = cwd.temp_dir() catch |_| { assert_msg(false, "create saturation gates"); return }
+    assert_eq(unsafe { setenv("KDATA_BLOB_TEST_SATURATION", gates, 1) } as i64, 0)
+    verify_root_isolation(cwd, root, healthy, gates) catch |_| { assert_msg(false, "isolate read worker limits") }
+    assert_eq(unsafe { unsetenv("KDATA_BLOB_TEST_SATURATION") } as i64, 0)
+    let mut offset = 47
+    while offset < 111 {
+        cwd.remove(f"{gates}/entered-{offset}") catch |_| { assert_msg(false, "remove worker entry gate") }
+        cwd.remove(f"{gates}/finished-{offset}") catch |_| { assert_msg(false, "remove worker finish gate") }
+        offset += 1
+    }
+    cwd.remove(gates ++ "/release") catch |_| { assert_msg(false, "remove saturation release gate") }
+    cwd.remove(gates) catch |_| { assert_msg(false, "remove saturation gates") }
+    cwd.remove(root ++ "/.keel-blob-object-" ++ sha256_hex("stalled")) catch |_| {
+        assert_msg(false, "remove stalled record")
+    }
+    cwd.remove(healthy ++ "/.keel-blob-object-" ++ sha256_hex("healthy")) catch |_| {
+        assert_msg(false, "remove healthy record")
+    }
+    cwd.remove(root) catch |_| { assert_msg(false, "remove stalled root") }
+    cwd.remove(healthy) catch |_| { assert_msg(false, "remove healthy root") }
+}
+
+fn main() -> void {
+    blocked_filesystem_read()
+    filesystem_worker_isolation()
+}
+
+test "filesystem hedge returns while the primary is in pread" { blocked_filesystem_read() }
+test "abandoned filesystem reads only saturate their own root" { filesystem_worker_isolation() }

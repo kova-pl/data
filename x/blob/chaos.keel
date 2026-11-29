@@ -1,0 +1,223 @@
+//! Repeatable fault injection for testing blob callers and policies.
+
+package x.blob
+
+import operator
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.io.{Reactor}
+import std.sync.{Mutex}
+import std.task.{is_canceled}
+
+pub struct ChaosConfig {
+    pub seed: u64,
+    pub io_failure_per_million: u32,
+    pub rate_limit_per_million: u32,
+    pub latency_per_million: u32,
+    pub latency_ns: i64,
+    pub partial_read_per_million: u32,
+    pub partial_max_bytes: i64,
+}
+
+impl ChaosConfig {
+    pub fn create(seed: u64) -> ChaosConfig {
+        return ChaosConfig {
+            seed: seed, io_failure_per_million: 0, rate_limit_per_million: 0,
+            latency_per_million: 0, latency_ns: 0, partial_read_per_million: 0, partial_max_bytes: 0,
+        }
+    }
+}
+
+pub fn blob_mix_seed(seed: u64) -> u64 {
+    let step = (seed ^ (seed >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    let next = (step ^ (step >> 27)).wrapping_mul(0x94d049bb133111eb)
+    return next ^ (next >> 31)
+}
+
+fn blob_chaos_before(self: ChaosBlob, read: bool) -> Result[i64, BlobErr] {
+    let cfg = self.config
+    if is_canceled() { return Err(BlobErr.Canceled) }
+    // Consume exactly one sequence number per operation, before any sleep.
+    let seq = self.sequence.update(|value| value.wrapping_add(1))
+    let first = blob_mix_seed(cfg.seed.wrapping_add(seq.wrapping_mul(0x9e3779b97f4a7c15)))
+    let second = blob_mix_seed(first)
+    if (first % 1000000) < cfg.latency_per_million as u64 {
+        try blob_sleep(self.reactor, cfg.latency_ns)
+    }
+    let roll = (first >> 32) % 1000000
+    if roll < cfg.io_failure_per_million as u64 { return Err(BlobErr.Corrupt) }
+    if roll - cfg.io_failure_per_million as u64 < cfg.rate_limit_per_million as u64 {
+        return Err(BlobErr.RateLimited)
+    }
+    if read && (second % 1000000) < cfg.partial_read_per_million as u64 {
+        return Ok(if cfg.partial_max_bytes < 0 { 0 } else { cfg.partial_max_bytes })
+    }
+    return Ok(9223372036854775807)
+}
+
+struct ChaosReadSource {
+    inner: dyn BlobReadSource,
+    chaos: ChaosBlob,
+}
+
+impl BlobReadSource for ChaosReadSource {
+    fn read_into(self, offset: i64, dst: []mut u8) -> Result[usize, BlobErr] {
+        let limit = try blob_chaos_before(self.chaos, true)
+        let count = if limit < dst.len { limit } else { dst.len }
+        return self.inner.read_into(offset, dst[0..count])
+    }
+
+    fn read_bytes(self, offset: i64, count: i64) -> Result[Bytes, BlobErr] {
+        let limit = try blob_chaos_before(self.chaos, true)
+        return self.inner.read_bytes(offset, if limit < count { limit } else { count })
+    }
+
+    fn close(self) -> void { self.inner.close() }
+}
+
+struct ChaosUploadStage {
+    inner: dyn BlobUploadStage,
+    chaos: ChaosBlob,
+}
+
+impl BlobUploadStage for ChaosUploadStage {
+    fn append(self, part: Bytes) -> Result[void, BlobErr] {
+        let _ = try blob_chaos_before(self.chaos, false)
+        return self.inner.append(part)
+    }
+
+    fn commit(self) -> Result[String, BlobErr] {
+        let _ = try blob_chaos_before(self.chaos, false)
+        return self.inner.commit()
+    }
+
+    fn abort(self) -> void { self.inner.abort() }
+}
+
+impl BlobReader {
+    fn inject_faults(mut self, chaos: ChaosBlob) -> void {
+        self.source = ChaosReadSource { inner: self.source, chaos: chaos }
+    }
+}
+
+impl MultipartWriter {
+    fn inject_faults(mut self, chaos: ChaosBlob) -> void {
+        self.stage = ChaosUploadStage { inner: self.stage, chaos: chaos }
+    }
+}
+
+fn blob_chaos_reader(self: ChaosBlob, key: String, max_bytes: i64) -> Result[BlobReader, BlobErr] {
+    let _ = try blob_chaos_before(self, false)
+    using let mut reader = try self.inner.get_reader_bounded(key, max_bytes)
+    reader.inject_faults(self)
+    return Ok(move reader)
+}
+
+// The underlying operator must outlive this decorator. Keep this decorator
+// alive until its operations, readers, and upload stages have finished.
+pub struct ChaosBlob {
+    inner: dyn BlobOperator,
+    config: ChaosConfig,
+    sequence: Mutex[u64],
+    reactor: Reactor,
+}
+
+impl ChaosBlob {
+    pub fn create(inner: dyn BlobOperator, config: ChaosConfig) -> ChaosBlob {
+        return ChaosBlob { inner: inner, config: config, sequence: Mutex[u64].create(0), reactor: Reactor.create() }
+    }
+
+    pub fn destroy(self) -> void {
+        let sequence = self.sequence
+        let reactor = self.reactor
+        sequence.destroy()
+        reactor.destroy()
+    }
+}
+
+impl BlobOperator for ChaosBlob {
+    pub fn capability(self) -> BlobCapability { return self.inner.capability() }
+
+    pub fn read_range_into(self, key: String, offset: i64, dst: []mut u8) -> Result[usize, BlobErr] {
+        if !self.inner.capability().read_range { return Err(BlobErr.UnsupportedCapability) }
+        let limit = try blob_chaos_before(self, true)
+        let count = if limit < dst.len { limit } else { dst.len }
+        return self.inner.read_range_into(key, offset, dst[0..count])
+    }
+
+    pub fn read_range(self, key: String, offset: i64, max_bytes: i64) -> Result[Bytes, BlobErr] {
+        if !self.inner.capability().read_range { return Err(BlobErr.UnsupportedCapability) }
+        let limit = try blob_chaos_before(self, true)
+        return self.inner.read_range(key, offset, if limit < max_bytes { limit } else { max_bytes })
+    }
+
+    pub fn stat(self, key: String) -> Result[BlobStat, BlobErr] {
+        if !self.inner.capability().stat { return Err(BlobErr.UnsupportedCapability) }
+        let _ = try blob_chaos_before(self, false)
+        return self.inner.stat(key)
+    }
+
+    pub fn get_reader(self, key: String) -> Result[BlobReader, BlobErr] {
+        return blob_chaos_reader(self, key, 9223372036854775807)
+    }
+
+    pub fn get_reader_bounded(self, key: String, max_bytes: i64) -> Result[BlobReader, BlobErr] {
+        return blob_chaos_reader(self, key, max_bytes)
+    }
+
+    pub fn read(self, key: String, max_bytes: i64) -> Result[Bytes, BlobErr] {
+        using let mut reader = try blob_chaos_reader(self, key, max_bytes)
+        return reader.read_all(max_bytes)
+    }
+
+    pub fn put(self, key: String, data: Bytes) -> Result[String, BlobErr] {
+        return self.put_with(key, data, PutOpts.plain())
+    }
+
+    pub fn put_with(self, key: String, data: Bytes, opts: PutOpts) -> Result[String, BlobErr] {
+        let capability = self.inner.capability()
+        if (opts.if_none_match_star && !capability.write_if_none_match) ||
+           (opts.if_match_etag != None && !capability.write_if_match) {
+            return Err(BlobErr.UnsupportedCapability)
+        }
+        let _ = try blob_chaos_before(self, false)
+        return self.inner.put_with(key, data, opts)
+    }
+
+    pub fn open_multipart_writer(self, key: String, content_type: String) -> Result[MultipartWriter, BlobErr] {
+        return self.open_multipart_writer_with(key, content_type, PutOpts.plain())
+    }
+
+    pub fn open_multipart_writer_with(self, key: String, content_type: String,
+                                      opts: PutOpts) -> Result[MultipartWriter, BlobErr] {
+        let capability = self.inner.capability()
+        if !capability.write_multipart ||
+           (opts.if_none_match_star && !capability.write_if_none_match) ||
+           (opts.if_match_etag != None && !capability.write_if_match) {
+            return Err(BlobErr.UnsupportedCapability)
+        }
+        let _ = try blob_chaos_before(self, false)
+        using let mut writer = try self.inner.open_multipart_writer_with(key, content_type, opts)
+        writer.inject_faults(self)
+        return Ok(move writer)
+    }
+
+    pub fn delete(self, key: String) -> Result[void, BlobErr] {
+        if !self.inner.capability().delete { return Err(BlobErr.UnsupportedCapability) }
+        let _ = try blob_chaos_before(self, false)
+        return self.inner.delete(key)
+    }
+
+    pub fn list_prefix(self, prefix: String) -> Result[Vec[BlobEntry], BlobErr] {
+        if !self.inner.capability().list_prefix { return Err(BlobErr.UnsupportedCapability) }
+        let _ = try blob_chaos_before(self, false)
+        return self.inner.list_prefix(prefix)
+    }
+
+    pub fn presign(self, key: String, ttl_seconds: i64) -> Result[String, BlobErr] {
+        if !self.inner.capability().presign { return Err(BlobErr.UnsupportedCapability) }
+        let _ = try blob_chaos_before(self, false)
+        return self.inner.presign(key, ttl_seconds)
+    }
+}
