@@ -1,0 +1,113 @@
+//! INSERT, UPDATE, DELETE, and conflict actions.
+
+package x.pg.query
+
+import arena
+import expr
+
+pub struct PgInsert {
+    pub target: PgFragment,
+    pub source: PgFragment,
+    pub columns: Option[PgFragment] = None,
+    pub conflict: Option[PgFragment] = None,
+    pub returning: Option[PgFragment] = None,
+}
+
+pub struct PgUpdate {
+    pub target: PgFragment,
+    pub assignments: PgFragment,
+    pub source: Option[PgFragment] = None,
+    pub predicate: Option[PgFragment] = None,
+    pub returning: Option[PgFragment] = None,
+}
+
+pub struct PgDelete {
+    pub target: PgFragment,
+    pub source: Option[PgFragment] = None,
+    pub predicate: Option[PgFragment] = None,
+    pub returning: Option[PgFragment] = None,
+}
+
+// Index inference takes a column or expression list and an optional predicate.
+pub enum PgConflictTarget {
+    Index(PgFragment, Option[PgFragment]),
+    Constraint(String),
+}
+
+pub struct PgValuesRow {
+    width: i64,
+    fragment: PgFragment,
+}
+
+impl PgQueryBuilder {
+    pub fn row(self, items: []PgFragment) -> PgValuesRow {
+        return PgValuesRow { width: items.len, fragment: self.parens(self.list(items)) }
+    }
+
+    pub fn values(self, rows: []PgValuesRow) -> PgFragment {
+        if rows.len == 0 || rows[0].width == 0 { return self.invalid() }
+        let width = rows[0].width
+        let mut query = self.pair(self.text("VALUES "), rows[0].fragment)
+        for i in 1..rows.len {
+            let row = rows[i]
+            if row.width != width { return self.invalid() }
+            query = self.append(query, ", ", row.fragment)
+        }
+        return query
+    }
+
+    pub fn default_values(self) -> PgFragment { return self.text("DEFAULT VALUES") }
+    pub fn default_value(self) -> PgFragment { return self.text("DEFAULT") }
+
+    pub fn assign(self, column: String, value: PgFragment) -> PgFragment {
+        return self.append(self.name(column), " = ", value)
+    }
+
+    pub fn excluded(self, column: String) -> PgFragment {
+        return self.qualified(["excluded", column])
+    }
+
+    fn conflict_target(self, target: PgConflictTarget) -> PgFragment {
+        return match target {
+            PgConflictTarget.Index(items, predicate) => self.section(self.parens(items), " WHERE ", predicate),
+            PgConflictTarget.Constraint(name) => self.pair(self.text("ON CONSTRAINT "), self.name(name)),
+        }
+    }
+
+    pub fn conflict_update(
+        self, target: PgConflictTarget, assignments: PgFragment, predicate: Option[PgFragment],
+    ) -> PgFragment {
+        let clause = self.pair(self.text("ON CONFLICT "), self.conflict_target(target))
+        let update = self.append(clause, " DO UPDATE SET ", assignments)
+        return self.section(update, " WHERE ", predicate)
+    }
+
+    pub fn conflict_nothing(self, target: Option[PgConflictTarget]) -> PgFragment {
+        let mut clause = self.text("ON CONFLICT")
+        if let Some(value) = target { clause = self.append(clause, " ", self.conflict_target(value)) }
+        return self.pair(clause, self.text(" DO NOTHING"))
+    }
+
+    pub fn insert(self, spec: PgInsert) -> PgFragment {
+        let mut query = self.pair(self.text("INSERT INTO "), spec.target)
+        if let Some(columns) = spec.columns { query = self.append(query, " ", self.parens(columns)) }
+        query = self.append(query, " ", spec.source)
+        query = self.section(query, " ", spec.conflict)
+        return self.section(query, " RETURNING ", spec.returning)
+    }
+
+    pub fn update(self, spec: PgUpdate) -> PgFragment {
+        let mut query = self.pair(self.text("UPDATE "), spec.target)
+        query = self.append(query, " SET ", spec.assignments)
+        query = self.section(query, " FROM ", spec.source)
+        query = self.section(query, " WHERE ", spec.predicate)
+        return self.section(query, " RETURNING ", spec.returning)
+    }
+
+    pub fn delete(self, spec: PgDelete) -> PgFragment {
+        let mut query = self.pair(self.text("DELETE FROM "), spec.target)
+        query = self.section(query, " USING ", spec.source)
+        query = self.section(query, " WHERE ", spec.predicate)
+        return self.section(query, " RETURNING ", spec.returning)
+    }
+}

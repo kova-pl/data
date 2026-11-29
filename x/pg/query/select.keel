@@ -1,0 +1,97 @@
+//! SELECT, relation composition, and common table expressions.
+
+package x.pg.query
+
+import arena
+import expr
+
+pub enum PgDistinct { All, Distinct, On(PgFragment) }
+pub enum PgJoin { Inner, Left, Right, Full, Cross }
+pub enum PgLockWait { Wait, NoWait, SkipLocked }
+
+pub struct PgSelect {
+    pub projection: PgFragment,
+    pub distinct: PgDistinct = PgDistinct.All,
+    pub source: Option[PgFragment] = None,
+    pub predicate: Option[PgFragment] = None,
+    pub group_by: Option[PgFragment] = None,
+    pub having: Option[PgFragment] = None,
+    pub windows: Option[PgFragment] = None,
+    pub order_by: Option[PgFragment] = None,
+    pub limit: Option[PgFragment] = None,
+    pub offset: Option[PgFragment] = None,
+    pub lock: Option[PgFragment] = None,
+}
+
+impl PgQueryBuilder {
+    pub fn select(self, spec: PgSelect) -> PgFragment {
+        let mut query = self.text("SELECT ")
+        match spec.distinct {
+            PgDistinct.All => {},
+            PgDistinct.Distinct => { query = self.pair(query, self.text("DISTINCT ")) },
+            PgDistinct.On(items) => { query = self.pair(query, self.wrap("DISTINCT ON (", items, ") ")) },
+        }
+        query = self.pair(query, spec.projection)
+        query = self.section(query, " FROM ", spec.source)
+        query = self.section(query, " WHERE ", spec.predicate)
+        query = self.section(query, " GROUP BY ", spec.group_by)
+        query = self.section(query, " HAVING ", spec.having)
+        query = self.section(query, " WINDOW ", spec.windows)
+        query = self.section(query, " ORDER BY ", spec.order_by)
+        query = self.section(query, " LIMIT ", spec.limit)
+        query = self.section(query, " OFFSET ", spec.offset)
+        return self.section(query, " ", spec.lock)
+    }
+
+    pub fn subquery(self, query: PgFragment) -> PgFragment { return self.parens(query) }
+
+    pub fn lateral(self, source: PgFragment) -> PgFragment {
+        return self.pair(self.text("LATERAL "), source)
+    }
+
+    pub fn join(self, left: PgFragment, kind: PgJoin, right: PgFragment, on: Option[PgFragment]) -> PgFragment {
+        let keyword = match kind {
+            PgJoin.Inner => " JOIN ",
+            PgJoin.Left => " LEFT JOIN ",
+            PgJoin.Right => " RIGHT JOIN ",
+            PgJoin.Full => " FULL JOIN ",
+            PgJoin.Cross => " CROSS JOIN ",
+        }
+        // Preserve the join tree when PostgreSQL would associate joins left-to-right.
+        let mut source = self.append(self.group_join(left), keyword, self.group_join(right))
+        if let Some(predicate) = on {
+            if kind == PgJoin.Cross { return self.invalid() }
+            source = self.append(source, " ON ", predicate)
+        } else if kind != PgJoin.Cross {
+            return self.invalid()
+        }
+        source.is_join = source.root >= 0
+        return source
+    }
+
+    pub fn for_update(self, of_tables: []PgFragment, wait: PgLockWait) -> PgFragment {
+        let mut clause = self.text("FOR UPDATE")
+        if of_tables.len > 0 { clause = self.append(clause, " OF ", self.list(of_tables)) }
+        return match wait {
+            PgLockWait.Wait => clause,
+            PgLockWait.NoWait => self.pair(clause, self.text(" NOWAIT")),
+            PgLockWait.SkipLocked => self.pair(clause, self.text(" SKIP LOCKED")),
+        }
+    }
+
+    pub fn cte(self, name: String, columns: []String, statement: PgFragment) -> PgFragment {
+        let mut head = self.name(name)
+        if columns.len > 0 { head = self.append(head, " ", self.parens(self.identifiers(columns))) }
+        return self.append(head, " AS ", self.subquery(statement))
+    }
+
+    pub fn with_ctes(self, recursive: bool, definitions: []PgFragment, statement: PgFragment) -> PgFragment {
+        if definitions.len == 0 { return self.pair(self.empty(), statement) }
+        let keyword = if recursive { "WITH RECURSIVE " } else { "WITH " }
+        return self.append(self.pair(self.text(keyword), self.list(definitions)), " ", statement)
+    }
+
+    pub fn union_all(self, left: PgFragment, right: PgFragment) -> PgFragment {
+        return self.append(self.subquery(left), " UNION ALL ", self.subquery(right))
+    }
+}

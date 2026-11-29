@@ -1,0 +1,161 @@
+import x.pg.{PgParam}
+import x.pg.query.{
+    PgBuildError, PgBuiltinType, PgDirection, PgDistinct, PgJoin, PgLockWait,
+    PgNulls, PgOp, PgQueryBuilder, PgSelect,
+}
+import std.mem.{ArenaMgr}
+
+fn ctes_and_lock(q: PgQueryBuilder) -> Result[void, PgBuildError] {
+    let job = q.qualified(["j", "id"])
+    let owner = q.qualified(["j", "owner_id"])
+    let tenant = q.param(PgParam.Int(42))
+    let seed = q.select(PgSelect { projection: tenant })
+    let member = q.name("member")
+    let recurse = q.select(PgSelect {
+        projection: q.binary(member, PgOp.Add, q.param(PgParam.Int(1))),
+        source: Some(q.name("ids")),
+        predicate: Some(q.binary(member, PgOp.Lt, q.param(PgParam.Int(45)))),
+    })
+    let ids = q.cte("ids", ["member"], q.union_all(seed, recurse))
+
+    let status = q.qualified(["e", "status"])
+    let event = q.select(PgSelect {
+        projection: status,
+        source: Some(q.alias(q.name("events"), "e")),
+        predicate: Some(q.binary(q.qualified(["e", "job_id"]), PgOp.Eq, job)),
+        limit: Some(q.param(PgParam.Int(1))),
+    })
+    let events = q.lateral(q.alias(q.subquery(event), "latest"))
+    let jobs = q.alias(q.qualified(["app", "jobs"]), "j")
+    let from = q.join(jobs, PgJoin.Left, events, Some(q.all_of([])))
+    let eligible = q.any_of([
+        q.binary(owner, PgOp.Eq, tenant),
+        q.binary(q.qualified(["latest", "status"]), PgOp.ILike, q.param(PgParam.Text("ready%"))),
+    ])
+    let query = q.select(PgSelect {
+        projection: q.list([job, q.alias(tenant, "tenant")]),
+        source: Some(from),
+        predicate: Some(q.all_of([eligible, q.not(q.is_null(job))])),
+        order_by: Some(q.order_by(job, PgDirection.Asc, PgNulls.Last)),
+        limit: Some(q.param(PgParam.Int(10))),
+        offset: Some(q.param(PgParam.Int(2))),
+        lock: Some(q.for_update([q.name("j")], PgLockWait.SkipLocked)),
+    })
+    let built = try q.build(q.with_ctes(true, [ids], query))
+    assert_eq(built.sql, "WITH RECURSIVE \"ids\" (\"member\") AS ((SELECT $1) UNION ALL (SELECT (\"member\" + $2) FROM \"ids\" WHERE (\"member\" < $3))) SELECT \"j\".\"id\", $4 AS \"tenant\" FROM \"app\".\"jobs\" AS \"j\" LEFT JOIN LATERAL (SELECT \"e\".\"status\" FROM \"events\" AS \"e\" WHERE (\"e\".\"job_id\" = \"j\".\"id\") LIMIT $5) AS \"latest\" ON TRUE WHERE (((\"j\".\"owner_id\" = $6) OR (\"latest\".\"status\" ILIKE $7)) AND (NOT (\"j\".\"id\" IS NULL))) ORDER BY \"j\".\"id\" ASC NULLS LAST LIMIT $8 OFFSET $9 FOR UPDATE OF \"j\" SKIP LOCKED")
+    let expected = [42, 1, 45, 42, 1, 42, 0, 10, 2]
+    assert_eq(built.params.len(), 9)
+    for i in 0..9 {
+        match built.params.get(i) {
+            Some(PgParam.Int(value)) => { assert(i != 6); assert_eq(value, expected[i]) },
+            Some(PgParam.Text(value)) => { assert_eq(i, 6); assert_eq(value, "ready%") },
+            _ => assert_msg(false, "incorrect CTE/select parameter type"),
+        }
+    }
+    return Ok(void)
+}
+
+fn windows_and_json(q: PgQueryBuilder) -> Result[void, PgBuildError] {
+    let doc = q.name("doc")
+    let category = q.name("category")
+    let jsonb = q.builtin_type(PgBuiltinType.Jsonb)
+    let text_array = q.array_type(q.builtin_type(PgBuiltinType.Text))
+    let json = q.cast(q.param(PgParam.Json("{\"a\":1}")), jsonb)
+    let keys = q.cast(q.param(PgParam.Text("{a,b}")), text_array)
+    let key = q.param(PgParam.Text("a"))
+    let get = q.binary(doc, PgOp.JsonGet, key)
+    let value = q.binary(get, PgOp.JsonText, key)
+    let order = q.order_by(category, PgDirection.Desc, PgNulls.First)
+    let window = q.window_spec([category], [order])
+    let count = q.call(["count"], [q.star()])
+    let query = q.select(PgSelect {
+        projection: q.list([
+            category,
+            q.coalesce([q.call(["min"], [value]), q.param(PgParam.Text("fallback"))]),
+            q.over(q.call(["row_number"], []), window),
+            q.over(q.call(["rank"], []), q.name("w")),
+        ]),
+        distinct: PgDistinct.On(category),
+        source: Some(q.name("items")),
+        predicate: Some(q.all_of([
+            q.binary(doc, PgOp.Contains, json),
+            q.binary(doc, PgOp.ContainedBy, json),
+            q.binary(doc, PgOp.HasKey, key),
+            q.binary(doc, PgOp.HasAnyKey, keys),
+            q.binary(doc, PgOp.HasAllKeys, keys),
+            q.any_eq(category, q.param(PgParam.Text("{demo}"))),
+            q.binary(category, PgOp.SimilarTo, q.param(PgParam.Text("d%"))),
+        ])),
+        group_by: Some(category),
+        having: Some(q.binary(count, PgOp.Gt, q.param(PgParam.Int(0)))),
+        windows: Some(q.named_window("w", window)),
+        order_by: Some(order),
+    })
+    let built = try q.build(query)
+    assert_eq(built.sql, "SELECT DISTINCT ON (\"category\") \"category\", COALESCE(\"min\"(((\"doc\" -> $1) ->> $2)), $3), \"row_number\"() OVER (PARTITION BY \"category\" ORDER BY \"category\" DESC NULLS FIRST), \"rank\"() OVER \"w\" FROM \"items\" WHERE ((\"doc\" @> CAST($4 AS jsonb)) AND (\"doc\" <@ CAST($5 AS jsonb)) AND (\"doc\" ? $6) AND (\"doc\" ?| CAST($7 AS text[])) AND (\"doc\" ?& CAST($8 AS text[])) AND (\"category\" = ANY($9)) AND (\"category\" SIMILAR TO $10)) GROUP BY \"category\" HAVING (\"count\"(*) > $11) WINDOW \"w\" AS (PARTITION BY \"category\" ORDER BY \"category\" DESC NULLS FIRST) ORDER BY \"category\" DESC NULLS FIRST")
+    assert_eq(built.params.len(), 11)
+    let expected = ["a", "a", "fallback", "", "", "a", "{a,b}", "{a,b}", "{demo}", "d%", ""]
+    for i in 0..11 {
+        match built.params.get(i) {
+            Some(PgParam.Text(value)) => assert_eq(value, expected[i]),
+            Some(PgParam.Json(value)) => { assert(i == 3 || i == 4); assert_eq(value, "{\"a\":1}") },
+            Some(PgParam.Int(value)) => { assert_eq(i, 10); assert_eq(value, 0) },
+            _ => assert_msg(false, "incorrect JSON/window parameter type"),
+        }
+    }
+    return Ok(void)
+}
+
+fn additional_forms(q: PgQueryBuilder) -> Result[void, PgBuildError] {
+    let selected = q.select(PgSelect {
+        projection: q.star(),
+        source: Some(q.join(q.name("a"), PgJoin.Cross, q.name("b"), None)),
+        predicate: Some(q.any_of([])),
+        lock: Some(q.for_update([], PgLockWait.NoWait)),
+    })
+    let built = try q.build(q.with_ctes(false, [q.cte("a", [], q.select(PgSelect {
+        projection: q.param(PgParam.Bool(true)),
+    }))], selected))
+    assert_eq(built.sql, "WITH \"a\" AS (SELECT $1) SELECT * FROM \"a\" CROSS JOIN \"b\" WHERE FALSE FOR UPDATE NOWAIT")
+    assert_eq(built.params.len(), 1)
+    match built.params.get(0) {
+        Some(PgParam.Bool(value)) => assert(value),
+        _ => assert_msg(false, "expected boolean bind"),
+    }
+    let invalid = q.join(q.name("a"), PgJoin.Cross, q.name("b"), Some(q.all_of([])))
+    match q.build(invalid) {
+        Err(PgBuildError.InvalidShape) => {},
+        _ => assert_msg(false, "CROSS JOIN requires an omitted ON clause"),
+    }
+    return Ok(void)
+}
+
+fn nested_joins(q: PgQueryBuilder) -> Result[void, PgBuildError] {
+    let a = q.name("a")
+    let b = q.name("b")
+    let c = q.name("c")
+    let predicate = q.binary(q.qualified(["b", "id"]), PgOp.Eq, q.qualified(["c", "id"]))
+    let nested = q.join(b, PgJoin.Right, c, Some(predicate))
+
+    let right = try q.build(q.join(a, PgJoin.Cross, nested, None))
+    assert_eq(right.sql, "\"a\" CROSS JOIN (\"b\" RIGHT JOIN \"c\" ON (\"b\".\"id\" = \"c\".\"id\"))")
+    let left = try q.build(q.join(nested, PgJoin.Cross, a, None))
+    assert_eq(left.sql, "(\"b\" RIGHT JOIN \"c\" ON (\"b\".\"id\" = \"c\".\"id\")) CROSS JOIN \"a\"")
+    let aliased = try q.build(q.join(a, PgJoin.Cross, q.alias(nested, "bc"), None))
+    assert_eq(aliased.sql, "\"a\" CROSS JOIN (\"b\" RIGHT JOIN \"c\" ON (\"b\".\"id\" = \"c\".\"id\")) AS \"bc\"")
+    return Ok(void)
+}
+
+fn run(arena: ArenaMgr) -> Result[void, PgBuildError] {
+    let q = try PgQueryBuilder.create(arena)
+    try ctes_and_lock(q)
+    try windows_and_json(q)
+    try nested_joins(q)
+    return additional_forms(q)
+}
+
+fn main() -> void {
+    let arena = ArenaMgr.create(2 * 1024 * 1024)
+    defer arena.destroy()
+    run(arena) catch |_| { assert_msg(false, "select fixture failed to build") }
+}

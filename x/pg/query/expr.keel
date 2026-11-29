@@ -1,0 +1,219 @@
+//! Expressions, PostgreSQL types, and reusable relation fragments.
+
+package x.pg.query
+
+import arena
+
+pub enum PgOp {
+    Eq, Ne, Lt, Le, Gt, Ge,
+    Add, Sub, Mul, Div,
+    And, Or,
+    JsonGet, JsonText, Contains, ContainedBy, HasKey, HasAnyKey, HasAllKeys,
+    ILike, SimilarTo,
+}
+
+impl PgOp {
+    fn sql(self) -> String {
+        return match self {
+            PgOp.Eq => " = ",
+            PgOp.Ne => " <> ",
+            PgOp.Lt => " < ",
+            PgOp.Le => " <= ",
+            PgOp.Gt => " > ",
+            PgOp.Ge => " >= ",
+            PgOp.Add => " + ",
+            PgOp.Sub => " - ",
+            PgOp.Mul => " * ",
+            PgOp.Div => " / ",
+            PgOp.And => " AND ",
+            PgOp.Or => " OR ",
+            PgOp.JsonGet => " -> ",
+            PgOp.JsonText => " ->> ",
+            PgOp.Contains => " @> ",
+            PgOp.ContainedBy => " <@ ",
+            PgOp.HasKey => " ? ",
+            PgOp.HasAnyKey => " ?| ",
+            PgOp.HasAllKeys => " ?& ",
+            PgOp.ILike => " ILIKE ",
+            PgOp.SimilarTo => " SIMILAR TO ",
+        }
+    }
+}
+
+pub enum PgBuiltinType {
+    Boolean, SmallInt, Integer, BigInt, Numeric, Real, DoublePrecision,
+    Text, Varchar, Bytea, Json, Jsonb, Uuid,
+    Date, Time, Timestamp, TimestampTz, Interval,
+}
+
+impl PgBuiltinType {
+    fn sql(self) -> String {
+        return match self {
+            PgBuiltinType.Boolean => "boolean",
+            PgBuiltinType.SmallInt => "smallint",
+            PgBuiltinType.Integer => "integer",
+            PgBuiltinType.BigInt => "bigint",
+            PgBuiltinType.Numeric => "numeric",
+            PgBuiltinType.Real => "real",
+            PgBuiltinType.DoublePrecision => "double precision",
+            PgBuiltinType.Text => "text",
+            PgBuiltinType.Varchar => "varchar",
+            PgBuiltinType.Bytea => "bytea",
+            PgBuiltinType.Json => "json",
+            PgBuiltinType.Jsonb => "jsonb",
+            PgBuiltinType.Uuid => "uuid",
+            PgBuiltinType.Date => "date",
+            PgBuiltinType.Time => "time",
+            PgBuiltinType.Timestamp => "timestamp",
+            PgBuiltinType.TimestampTz => "timestamp with time zone",
+            PgBuiltinType.Interval => "interval",
+        }
+    }
+}
+
+pub struct PgType {
+    fragment: PgFragment,
+}
+
+pub enum PgDirection { Asc, Desc }
+pub enum PgNulls { Default, First, Last }
+
+impl PgQueryBuilder {
+    pub fn list(self, items: []PgFragment) -> PgFragment {
+        if items.len == 0 { return self.invalid() }
+        return self.separated(items, ", ")
+    }
+
+    fn append(self, left: PgFragment, separator: String, right: PgFragment) -> PgFragment {
+        return self.pair(self.pair(left, self.text(separator)), right)
+    }
+
+    fn section(self, query: PgFragment, keyword: String, content: Option[PgFragment]) -> PgFragment {
+        if let Some(fragment) = content { return self.append(query, keyword, fragment) }
+        return query
+    }
+
+    pub fn identifiers(self, names: []String) -> PgFragment {
+        if names.len == 0 { return self.invalid() }
+        let mut list = self.empty()
+        for name in names {
+            if list.root != EMPTY_FRAGMENT { list = self.pair(list, self.text(", ")) }
+            list = self.pair(list, self.name(name))
+        }
+        return list
+    }
+
+    pub fn star(self) -> PgFragment { return self.text("*") }
+
+    fn group_join(self, source: PgFragment) -> PgFragment {
+        if source.owner == self.owner && source.is_join { return self.parens(source) }
+        return source
+    }
+
+    pub fn alias(self, value: PgFragment, name: String) -> PgFragment {
+        return self.append(self.group_join(value), " AS ", self.name(name))
+    }
+
+    pub fn alias_columns(self, source: PgFragment, name: String, columns: []String) -> PgFragment {
+        let aliased = self.alias(source, name)
+        if columns.len == 0 { return aliased }
+        return self.append(aliased, " ", self.parens(self.identifiers(columns)))
+    }
+
+    pub fn binary(self, left: PgFragment, op: PgOp, right: PgFragment) -> PgFragment {
+        return self.parens(self.append(left, op.sql(), right))
+    }
+
+    pub fn all_of(self, predicates: []PgFragment) -> PgFragment {
+        if predicates.len == 0 { return self.text("TRUE") }
+        if predicates.len == 1 { return predicates[0] }
+        return self.parens(self.separated(predicates, " AND "))
+    }
+
+    pub fn any_of(self, predicates: []PgFragment) -> PgFragment {
+        if predicates.len == 0 { return self.text("FALSE") }
+        if predicates.len == 1 { return predicates[0] }
+        return self.parens(self.separated(predicates, " OR "))
+    }
+
+    pub fn not(self, predicate: PgFragment) -> PgFragment { return self.wrap("(NOT ", predicate, ")") }
+
+    pub fn is_null(self, value: PgFragment) -> PgFragment { return self.wrap("(", value, " IS NULL)") }
+
+    pub fn any_eq(self, value: PgFragment, array: PgFragment) -> PgFragment {
+        return self.parens(self.append(value, " = ANY", self.parens(array)))
+    }
+
+    pub fn exists(self, query: PgFragment) -> PgFragment { return self.wrap("EXISTS (", query, ")") }
+
+    pub fn builtin_type(self, kind: PgBuiltinType) -> PgType {
+        return PgType { fragment: self.text(kind.sql()) }
+    }
+
+    pub fn named_type(self, parts: []String) -> PgType {
+        return PgType { fragment: self.qualified(parts) }
+    }
+
+    pub fn varchar_type(self, length: i64) -> PgType {
+        let fragment = if length > 0 { self.wrap("varchar(", self.literal_int(length), ")") } else { self.invalid() }
+        return PgType { fragment: fragment }
+    }
+
+    pub fn numeric_type(self, precision: i64, scale: i64) -> PgType {
+        if precision < 1 || precision > 1000 || scale < -1000 || scale > 1000 {
+            return PgType { fragment: self.invalid() }
+        }
+        let modifiers = self.list([self.literal_int(precision), self.literal_int(scale)])
+        return PgType { fragment: self.wrap("numeric(", modifiers, ")") }
+    }
+
+    pub fn array_type(self, element: PgType) -> PgType {
+        return PgType { fragment: self.pair(element.fragment, self.text("[]")) }
+    }
+
+    pub fn cast(self, value: PgFragment, target: PgType) -> PgFragment {
+        return self.wrap("CAST(", self.append(value, " AS ", target.fragment), ")")
+    }
+
+    pub fn call(self, function: []String, args: []PgFragment) -> PgFragment {
+        return self.pair(self.qualified(function), self.parens(self.separated(args, ", ")))
+    }
+
+    pub fn coalesce(self, args: []PgFragment) -> PgFragment {
+        return self.wrap("COALESCE(", self.list(args), ")")
+    }
+
+    pub fn unnest(self, arrays: []PgFragment) -> PgFragment {
+        return self.wrap("UNNEST(", self.list(arrays), ")")
+    }
+
+    pub fn order_by(self, value: PgFragment, direction: PgDirection, nulls: PgNulls) -> PgFragment {
+        let ordered = self.pair(value, self.text(if direction == PgDirection.Asc { " ASC" } else { " DESC" }))
+        return match nulls {
+            PgNulls.Default => ordered,
+            PgNulls.First => self.pair(ordered, self.text(" NULLS FIRST")),
+            PgNulls.Last => self.pair(ordered, self.text(" NULLS LAST")),
+        }
+    }
+
+    // The returned fragment includes the parentheses required in WINDOW and OVER.
+    pub fn window_spec(self, partition_by: []PgFragment, order_by: []PgFragment) -> PgFragment {
+        let mut spec = self.empty()
+        if partition_by.len > 0 {
+            spec = self.pair(self.text("PARTITION BY "), self.list(partition_by))
+        }
+        if order_by.len > 0 {
+            let prefix = if partition_by.len > 0 { " ORDER BY " } else { "ORDER BY " }
+            spec = self.append(spec, prefix, self.list(order_by))
+        }
+        return self.parens(spec)
+    }
+
+    pub fn named_window(self, name: String, spec: PgFragment) -> PgFragment {
+        return self.append(self.name(name), " AS ", spec)
+    }
+
+    pub fn over(self, value: PgFragment, spec: PgFragment) -> PgFragment {
+        return self.append(value, " OVER ", spec)
+    }
+}
