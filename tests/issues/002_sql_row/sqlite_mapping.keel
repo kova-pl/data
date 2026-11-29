@@ -1,0 +1,97 @@
+package issue_002_rows
+
+import models
+
+import std.fs.{OsFs}
+import x.migrate.{MigrateDialect, build_sql_schema}
+import x.sql.{ScanErr, SqlRowMapping, SqlSchema, SqlSchemaErr}
+import x.sqlite.{SqliteDb}
+
+test "maps an in-memory SQLite result" {
+    let db = SqliteDb.open_memory() catch |_| { assert_msg(false, "open SQLite"); return }
+    defer { db.close() catch |_| { assert_msg(false, "close SQLite") } }
+    let rows = db.query("SELECT NULL AS rank, '{\"n\":5}' AS required, NULL AS metadata, " ++
+                        "NULL AS detail, 'a' AS note, 6 AS account_id UNION ALL " ++
+                        "SELECT 4, '{\"n\":7}', '{\"n\":8}', NULL, NULL, 9")
+        catch |_| { assert_msg(false, "query SQLite"); return }
+    defer rows.destroy()
+
+    let mapping = SqlRowMapping[Model].bind_header(rows.col_count(), |i| rows.col_name(i))
+        catch |_| { assert_msg(false, "bind SQLite header"); return }
+    defer mapping.destroy()
+    let first = rows.sql_row(0) orelse { assert(false); return }
+    let second = rows.sql_row(1) orelse { assert(false); return }
+    let a = mapping.decode(first) catch |_| { assert_msg(false, "decode first SQLite row"); return }
+    let b = mapping.decode(second) catch |_| { assert_msg(false, "decode second SQLite row"); return }
+    assert_eq(a.account.id, 6)
+    assert(a.account.note == Some("a") && a.rank.is_null())
+    assert_eq(a.required.n, 5)
+    assert_eq(b.account.id, 9)
+    assert_eq(b.rank.unwrap_or(-1), 4)
+    assert_eq((b.metadata.value() orelse { assert(false); return }).n, 8)
+}
+
+test "verifies SQLite result labels with the same spelling used by the binder" {
+    let fs = OsFs.open("tests/issues/002_sql_row") catch |_| { assert(false); return }
+    defer fs.destroy()
+    let files = ["sqlite_schema.sql"]
+    let built = build_sql_schema(fs, files[0..1], 8192, MigrateDialect.Sqlite) catch |_| { assert(false); return }
+    defer built.destroy()
+    let schema = SqlSchema.from_json(built.to_json()) catch |_| { assert(false); return }
+    defer schema.destroy()
+    let db = SqliteDb.open_memory() catch |_| { assert(false); return }
+    defer { db.close() catch |_| { assert(false) } }
+    let _create = db.exec("CREATE TABLE RowIds (Id INTEGER PRIMARY KEY, payload TEXT)")
+        catch |_| { assert(false); return }
+    let _insert = db.exec("INSERT INTO RowIds VALUES (6, NULL)") catch |_| { assert(false); return }
+    let suffix = ", NULL AS note, '{\"n\":5}' AS required, NULL AS detail, NULL AS metadata, " ++
+        "NULL AS rank FROM MAIN.rowids AS w ORDER BY account_id"
+    let upper = "SELECT W.id AS Account_ID" ++ suffix
+    let lower = "SELECT W.id AS account_id" ++ suffix
+    match schema.verify_row_sql[Model](upper, 0) {
+        Err(SqlSchemaErr.UnknownColumn(name)) => assert_eq(name, "account_id"),
+        _ => assert(false),
+    }
+    schema.verify_row_sql[Model](lower, 0) catch |_| { assert(false); return }
+    let upper_rows = db.query(upper) catch |_| { assert(false); return }
+    defer upper_rows.destroy()
+    assert(upper_rows.col_name(0) == Some("Account_ID"))
+    match SqlRowMapping[Model].bind_header(upper_rows.col_count(), |i| upper_rows.col_name(i)) {
+        Err(ScanErr.MissingColumn(name)) => assert_eq(name, "account_id"),
+        Ok(unexpected) => { unexpected.destroy(); assert(false) },
+        _ => assert(false),
+    }
+    let rows = db.query(lower) catch |_| { assert(false); return }
+    defer rows.destroy()
+    let mapping = SqlRowMapping[Model].bind_header(rows.col_count(), |i| rows.col_name(i))
+        catch |_| { assert(false); return }
+    defer mapping.destroy()
+    let row = rows.sql_row(0) orelse { assert(false); return }
+    let model = mapping.decode(row) catch |_| { assert(false); return }
+    assert_eq(model.account.id, 6)
+}
+
+test "preserves legacy aliases with the spelling required by SQLite" {
+    let data = "{\"version\":1,\"tables\":[{\"schema\":\"\",\"name\":\"widgets\"," ++
+        "\"columns\":[{\"name\":\"id\",\"nullable\":false}]}]}"
+    let schema = SqlSchema.from_json(data) catch |_| { assert(false); return }
+    defer schema.destroy()
+    schema.verify_row_sql[WidgetAliasModel]("SELECT id AS WidgetID FROM widgets", 0)
+        catch |_| { assert(false); return }
+    schema.verify_row_sql[LowerWidgetAliasModel]("SELECT id AS WidgetID FROM widgets", 0)
+        catch |_| { assert(false); return }
+
+    let db = SqliteDb.open_memory() catch |_| { assert(false); return }
+    defer { db.close() catch |_| { assert(false) } }
+    let rows = db.query("SELECT 1 AS WidgetID") catch |_| { assert(false); return }
+    defer rows.destroy()
+    assert(rows.col_name(0) == Some("WidgetID"))
+    let mapping = SqlRowMapping[WidgetAliasModel].bind_header(rows.col_count(), |i| rows.col_name(i))
+        catch |_| { assert(false); return }
+    mapping.destroy()
+    match SqlRowMapping[LowerWidgetAliasModel].bind_header(rows.col_count(), |i| rows.col_name(i)) {
+        Err(ScanErr.MissingColumn(name)) => assert_eq(name, "widgetid"),
+        Ok(unexpected) => { unexpected.destroy(); assert(false) },
+        _ => assert(false),
+    }
+}

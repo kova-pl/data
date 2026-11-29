@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Generate Keel SqlRowModel implementations from a model declaration file."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+
+# Keep annotations inside comments, quoted strings and chars intact.
+TOKENS = re.compile(
+    r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\''
+    r'|@derive\s*\((?P<recipes>[^()]*)\)'
+)
+IMPORTS = """import std.collections.{Vec}
+import x.sql.{SqlRowModel, SqlRowField, SqlValue, ScanErr, sql_scan_value,
+    sql_scan_optional, sql_decode_json, sql_decode_optional_json}
+"""
+MARKER = "sql_row_derive_marker"
+MARKER_DECL = f"\n@annotation(targets: [.struct])\nstruct {MARKER} {{}}\n"
+
+
+def replace_derive(source, marker):
+    def replace(match):
+        if match["recipes"] is None:
+            return match[0]
+        recipes = [item.strip() for item in match["recipes"].split(",")]
+        if "SqlRow" not in recipes:
+            return match[0]
+        if recipes.count("SqlRow") != 1:
+            raise ValueError("duplicate SqlRow recipe")
+        remaining = [item for item in recipes if item and item != "SqlRow"]
+        other = "@derive(" + ", ".join(remaining) + ")" if remaining else ""
+        return f"{marker} {other}" if marker else other
+
+    return TOKENS.sub(replace, source)
+
+
+def analyze(source, directory, compiler):
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", suffix=".keel", prefix="sql_row_input_", dir=directory
+    ) as probe, tempfile.TemporaryDirectory() as scratch:
+        probe.write(source)
+        probe.flush()
+        evidence = Path(scratch) / "analysis.json"
+        subprocess.run([compiler, "check", probe.name, f"--emit-analysis={evidence}"], check=True)
+        return json.loads(evidence.read_text(encoding="utf-8"))["structs"]
+
+
+def field_options(field):
+    for attr in field["annotations"]:
+        if attr["qualified_name"] == "x.sql.sql":
+            args = {arg["name"]: arg["source"] for arg in attr["arguments"]}
+            for flag in ("flatten", "json"):
+                if args.get(flag, "false") not in ("true", "false"):
+                    raise ValueError(f"{field['name']}: {flag} must be a bool literal")
+            return args.get("name"), args.get("flatten") == "true", args.get("json") == "true"
+    return None, False, False
+
+
+def emit_model(model, structs):
+    fields = []
+    decodes = []
+
+    def construct(record, ancestors):
+        name = record["link_name"]
+        if record["is_generic"] or name in ancestors:
+            raise ValueError(f"{name}: SqlRow needs a concrete, non-recursive struct")
+        members = []
+        for field in record["fields"]:
+            member, ty = field["name"], field["type"]
+            alias, flatten, as_json = field_options(field)
+            if flatten:
+                nested = structs.get(field["type_ref"])
+                if nested is None or alias is not None or as_json:
+                    raise ValueError(f"{name}.{member}: flatten requires a struct and stands alone")
+                value = construct(nested, (*ancestors, name))
+            else:
+                slot = len(fields)
+                nullable = re.fullmatch(r"(Option|Null)\[(.+)\]", ty)
+                column = alias if alias is not None else json.dumps(member)
+                fields.append(f"        fields.push(SqlRowField {{ name: {column}, "
+                              f"nullable: {str(bool(nullable)).lower()} }})")
+                cell = f"try read(columns.index_get({slot}))"
+                if as_json:
+                    target = nullable[2] if nullable else ty
+                    helper = "sql_decode_optional_json" if nullable else "sql_decode_json"
+                    scan = f"try {helper}({cell}, |text: String| {target}.from_json(text))"
+                    if nullable and nullable[1] == "Null":
+                        scan = f"{ty}.from_option({scan})"
+                elif nullable and nullable[1] == "Option":
+                    scan = f"try sql_scan_optional[{nullable[2]}]({cell})"
+                else:
+                    scan = f"try sql_scan_value[{ty}]({cell})"
+                value = f"field_{slot}"
+                decodes.append(f"        let {value} = {scan}")
+            members.append(f"{member}: {value}")
+        return f"{name} {{ " + ", ".join(members) + " }"
+
+    name = model["link_name"]
+    constructor = construct(model, ())
+    return "\n".join([
+        f"impl SqlRowModel for {name} {{",
+        "    pub fn sql_fields(fields: Vec[SqlRowField]) -> void {",
+        *fields,
+        "    }",
+        "    pub fn sql_decode(columns: Vec[i64], "
+        f"read: fn(i64) -> Result[SqlValue, ScanErr]) -> Result[{name}, ScanErr] {{",
+        *decodes,
+        f"        return Ok({constructor})",
+        "    }",
+        "}",
+    ])
+
+
+def generate(source, directory, compiler):
+    marked = replace_derive(source, "@" + MARKER)
+    if marked == source:
+        raise ValueError("expected at least one @derive(SqlRow)")
+    declarations = analyze(marked + MARKER_DECL, directory, compiler)
+    structs = {item["type_ref"]: item for item in declarations}
+    models = [item for item in declarations
+              if any(attr["name"] == MARKER for attr in item["annotations"])]
+    if not models:
+        raise ValueError("SqlRow derive must be attached to a struct")
+    output = replace_derive(source, "")
+    package = re.match(r"(?m)(?:\s*//[^\n]*\n|\s*/\*[\s\S]*?\*/)*\s*package[^\n]*\n", output)
+    position = package.end() if package else 0
+    output = output[:position] + IMPORTS + output[position:]
+    return output.rstrip() + "\n\n// Generated by derive_sql_row.py.\n" + "\n\n".join(
+        emit_model(item, structs) for item in models
+    ) + "\n"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path, help="Keel model declarations with @derive(SqlRow)")
+    parser.add_argument("output", type=Path, help="Keel source to compile in place of the declarations")
+    parser.add_argument("--keelc", default=os.environ.get("KEELC", "keelc"))
+    args = parser.parse_args()
+    try:
+        output = generate(args.source.read_text(encoding="utf-8"), args.source.parent, args.keelc)
+        args.output.write_text(output, encoding="utf-8")
+    except (ValueError, OSError, KeyError, subprocess.CalledProcessError) as error:
+        parser.exit(1, f"{args.source}: {error}\n")
+
+
+if __name__ == "__main__":
+    main()

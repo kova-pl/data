@@ -1,0 +1,115 @@
+package issue_002_rows
+
+import models
+
+import std.collections.{Vec}
+import x.sql.{ScanErr, SqlRowMapping, SqlRow, SqlRowView, SqlValue}
+
+pub struct TestRow {
+    header_reads: Vec[i64],
+    names: Vec[String],
+    values: Vec[SqlValue],
+}
+
+impl SqlRow for TestRow {
+    pub fn column_count(self) -> i64 { return self.names.len() }
+    pub fn column_name(self, index: i64) -> Option[String] {
+        self.header_reads.push(index)
+        return self.names.get(index)
+    }
+    pub fn value_at(self, index: i64) -> Result[SqlValue, ScanErr] {
+        return Ok(self.values.get(index) orelse { return Err(ScanErr.IndexOutOfBounds) })
+    }
+}
+
+fn maps_a_header_once() -> Result[void, ScanErr] {
+    let reads = Vec[i64].new()
+    let names = Vec[String].new()
+    let values = Vec[SqlValue].new()
+    defer reads.destroy()
+    defer names.destroy()
+    defer values.destroy()
+    names.push("metadata")
+    names.push("rank")
+    names.push("detail")
+    names.push("required")
+    names.push("account_id")
+    names.push("note")
+    names.push("ignored")
+    values.push(SqlValue.Null)
+    values.push(SqlValue.Null)
+    values.push(SqlValue.Text("{\"n\":5}"))
+    values.push(SqlValue.Text("{\"n\":6}"))
+    values.push(SqlValue.Int(42))
+    values.push(SqlValue.Null)
+    values.push(SqlValue.Bool(true))
+
+    let row = SqlRowView[TestRow].create(TestRow { header_reads: reads, names: names, values: values })
+    let mapping = try SqlRowMapping[Model].bind(row)
+    defer mapping.destroy()
+    assert_eq(reads.len(), names.len())
+
+    let first = try mapping.decode(row)
+    assert_eq(first.account.id, 42)
+    assert(first.account.note == None)
+    assert_eq(first.required.n, 6)
+    assert_eq((first.detail orelse { return Err(ScanErr.NullValue) }).n, 5)
+    assert(first.rank.is_null())
+    assert(first.metadata.is_null())
+
+    let _id = values.set(4, SqlValue.Int(43))
+    let _note = values.set(5, SqlValue.Text("hello"))
+    let _detail = values.set(2, SqlValue.Null)
+    let _rank = values.set(1, SqlValue.Int(9))
+    let _metadata = values.set(0, SqlValue.Text("{\"n\":7}"))
+    let second = try mapping.decode(row)
+    assert_eq(second.account.id, 43)
+    assert(second.account.note == Some("hello"))
+    assert(second.detail == None)
+    assert_eq(second.rank.unwrap_or(-1), 9)
+    assert_eq((second.metadata.value() orelse { return Err(ScanErr.NullValue) }).n, 7)
+
+    let _wrong_type = values.set(5, SqlValue.Int(42))
+    match mapping.decode(row) {
+        Err(ScanErr.TypeMismatch) => {},
+        _ => assert(false),
+    }
+    let _note_restored = values.set(5, SqlValue.Null)
+    let _null = values.set(4, SqlValue.Null)
+    match mapping.decode(row) {
+        Err(ScanErr.NullValue) => {},
+        _ => assert(false),
+    }
+    let _id_restored = values.set(4, SqlValue.Int(42))
+    let _json_null = values.set(3, SqlValue.Null)
+    match mapping.decode(row) {
+        Err(ScanErr.NullValue) => {},
+        _ => assert(false),
+    }
+    let _malformed = values.set(3, SqlValue.Text("{\"n\":}"))
+    match mapping.decode(row) {
+        Err(ScanErr.InvalidValue) => {},
+        _ => assert(false),
+    }
+    assert_eq(reads.len(), names.len())
+
+    let _remove = names.pop()
+    let _other = names.set(4, "different")
+    match SqlRowMapping[Model].bind(row) {
+        Err(ScanErr.MissingColumn(name)) => assert_eq(name, "account_id"),
+        Ok(bad) => { bad.destroy(); assert(false) },
+        _ => assert(false),
+    }
+    let _restore = names.set(4, "account_id")
+    names.push("account_id")
+    match SqlRowMapping[Model].bind(row) {
+        Err(ScanErr.AmbiguousColumn(name)) => assert_eq(name, "account_id"),
+        Ok(bad) => { bad.destroy(); assert(false) },
+        _ => assert(false),
+    }
+    return Ok(void)
+}
+
+test "maps a result header once" {
+    maps_a_header_once() catch |_| { assert(false) }
+}

@@ -1,0 +1,172 @@
+import std.sync.{Completion, Mutex}
+import std.task.{TaskMgr, TaskScope, cancel_current, monotonic_now_ns}
+import x.sql.{DbDriver, DbErr, DbPool, PoolConfig, TxGuard}
+
+struct TxAudit {
+    connected: i64 = 0,
+    disconnected: i64 = 0,
+    begun: i64 = 0,
+    committed: i64 = 0,
+    rolled_back: i64 = 0,
+}
+
+struct GuardDriver {
+    audit: Mutex[TxAudit],
+    started: Completion,
+    terminal: Completion,
+}
+
+impl DbDriver for GuardDriver {
+    fn connect(self) -> Result[i64, DbErr] {
+        let counts = self.audit.update(|current| {
+            let mut counts = current
+            counts.connected += 1
+            return counts
+        })
+        return Ok(counts.connected)
+    }
+
+    fn disconnect(self, connection: i64) -> void {
+        let _counts = self.audit.update(|current| {
+            let mut counts = current
+            counts.disconnected += 1
+            return counts
+        })
+    }
+
+    fn begin(self, connection: i64) -> Result[void, DbErr] {
+        let _counts = self.audit.update(|current| {
+            let mut counts = current
+            counts.begun += 1
+            return counts
+        })
+        return Ok(void)
+    }
+
+    fn exec(self, connection: i64, query: SqlQuery) -> Result[i64, DbErr] {
+        if query.sql == "SELECT 2" {
+            self.started.complete()
+            self.terminal.wait() catch |_| { return Err(DbErr.Canceled) }
+        }
+        return Ok(connection)
+    }
+
+    fn commit(self, connection: i64) -> Result[void, DbErr] {
+        let _counts = self.audit.update(|current| {
+            let mut counts = current
+            counts.committed += 1
+            return counts
+        })
+        return Ok(void)
+    }
+
+    fn rollback(self, connection: i64) -> Result[void, DbErr] {
+        let _counts = self.audit.update(|current| {
+            let mut counts = current
+            counts.rolled_back += 1
+            return counts
+        })
+        return Ok(void)
+    }
+}
+
+fn fail_transaction(pool: DbPool) -> Result[void, DbErr] {
+    let tx = try TxGuard.begin(pool)
+    errdefer tx.close()
+    let _query = try tx.exec(sql"SELECT 1")
+    return Err(DbErr.DriverError)
+}
+
+fn run_transactions(pool: DbPool, audit: Mutex[TxAudit]) -> Result[void, DbErr] {
+    {
+        using let tx = try TxGuard.begin(pool)
+        assert_eq(try tx.exec(sql"SELECT 1"), 1)
+    }
+    assert_eq(audit.get().rolled_back, 1)
+    assert_eq(pool.active(), 0)
+
+    match fail_transaction(pool) {
+        Err(DbErr.DriverError) => {},
+        _ => assert_msg(false, "expected early transaction error"),
+    }
+    assert_eq(audit.get().rolled_back, 2)
+    assert_eq(pool.active(), 0)
+
+    {
+        using let tx = try TxGuard.begin(pool)
+        try tx.commit()
+    }
+    assert_eq(audit.get().committed, 1)
+    assert_eq(audit.get().rolled_back, 2)
+    assert_eq(pool.active(), 0)
+
+    {
+        using let tx = try TxGuard.begin(pool)
+        try tx.rollback()
+    }
+    assert_eq(audit.get().rolled_back, 3)
+    assert_eq(pool.idle(), 1)
+    assert_eq(audit.get().connected, 1)
+    return Ok(void)
+}
+
+test "TxGuard rolls back on scope exit and errdefer" {
+    let audit = Mutex[TxAudit].create(TxAudit {})
+    defer audit.destroy()
+    let started = Completion.create()
+    defer started.destroy()
+    let terminal = Completion.create()
+    defer terminal.destroy()
+    let pool = DbPool.open(GuardDriver { audit: audit, started: started, terminal: terminal }, PoolConfig.create(1))
+        catch |_| { assert_msg(false, "open transaction test pool"); return }
+    defer { pool.destroy() catch |_| { assert_msg(false, "destroy transaction test pool") } }
+    run_transactions(pool, audit) catch |_| { assert_msg(false, "run transaction cleanup cases") }
+}
+
+test "TxGuard rolls back a synchronized cancellation and discards a partial exchange" {
+    let audit = Mutex[TxAudit].create(TxAudit {})
+    defer audit.destroy()
+    let started = Completion.create()
+    defer started.destroy()
+    let terminal = Completion.create()
+    defer terminal.destroy()
+    let pool = DbPool.open(GuardDriver { audit: audit, started: started, terminal: terminal }, PoolConfig.create(1))
+        catch |_| { assert_msg(false, "open cancel test pool"); return }
+    defer { pool.destroy() catch |_| { assert_msg(false, "destroy cancel test pool") } }
+    let tasks = TaskMgr.isolated(2, 4)
+    defer tasks.destroy()
+    let deadline = monotonic_now_ns() + 5000000000
+    let synced = TaskScope.create(tasks, deadline)
+    defer synced.destroy()
+    let interrupted = TaskScope.create(tasks, deadline)
+    defer interrupted.destroy()
+
+    synced.spawn(move || {
+        using let tx = TxGuard.begin(pool) catch |_| { assert(false); return }
+        cancel_current()
+    }) catch |_| { assert_msg(false, "spawn synchronized transaction") }
+    let _synced = synced.join()
+    assert_eq(audit.get().rolled_back, 1)
+    assert_eq(audit.get().disconnected, 0)
+    assert_eq(pool.idle(), 1)
+
+    interrupted.spawn(move || {
+        using let tx = TxGuard.begin(pool) catch |_| { assert(false); return }
+        match tx.exec(sql"SELECT 2") {
+            Err(DbErr.Canceled) => {},
+            _ => assert_msg(false, "expected canceled exchange"),
+        }
+    }) catch |_| { assert_msg(false, "spawn interrupted transaction") }
+    started.wait_until(deadline) catch |_| { assert_msg(false, "wait for partial transaction") }
+    interrupted.cancel()
+    assert_eq(interrupted.join(), -1)
+    assert_eq(audit.get().rolled_back, 1)
+    assert_eq(audit.get().disconnected, 1)
+    assert_eq(pool.active(), 0)
+    assert_eq(pool.idle(), 0)
+
+    let next = pool.acquire() catch |_| { assert(false); return }
+    let affected = pool.exec(next, sql"SELECT 1") catch |_| { assert(false); return }
+    assert_eq(affected, 2)
+    pool.release(next) catch |_| { assert(false) }
+}

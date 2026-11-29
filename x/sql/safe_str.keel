@@ -1,0 +1,74 @@
+//! SQL identifiers and PostgreSQL array parameter values.
+
+package x.sql
+
+import std.bytes.{Bytes, BytesErr}
+import std.fmt.{fmt_i64}
+import std.text.{byte_at}
+
+pub struct SqlSafeStr {
+    sql: String,
+}
+
+impl SqlSafeStr {
+    // Accept a single portable ASCII identifier and preserve its case.
+    pub fn identifier(name: String) -> Result[SqlSafeStr, DbErr] {
+        if !query_ident_start(byte_at(name, 0)) { return Err(DbErr.InvalidQuery) }
+        for i in 1..name.len {
+            if !query_ident_char(byte_at(name, i)) { return Err(DbErr.InvalidQuery) }
+        }
+        return Ok(SqlSafeStr { sql: "\"" ++ name ++ "\"" })
+    }
+
+    pub fn qualify(self, member: SqlSafeStr) -> SqlSafeStr {
+        return SqlSafeStr { sql: self.sql ++ "." ++ member.sql }
+    }
+
+    pub fn text(self) -> String { return self.sql }
+}
+
+pub trait SqlArrayElement {
+    fn sql_array_text(self) -> String
+}
+
+impl SqlArrayElement for String {
+    pub fn sql_array_text(self) -> String { return self }
+}
+
+impl SqlArrayElement for i64 {
+    pub fn sql_array_text(self) -> String { return fmt_i64(self) }
+}
+
+impl SqlArrayElement for bool {
+    pub fn sql_array_text(self) -> String { return if self { "true" } else { "false" } }
+}
+
+fn sql_array_error(error: BytesErr) -> DbErr {
+    return if error == BytesErr.OutOfMemory { DbErr.OutOfMemory } else { DbErr.InvalidQuery }
+}
+
+fn sql_write_pg_array[T: SqlArrayElement](out: Bytes, values: []T) -> Result[String, BytesErr] {
+    try out.push_byte(123)
+    for i in 0..values.len {
+        if i != 0 { try out.push_byte(44) }
+        try out.push_byte(34)
+        let element = values[i].sql_array_text()
+        for j in 0..element.len {
+            let byte = byte_at(element, j)
+            if byte == 34 || byte == 92 { try out.push_byte(92) }
+            try out.push_byte(byte as u8)
+        }
+        try out.push_byte(34)
+    }
+    try out.push_byte(125)
+    return out.to_str()
+}
+
+// Bind the result as ONE text parameter, e.g. sql"... id = ANY({param})".
+// PostgreSQL infers the array type from the column or an explicit SQL cast.
+pub fn sql_pg_array[T: SqlArrayElement](values: []T) -> Result[String, DbErr] {
+    let out = Bytes.owned_with_capacity(0) catch |error| { return Err(sql_array_error(error)) }
+    defer out.destroy()
+    let text = sql_write_pg_array[T](out, values) catch |error| { return Err(sql_array_error(error)) }
+    return Ok(text)
+}

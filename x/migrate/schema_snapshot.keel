@@ -1,0 +1,359 @@
+//! Build an offline SQL schema from ordered, local up-migration files.
+
+package x.migrate
+
+import dialect
+
+import std.collections.{Vec}
+import std.fs.{OsFs}
+import x.sql.{SqlSchema, SqlSchemaColumn, SqlSchemaDialect, SqlSchemaErr, SqlSchemaTable, SqlTableName,
+    SqlTokenKind, SqlTokens, sql_schema_tokens_for}
+
+// The explicit path order is the order of migration application. Each path
+// is relative to fs. The caller owns the returned snapshot.
+pub fn build_sql_schema(fs: OsFs, up_files: []String, max_file_bytes: i64,
+                        dialect: MigrateDialect) -> Result[SqlSchema, SqlSchemaErr] {
+    let sql_dialect = match dialect {
+        MigrateDialect.Postgres => SqlSchemaDialect.Postgres,
+        MigrateDialect.MySql => SqlSchemaDialect.MySql,
+        MigrateDialect.Sqlite => SqlSchemaDialect.Sqlite,
+    }
+    let schema = SqlSchema.for_dialect(sql_dialect)
+    errdefer schema.destroy()
+    let mut active_schema = ""
+    for index in 0..up_files.len {
+        let path = up_files[index]
+        let ddl = fs.read_to_string(path, max_file_bytes) catch |error| { return Err(SqlSchemaErr.File(path, error)) }
+        let tokens = try sql_schema_tokens_for(ddl, sql_dialect)
+        defer tokens.destroy()
+        let mut parser = SchemaDdl {
+            tokens: tokens, dialect: dialect, schema: schema, active_schema: active_schema,
+        }
+        active_schema = try parser.apply()
+    }
+    return Ok(schema)
+}
+
+struct DdlColumn {
+    column: SqlSchemaColumn,
+    primary: bool,
+}
+
+struct SchemaDdl {
+    tokens: SqlTokens,
+    dialect: MigrateDialect,
+    schema: SqlSchema,
+    active_schema: String,
+}
+
+impl SchemaDdl {
+    fn apply(mut self) -> Result[String, SqlSchemaErr] {
+        while !self.tokens.ended() {
+            if self.tokens.take_symbol(";") { continue }
+            if self.tokens.take_word("use") {
+                if self.dialect != MigrateDialect.MySql { return Err(self.tokens.unsupported()) }
+                self.active_schema = try self.tokens.name()
+            } else if self.tokens.take_word("create") {
+                try self.create()
+            } else if self.tokens.take_word("alter") {
+                try self.alter()
+            } else if self.tokens.take_word("drop") {
+                try self.drop()
+            } else {
+                return Err(self.tokens.unsupported())
+            }
+            if !self.tokens.ended() { try self.tokens.require_symbol(";") }
+        }
+        return Ok(self.active_schema)
+    }
+
+    fn ddl_table_name(self, name: SqlTableName) -> SqlTableName {
+        if self.dialect == MigrateDialect.MySql && name.schema == "" && self.active_schema != "" {
+            return SqlTableName { schema: self.active_schema, name: name.name }
+        }
+        return name
+    }
+
+    fn create(mut self) -> Result[void, SqlSchemaErr] {
+        if self.tokens.take_word("table") { return self.create_table() }
+        if self.tokens.take_word("schema") {
+            let _guard = try self.if_exists(true)
+            let _name = try self.tokens.name()
+            return Ok(void)
+        }
+        let _unique = self.tokens.take_word("unique")
+        if self.tokens.take_word("index") { return self.skip_index() }
+        return Err(self.tokens.unsupported())
+    }
+
+    fn if_exists(mut self, create: bool) -> Result[bool, SqlSchemaErr] {
+        if !self.tokens.take_word("if") { return Ok(false) }
+        if create { try self.tokens.require_word("not") }
+        try self.tokens.require_word("exists")
+        return Ok(true)
+    }
+
+    // An index cannot change a table's columns or permitted NULL values.
+    fn skip_index(mut self) -> Result[void, SqlSchemaErr] {
+        while !self.tokens.ended() {
+            let token = self.tokens.peek()
+            if token.kind == SqlTokenKind.Symbol && token.text == ";" { break }
+            if self.tokens.take_symbol("(") { try self.tokens.skip_group() } else {
+                let _consumed = self.tokens.advance()
+            }
+        }
+        return Ok(void)
+    }
+
+    fn create_table(mut self) -> Result[void, SqlSchemaErr] {
+        let guarded = try self.if_exists(true)
+        let name = self.schema.default_table_name(self.ddl_table_name(try self.tokens.table_name()))
+        if name.schema == "" { return Err(SqlSchemaErr.UnknownTable(name.name)) }
+        let table = try self.table_definition(name)
+        if guarded && self.schema.exact_index(name) != None {
+            table.columns.destroy()
+            return Ok(void)
+        }
+        self.schema.add_table(table) catch |error| {
+            table.columns.destroy()
+            return Err(error)
+        }
+        return Ok(void)
+    }
+
+    fn table_definition(mut self, name: SqlTableName) -> Result[SqlSchemaTable, SqlSchemaErr] {
+        try self.tokens.require_symbol("(")
+        let columns = Vec[SqlSchemaColumn].new()
+        errdefer columns.destroy()
+        let primary = Vec[String].new()
+        defer primary.destroy()
+        let table = SqlSchemaTable { name: name, columns: columns }
+        let mut has_inline_primary = false
+        while true {
+            let named = self.tokens.take_word("constraint")
+            if named { let _name = try self.tokens.name() }
+            if self.tokens.take_word("primary") {
+                if has_inline_primary || primary.len() > 0 { return Err(self.tokens.syntax()) }
+                try self.tokens.require_word("key")
+                try self.index_columns(primary)
+            } else if self.tokens.take_word("unique") || self.tokens.take_word("check") {
+                try self.tokens.require_symbol("(")
+                try self.tokens.skip_group()
+            } else if self.tokens.take_word("foreign") {
+                try self.tokens.require_word("key")
+                try self.tokens.require_symbol("(")
+                try self.tokens.skip_group()
+                try self.tokens.require_word("references")
+                try self.references()
+            } else if named {
+                return Err(self.tokens.unsupported())
+            } else {
+                let field = try self.column()
+                if field.primary {
+                    if primary.len() > 0 { return Err(self.tokens.syntax()) }
+                    has_inline_primary = true
+                    primary.push(field.column.name)
+                }
+                try table.add_column_for(field.column, self.schema.dialect)
+            }
+            if !self.tokens.take_symbol(",") { break }
+        }
+        try self.tokens.require_symbol(")")
+        let mut strict = false
+        if self.dialect == MigrateDialect.Sqlite {
+            if self.tokens.take_word("without") {
+                try self.tokens.require_word("rowid")
+                strict = true
+                if self.tokens.take_symbol(",") { try self.tokens.require_word("strict") }
+            } else if self.tokens.take_word("strict") {
+                strict = true
+                if self.tokens.take_symbol(",") {
+                    try self.tokens.require_word("without")
+                    try self.tokens.require_word("rowid")
+                }
+            }
+        }
+        for key in primary {
+            let index = table.column_index_for(key, self.schema.dialect) orelse { return Err(SqlSchemaErr.UnknownColumn(key)) }
+            if self.dialect != MigrateDialect.Sqlite || strict {
+                let column = columns.index_get(index)
+                let _updated = columns.set(index, SqlSchemaColumn { name: column.name, nullable: false })
+            }
+        }
+        return Ok(table)
+    }
+
+    fn index_columns(mut self, columns: Vec[String]) -> Result[void, SqlSchemaErr] {
+        try self.tokens.require_symbol("(")
+        while true {
+            columns.push(try self.tokens.name())
+            if !self.tokens.take_word("asc") { let _desc = self.tokens.take_word("desc") }
+            if !self.tokens.take_symbol(",") { break }
+        }
+        return self.tokens.require_symbol(")")
+    }
+
+    fn column(mut self) -> Result[DdlColumn, SqlSchemaErr] {
+        let name = try self.tokens.name()
+        let start = self.tokens.index
+        let kind = self.tokens.peek().kind
+        if kind != SqlTokenKind.Word && kind != SqlTokenKind.Identifier { return Err(self.tokens.unsupported()) }
+        let integer_type = self.tokens.word("integer")
+        while !self.column_constraint() {
+            let token = self.tokens.peek()
+            if token.kind == SqlTokenKind.Word || token.kind == SqlTokenKind.Identifier {
+                let _consumed = self.tokens.advance()
+            } else if self.tokens.take_symbol("(") {
+                try self.tokens.skip_group()
+            } else if self.tokens.take_symbol("[") {
+                try self.tokens.require_symbol("]")
+            } else if self.tokens.take_symbol(".") {
+                let _part = try self.tokens.name()
+            } else {
+                break
+            }
+        }
+        if self.tokens.index == start { return Err(self.tokens.unsupported()) }
+        let sqlite_rowid_type = integer_type && self.tokens.index == start + 1
+        let mut nullable = true
+        let mut primary = false
+        let mut primary_not_null = false
+        while self.column_constraint() {
+            if self.tokens.take_word("constraint") { let _name = try self.tokens.name() }
+            if self.tokens.take_word("not") {
+                try self.tokens.require_word("null")
+                nullable = false
+            } else if self.tokens.take_word("null") {
+                nullable = true
+            } else if self.tokens.take_word("primary") {
+                if primary { return Err(self.tokens.syntax()) }
+                primary = true
+                try self.tokens.require_word("key")
+                let desc = self.tokens.take_word("desc")
+                if !desc { let _asc = self.tokens.take_word("asc") }
+                primary_not_null = self.dialect != MigrateDialect.Sqlite || (sqlite_rowid_type && !desc)
+            } else if self.tokens.take_word("auto_increment") || self.tokens.take_word("autoincrement") ||
+                      self.tokens.take_word("unique") {
+                // These clauses leave the declared nullability unchanged.
+            } else if self.tokens.take_word("check") {
+                try self.tokens.require_symbol("(")
+                try self.tokens.skip_group()
+            } else if self.tokens.take_word("default") {
+                try self.default_value()
+            } else if self.tokens.take_word("references") {
+                try self.references()
+            } else if self.tokens.take_word("collate") {
+                let _collation = try self.tokens.table_name()
+            } else {
+                return Err(self.tokens.unsupported())
+            }
+        }
+        return Ok(DdlColumn {
+            column: SqlSchemaColumn { name: name, nullable: nullable && !primary_not_null },
+            primary: primary,
+        })
+    }
+
+    fn column_constraint(self) -> bool {
+        let token = self.tokens.peek()
+        if token.kind != SqlTokenKind.Word { return false }
+        let word = token.keyword()
+        return word == "constraint" || word == "not" || word == "null" || word == "primary" ||
+            word == "auto_increment" || word == "autoincrement" || word == "unique" || word == "check" ||
+            word == "default" || word == "references" || word == "collate" || word == "generated"
+    }
+
+    fn default_value(mut self) -> Result[void, SqlSchemaErr] {
+        if self.tokens.take_symbol("(") { return self.tokens.skip_group() }
+        let signed = self.tokens.take_symbol("-") || self.tokens.take_symbol("+")
+        let token = self.tokens.peek()
+        if token.kind == SqlTokenKind.Number || (!signed &&
+            (token.kind == SqlTokenKind.Literal || token.kind == SqlTokenKind.Word)) {
+            let _value = self.tokens.advance()
+            if token.kind == SqlTokenKind.Word && self.tokens.take_symbol("(") {
+                return self.tokens.skip_group()
+            }
+            return Ok(void)
+        }
+        return Err(self.tokens.unsupported())
+    }
+
+    fn references(mut self) -> Result[void, SqlSchemaErr] {
+        let _table = try self.tokens.table_name()
+        if self.tokens.take_symbol("(") { try self.tokens.skip_group() }
+        while self.tokens.take_word("on") {
+            if !self.tokens.take_word("delete") { try self.tokens.require_word("update") }
+            if self.tokens.take_word("set") {
+                if !self.tokens.take_word("null") { try self.tokens.require_word("default") }
+            } else if self.tokens.take_word("no") {
+                try self.tokens.require_word("action")
+            } else if !self.tokens.take_word("cascade") { try self.tokens.require_word("restrict") }
+        }
+        return Ok(void)
+    }
+
+    fn alter(mut self) -> Result[void, SqlSchemaErr] {
+        try self.tokens.require_word("table")
+        let index = try self.schema.resolve(self.ddl_table_name(try self.tokens.table_name()))
+        let table = self.schema.table_at(index)
+        if self.tokens.take_word("add") {
+            let _column = self.tokens.take_word("column")
+            if self.tokens.word("constraint") || self.tokens.word("check") || self.tokens.word("primary") ||
+                self.tokens.word("foreign") || self.tokens.word("unique") || self.tokens.word("index") || self.tokens.word("key") {
+                return Err(self.tokens.unsupported())
+            }
+            let field = try self.column()
+            return table.add_column_for(field.column, self.schema.dialect)
+        }
+        if self.tokens.take_word("rename") {
+            if self.tokens.take_word("to") {
+                return self.schema.rename_table(index, SqlTableName { schema: table.name.schema, name: try self.tokens.name() })
+            }
+            let _column = self.tokens.take_word("column")
+            let from = try self.tokens.name()
+            try self.tokens.require_word("to")
+            let to = try self.tokens.name()
+            let old = table.column_index_for(from, self.schema.dialect) orelse { return Err(SqlSchemaErr.UnknownColumn(from)) }
+            if let Some(existing) = table.column_index_for(to, self.schema.dialect) {
+                if existing != old || to == table.columns.index_get(old).name { return Err(SqlSchemaErr.DuplicateColumn(to)) }
+            }
+            let _updated = table.columns.set(old, SqlSchemaColumn { name: to, nullable: table.columns.index_get(old).nullable })
+            return Ok(void)
+        }
+        if self.tokens.take_word("drop") {
+            try self.tokens.require_word("column")
+            let name = try self.tokens.name()
+            let col = table.column_index_for(name, self.schema.dialect) orelse { return Err(SqlSchemaErr.UnknownColumn(name)) }
+            let _removed = table.columns.remove(col)
+            return Ok(void)
+        }
+        if self.tokens.take_word("alter") {
+            let _column = self.tokens.take_word("column")
+            let name = try self.tokens.name()
+            let col = table.column_index_for(name, self.schema.dialect) orelse { return Err(SqlSchemaErr.UnknownColumn(name)) }
+            let nullable = self.tokens.take_word("drop")
+            if !nullable { try self.tokens.require_word("set") }
+            try self.tokens.require_word("not")
+            try self.tokens.require_word("null")
+            let column = table.columns.index_get(col)
+            let _updated = table.columns.set(col, SqlSchemaColumn { name: column.name, nullable: nullable })
+            return Ok(void)
+        }
+        return Err(self.tokens.unsupported())
+    }
+
+    fn drop(mut self) -> Result[void, SqlSchemaErr] {
+        if self.tokens.take_word("index") { return self.skip_index() }
+        try self.tokens.require_word("table")
+        let guarded = try self.if_exists(false)
+        let name = self.ddl_table_name(try self.tokens.table_name())
+        let index = self.schema.resolve(name) catch |error| {
+            if guarded {
+                if let SqlSchemaErr.UnknownTable(_) = error { return Ok(void) }
+            }
+            return Err(error)
+        }
+        self.schema.drop_table(index)
+        return Ok(void)
+    }
+}

@@ -1,0 +1,312 @@
+//! Versioned metadata for offline query verification.
+
+package x.sql
+
+import std.collections.{Vec}
+import std.fs.{FsErr, OsFs}
+import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
+import std.text.{contains, is_valid_utf8, to_lower}
+
+pub const SQL_SCHEMA_FILENAME: String = "keel.sql-schema.json"
+
+pub enum SqlSchemaDialect { Generic, Postgres, MySql, Sqlite }
+
+impl SqlSchemaDialect {
+    pub fn column_key(self, name: String) -> String {
+        return if self == SqlSchemaDialect.Sqlite || self == SqlSchemaDialect.MySql { to_lower(name) } else { name }
+    }
+
+    fn table_name_matches(self, left: String, right: String) -> bool {
+        if left == right { return true }
+        return self == SqlSchemaDialect.Sqlite && to_lower(left) == to_lower(right)
+    }
+}
+
+pub enum SqlSchemaErr {
+    Syntax(i64),
+    Unsupported(i64),
+    InvalidSnapshot,
+    File(String, FsErr),
+    DuplicateTable(String),
+    DuplicateColumn(String),
+    UnknownTable(String),
+    UnknownColumn(String),
+    AmbiguousTable(String),
+    AmbiguousColumn(String),
+    MixedPlaceholders,
+    PlaceholderGap,
+    ParameterArity(i64, i64), // expected by statement, supplied by caller
+    NullableColumn(String),
+}
+
+pub struct SqlTableName {
+    pub schema: String,
+    pub name: String,
+}
+
+impl SqlTableName {
+    pub fn text(self) -> String {
+        return if self.schema == "" { self.name } else { self.schema ++ "." ++ self.name }
+    }
+}
+
+pub struct SqlSchemaColumn {
+    pub name: String,
+    pub nullable: bool,
+}
+
+pub struct SqlSchemaTable {
+    pub name: SqlTableName,
+    pub columns: Vec[SqlSchemaColumn],
+}
+
+impl SqlSchemaTable {
+    pub fn column_index(self, name: String) -> Option[i64] {
+        return self.column_index_for(name, SqlSchemaDialect.Generic)
+    }
+
+    pub fn column_index_for(self, name: String, dialect: SqlSchemaDialect) -> Option[i64] {
+        let key = dialect.column_key(name)
+        for index in 0..self.columns.len() {
+            if dialect.column_key(self.columns.index_get(index).name) == key { return Some(index) }
+        }
+        return None
+    }
+
+    pub fn add_column(self, column: SqlSchemaColumn) -> Result[void, SqlSchemaErr] {
+        return self.add_column_for(column, SqlSchemaDialect.Generic)
+    }
+
+    pub fn add_column_for(self, column: SqlSchemaColumn, dialect: SqlSchemaDialect) -> Result[void, SqlSchemaErr] {
+        if !sql_schema_name_valid(column.name) { return Err(SqlSchemaErr.InvalidSnapshot) }
+        if self.column_index_for(column.name, dialect) != None { return Err(SqlSchemaErr.DuplicateColumn(column.name)) }
+        self.columns.push(column)
+        return Ok(void)
+    }
+}
+
+pub struct SqlSchema {
+    pub dialect: SqlSchemaDialect,
+    tables: Vec[SqlSchemaTable],
+}
+
+impl SqlSchema {
+    pub fn create() -> SqlSchema { return SqlSchema.for_dialect(SqlSchemaDialect.Generic) }
+
+    pub fn for_dialect(dialect: SqlSchemaDialect) -> SqlSchema {
+        return SqlSchema { dialect: dialect, tables: Vec[SqlSchemaTable].new() }
+    }
+
+    pub fn default_table_name(self, name: SqlTableName) -> SqlTableName {
+        if name.schema != "" { return name }
+        let namespace = match self.dialect {
+            SqlSchemaDialect.Postgres => "public",
+            SqlSchemaDialect.Sqlite => "main",
+            _ => "",
+        }
+        return SqlTableName { schema: namespace, name: name.name }
+    }
+
+    pub fn exact_index(self, name: SqlTableName) -> Option[i64] {
+        for index in 0..self.tables.len() {
+            let candidate = self.tables.index_get(index).name
+            if self.dialect.table_name_matches(candidate.schema, name.schema) &&
+                self.dialect.table_name_matches(candidate.name, name.name) { return Some(index) }
+        }
+        return None
+    }
+
+    pub fn resolve(self, name: SqlTableName) -> Result[i64, SqlSchemaErr] {
+        if self.dialect == SqlSchemaDialect.Sqlite && name.schema == "" {
+            if let Some(index) = self.exact_index(SqlTableName { schema: "temp", name: name.name }) {
+                return Ok(index)
+            }
+        }
+        if self.dialect != SqlSchemaDialect.MySql || name.schema != "" {
+            if let Some(index) = self.exact_index(self.default_table_name(name)) { return Ok(index) }
+        }
+        return Err(SqlSchemaErr.UnknownTable(name.text()))
+    }
+
+    pub fn table_at(self, index: i64) -> SqlSchemaTable { return self.tables.index_get(index) }
+
+    // Ownership of table.columns transfers on success.
+    pub fn add_table(self, table: SqlSchemaTable) -> Result[void, SqlSchemaErr] {
+        if !sql_schema_name_valid(table.name.name) ||
+            (table.name.schema != "" && !sql_schema_name_valid(table.name.schema)) {
+            return Err(SqlSchemaErr.InvalidSnapshot)
+        }
+        if self.exact_index(table.name) != None { return Err(SqlSchemaErr.DuplicateTable(table.name.text())) }
+        self.tables.push(table)
+        return Ok(void)
+    }
+
+    pub fn drop_table(self, index: i64) -> void {
+        if let Some(table) = self.tables.remove(index) { table.columns.destroy() }
+    }
+
+    pub fn rename_table(self, index: i64, name: SqlTableName) -> Result[void, SqlSchemaErr] {
+        if !sql_schema_name_valid(name.name) ||
+            (name.schema != "" && !sql_schema_name_valid(name.schema)) {
+            return Err(SqlSchemaErr.InvalidSnapshot)
+        }
+        if self.exact_index(name) != None { return Err(SqlSchemaErr.DuplicateTable(name.text())) }
+        let table = self.table_at(index)
+        let _updated = self.tables.set(index, SqlSchemaTable { name: name, columns: table.columns })
+        return Ok(void)
+    }
+
+    pub fn destroy(self) -> void {
+        for table in self.tables { table.columns.destroy() }
+        self.tables.destroy()
+    }
+
+    pub fn to_json(self) -> String {
+        let mut out = JsonBuilder.create()
+        defer out.close()
+        out.begin_object()
+        out.field_i64("version", 2)
+        let dialect = match self.dialect {
+            SqlSchemaDialect.Generic => "generic",
+            SqlSchemaDialect.Postgres => "postgres",
+            SqlSchemaDialect.MySql => "mysql",
+            SqlSchemaDialect.Sqlite => "sqlite",
+        }
+        out.field_str("dialect", dialect)
+        out.begin_field_array("tables")
+        for table in self.tables {
+            out.begin_object()
+            out.field_str("schema", table.name.schema)
+            out.field_str("name", table.name.name)
+            out.begin_field_array("columns")
+            for column in table.columns {
+                out.begin_object()
+                out.field_str("name", column.name)
+                out.field_bool("nullable", column.nullable)
+                out.end_object()
+            }
+            out.end_array()
+            out.end_object()
+        }
+        out.end_array()
+        out.end_object()
+        return out.finish()
+    }
+
+    pub fn save(self, fs: OsFs, path: String) -> Result[void, SqlSchemaErr] {
+        fs.write_atomic(path, self.to_json() ++ "\n") catch |error| { return Err(SqlSchemaErr.File(path, error)) }
+        return Ok(void)
+    }
+
+    pub fn load(fs: OsFs, path: String, max_bytes: i64) -> Result[SqlSchema, SqlSchemaErr] {
+        let text = fs.read_to_string(path, max_bytes) catch |error| { return Err(SqlSchemaErr.File(path, error)) }
+        return SqlSchema.from_json(text)
+    }
+
+    pub fn from_json(text: String) -> Result[SqlSchema, SqlSchemaErr] {
+        let mut schema = SqlSchema.create()
+        errdefer schema.destroy()
+        schema.dialect = sql_read_schema(schema, JsonCursor.create(text)) catch |_| { return Err(SqlSchemaErr.InvalidSnapshot) }
+        if schema.dialect == SqlSchemaDialect.Sqlite || schema.dialect == SqlSchemaDialect.MySql {
+            // The JSON dialect field may follow the table array.
+            for i in 0..schema.tables.len() {
+                let table = schema.table_at(i)
+                if schema.exact_index(table.name) != Some(i) { return Err(SqlSchemaErr.InvalidSnapshot) }
+                for j in 0..table.columns.len() {
+                    let column = table.columns.index_get(j)
+                    if table.column_index_for(column.name, schema.dialect) != Some(j) {
+                        return Err(SqlSchemaErr.InvalidSnapshot)
+                    }
+                }
+            }
+        }
+        return Ok(schema)
+    }
+}
+
+fn sql_schema_name_valid(name: String) -> bool {
+    return name != "" && !contains(name, "\0") && is_valid_utf8(name)
+}
+
+fn sql_read_schema(schema: SqlSchema, json: JsonCursor) -> Result[SqlSchemaDialect, JsonDecodeErr] {
+    try json.expect_object_start()
+    let mut version: Option[i64] = None
+    let mut dialect: Option[SqlSchemaDialect] = None
+    let mut has_tables = false
+    while let Some(key) = try json.next_object_field() {
+        if key == "version" && version == None {
+            version = Some(try json.read_i64())
+        } else if key == "dialect" && dialect == None {
+            let name = try json.read_string()
+            let value = if name == "generic" { SqlSchemaDialect.Generic }
+                else if name == "postgres" { SqlSchemaDialect.Postgres }
+                else if name == "mysql" { SqlSchemaDialect.MySql }
+                else if name == "sqlite" { SqlSchemaDialect.Sqlite }
+                else { return Err(JsonDecodeErr.InvalidSyntax) }
+            dialect = Some(value)
+        } else if key == "tables" && !has_tables {
+            has_tables = true
+            try json.expect_array_start()
+            while try json.next_array_elem() { try sql_read_table(schema, json) }
+        } else {
+            return Err(JsonDecodeErr.InvalidSyntax)
+        }
+    }
+    if !has_tables { return Err(JsonDecodeErr.InvalidSyntax) }
+    try json.expect_eof()
+    if version == Some(1) && dialect == None { return Ok(SqlSchemaDialect.Generic) }
+    if version != Some(2) { return Err(JsonDecodeErr.InvalidSyntax) }
+    return Ok(dialect orelse { return Err(JsonDecodeErr.InvalidSyntax) })
+}
+
+fn sql_read_table(schema: SqlSchema, json: JsonCursor) -> Result[void, JsonDecodeErr] {
+    try json.expect_object_start()
+    let mut ns: Option[String] = None
+    let mut name: Option[String] = None
+    let mut has_columns = false
+    let columns = Vec[SqlSchemaColumn].new()
+    errdefer columns.destroy()
+    let mut table = SqlSchemaTable { name: SqlTableName { schema: "", name: "" }, columns: columns }
+    while let Some(key) = try json.next_object_field() {
+        if key == "schema" && ns == None {
+            ns = Some(try json.read_string())
+        } else if key == "name" && name == None {
+            name = Some(try json.read_string())
+        } else if key == "columns" && !has_columns {
+            has_columns = true
+            try json.expect_array_start()
+            while try json.next_array_elem() {
+                let column = try sql_read_column(json)
+                table.add_column(column) catch |_| { return Err(JsonDecodeErr.InvalidSyntax) }
+            }
+        } else {
+            return Err(JsonDecodeErr.InvalidSyntax)
+        }
+    }
+    if !has_columns { return Err(JsonDecodeErr.InvalidSyntax) }
+    table.name = SqlTableName {
+        schema: ns orelse { return Err(JsonDecodeErr.InvalidSyntax) },
+        name: name orelse { return Err(JsonDecodeErr.InvalidSyntax) },
+    }
+    schema.add_table(table) catch |_| { return Err(JsonDecodeErr.InvalidSyntax) }
+    return Ok(void)
+}
+
+fn sql_read_column(json: JsonCursor) -> Result[SqlSchemaColumn, JsonDecodeErr] {
+    try json.expect_object_start()
+    let mut name: Option[String] = None
+    let mut nullable: Option[bool] = None
+    while let Some(key) = try json.next_object_field() {
+        if key == "name" && name == None {
+            name = Some(try json.read_string())
+        } else if key == "nullable" && nullable == None {
+            nullable = Some(try json.read_bool())
+        } else {
+            return Err(JsonDecodeErr.InvalidSyntax)
+        }
+    }
+    return Ok(SqlSchemaColumn {
+        name: name orelse { return Err(JsonDecodeErr.InvalidSyntax) },
+        nullable: nullable orelse { return Err(JsonDecodeErr.InvalidSyntax) },
+    })
+}

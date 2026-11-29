@@ -1,0 +1,603 @@
+//! Validate a SQL statement against a local schema catalog.
+
+package x.sql
+
+import std.collections.{HashSet, Vec}
+import std.text.{parse_i64, to_lower}
+
+struct SqlRelation {
+    table: SqlSchemaTable,
+    qualifier: SqlTableName,
+    nullable: bool,
+}
+
+struct SqlReference {
+    qualifier: SqlTableName,
+    name: String,
+    star: bool,
+}
+
+struct SqlResultAlias {
+    name: String,
+    unquoted: bool,
+}
+
+struct SchemaOutput {
+    column: SqlSchemaColumn,
+    unquoted_alias: bool,
+}
+
+struct SchemaQuery {
+    tokens: SqlTokens,
+    schema: SqlSchema,
+    relations: Vec[SqlRelation],
+    output: Vec[SchemaOutput],
+    has_aggregate: bool,
+}
+
+impl SqlSchema {
+    pub fn verify_sql(self, statement: String, arity: i64) -> Result[void, SqlSchemaErr] {
+        return verify_schema_sql(self, statement, arity, None)
+    }
+
+    pub fn verify_query(self, query: SqlQuery) -> Result[void, SqlSchemaErr] {
+        return self.verify_sql(query.sql, query.params.len)
+    }
+
+    pub fn verify_row_sql[T: SqlRowModel](self, statement: String, arity: i64) -> Result[void, SqlSchemaErr] {
+        let fields = Vec[SqlRowField].new()
+        defer fields.destroy()
+        T::sql_fields(fields)
+        return verify_schema_sql(self, statement, arity, Some(fields))
+    }
+
+    pub fn verify_row[T: SqlRowModel](self, query: SqlQuery) -> Result[void, SqlSchemaErr] {
+        return self.verify_row_sql[T](query.sql, query.params.len)
+    }
+}
+
+fn verify_schema_sql(schema: SqlSchema, statement: String, arity: i64,
+                     fields: Option[Vec[SqlRowField]]) -> Result[void, SqlSchemaErr] {
+    let tokens = try sql_schema_tokens_for(statement, schema.dialect)
+    defer tokens.destroy()
+    let relations = Vec[SqlRelation].new()
+    defer relations.destroy()
+    let output = Vec[SchemaOutput].new()
+    defer output.destroy()
+    let mut query = SchemaQuery {
+        tokens: tokens, schema: schema, relations: relations, output: output, has_aggregate: false,
+    }
+    try query.statement()
+    try schema_arity(tokens, arity)
+    if let Some(model) = fields {
+        for field in model {
+            let mut found: Option[SqlSchemaColumn] = None
+            for entry in output {
+                if entry.column.name == field.name {
+                    if found != None { return Err(SqlSchemaErr.AmbiguousColumn(field.name)) }
+                    found = Some(entry.column)
+                }
+            }
+            if found == None && schema.dialect == SqlSchemaDialect.Generic {
+                for entry in output {
+                    if entry.unquoted_alias && field.name == to_lower(entry.column.name) {
+                        if found != None { return Err(SqlSchemaErr.AmbiguousColumn(field.name)) }
+                        found = Some(entry.column)
+                    }
+                }
+            }
+            let column = found orelse { return Err(SqlSchemaErr.UnknownColumn(field.name)) }
+            if column.nullable && !field.nullable { return Err(SqlSchemaErr.NullableColumn(field.name)) }
+        }
+    }
+    return Ok(void)
+}
+
+fn schema_arity(mut tokens: SqlTokens, arity: i64) -> Result[void, SqlSchemaErr] {
+    let numbered = HashSet[i64].create()
+    defer numbered.destroy()
+    let mut maximum = 0
+    let mut questions = 0
+    while !tokens.ended() {
+        let token = tokens.advance()
+        if token.kind == SqlTokenKind.Numbered {
+            let index = parse_i64(token.text) orelse { return Err(SqlSchemaErr.Syntax(token.offset)) }
+            if index > maximum { maximum = index }
+            let _added = numbered.insert(index)
+        } else if token.kind == SqlTokenKind.Question {
+            questions += 1
+        }
+    }
+    if maximum != 0 && questions != 0 { return Err(SqlSchemaErr.MixedPlaceholders) }
+    if numbered.len() != maximum { return Err(SqlSchemaErr.PlaceholderGap) }
+    let expected = maximum + questions
+    if expected != arity { return Err(SqlSchemaErr.ParameterArity(expected, arity)) }
+    return Ok(void)
+}
+
+fn schema_alias_candidate(token: SqlToken) -> bool {
+    if token.kind == SqlTokenKind.Identifier { return true }
+    if token.kind != SqlTokenKind.Word { return false }
+    let word = token.keyword()
+    return !(word == "from" || word == "where" || word == "group" || word == "having" ||
+        word == "order" || word == "limit" || word == "offset" || word == "returning" ||
+        word == "join" || word == "left" || word == "right" || word == "full" || word == "inner" ||
+        word == "outer" || word == "cross" || word == "on" || word == "using" || word == "natural" ||
+        word == "set" || word == "values" || word == "default" || word == "into" ||
+        word == "union" || word == "intersect" || word == "except" || word == "window" || word == "for")
+}
+
+fn schema_symbol(token: SqlToken, text: String) -> bool {
+    return token.kind == SqlTokenKind.Symbol && token.text == text
+}
+
+impl SchemaQuery {
+    fn statement(mut self) -> Result[void, SqlSchemaErr] {
+        if self.tokens.take_word("select") {
+            try self.select()
+        } else if self.tokens.take_word("insert") {
+            try self.insert()
+        } else if self.tokens.take_word("update") {
+            try self.update()
+        } else if self.tokens.take_word("delete") {
+            try self.delete()
+        } else {
+            return Err(self.tokens.unsupported())
+        }
+        let _semicolon = self.tokens.take_symbol(";")
+        if !self.tokens.ended() { return Err(self.tokens.unsupported()) }
+        return Ok(void)
+    }
+
+    fn select(mut self) -> Result[void, SqlSchemaErr] {
+        if !self.tokens.take_word("distinct") { let _all = self.tokens.take_word("all") }
+        let first = self.tokens.index
+        let mut search = self.tokens
+        while !search.ended() && !search.take_symbol(";") && !search.word("from") {
+            if search.take_symbol("(") { try search.skip_group() } else { let _token = search.advance() }
+        }
+        if search.take_word("from") {
+            self.tokens.index = search.index
+            try self.sources()
+            let tail = self.tokens.index
+            self.tokens.index = first
+            try self.projection()
+            if self.tokens.index != search.index - 1 { return Err(self.tokens.syntax()) }
+            self.tokens.index = tail
+        } else {
+            try self.projection()
+        }
+        try self.where_clause()
+        let grouped = self.tokens.take_word("group")
+        if grouped {
+            try self.tokens.require_word("by")
+            try self.expression_list(false)
+        }
+        if self.tokens.take_word("having") { let _condition = try self.expression(1, 0) }
+        if self.tokens.take_word("order") {
+            try self.tokens.require_word("by")
+            try self.expression_list(true)
+        }
+        if self.tokens.take_word("limit") { let _limit = try self.expression(1, 0) }
+        if self.tokens.take_word("offset") { let _offset = try self.expression(1, 0) }
+        if !grouped && self.has_aggregate && self.relations.len() > 0 &&
+            (self.schema.dialect == SqlSchemaDialect.Sqlite || self.schema.dialect == SqlSchemaDialect.Generic) {
+            // SQLite produces a row for an empty input and evaluates bare
+            // column references against an all-NULL row. Re-evaluate the
+            // projection with that possibility, preserving constant results.
+            let end = self.tokens.index
+            self.extend_nulls(0, self.relations.len())
+            self.output.clear()
+            self.tokens.index = first
+            try self.projection()
+            self.tokens.index = end
+        }
+        return Ok(void)
+    }
+
+    fn alias(mut self, implicit: bool) -> Result[Option[String], SqlSchemaErr] {
+        if self.tokens.take_word("as") || (implicit && schema_alias_candidate(self.tokens.peek())) {
+            return Ok(Some(try self.tokens.name()))
+        }
+        return Ok(None)
+    }
+
+    fn projection_alias(mut self, implicit: bool) -> Result[Option[SqlResultAlias], SqlSchemaErr] {
+        if self.tokens.take_word("as") || (implicit && schema_alias_candidate(self.tokens.peek())) {
+            let token = self.tokens.peek()
+            let name = try self.tokens.result_name()
+            return Ok(Some(SqlResultAlias {
+                name: name,
+                unquoted: token.kind == SqlTokenKind.Word,
+            }))
+        }
+        return Ok(None)
+    }
+
+    fn relation(mut self, alias: bool) -> Result[SqlSchemaTable, SqlSchemaErr] {
+        let name = try self.tokens.table_name()
+        let index = try self.schema.resolve(name)
+        let table = self.schema.table_at(index)
+        let renamed = try self.alias(alias)
+        let mut qualifier = table.name
+        if let Some(value) = renamed { qualifier = SqlTableName { schema: "", name: value } }
+        for existing in self.relations {
+            let other = existing.qualifier
+            if self.schema.dialect.table_name_matches(other.schema, qualifier.schema) &&
+                self.schema.dialect.table_name_matches(other.name, qualifier.name) {
+                return Err(SqlSchemaErr.AmbiguousTable(qualifier.text()))
+            }
+        }
+        self.relations.push(SqlRelation { table: table, qualifier: qualifier, nullable: false })
+        return Ok(table)
+    }
+
+    fn sources(mut self) -> Result[void, SqlSchemaErr] {
+        let _table = try self.relation(true)
+        while true {
+            if self.tokens.take_symbol(",") {
+                let _more = try self.relation(true)
+                continue
+            }
+            let left = self.tokens.take_word("left")
+            let right = !left && self.tokens.take_word("right")
+            let full = !left && !right && self.tokens.take_word("full")
+            let outer = left || right || full
+            if outer { let _outer = self.tokens.take_word("outer") }
+            let cross = !outer && self.tokens.take_word("cross")
+            let inner = !outer && !cross && self.tokens.take_word("inner")
+            if !self.tokens.take_word("join") {
+                if outer || cross || inner { return Err(self.tokens.syntax()) }
+                break
+            }
+            let last = self.relations.len()
+            let _joined = try self.relation(true)
+            if !cross {
+                try self.tokens.require_word("on")
+                let _condition = try self.expression(1, 0)
+            }
+            if left || full { self.extend_nulls(last, last + 1) }
+            if right || full { self.extend_nulls(0, last) }
+        }
+        return Ok(void)
+    }
+
+    fn extend_nulls(self, start: i64, end: i64) -> void {
+        for i in start..end {
+            let mut relation = self.relations.index_get(i)
+            relation.nullable = true
+            let _updated = self.relations.set(i, relation)
+        }
+    }
+
+    fn reference(mut self, stars: bool) -> Result[SqlReference, SqlSchemaErr] {
+        let mut qualifier = SqlTableName { schema: "", name: "" }
+        if stars && self.tokens.take_symbol("*") {
+            return Ok(SqlReference { qualifier: qualifier, name: "", star: true })
+        }
+        let mut name = try self.tokens.name()
+        if self.tokens.take_symbol(".") {
+            qualifier.name = name
+            if stars && self.tokens.take_symbol("*") {
+                return Ok(SqlReference { qualifier: qualifier, name: "", star: true })
+            }
+            name = try self.tokens.name()
+            if self.tokens.take_symbol(".") {
+                qualifier.schema = qualifier.name
+                qualifier.name = name
+                if stars && self.tokens.take_symbol("*") {
+                    return Ok(SqlReference { qualifier: qualifier, name: "", star: true })
+                }
+                name = try self.tokens.name()
+            }
+        }
+        return Ok(SqlReference { qualifier: qualifier, name: name, star: false })
+    }
+
+    fn column(self, reference: SqlReference) -> Result[SqlSchemaColumn, SqlSchemaErr] {
+        let qualifier = reference.qualifier
+        let mut matched_tables = 0
+        let mut column: Option[SqlSchemaColumn] = None
+        for relation in self.relations {
+            if qualifier.name == "" || relation_matches(relation, qualifier, self.schema.dialect) {
+                matched_tables += 1
+                if qualifier.name != "" && matched_tables > 1 { return Err(SqlSchemaErr.AmbiguousTable(qualifier.text())) }
+                if let Some(index) = relation.table.column_index_for(reference.name, self.schema.dialect) {
+                    if column != None { return Err(SqlSchemaErr.AmbiguousColumn(reference.name)) }
+                    let base = relation.table.columns.index_get(index)
+                    column = Some(SqlSchemaColumn { name: base.name, nullable: base.nullable || relation.nullable })
+                }
+            }
+        }
+        if matched_tables == 0 && qualifier.name != "" { return Err(SqlSchemaErr.UnknownTable(qualifier.text())) }
+        return Ok(column orelse { return Err(SqlSchemaErr.UnknownColumn(reference.name)) })
+    }
+
+    fn stars(self, qualifier: SqlTableName) -> Result[void, SqlSchemaErr] {
+        let mut matched = false
+        for relation in self.relations {
+            if qualifier.name == "" || relation_matches(relation, qualifier, self.schema.dialect) {
+                if matched && qualifier.name != "" { return Err(SqlSchemaErr.AmbiguousTable(qualifier.text())) }
+                matched = true
+                for column in relation.table.columns {
+                    self.output.push(SchemaOutput {
+                        column: SqlSchemaColumn { name: column.name, nullable: column.nullable || relation.nullable },
+                        unquoted_alias: false,
+                    })
+                }
+            }
+        }
+        if !matched { return Err(SqlSchemaErr.UnknownTable(qualifier.text())) }
+        return Ok(void)
+    }
+
+    fn projection(mut self) -> Result[void, SqlSchemaErr] {
+        while true {
+            let start = self.tokens.index
+            if schema_symbol(self.tokens.peek(), "*") ||
+                schema_symbol(self.tokens.at(start + 1), ".") {
+                let reference = try self.reference(true)
+                if reference.star {
+                    try self.stars(reference.qualifier)
+                    if !self.tokens.take_symbol(",") { break }
+                    continue
+                }
+                self.tokens.index = start
+            }
+            let mut column = try self.expression(1, 0)
+            let mut unquoted_alias = false
+            if let Some(alias) = try self.projection_alias(true) {
+                column.name = alias.name
+                unquoted_alias = alias.unquoted
+            }
+            self.output.push(SchemaOutput { column: column, unquoted_alias: unquoted_alias })
+            if !self.tokens.take_symbol(",") { break }
+        }
+        return Ok(void)
+    }
+
+    fn expression_list(mut self, order: bool) -> Result[void, SqlSchemaErr] {
+        while true {
+            if order && (try self.order_name()) {
+                let _alias = self.tokens.advance()
+            } else {
+                let _value = try self.expression(1, 0)
+            }
+            if order {
+                if !self.tokens.take_word("asc") { let _desc = self.tokens.take_word("desc") }
+                if self.tokens.take_word("nulls") {
+                    if !self.tokens.take_word("first") { try self.tokens.require_word("last") }
+                }
+            }
+            if !self.tokens.take_symbol(",") { break }
+        }
+        return Ok(void)
+    }
+
+    fn order_name(self) -> Result[bool, SqlSchemaErr] {
+        let token = self.tokens.peek()
+        if token.kind != SqlTokenKind.Word && token.kind != SqlTokenKind.Identifier { return Ok(false) }
+        let next = self.tokens.at(self.tokens.index + 1)
+        if next.kind == SqlTokenKind.Symbol && next.text != "," && next.text != ";" { return Ok(false) }
+        let name = self.tokens.result_identifier(token)
+        let key = if self.schema.dialect == SqlSchemaDialect.Generic {
+            if token.kind == SqlTokenKind.Word { to_lower(name) } else { name }
+        } else {
+            self.schema.dialect.column_key(name)
+        }
+        let mut found = false
+        for entry in self.output {
+            let column_key = if self.schema.dialect == SqlSchemaDialect.Generic {
+                if entry.unquoted_alias { to_lower(entry.column.name) } else { entry.column.name }
+            } else {
+                self.schema.dialect.column_key(entry.column.name)
+            }
+            if key == column_key {
+                if found { return Err(SqlSchemaErr.AmbiguousColumn(name)) }
+                found = true
+            }
+        }
+        return Ok(found)
+    }
+
+    fn where_clause(mut self) -> Result[void, SqlSchemaErr] {
+        if self.tokens.take_word("where") { let _condition = try self.expression(1, 0) }
+        return Ok(void)
+    }
+
+    fn insert(mut self) -> Result[void, SqlSchemaErr] {
+        try self.tokens.require_word("into")
+        let table = try self.relation(false)
+        let mut width = table.columns.len()
+        if self.tokens.take_symbol("(") {
+            let columns = HashSet[String].create()
+            defer columns.destroy()
+            while true {
+                let name = try self.tokens.name()
+                if table.column_index_for(name, self.schema.dialect) == None { return Err(SqlSchemaErr.UnknownColumn(name)) }
+                if !columns.insert(self.schema.dialect.column_key(name)) { return Err(SqlSchemaErr.DuplicateColumn(name)) }
+                if !self.tokens.take_symbol(",") { break }
+            }
+            try self.tokens.require_symbol(")")
+            width = columns.len()
+        }
+        if self.tokens.take_word("default") {
+            try self.tokens.require_word("values")
+        } else {
+            try self.tokens.require_word("values")
+            while true {
+                try self.tokens.require_symbol("(")
+                let mut count = 0
+                while true {
+                    try self.assigned_value()
+                    count += 1
+                    if !self.tokens.take_symbol(",") { break }
+                }
+                try self.tokens.require_symbol(")")
+                if count != width { return Err(self.tokens.syntax()) }
+                if !self.tokens.take_symbol(",") { break }
+            }
+        }
+        return self.returning()
+    }
+
+    fn update(mut self) -> Result[void, SqlSchemaErr] {
+        let table = try self.relation(true)
+        try self.tokens.require_word("set")
+        while true {
+            let name = try self.tokens.name()
+            if table.column_index_for(name, self.schema.dialect) == None { return Err(SqlSchemaErr.UnknownColumn(name)) }
+            try self.tokens.require_symbol("=")
+            try self.assigned_value()
+            if !self.tokens.take_symbol(",") { break }
+        }
+        try self.where_clause()
+        return self.returning()
+    }
+
+    fn assigned_value(mut self) -> Result[void, SqlSchemaErr] {
+        if !self.tokens.take_word("default") { let _value = try self.expression(1, 0) }
+        return Ok(void)
+    }
+
+    fn delete(mut self) -> Result[void, SqlSchemaErr] {
+        try self.tokens.require_word("from")
+        let _table = try self.relation(true)
+        try self.where_clause()
+        return self.returning()
+    }
+
+    fn returning(mut self) -> Result[void, SqlSchemaErr] {
+        if self.tokens.take_word("returning") { try self.projection() }
+        return Ok(void)
+    }
+
+    fn expression(mut self, minimum: i64, depth: i64) -> Result[SqlSchemaColumn, SqlSchemaErr] {
+        if depth >= 64 { return Err(self.tokens.unsupported()) }
+        let mut value = try self.term(depth)
+        while true {
+            let precedence = schema_precedence(self.tokens.peek())
+            if precedence < minimum { break }
+            let op = self.tokens.advance()
+            let text = if op.kind == SqlTokenKind.Word { op.keyword() } else { op.text }
+            let mut nullable = true
+            if text == "is" {
+                let _not = self.tokens.take_word("not")
+                if !self.tokens.take_word("null") && !self.tokens.take_word("true") && !self.tokens.take_word("false") {
+                    return Err(self.tokens.unsupported())
+                }
+                nullable = false
+            } else if text == "::" {
+                let _ty = try self.tokens.table_name()
+                if self.tokens.take_symbol("[") { try self.tokens.require_symbol("]") }
+            } else if text == "in" || text == "not" {
+                if text == "not" { try self.tokens.require_word("in") }
+                try self.tokens.require_symbol("(")
+                let _count = try self.arguments(depth + 1)
+            } else {
+                let _right = try self.expression(precedence + 1, depth + 1)
+            }
+            value = SqlSchemaColumn { name: "", nullable: nullable }
+        }
+        return Ok(value)
+    }
+
+    fn term(mut self, depth: i64) -> Result[SqlSchemaColumn, SqlSchemaErr] {
+        if self.tokens.take_symbol("(") {
+            let value = try self.expression(1, depth + 1)
+            try self.tokens.require_symbol(")")
+            return Ok(value)
+        }
+        if self.tokens.take_word("not") {
+            let value = try self.expression(3, depth + 1)
+            return Ok(SqlSchemaColumn { name: "", nullable: value.nullable })
+        }
+        if self.tokens.take_symbol("-") || self.tokens.take_symbol("+") {
+            let value = try self.expression(6, depth + 1)
+            return Ok(SqlSchemaColumn { name: "", nullable: value.nullable })
+        }
+
+        let token = self.tokens.peek()
+        if self.tokens.word("true") || self.tokens.word("false") {
+            // SQLite uses the column when its name shadows a Boolean literal.
+            let _value = self.tokens.advance()
+            let name = self.tokens.identifier(token)
+            for relation in self.relations {
+                if relation.table.column_index_for(name, self.schema.dialect) != None {
+                    return self.column(SqlReference {
+                        qualifier: SqlTableName { schema: "", name: "" }, name: name, star: false,
+                    })
+                }
+            }
+            return Ok(SqlSchemaColumn { name: "", nullable: false })
+        }
+        if token.kind == SqlTokenKind.Number || token.kind == SqlTokenKind.Literal {
+            let _literal = self.tokens.advance()
+            return Ok(SqlSchemaColumn { name: "", nullable: false })
+        }
+        if token.kind == SqlTokenKind.Numbered || token.kind == SqlTokenKind.Question || self.tokens.word("null") {
+            let _value = self.tokens.advance()
+            return Ok(SqlSchemaColumn { name: "", nullable: true })
+        }
+
+        let reference = try self.reference(false)
+        if self.tokens.take_symbol("(") {
+            let mut arity = 0
+            if !self.tokens.take_symbol(")") {
+                if self.tokens.take_symbol("*") {
+                    try self.tokens.require_symbol(")")
+                    arity = 1
+                } else {
+                    arity = try self.arguments(depth + 1)
+                }
+            }
+            if sqlite_aggregate(reference, arity) { self.has_aggregate = true }
+            // Function and operator result nullability requires type and
+            // routine metadata. Assume nullable for computed expressions.
+            return Ok(SqlSchemaColumn { name: "", nullable: true })
+        }
+        return self.column(reference)
+    }
+
+    fn arguments(mut self, depth: i64) -> Result[i64, SqlSchemaErr] {
+        let mut count = 0
+        while true {
+            let _value = try self.expression(1, depth)
+            count += 1
+            if !self.tokens.take_symbol(",") { break }
+        }
+        try self.tokens.require_symbol(")")
+        return Ok(count)
+    }
+}
+
+fn sqlite_aggregate(reference: SqlReference, arity: i64) -> bool {
+    if reference.qualifier.name != "" { return false }
+    let name = to_lower(reference.name)
+    if name == "min" || name == "max" { return arity == 1 }
+    return name == "avg" || name == "count" || name == "group_concat" || name == "string_agg" ||
+        name == "sum" || name == "total" || name == "json_group_array" || name == "json_group_object" ||
+        name == "jsonb_group_array" || name == "jsonb_group_object" || name == "median" ||
+        name == "percentile" || name == "percentile_cont" || name == "percentile_disc"
+}
+
+fn relation_matches(relation: SqlRelation, qualifier: SqlTableName, dialect: SqlSchemaDialect) -> bool {
+    return dialect.table_name_matches(relation.qualifier.name, qualifier.name) &&
+        (qualifier.schema == "" || dialect.table_name_matches(relation.qualifier.schema, qualifier.schema))
+}
+
+fn schema_precedence(token: SqlToken) -> i64 {
+    if token.kind == SqlTokenKind.Word {
+        let text = token.keyword()
+        if text == "or" { return 1 }
+        if text == "and" { return 2 }
+        if text == "is" || text == "in" || text == "like" || text == "not" { return 3 }
+    } else if token.kind == SqlTokenKind.Symbol {
+        let text = token.text
+        if text == "=" || text == "<>" || text == "!=" || text == "<" || text == "<=" || text == ">" || text == ">=" { return 3 }
+        if text == "+" || text == "-" { return 4 }
+        if text == "*" || text == "/" || text == "%" { return 5 }
+        if text == "::" { return 7 }
+    }
+    return 0
+}

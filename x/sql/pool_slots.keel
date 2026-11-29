@@ -33,7 +33,7 @@ impl[C, E] SqlPoolState[C, E] {
                 }
                 return Ok(self.publish(admission, slot, true))
             }
-            ops.close(ops.context, conn)
+            self.close_conn(conn)
             let reason = if idle && !lifetime { SqlRecycleReason.Idle } else if broken {
                 SqlRecycleReason.Broken
             } else { SqlRecycleReason.Lifetime }
@@ -54,7 +54,7 @@ impl[C, E] SqlPoolState[C, E] {
             return Err(PoolErr[E].Driver(error))
         }
         if is_canceled() {
-            ops.close(ops.context, conn)
+            self.close_conn(conn)
             self.return_slot(index, false, 0)
             return Err(PoolErr[E].Canceled)
         }
@@ -98,6 +98,20 @@ impl[C, E] SqlPoolState[C, E] {
         return Ok(slot)
     }
 
+    fn checkout_wire(self, lease: Pooled[C, E]) -> Result[C, PoolErr[E]] {
+        let slot = try self.checkout(lease)
+        if slot.in_flight_wire || is_canceled() {
+            self.checkin(lease.slot_index)
+            return Err(if slot.in_flight_wire { PoolErr[E].InvalidLease } else { PoolErr[E].Canceled })
+        }
+        let conn = slot.conn orelse {
+            self.checkin(lease.slot_index)
+            return Err(PoolErr[E].InvalidLease)
+        }
+        self.set_wire(lease.slot_index, true)
+        return Ok(conn)
+    }
+
     fn checkin(self, index: i64) -> void {
         self.lock()
         defer self.unlock()
@@ -106,34 +120,53 @@ impl[C, E] SqlPoolState[C, E] {
         let _ = self.slots.set(index, slot)
     }
 
+    // Only the exclusive checkout can change the exchange state.
+    fn set_wire(self, index: i64, in_flight_wire: bool) -> void {
+        self.lock()
+        defer self.unlock()
+        let mut slot = self.slots.index_get(index)
+        slot.in_flight_wire = in_flight_wire
+        let _updated = self.slots.set(index, slot)
+    }
+
     fn finish(self, index: i64, slot: PoolSlot[C], mut reason: SqlRecycleReason) -> void {
         let conn = slot.conn orelse {
             assert_msg(false, "reserved connection missing")
             return
         }
-        let ops = self.manager
-        if reason == SqlRecycleReason.Returned {
-            if monotonic_now_ns() >= slot.expires_at_ns {
-                reason = SqlRecycleReason.Lifetime
-            } else if ops.is_broken(ops.context, conn) {
-                reason = SqlRecycleReason.Broken
-            } else if ops.recycle(ops.context, conn) != RecycleAction.Keep {
-                reason = SqlRecycleReason.Reset
-            } else if monotonic_now_ns() >= slot.expires_at_ns {
-                reason = SqlRecycleReason.Lifetime
-            }
-        }
+        if reason == SqlRecycleReason.Returned { reason = self.recycle(slot, conn) }
         let keep = reason == SqlRecycleReason.Returned
-        if !keep { ops.close(ops.context, conn) }
+        if !keep { self.close_conn(conn) }
         self.return_slot(index, keep, monotonic_now_ns())
         self.report_recycle(slot, reason, !keep)
+    }
+
+    fn recycle(self, slot: PoolSlot[C], conn: C) -> SqlRecycleReason {
+        if slot.in_flight_wire { return SqlRecycleReason.WireTainted }
+        if monotonic_now_ns() >= slot.expires_at_ns { return SqlRecycleReason.Lifetime }
+        let previous = sql_begin_cleanup()
+        defer sql_end_cleanup(previous)
+        let ops = self.manager
+        if ops.is_broken(ops.context, conn) { return SqlRecycleReason.Broken }
+        if ops.recycle(ops.context, conn) != RecycleAction.Keep { return SqlRecycleReason.Reset }
+        if monotonic_now_ns() >= slot.expires_at_ns { return SqlRecycleReason.Lifetime }
+        return SqlRecycleReason.Returned
+    }
+
+    fn close_conn(self, conn: C) -> void {
+        let previous = sql_begin_cleanup()
+        defer sql_end_cleanup(previous)
+        self.manager.close(self.manager.context, conn)
     }
 
     fn report_recycle(self, slot: PoolSlot[C], reason: SqlRecycleReason, discard: bool) -> void {
         if let Some(observer) = self.config.observer {
             let now = monotonic_now_ns()
+            let depth = self.snapshot_depth()
+            let previous = sql_begin_cleanup()
+            defer sql_end_cleanup(previous)
             observer.hook.on_pool_recycle(SqlPoolRecycle {
-                pool: self.snapshot_depth(), action: if discard { RecycleAction.Discard } else { RecycleAction.Keep },
+                pool: depth, action: if discard { RecycleAction.Discard } else { RecycleAction.Keep },
                 reason: reason, lifetime_ns: now - slot.created_at_ns,
                 idle_ns: if slot.phase == SlotPhase.Reserved { now - slot.last_used_at_ns } else { 0 },
             })

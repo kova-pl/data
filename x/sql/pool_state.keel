@@ -7,12 +7,15 @@ import std.mem.{ArenaMgr, ArenaRef}
 import std.sync.{CoMutex, Completion, SyncErr}
 import std.task.{is_canceled, monotonic_now_ns}
 
+extern "c" fn keel_cancel_shield_enter(timeout_ns: u64) -> u64
+extern "c" fn keel_cancel_shield_leave(previous_deadline_ns: u64) -> void
 extern "c" fn keel_atomic_i64_load(address: usize, order: i32) -> i64
 extern "c" fn keel_atomic_i64_fetch_add(address: usize, delta: i64, order: i32) -> i64
 
 // Memory ordering constants from rt_coro.h.
 const POOL_ACQUIRE_ORDER: i32 = 1
 const POOL_ACQ_REL_ORDER: i32 = 3
+const SQL_CLEANUP_TIMEOUT_NS: u64 = 2000000000
 
 const NO_SLOT: i64 = -1
 const WAITING: i64 = -1
@@ -26,6 +29,7 @@ struct PoolSlot[C] {
     conn: Option[C],
     phase: SlotPhase,
     generation: u64,
+    in_flight_wire: bool,
     created_at_ns: i64,
     last_used_at_ns: i64,
     expires_at_ns: i64,
@@ -82,6 +86,15 @@ struct SqlPoolState[C, E] {
     waiters: Vec[PoolWaiter],
 }
 
+fn sql_begin_cleanup() -> Option[u64] {
+    if !is_canceled() { return None }
+    return Some(unsafe { keel_cancel_shield_enter(SQL_CLEANUP_TIMEOUT_NS) })
+}
+
+fn sql_end_cleanup(previous: Option[u64]) -> void {
+    if let Some(deadline) = previous { unsafe { keel_cancel_shield_leave(deadline) } }
+}
+
 fn pool_ns(ms: i64) -> i64 { return ms.saturating_mul(1000000) }
 
 fn pool_jitter(seed: u64) -> u64 {
@@ -93,6 +106,9 @@ fn pool_jitter(seed: u64) -> u64 {
 
 impl[C, E] SqlPoolState[C, E] {
     fn lock(self) -> void {
+        // Pool bookkeeping must finish even when the task itself was canceled.
+        let previous = unsafe { keel_cancel_shield_enter(18446744073709551615) }
+        defer { unsafe { keel_cancel_shield_leave(previous) } }
         self.gate.lock()
     }
 
@@ -206,6 +222,7 @@ impl[C, E] SqlPoolState[C, E] {
             counters.idle += 1
         } else {
             slot.conn = None
+            slot.in_flight_wire = false
             slot.phase = SlotPhase.Vacant
             slot.next = counters.free_head
             counters.free_head = index

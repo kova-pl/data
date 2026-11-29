@@ -1,0 +1,40 @@
+// Use PostgreSQL's storage and scan adapters with text and binary JSON cells.
+package x.pg
+
+import x.pg
+import models
+
+import x.sql.{SqlRowMapping}
+
+fn check_pg_mapping() -> Result[void, PgError] {
+    let mut rows = try PgRows.create()
+    defer rows.destroy()
+    let names = ["required", "account_id", "metadata", "rank", "detail", "note"]
+    let oids: [6]u32 = [114, 20, 3802, 20, 114, 25]
+    for i in 0..6 {
+        rows.columns.push(PgColumn { name: try pg_string_owner(names[i]), oid: oids[i], binary: i == 2 })
+    }
+    rows.cells.push(Some(PgCell.Text(try pg_string_owner("{\"n\":3}"))))
+    rows.cells.push(Some(PgCell.Text(try pg_string_owner("47"))))
+    let binary = try pg_bytes(8)
+    try pg_put(binary, 1)
+    binary.append_str("{\"n\":4}") catch |_| { binary.destroy(); return Err(pg_memory()) }
+    rows.cells.push(Some(PgCell.Bytes(binary)))
+    for i in 0..3 { rows.cells.push(None) }
+    rows.count = 1
+
+    let mapped = SqlRowMapping[Model].bind_header(rows.col_count(), |i| rows.col_name(i))
+        catch |_| { return Err(pg_protocol("bind PostgreSQL header")) }
+    defer mapped.destroy()
+    let row = rows.sql_row(0) orelse { return Err(pg_protocol("read PostgreSQL row")) }
+    let model = mapped.decode(row) catch |_| { return Err(pg_protocol("decode PostgreSQL row")) }
+    assert_eq(model.account.id, 47)
+    assert_eq(model.required.n, 3)
+    assert_eq((model.metadata.value() orelse { return Err(pg_protocol("read binary jsonb")) }).n, 4)
+    assert(model.account.note == None && model.detail == None && model.rank.is_null())
+    return Ok(void)
+}
+
+test "maps PostgreSQL rows including binary jsonb" {
+    check_pg_mapping() catch |error| { assert_msg(false, error.message) }
+}

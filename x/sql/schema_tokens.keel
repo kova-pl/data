@@ -1,0 +1,230 @@
+//! SQL tokens shared by offline migration and query verification.
+
+package x.sql
+
+import std.collections.{Vec}
+import std.text.{byte_at, byte_slice, parse_i64, replace_all, to_lower}
+
+pub enum SqlTokenKind { End, Word, Identifier, Literal, Number, Numbered, Question, Symbol }
+
+pub struct SqlToken {
+    pub kind: SqlTokenKind,
+    pub text: String,
+    pub offset: i64,
+}
+
+impl SqlToken {
+    pub fn keyword(self) -> String {
+        return if self.kind == SqlTokenKind.Word { to_lower(self.text) } else { "" }
+    }
+}
+
+pub struct SqlTokens {
+    items: Vec[SqlToken],
+    dialect: SqlSchemaDialect,
+    pub index: i64,
+}
+
+impl SqlTokens {
+    pub fn at(self, index: i64) -> SqlToken { return self.items.get(index) orelse self.items.index_get(self.items.len() - 1) }
+    pub fn peek(self) -> SqlToken { return self.at(self.index) }
+    pub fn ended(self) -> bool { return self.peek().kind == SqlTokenKind.End }
+    pub fn word(self, text: String) -> bool {
+        let token = self.peek()
+        return token.kind == SqlTokenKind.Word && token.keyword() == text
+    }
+
+    pub fn advance(mut self) -> SqlToken {
+        let token = self.peek()
+        if token.kind != SqlTokenKind.End { self.index += 1 }
+        return token
+    }
+
+    pub fn take_word(mut self, text: String) -> bool {
+        if !self.word(text) { return false }
+        let _consumed = self.advance()
+        return true
+    }
+
+    pub fn take_symbol(mut self, text: String) -> bool {
+        let token = self.peek()
+        if token.kind != SqlTokenKind.Symbol || token.text != text { return false }
+        let _consumed = self.advance()
+        return true
+    }
+
+    pub fn syntax(self) -> SqlSchemaErr { return SqlSchemaErr.Syntax(self.peek().offset) }
+    pub fn unsupported(self) -> SqlSchemaErr { return SqlSchemaErr.Unsupported(self.peek().offset) }
+
+    pub fn require_word(mut self, text: String) -> Result[void, SqlSchemaErr] {
+        if !self.take_word(text) { return Err(self.syntax()) }
+        return Ok(void)
+    }
+
+    pub fn require_symbol(mut self, text: String) -> Result[void, SqlSchemaErr] {
+        if !self.take_symbol(text) { return Err(self.syntax()) }
+        return Ok(void)
+    }
+
+    pub fn identifier(self, token: SqlToken) -> String {
+        if token.kind == SqlTokenKind.Word &&
+            (self.dialect == SqlSchemaDialect.Postgres || self.dialect == SqlSchemaDialect.Generic) {
+            return token.keyword()
+        }
+        return token.text
+    }
+
+    pub fn name(mut self) -> Result[String, SqlSchemaErr] {
+        let token = self.peek()
+        if token.kind != SqlTokenKind.Word && token.kind != SqlTokenKind.Identifier { return Err(self.syntax()) }
+        let _consumed = self.advance()
+        return Ok(self.identifier(token))
+    }
+
+    pub fn result_identifier(self, token: SqlToken) -> String {
+        if token.kind == SqlTokenKind.Word && self.dialect == SqlSchemaDialect.Postgres {
+            return token.keyword()
+        }
+        return token.text
+    }
+
+    pub fn result_name(mut self) -> Result[String, SqlSchemaErr] {
+        let token = self.peek()
+        if token.kind != SqlTokenKind.Word && token.kind != SqlTokenKind.Identifier { return Err(self.syntax()) }
+        let _consumed = self.advance()
+        return Ok(self.result_identifier(token))
+    }
+
+    pub fn table_name(mut self) -> Result[SqlTableName, SqlSchemaErr] {
+        let first = try self.name()
+        if self.take_symbol(".") { return Ok(SqlTableName { schema: first, name: try self.name() }) }
+        return Ok(SqlTableName { schema: "", name: first })
+    }
+
+    // Opening parenthesis has already been consumed.
+    pub fn skip_group(mut self) -> Result[void, SqlSchemaErr] {
+        let mut depth = 1
+        while depth > 0 {
+            let token = self.advance()
+            if token.kind == SqlTokenKind.End || (token.kind == SqlTokenKind.Symbol && token.text == ";") {
+                return Err(SqlSchemaErr.Syntax(token.offset))
+            }
+            if token.kind == SqlTokenKind.Symbol {
+                if token.text == "(" { depth += 1 }
+                if token.text == ")" { depth -= 1 }
+            }
+        }
+        return Ok(void)
+    }
+
+    pub fn destroy(self) -> void { self.items.destroy() }
+}
+
+fn sql_digit(ch: i64) -> bool { return ch >= 48 && ch <= 57 }
+
+fn sql_mysql_comment_after_dashes(following: i64) -> bool {
+    return (following >= 0 && following <= 32) || following == 127
+}
+
+fn sql_line_comment(dialect: SqlSchemaDialect, ch: i64, next: i64, following: i64) -> bool {
+    let dashes = ch == 45 && next == 45
+    if dialect != SqlSchemaDialect.MySql { return dashes }
+    return ch == 35 || (dashes && sql_mysql_comment_after_dashes(following))
+}
+
+fn sql_block_comment(statement: String, start: i64) -> Result[i64, SqlSchemaErr] {
+    let mut pos = start + 2
+    let mut depth = 1
+    while pos < statement.len {
+        let ch = byte_at(statement, pos)
+        let next = byte_at(statement, pos + 1)
+        if ch == 47 && next == 42 {
+            depth += 1
+            pos += 2
+        } else if ch == 42 && next == 47 {
+            depth -= 1
+            pos += 2
+            if depth == 0 { return Ok(pos) }
+        } else {
+            pos += 1
+        }
+    }
+    return Err(SqlSchemaErr.Syntax(start))
+}
+
+pub fn sql_schema_tokens(statement: String) -> Result[SqlTokens, SqlSchemaErr] {
+    return sql_schema_tokens_for(statement, SqlSchemaDialect.Generic)
+}
+
+pub fn sql_schema_tokens_for(statement: String, dialect: SqlSchemaDialect) -> Result[SqlTokens, SqlSchemaErr] {
+    let items = Vec[SqlToken].new()
+    errdefer items.destroy()
+    let mut pos = 0
+    while pos < statement.len {
+        let start = pos
+        let ch = byte_at(statement, pos)
+        let next = byte_at(statement, pos + 1)
+        pos += 1
+        let mut kind = SqlTokenKind.Symbol
+        let mut text = ""
+        if query_space(ch) { continue }
+        let following = byte_at(statement, pos + 1)
+        if dialect == SqlSchemaDialect.Generic && ch == 45 && next == 45 &&
+            !sql_mysql_comment_after_dashes(following) {
+            return Err(SqlSchemaErr.Unsupported(start))
+        }
+        if sql_line_comment(dialect, ch, next, following) {
+            while pos < statement.len && byte_at(statement, pos) != 10 { pos += 1 }
+            continue
+        }
+        if ch == 47 && next == 42 {
+            // MySQL can execute versioned comments as SQL.
+            if byte_at(statement, pos + 1) == 33 ||
+                ((byte_at(statement, pos + 1) == 77 || byte_at(statement, pos + 1) == 109) &&
+                 byte_at(statement, pos + 2) == 33) {
+                return Err(SqlSchemaErr.Unsupported(start))
+            }
+            pos = try sql_block_comment(statement, start)
+            continue
+        }
+        if ch == 39 || ch == 34 || ch == 96 {
+            pos = query_quoted_end(statement, start, ch) catch |_| { return Err(SqlSchemaErr.Syntax(start)) }
+            kind = if ch == 39 { SqlTokenKind.Literal } else { SqlTokenKind.Identifier }
+            if kind == SqlTokenKind.Identifier {
+                let quote = byte_slice(statement, start, start + 1)
+                text = replace_all(byte_slice(statement, start + 1, pos - 1), quote ++ quote, quote)
+                if !sql_schema_name_valid(text) { return Err(SqlSchemaErr.Syntax(start)) }
+            }
+        } else if query_ident_start(ch) {
+            while query_ident_char(byte_at(statement, pos)) { pos += 1 }
+            kind = SqlTokenKind.Word
+            text = byte_slice(statement, start, pos)
+        } else if sql_digit(ch) {
+            while sql_digit(byte_at(statement, pos)) { pos += 1 }
+            if byte_at(statement, pos) == 46 && sql_digit(byte_at(statement, pos + 1)) {
+                pos += 2
+                while sql_digit(byte_at(statement, pos)) { pos += 1 }
+            }
+            kind = SqlTokenKind.Number
+        } else if ch == 36 {
+            while sql_digit(byte_at(statement, pos)) { pos += 1 }
+            text = byte_slice(statement, start + 1, pos)
+            if next < 49 || next > 57 || query_param_neighbor(byte_at(statement, pos)) || parse_i64(text) == None {
+                return Err(SqlSchemaErr.Syntax(start))
+            }
+            kind = SqlTokenKind.Numbered
+        } else if ch == 63 {
+            kind = SqlTokenKind.Question
+        } else {
+            if (ch == 60 && (next == 61 || next == 62)) ||
+                ((ch == 62 || ch == 33) && next == 61) || (ch == 58 && next == 58) {
+                pos += 1
+            }
+            if ch < 32 || ch >= 127 || ch == 92 { return Err(SqlSchemaErr.Syntax(start)) }
+            text = byte_slice(statement, start, pos)
+        }
+        items.push(SqlToken { kind: kind, text: text, offset: start })
+    }
+    items.push(SqlToken { kind: SqlTokenKind.End, text: "", offset: pos })
+    return Ok(SqlTokens { items: items, dialect: dialect, index: 0 })
+}

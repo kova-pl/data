@@ -10,6 +10,10 @@ import std.task.{is_canceled, monotonic_now_ns}
 
 pub enum RecycleAction { Keep, Discard, }
 
+// The driver returns Synchronized only after the protocol reaches its
+// terminal boundary. The result value can still carry a server error.
+pub enum SqlWireResult[R] { Synchronized(R), Incomplete(R), }
+
 // Keel expresses connection and error parameters as associated types.
 pub trait ConnManager {
     type Connection
@@ -18,6 +22,7 @@ pub trait ConnManager {
     fn connect(self) -> Result[Self.Connection, Self.Error]
     fn is_broken(self, conn: Self.Connection) -> bool
     fn recycle(self, conn: Self.Connection) -> RecycleAction
+    // Close must also retire a connection with an incomplete exchange.
     fn close(self, conn: Self.Connection) -> void
 }
 
@@ -196,7 +201,7 @@ impl[C, E] SqlConnPool[C, E] {
         }
         for i in 0..config.max_size {
             slots.push(PoolSlot[C] {
-                conn: None, phase: SlotPhase.Vacant, generation: 0, created_at_ns: 0,
+                conn: None, phase: SlotPhase.Vacant, generation: 0, in_flight_wire: false, created_at_ns: 0,
                 last_used_at_ns: 0, expires_at_ns: 0,
                 next: if i + 1 == config.max_size { NO_SLOT } else { i + 1 }, previous: NO_SLOT,
             })
@@ -249,6 +254,11 @@ impl[C, E] SqlConnPool[C, E] {
     // Use the connection only for the duration of the callback.
     pub fn with_conn[R](self, lease: Pooled[C, E], use_conn: fn(C) -> R) -> Result[R, PoolErr[E]] {
         return sql_pool_with_conn[C, E, R](self, lease, use_conn)
+    }
+
+    // Run one wire exchange and report whether it reached the terminal frame.
+    pub fn with_wire[R](self, lease: Pooled[C, E], exchange: fn(C) -> SqlWireResult[R]) -> Result[R, PoolErr[E]] {
+        return sql_pool_with_wire[C, E, R](self, lease, exchange)
     }
 
     pub fn release(self, lease: Pooled[C, E]) -> Result[void, PoolErr[E]] {
@@ -367,8 +377,25 @@ pub fn sql_pool_with_conn[C, E, R](pool: SqlConnPool[C, E], lease: Pooled[C, E],
                                   use_conn: fn(C) -> R) -> Result[R, PoolErr[E]] {
     let state = try pool.enter()
     defer state.leave()
-    let slot = try state.checkout(lease)
+    let conn = try state.checkout_wire(lease)
     defer state.checkin(lease.slot_index)
-    let conn = slot.conn orelse { return Err(PoolErr[E].InvalidLease) }
-    return Ok(use_conn(conn))
+    // Keep the enclosing Result so R can be void.
+    let result: Result[R, PoolErr[E]] = Ok(use_conn(conn))
+    if !is_canceled() { state.set_wire(lease.slot_index, false) }
+    return move result
+}
+
+fn sql_pool_with_wire[C, E, R](pool: SqlConnPool[C, E], lease: Pooled[C, E],
+                              exchange: fn(C) -> SqlWireResult[R]) -> Result[R, PoolErr[E]] {
+    let state = try pool.enter()
+    defer state.leave()
+    let conn = try state.checkout_wire(lease)
+    defer state.checkin(lease.slot_index)
+    match exchange(conn) {
+        SqlWireResult.Synchronized(value) => {
+            state.set_wire(lease.slot_index, false)
+            return Ok(move value)
+        },
+        SqlWireResult.Incomplete(value) => { return Ok(move value) },
+    }
 }

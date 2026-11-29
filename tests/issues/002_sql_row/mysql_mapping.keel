@@ -1,0 +1,46 @@
+// Use the MySQL result scanner on typed columns and nullable wire cells.
+package x.mysql
+
+import x.mysql
+import models
+
+import std.bytes.{Bytes}
+import x.sql.{SqlRowMapping}
+
+fn check_mysql_mapping() -> Result[void, MysqlError] {
+    let mut rows = try MysqlRows.create(6, None)
+    defer rows.destroy()
+    let names = ["note", "required", "rank", "account_id", "detail", "metadata"]
+    let types: [6]u8 = [253, 245, 8, 8, 245, 245]
+    let values: [6]Option[String] = [None, Some("{\"n\":8}"), None, Some("51"), Some("{\"n\":9}"), None]
+    for i in 0..6 {
+        let bytes = Bytes.owned_from_str(names[i]) catch |_| { return Err(mysql_memory()) }
+        let name = try mysql_value(bytes)
+        rows.columns.push(MysqlColumn { name: name, field_type: types[i], flags: 0, charset: 45, decimals: 0 })
+            catch |error| { name.bytes.destroy(); return Err(error) }
+        if let Some(value) = values[i] {
+            let data = Bytes.owned_from_str(value) catch |_| { return Err(mysql_memory()) }
+            try mysql_push_cell(rows.cells, Some(data))
+        } else {
+            try mysql_push_cell(rows.cells, None)
+        }
+    }
+    rows.count = 1
+
+    let row = rows.sql_row(0) orelse { return Err(mysql_protocol("read MySQL row")) }
+    let mapped = SqlRowMapping[Model].bind(row) catch |_| { return Err(mysql_protocol("bind MySQL header")) }
+    defer mapped.destroy()
+    let model = mapped.decode(row) catch |_| { return Err(mysql_protocol("decode MySQL row")) }
+    assert_eq(model.account.id, 51)
+    assert_eq(model.required.n, 8)
+    assert_eq((model.detail orelse { return Err(mysql_protocol("read MySQL JSON")) }).n, 9)
+    assert(model.account.note == None && model.rank.is_null() && model.metadata.is_null())
+    return Ok(void)
+}
+
+test "maps MySQL rows and JSON columns" {
+    check_mysql_mapping() catch |error| {
+        defer error.destroy()
+        assert_msg(false, error.message)
+    }
+}

@@ -1,0 +1,184 @@
+import std.bytes.{Bytes}
+import std.encoding.{hex_decode}
+import std.net.{NetErr, TcpListener, TcpStream, tcp_listen_loopback}
+import std.sync.{Mutex}
+import std.task.{TaskMgr, TaskScope, cancel_current, is_canceled, monotonic_now_ns}
+import x.mysql.{MysqlClient, MysqlConfig, MysqlPool}
+import x.pg.{PgClient, PgConfig, PgPool}
+import x.sql.{PoolConfig, SqlErrorEvent, SqlExecEnd, SqlExecStart, SqlHook, SqlPoolAcquire,
+    SqlPoolRecycle, SqlPoolWait, SqlWireResult}
+
+fn read_bytes(socket: TcpStream, out: Bytes, size: i64) -> Result[void, NetErr] {
+    out.clear()
+    while out.len() < size {
+        let chunk = try socket.recv_owned_bytes(size - out.len())
+        defer chunk.destroy()
+        if chunk.len() == 0 { return Err(NetErr.BadFrame) }
+        out.append_bytes(chunk) catch |_| { return Err(NetErr.OutOfMemory) }
+    }
+    return Ok(void)
+}
+
+fn packet_byte(data: Bytes, index: i64) -> i64 { return (data.at(index) orelse 0) as i64 }
+
+fn send_frame(socket: TcpStream, hex: String) -> Result[void, NetErr] {
+    let raw = hex_decode(hex) catch |_| { return Err(NetErr.BadFrame) }
+    let bytes = Bytes.owned_with_capacity(raw.len()) catch |_| { return Err(NetErr.OutOfMemory) }
+    defer bytes.destroy()
+    for i in 0..raw.len() { bytes.push_byte(raw.at(i) orelse 0) catch |_| { return Err(NetErr.OutOfMemory) } }
+    assert_eq(try socket.send_bytes(bytes), bytes.len())
+    return Ok(void)
+}
+
+fn pg_read(socket: TcpStream, data: Bytes, tag: i64) -> Result[void, NetErr] {
+    if tag != 0 {
+        try read_bytes(socket, data, 1)
+        assert_eq(packet_byte(data, 0), tag)
+    }
+    try read_bytes(socket, data, 4)
+    let size = packet_byte(data, 0) * 16777216 + packet_byte(data, 1) * 65536 +
+        packet_byte(data, 2) * 256 + packet_byte(data, 3)
+    if size < 4 || size > 1024 { return Err(NetErr.BadFrame) }
+    return read_bytes(socket, data, size - 4)
+}
+
+fn serve_pg(listener: TcpListener) -> Result[void, NetErr] {
+    let mut peer = try listener.accept()
+    defer peer.close()
+    let data = Bytes.owned_with_capacity(128) catch |_| { return Err(NetErr.OutOfMemory) }
+    defer data.destroy()
+    try pg_read(peer, data, 0)
+    // AuthenticationOk and ReadyForQuery.
+    try send_frame(peer, "5200000008000000005a0000000549")
+    try pg_read(peer, data, 81)
+    // CommandComplete for SET and ReadyForQuery.
+    try send_frame(peer, "4300000008534554005a0000000549")
+    try pg_read(peer, data, 81)
+    assert_eq(data.len(), 12) // DISCARD ALL and its terminator.
+    // The pool can reset the session only after recognizing synchronization.
+    try send_frame(peer, "43000000104449534341524420414c4c005a0000000549")
+    return pg_read(peer, data, 88)
+}
+
+fn mysql_read(socket: TcpStream, data: Bytes, sequence: i64) -> Result[void, NetErr] {
+    try read_bytes(socket, data, 4)
+    assert_eq(packet_byte(data, 3), sequence)
+    let size = packet_byte(data, 0) + packet_byte(data, 1) * 256 + packet_byte(data, 2) * 65536
+    if size < 1 || size > 1024 { return Err(NetErr.BadFrame) }
+    return read_bytes(socket, data, size)
+}
+
+fn serve_mysql(listener: TcpListener) -> Result[void, NetErr] {
+    let mut peer = try listener.accept()
+    defer peer.close()
+    let data = Bytes.owned_with_capacity(128) catch |_| { return Err(NetErr.OutOfMemory) }
+    defer data.destroy()
+    // MySQL 8.4 greeting with mysql_native_password.
+    try send_frame(peer, "490000000a382e342e300001000000313233343536373800098a2d02002f0015000000000000000000006162636465666768696a6b6c006d7973716c5f6e61746976655f70617373776f726400")
+    try mysql_read(peer, data, 1)
+    try send_frame(peer, "0700000200000002000000")
+    try mysql_read(peer, data, 0)
+    assert_eq(packet_byte(data, 0), 3) // COM_QUERY
+    try send_frame(peer, "0700000100000002000000")
+    try mysql_read(peer, data, 0)
+    assert_eq(packet_byte(data, 0), 31) // COM_RESET_CONNECTION
+    try send_frame(peer, "0700000100000002000000")
+    let eof = try peer.recv_owned_bytes(1)
+    defer eof.destroy()
+    assert_eq(eof.len(), 0)
+    return Ok(void)
+}
+
+struct ExecHook {
+    called: Mutex[i64],
+}
+
+impl SqlHook for ExecHook {
+    fn before_exec(self, event: SqlExecStart) -> void {}
+    fn after_exec(self, event: SqlExecEnd) -> void {
+        assert_eq(event.start.driver, "mysql")
+        assert(event.start.pool_wait_ns != None)
+        assert(event.error == None)
+        let _count = self.called.update(|n| n + 1)
+    }
+    fn on_pool_acquire(self, event: SqlPoolAcquire) -> void {}
+    fn on_pool_wait(self, event: SqlPoolWait) -> void {}
+    fn on_pool_recycle(self, event: SqlPoolRecycle) -> void {}
+    fn on_error(self, event: SqlErrorEvent) -> void {}
+}
+
+fn pg_exchange(client: PgClient) -> SqlWireResult[bool] {
+    let tag = client.exec("SET application_name TO 'wire'")
+        catch |_| { return SqlWireResult.Incomplete(false) }
+    cancel_current()
+    assert(is_canceled())
+    return SqlWireResult.Synchronized(tag == "SET")
+}
+
+fn mysql_exchange(client: MysqlClient) -> SqlWireResult[bool] {
+    let _result = client.exec("SET @wire = 1") catch |err| {
+        err.destroy()
+        return SqlWireResult.Incomplete(false)
+    }
+    cancel_current()
+    assert(is_canceled())
+    return SqlWireResult.Synchronized(true)
+}
+
+test "PostgreSQL keeps a lease after cancellation following ReadyForQuery" {
+    let mut listener = tcp_listen_loopback() catch |_| { assert(false); return }
+    defer listener.close()
+    let tasks = TaskMgr.isolated(3, 8)
+    defer tasks.destroy()
+    let deadline = monotonic_now_ns() + 5000000000
+    let server = TaskScope.create(tasks, deadline)
+    defer server.destroy()
+    let worker = TaskScope.create(tasks, deadline)
+    defer worker.destroy()
+    server.spawn(move || { serve_pg(listener) catch |_| { assert(false) } })
+        catch |_| { assert(false); return }
+    let pool = PgPool.open("127.0.0.1", listener.port, PgConfig.create("demo", "demo", ""), PoolConfig.create(1))
+        catch |_| { assert(false); return }
+    defer { pool.destroy() catch |_| { assert(false) } }
+    let lease = pool.acquire() catch |_| { assert(false); return }
+    worker.spawn(move || {
+        let completed = pool.with_wire[bool](lease, pg_exchange) catch |_| { assert(false); return }
+        assert(completed)
+    }) catch |_| { assert(false); return }
+    let _joined = worker.join()
+    pool.release(lease) catch |_| { assert(false); return }
+    assert_eq(pool.stats().idle, 1)
+    pool.close() catch |_| { assert(false); return }
+    assert_eq(server.join(), 0)
+}
+
+test "MySQL keeps an observed lease after cancellation following the final packet" {
+    let mut listener = tcp_listen_loopback() catch |_| { assert(false); return }
+    defer listener.close()
+    let tasks = TaskMgr.isolated(3, 8)
+    defer tasks.destroy()
+    let deadline = monotonic_now_ns() + 5000000000
+    let server = TaskScope.create(tasks, deadline)
+    defer server.destroy()
+    let worker = TaskScope.create(tasks, deadline)
+    defer worker.destroy()
+    let called = Mutex[i64].create(0)
+    defer called.destroy()
+    let config = PoolConfig.create(1).with_hook("wire", "fixture", ExecHook { called: called })
+    server.spawn(move || { serve_mysql(listener) catch |_| { assert(false) } })
+        catch |_| { assert(false); return }
+    let pool = MysqlPool.open("127.0.0.1", listener.port, MysqlConfig.create("demo", "", ""), config)
+        catch |_| { assert(false); return }
+    defer { pool.destroy() catch |_| { assert(false) } }
+    let lease = pool.acquire() catch |_| { assert(false); return }
+    worker.spawn(move || {
+        let completed = pool.with_wire[bool](lease, mysql_exchange) catch |_| { assert(false); return }
+        assert(completed)
+    }) catch |_| { assert(false); return }
+    let _joined = worker.join()
+    pool.release(lease) catch |_| { assert(false); return }
+    assert_eq(called.get(), 1)
+    assert_eq(pool.stats().idle, 1)
+    pool.close() catch |_| { assert(false); return }
+    assert_eq(server.join(), 0)
+}
