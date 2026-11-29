@@ -1,0 +1,127 @@
+import std.bytes.{Bytes, ByteBuffer}
+import std.fs.{OsFs}
+import x.kv.{Database, KvErr, RangeScan}
+
+const KEY_SIZE: i64 = 9000
+const VALUE_SIZE: i64 = 12500
+
+fn filled(size: i64, pattern: bool) -> Result[ByteBuffer, KvErr] {
+    let out = Bytes.owned_with_capacity(size) catch |_| { return Err(KvErr.OutOfMemory) }
+    out.set_len(size)
+    for index in 0..size {
+        let byte = if pattern { (index % 251) as u8 } else { 120 as u8 }
+        out.set(index, byte) catch |_| {
+            out.destroy()
+            return Err(KvErr.OutOfMemory)
+        }
+    }
+    return Ok(out)
+}
+
+fn tag(bytes: ByteBuffer, number: i64) -> Result[void, KvErr] {
+    bytes.set(bytes.len() - 1, number as u8) catch |_| { return Err(KvErr.Corrupt) }
+    return Ok(void)
+}
+
+fn assert_rows(move rows: RangeScan, start: i64, end: i64, key: ByteBuffer, value: ByteBuffer) -> Result[void, KvErr] {
+    defer rows.destroy()
+    assert_eq(rows.len(), end - start)
+    for index in start..end {
+        let row = rows.get(index - start) orelse { return Err(KvErr.Corrupt) }
+        try tag(key, index)
+        assert(row.key.eq(key))
+        try tag(value, index)
+        assert(row.value.eq(value))
+    }
+    return Ok(void)
+}
+
+fn exercise_tree(path: String, key: ByteBuffer, value: ByteBuffer) -> Result[void, KvErr] {
+    let db = try Database.open(path)
+    defer db.destroy()
+    let lower = try filled(KEY_SIZE, false)
+    defer lower.destroy()
+    let upper = try filled(KEY_SIZE, false)
+    defer upper.destroy()
+    try tag(lower, 10)
+    try tag(upper, 65)
+    {
+        using let mut writer = try db.begin_write()
+        for index in 0..80 {
+            let number = 79 - index
+            try tag(key, number)
+            try tag(value, number)
+            try writer.put(key, value)
+        }
+        using let rows = try writer.scan_range(Some(lower), Some(upper))
+        try assert_rows(move rows, 10, 65, key, value)
+        assert_eq(try writer.commit(), 1)
+    }
+
+    using let before = try db.begin_read()
+    {
+        using let empty = try before.scan_range(Some(upper), Some(lower))
+        assert_eq(empty.len(), 0)
+        using let same = try before.scan_range(Some(lower), Some(lower))
+        assert_eq(same.len(), 0)
+        try tag(upper, 255)
+        using let beyond = try before.scan_range(Some(upper), None)
+        assert_eq(beyond.len(), 0)
+        try tag(upper, 65)
+    }
+    {
+        using let mut writer = try db.begin_write()
+        for number in 0..70 {
+            try tag(key, number)
+            assert(try writer.delete(key))
+        }
+        try tag(key, 0)
+        assert(!(try writer.delete(key)))
+        assert_eq(try writer.commit(), 2)
+    }
+    assert_eq(before.root_tx_id(), 1)
+    using let previous = try before.scan_range(Some(lower), Some(upper))
+    try assert_rows(move previous, 10, 65, key, value)
+    using let after = try db.begin_read()
+    assert_eq(after.root_tx_id(), 2)
+    using let remaining = try after.scan_range(None, None)
+    try assert_rows(move remaining, 70, 80, key, value)
+    return Ok(void)
+}
+
+fn oversized_records() -> Result[void, KvErr] {
+    let fs = OsFs.open(".") catch |_| { return Err(KvErr.Io) }
+    defer fs.destroy()
+    let dir = fs.temp_dir() catch |_| { return Err(KvErr.Io) }
+    defer { fs.remove(dir) catch |_| {} }
+    let path = dir ++ "/store"
+    defer { fs.remove(path) catch |_| {} }
+    let key = try filled(KEY_SIZE, false)
+    defer key.destroy()
+    let value = try filled(VALUE_SIZE, true)
+    defer value.destroy()
+    try exercise_tree(path, key, value)
+    let db = try Database.open(path)
+    defer db.destroy()
+    using let current = try db.begin_read()
+    assert_eq(current.root_tx_id(), 2)
+    using let rows = try current.scan_range(None, None)
+    try assert_rows(move rows, 70, 80, key, value)
+    try tag(key, 9)
+    assert((try current.get(key)) == None)
+    try tag(key, 79)
+    let record = (try current.get(key)) orelse { return Err(KvErr.Corrupt) }
+    defer record.destroy()
+    try tag(value, 79)
+    assert(record.eq(value))
+    return Ok(void)
+}
+
+test "overflow keys and values survive splits, merges, bounded scans and reopen" {
+    oversized_records() catch |_| { assert_msg(false, "overflow records failed") }
+}
+
+fn main() -> void {
+    oversized_records() catch |_| { assert_msg(false, "overflow records failed") }
+    println("overflow records and bounded range scans PASS")
+}

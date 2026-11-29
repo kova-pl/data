@@ -1,0 +1,86 @@
+import std.bytes.{Bytes, ByteBuffer}
+import std.fs.{OsFs}
+import std.mem.{ArenaMgr}
+import x.kv.{Database, KvErr, TableDef}
+
+fn encode_key(value: u8, out: ByteBuffer) -> Result[void, KvErr] {
+    out.push_byte(value) catch |_| { return Err(KvErr.OutOfMemory) }
+    return Ok(void)
+}
+
+fn encode_text(value: String, out: ByteBuffer) -> Result[void, KvErr] {
+    out.append_str(value) catch |_| { return Err(KvErr.OutOfMemory) }
+    return Ok(void)
+}
+
+fn decode_text(value: ByteBuffer) -> Result[String, KvErr] {
+    let decoded = value.to_str() catch |_| { return Err(KvErr.Codec) }
+    return Ok(decoded)
+}
+
+@no_suspend @no_alloc
+fn visit_value(bytes: []mut u8) -> void {
+    assert_eq(bytes.len, 3)
+    assert_eq(bytes[0] as i64, 97)
+    assert_eq(bytes[1] as i64, 0)
+    assert_eq(bytes[2] as i64, 98)
+}
+
+fn typed_reads() -> Result[void, KvErr] {
+    let fs = OsFs.open(".") catch |_| { return Err(KvErr.Io) }
+    defer fs.destroy()
+    let dir = fs.temp_dir() catch |_| { return Err(KvErr.Io) }
+    defer { fs.remove(dir) catch |_| {} }
+    let path = dir ++ "/store"
+    defer { fs.remove(path) catch |_| {} }
+    let db = try Database.open(path)
+    defer db.destroy()
+    let arena = ArenaMgr.create(65536)
+    defer arena.destroy()
+    let first = TableDef[u8, String].create("table", encode_key, encode_text, decode_text)
+    let second = TableDef[u8, String].create("tables", encode_key, encode_text, decode_text)
+    let key = Bytes.owned_from_str("k") catch |_| { return Err(KvErr.OutOfMemory) }
+    defer key.destroy()
+    let value = Bytes.owned_with_capacity(3) catch |_| { return Err(KvErr.OutOfMemory) }
+    defer value.destroy()
+    try encode_key(97, value)
+    try encode_key(0, value)
+    try encode_key(98, value)
+    let text = "a decoded value long enough to require arena storage"
+
+    {
+        using let mut writer = try db.begin_write()
+        try writer.put_typed(first, 42, text)
+        try writer.put_typed(second, 42, "independent table")
+        try writer.put(key, value)
+        assert_eq(try writer.commit(), 1)
+    }
+
+    let mut decoded = ""
+    {
+        using let reader = try db.begin_read()
+        let used = arena.used()
+        decoded = (try reader.get_into(first, 42 as u8, arena)) orelse ""
+        assert(arena.used() > used)
+        assert((try reader.get_into(second, 42 as u8, arena)) == Some("independent table"))
+        let input: []u8 = [107 as u8]
+        let scratch: []mut u8 = [0, 0, 0]
+        assert(try reader.with_bytes(input, scratch[0..3], visit_value))
+        assert(!(try reader.with_bytes([122 as u8], scratch[0..3], visit_value)))
+        match reader.with_bytes(input, scratch[0..2], visit_value) {
+            Ok(_) => assert(false),
+            Err(err) => assert(err == KvErr.BufferTooSmall),
+        }
+    }
+    assert(decoded == text)
+    return Ok(void)
+}
+
+test "typed arena decode and allocation-free byte visitor" {
+    typed_reads() catch |_| { assert_msg(false, "typed storage failed") }
+}
+
+fn main() -> void {
+    typed_reads() catch |_| { assert_msg(false, "typed storage failed") }
+    println("typed arena decode and allocation-free byte visitor PASS")
+}

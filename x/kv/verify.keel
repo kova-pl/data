@@ -1,0 +1,97 @@
+//! Recoverable roots must describe complete, ordered trees.
+
+package x.kv
+
+import page
+import tree
+
+import std.collections.{HashSet}
+
+struct TreeVerifier {
+    tree: TreeRead,
+    seen: HashSet[i64],
+    previous_leaf: i64,
+    previous_index: i64,
+}
+
+impl TreeVerifier {
+    fn verify_root(mut self, root: i64) -> Result[void, KvErr] {
+        if root == 0 { return Ok(void) }
+        let node = try self.tree.load_node(root, self.tree.scratch)
+        if node.level != 0 && node.count < 2 { return Err(KvErr.Corrupt) }
+        let _ = try self.verify_node(root, node.level, true)
+        return Ok(void)
+    }
+
+    fn verify_node(mut self, id: i64, level: i64, root: bool) -> Result[i64, KvErr] {
+        if !self.seen.insert(id) { return Err(KvErr.Corrupt) }
+        let data = self.tree.scratch
+        let node = try self.tree.load_node(id, data)
+        if node.level != level || (!root && node.count < MIN_CELLS) { return Err(KvErr.Corrupt) }
+        if level == 0 {
+            for index in 0..node.count {
+                try self.verify_record(id, index)
+            }
+            return Ok(id)
+        }
+
+        let mut fence = 0
+        for index in 0..node.count {
+            if index != 0 { try self.tree.load(id, data) }
+            let child = child_at(data, index)
+            fence = try self.verify_node(child.page_id, level - 1, false)
+            if fence != child.fence { return Err(KvErr.Corrupt) }
+        }
+        return Ok(fence)
+    }
+
+    fn verify_record(mut self, id: i64, index: i64) -> Result[void, KvErr] {
+        let data = self.tree.scratch
+        let record = try record_at(data, index)
+        if self.previous_leaf != 0 {
+            let previous_data = if self.previous_leaf == id {
+                data
+            } else {
+                try self.tree.load(self.previous_leaf, data + PAGE_SIZE)
+                data + PAGE_SIZE
+            }
+            let previous = try record_at(previous_data, self.previous_index)
+            if !(try self.ordered(previous, record)) { return Err(KvErr.Corrupt) }
+        }
+        let mut cursor = start_record(record)
+        while cursor.next != 0 {
+            if !self.seen.insert(cursor.next) { return Err(KvErr.Corrupt) }
+            try cursor.advance(self.tree, data + 2 * PAGE_SIZE)
+        }
+        self.previous_leaf = id
+        self.previous_index = index
+        return Ok(void)
+    }
+
+    fn ordered(self, previous: Record, next: Record) -> Result[bool, KvErr] {
+        let mut left = start_record(previous)
+        let mut right = start_record(next)
+        let mut remaining = min_int(previous.key_len, next.key_len)
+        while remaining > 0 {
+            if left.count == 0 { try left.advance(self.tree, self.tree.scratch + 2 * PAGE_SIZE) }
+            if right.count == 0 { try right.advance(self.tree, self.tree.scratch + 3 * PAGE_SIZE) }
+            let count = min_int(remaining, min_int(left.count, right.count))
+            for index in 0..count {
+                let a = unsafe { ptr_load[u8](left.data, index) }
+                let b = unsafe { ptr_load[u8](right.data, index) }
+                if a != b { return Ok(a < b) }
+            }
+            left.data += count
+            left.count -= count
+            right.data += count
+            right.count -= count
+            remaining -= count
+        }
+        return Ok(previous.key_len < next.key_len)
+    }
+}
+
+fn verify_tree(tree: TreeRead, root: i64, seen: HashSet[i64]) -> Result[void, KvErr] {
+    let mut verifier = TreeVerifier { tree: tree, seen: seen, previous_leaf: 0, previous_index: 0 }
+    return verifier.verify_root(root)
+}

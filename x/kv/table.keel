@@ -1,0 +1,73 @@
+//! Typed codecs over named key prefixes.
+
+package x.kv
+
+import page
+import tree
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.mem.{ArenaMgr}
+
+pub struct TableDef[K, V] {
+    name: String,
+    encode_key: fn(K, ByteBuffer) -> Result[void, KvErr],
+    encode_value: fn(V, ByteBuffer) -> Result[void, KvErr],
+    decode_value: fn(ByteBuffer) -> Result[V, KvErr],
+}
+
+impl[K, V] TableDef[K, V] {
+    pub fn create(name: String, encode_key: fn(K, ByteBuffer) -> Result[void, KvErr],
+        encode_value: fn(V, ByteBuffer) -> Result[void, KvErr],
+        decode_value: fn(ByteBuffer) -> Result[V, KvErr]) -> TableDef[K, V] {
+        return TableDef[K, V] {
+            name: name, encode_key: encode_key, encode_value: encode_value, decode_value: decode_value,
+        }
+    }
+
+    fn key_bytes(self, key: K) -> Result[ByteBuffer, KvErr] {
+        let size = self.name.len
+        if size > MAX_RECORD_SIZE - 4 { return Err(KvErr.Limit) }
+        let out = try owned_bytes(size + 4)
+        errdefer out.destroy()
+        for index in 0..4 {
+            out.push_byte(((size >> (index * 8)) & 255) as u8) catch |_| { return Err(KvErr.OutOfMemory) }
+        }
+        out.append_str(self.name) catch |_| { return Err(KvErr.OutOfMemory) }
+        try self.encode_key(key, out)
+        return Ok(out)
+    }
+}
+
+impl ReadTxn {
+    // The decoder runs in the caller's arena, which owns its allocations
+    // and the encoded value it receives. Results can outlive the snapshot.
+    pub fn get_into[K, V](self, table: TableDef[K, V], key: K, arena: ArenaMgr) -> Result[Option[V], KvErr] {
+        let bytes = try table.key_bytes(key)
+        defer bytes.destroy()
+        let reader = self.reader()
+        let record = (try reader.find_buffer(self.root.page_id, bytes)) orelse { return Ok(None) }
+        with (mem: arena) {
+            let value = Bytes.with_capacity(record.value_len) catch |_| { return Err(KvErr.OutOfMemory) }
+            try reader.copy_out(record, record.key_len, record.value_len, value)
+            return Ok(Some(try table.decode_value(value)))
+        }
+        return Err(KvErr.Codec)
+    }
+}
+
+impl WriteTxn {
+    pub fn put_typed[K, V](mut self, table: TableDef[K, V], key: K, value: V) -> Result[void, KvErr] {
+        let encoded_key = try table.key_bytes(key)
+        defer encoded_key.destroy()
+        let encoded_value = try owned_bytes(0)
+        defer encoded_value.destroy()
+        try table.encode_value(value, encoded_value)
+        return self.put(encoded_key, encoded_value)
+    }
+
+    pub fn delete_typed[K, V](mut self, table: TableDef[K, V], key: K) -> Result[bool, KvErr] {
+        let encoded_key = try table.key_bytes(key)
+        defer encoded_key.destroy()
+        return self.delete(encoded_key)
+    }
+}

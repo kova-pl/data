@@ -1,0 +1,157 @@
+//! Snapshot reads and the single-writer commit protocol.
+
+package x.kv
+
+import page
+import tree
+import edit
+import database
+import table
+
+import std.bytes.{ByteBuffer}
+
+@unique
+pub struct ReadTxn {
+    db: Database,
+    root: Root,
+    scratch: Scratch,
+}
+
+@unique
+pub struct WriteTxn {
+    db: Database,
+    edit: TreeEdit,
+    tx_id: i64,
+    failed: bool,
+    finished: bool,
+}
+
+impl Database {
+    pub fn begin_read(self) -> Result[ReadTxn, KvErr] {
+        let scratch = try Scratch.create()
+        let root = self.pin_reader() catch |err| {
+            scratch.destroy()
+            return Err(err)
+        }
+        return Ok(ReadTxn { db: self, root: root, scratch: scratch })
+    }
+
+    pub fn begin_write(self) -> Result[WriteTxn, KvErr] {
+        let base = try self.claim_writer()
+        errdefer self.finish_writer(None, false)
+        try self.reclaim(base)
+        let edit = try TreeEdit.create(self.file, base.root, self.free_pages)
+        return Ok(WriteTxn { db: self, edit: edit, tx_id: base.next, failed: false, finished: false })
+    }
+}
+
+impl ReadTxn {
+    pub fn root_tx_id(self) -> i64 { return self.root.tx_id }
+
+    @no_suspend @no_alloc
+    fn reader(self) -> TreeRead {
+        return TreeRead { file: self.db.file, page_count: self.root.page_count, scratch: self.scratch.address }
+    }
+
+    // The caller owns the returned bytes and can keep them after the read ends.
+    pub fn get(self, key: ByteBuffer) -> Result[Option[ByteBuffer], KvErr] {
+        return self.reader().get(self.root.page_id, key)
+    }
+
+    // Visits the value once in caller-provided storage. Large values can use
+    // a correspondingly large slice. The visitor cannot allocate or suspend.
+    @no_suspend @no_alloc
+    pub fn with_bytes(self, key: []u8, out: []mut u8, visit: @no_suspend @no_alloc fn([]mut u8) -> void) -> Result[bool, KvErr] {
+        return self.reader().visit_bytes(self.root.page_id, key, out, visit)
+    }
+
+    // Lexicographic byte order. The start is inclusive and the end is exclusive.
+    pub fn scan_range(self, start: Option[ByteBuffer], end: Option[ByteBuffer]) -> Result[RangeScan, KvErr] {
+        return self.reader().scan_range(self.root.page_id, start, end)
+    }
+
+    pub fn destroy(self) -> void {
+        let scratch = self.scratch
+        let db = self.db
+        let tx_id = self.root.tx_id
+        scratch.destroy()
+        db.unpin_reader(tx_id)
+    }
+}
+
+impl WriteTxn {
+    pub fn get(self, key: ByteBuffer) -> Result[Option[ByteBuffer], KvErr] {
+        if self.failed || self.finished { return Err(KvErr.FailedTransaction) }
+        return self.edit.reader().get(self.edit.root, key)
+    }
+
+    pub fn put(mut self, key: ByteBuffer, value: ByteBuffer) -> Result[void, KvErr] {
+        let _ = try self.change(key, Some(value))
+        return Ok(void)
+    }
+
+    pub fn delete(mut self, key: ByteBuffer) -> Result[bool, KvErr] {
+        return self.change(key, None)
+    }
+
+    pub fn scan_range(self, start: Option[ByteBuffer], end: Option[ByteBuffer]) -> Result[RangeScan, KvErr] {
+        if self.failed || self.finished { return Err(KvErr.FailedTransaction) }
+        return self.edit.reader().scan_range(self.edit.root, start, end)
+    }
+
+    fn change(mut self, key: ByteBuffer, value: Option[ByteBuffer]) -> Result[bool, KvErr] {
+        if self.failed || self.finished { return Err(KvErr.FailedTransaction) }
+        // Mark before entering the tree edit so any failed edit can only abort.
+        self.failed = true
+        let changed = try self.edit.edit(key, value)
+        self.failed = false
+        return Ok(changed)
+    }
+
+    pub fn commit(mut self) -> Result[i64, KvErr] {
+        if self.failed || self.finished { return Err(KvErr.FailedTransaction) }
+        let db = self.db
+        let edit = self.edit
+        let root = Root { tx_id: self.tx_id, page_id: edit.root, page_count: edit.page_count }
+        if !db.retired.try_reserve(db.retired.len() + edit.retired.len()) ||
+            !db.free_pages.try_reserve(db.free_pages.len() + edit.recycled.len()) {
+            return Err(KvErr.OutOfMemory)
+        }
+
+        // Writes to private pages can be discarded until the first barrier
+        // succeeds. From the first superblock write, an error is ambiguous.
+        try db.file.sync()
+        db.file.publish(root, edit.scratch.address) catch |_| {
+            self.finished = true
+            edit.destroy()
+            db.finish_writer(None, true)
+            return Err(KvErr.CommitUncertain)
+        }
+
+        for id in edit.recycled { db.free_pages.push(id) }
+        for id in edit.retired { db.retired.push(RetiredPage { tx_id: root.tx_id, page_id: id }) }
+        self.finished = true
+        edit.destroy()
+        db.finish_writer(Some(root), false)
+        return Ok(root.tx_id)
+    }
+
+    pub fn abort(mut self) -> void {
+        if self.finished { return }
+        self.rollback()
+        self.finished = true
+    }
+
+    // Bind with using let mut to roll back on every scope exit.
+    pub fn destroy(self) -> void {
+        if !self.finished { self.rollback() }
+    }
+
+    fn rollback(self) -> void {
+        let db = self.db
+        let edit = self.edit
+        edit.restore_free_pages()
+        edit.destroy()
+        db.finish_writer(None, false)
+    }
+}

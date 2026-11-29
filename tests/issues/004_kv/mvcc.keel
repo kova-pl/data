@@ -1,0 +1,149 @@
+import std.bytes.{Bytes, ByteBuffer}
+import std.fs.{OsFs}
+import std.sync.{Completion}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import x.kv.{Database, KvErr, PAGE_SIZE}
+
+fn byte_buffer(byte: i64) -> Result[ByteBuffer, KvErr] {
+    let buffer = Bytes.owned_with_capacity(1) catch |_| { return Err(KvErr.OutOfMemory) }
+    buffer.push_byte(byte as u8) catch |_| {
+        buffer.destroy()
+        return Err(KvErr.OutOfMemory)
+    }
+    return Ok(buffer)
+}
+
+fn publish(db: Database, epoch: i64) -> Result[void, KvErr] {
+    let key = try byte_buffer(0)
+    defer key.destroy()
+    let value = try byte_buffer(epoch)
+    defer value.destroy()
+    using let mut writer = try db.begin_write()
+    try writer.put(key, value)
+    assert_eq(try writer.commit(), epoch)
+    return Ok(void)
+}
+
+fn file_pages(fs: OsFs, path: String) -> Result[i64, KvErr] {
+    let data = fs.read_bytes(path, 65536) catch |_| { return Err(KvErr.Io) }
+    defer data.destroy()
+    assert_eq(data.len() % PAGE_SIZE, 0)
+    return Ok(data.len() / PAGE_SIZE)
+}
+
+fn check_value(value: Option[ByteBuffer], epoch: i64) -> Result[void, KvErr] {
+    let actual = value orelse { return Err(KvErr.Corrupt) }
+    defer actual.destroy()
+    assert_eq(actual.len(), 1)
+    assert_eq((actual.at(0) orelse 0) as i64, epoch)
+    return Ok(void)
+}
+
+fn hold_snapshot(db: Database, epoch: i64, ready: Completion, release: Completion, deadline: i64) -> Result[void, KvErr] {
+    using let snapshot = try db.begin_read()
+    let key = try byte_buffer(0)
+    defer key.destroy()
+    assert_eq(snapshot.root_tx_id(), epoch)
+    try check_value(try snapshot.get(key), epoch)
+    ready.complete()
+    release.wait_until(deadline) catch |_| { return Err(KvErr.Busy) }
+    assert_eq(snapshot.root_tx_id(), epoch)
+    try check_value(try snapshot.get(key), epoch)
+    using let rows = try snapshot.scan_range(None, None)
+    assert_eq(rows.len(), 1)
+    let row = rows.get(0) orelse { return Err(KvErr.Corrupt) }
+    assert(row.key.eq(key))
+    assert_eq((row.value.at(0) orelse 0) as i64, epoch)
+    return Ok(void)
+}
+
+fn start_reader(scope: TaskScope, db: Database, epoch: i64,
+    ready: Completion, release: Completion, deadline: i64) -> Result[void, KvErr] {
+    scope.spawn(move || {
+        hold_snapshot(db, epoch, ready, release, deadline) catch |_| {
+            assert_msg(false, "reader fiber failed")
+        }
+    }) catch |_| { return Err(KvErr.Busy) }
+    ready.wait_until(deadline) catch |_| { return Err(KvErr.Busy) }
+    return Ok(void)
+}
+
+fn concurrent_reuse() -> Result[void, KvErr] {
+    let fs = OsFs.open(".") catch |_| { return Err(KvErr.Io) }
+    defer fs.destroy()
+    let dir = fs.temp_dir() catch |_| { return Err(KvErr.Io) }
+    defer { fs.remove(dir) catch |_| {} }
+    let path = dir ++ "/store"
+    defer { fs.remove(path) catch |_| {} }
+    {
+        let db = try Database.open(path)
+        defer db.destroy()
+        let tasks = TaskMgr.isolated(2, 8)
+        defer tasks.destroy()
+        let ready_a = Completion.create()
+        defer ready_a.destroy()
+        let release_a = Completion.create()
+        defer release_a.destroy()
+        let ready_b = Completion.create()
+        defer ready_b.destroy()
+        let release_b = Completion.create()
+        defer release_b.destroy()
+        let deadline = monotonic_now_ns() + 15000000000
+        let first = TaskScope.create(tasks, deadline)
+        defer first.destroy()
+        let second = TaskScope.create(tasks, deadline)
+        defer second.destroy()
+
+        try publish(db, 1)
+        assert_eq(try file_pages(fs, path), 3)
+        try start_reader(first, db, 1, ready_a, release_a, deadline)
+        try publish(db, 2)
+        assert_eq(try file_pages(fs, path), 4)
+        try start_reader(second, db, 2, ready_b, release_b, deadline)
+        try publish(db, 3)
+        assert_eq(try file_pages(fs, path), 5)
+        release_a.complete()
+        assert_eq(first.join(), 0)
+
+        // Page 2 was retired by transaction 2. It still cannot be reused
+        // when the oldest reader is exactly transaction 2.
+        try publish(db, 4)
+        assert_eq(try file_pages(fs, path), 6)
+        release_b.complete()
+        assert_eq(second.join(), 0)
+        for epoch in 5..24 {
+            try publish(db, epoch)
+            assert_eq(try file_pages(fs, path), 6)
+        }
+    }
+
+    // Recovery reconstructs the reusable list while keeping both roots alive.
+    let reopened = try Database.open(path)
+    defer reopened.destroy()
+    let key = try byte_buffer(0)
+    defer key.destroy()
+    {
+        using let latest = try reopened.begin_read()
+        assert_eq(latest.root_tx_id(), 23)
+        try check_value(try latest.get(key), 23)
+    }
+    {
+        let value = try byte_buffer(255)
+        defer value.destroy()
+        using let mut aborted = try reopened.begin_write()
+        try aborted.put(key, value)
+        aborted.abort()
+    }
+    try publish(reopened, 24)
+    assert_eq(try file_pages(fs, path), 6)
+    return Ok(void)
+}
+
+test "concurrent fibers pin old roots and retired pages are reused after the epoch boundary" {
+    concurrent_reuse() catch |_| { assert_msg(false, "concurrent reclamation failed") }
+}
+
+fn main() -> void {
+    concurrent_reuse() catch |_| { assert_msg(false, "concurrent reclamation failed") }
+    println("concurrent snapshots and retired-page reuse PASS")
+}

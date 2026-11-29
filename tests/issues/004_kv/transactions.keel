@@ -1,0 +1,84 @@
+import std.bytes.{Bytes, ByteBuffer}
+import std.fs.{OsFs}
+import x.kv.{Database, KvErr}
+
+fn bytes(text: String) -> Result[ByteBuffer, KvErr] {
+    let buffer = Bytes.owned_from_str(text) catch |_| { return Err(KvErr.OutOfMemory) }
+    return Ok(buffer)
+}
+
+fn assert_value(actual: Option[ByteBuffer], expected: ByteBuffer) -> void {
+    if let Some(value) = actual {
+        defer value.destroy()
+        assert(value.eq(expected))
+    } else {
+        assert_msg(false, "expected key")
+    }
+}
+
+fn transaction_lifecycle() -> Result[void, KvErr] {
+    let fs = OsFs.open(".") catch |_| { return Err(KvErr.Io) }
+    defer fs.destroy()
+    let dir = fs.temp_dir() catch |_| { return Err(KvErr.Io) }
+    defer { fs.remove(dir) catch |_| {} }
+    let path = dir ++ "/store"
+    defer { fs.remove(path) catch |_| {} }
+    let db = try Database.open(path)
+    defer db.destroy()
+    let key = try bytes("key")
+    defer key.destroy()
+    let one = try bytes("one")
+    defer one.destroy()
+    let two = try bytes("two")
+    defer two.destroy()
+    using let empty = try db.begin_read()
+    assert_eq(empty.root_tx_id(), 0)
+
+    {
+        using let mut writer = try db.begin_write()
+        try writer.put(key, one)
+        assert_value(try writer.get(key), one)
+        match db.begin_write() {
+            Ok(_) => assert(false),
+            Err(err) => assert(err == KvErr.Busy),
+        }
+        assert((try empty.get(key)) == None)
+        assert_eq(try writer.commit(), 1)
+    }
+
+    using let first = try db.begin_read()
+    assert_eq(first.root_tx_id(), 1)
+    assert_value(try first.get(key), one)
+    {
+        using let mut writer = try db.begin_write()
+        try writer.put(key, two)
+        // Scope exit rolls back this transaction.
+    }
+    {
+        using let mut writer = try db.begin_write()
+        assert_value(try writer.get(key), one)
+        assert(try writer.delete(key))
+        assert(!(try writer.delete(key)))
+        writer.abort()
+    }
+    {
+        using let mut writer = try db.begin_write()
+        try writer.put(key, two)
+        assert_eq(try writer.commit(), 2)
+    }
+    using let second = try db.begin_read()
+    assert_eq(second.root_tx_id(), 2)
+    assert_value(try second.get(key), two)
+    assert_value(try first.get(key), one)
+    assert((try empty.get(key)) == None)
+    return Ok(void)
+}
+
+test "read snapshots and explicit or implicit rollback" {
+    transaction_lifecycle() catch |_| { assert_msg(false, "transaction lifecycle failed") }
+}
+
+fn main() -> void {
+    transaction_lifecycle() catch |_| { assert_msg(false, "transaction lifecycle failed") }
+    println("read snapshots and explicit or implicit rollback PASS")
+}

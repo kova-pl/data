@@ -1,0 +1,257 @@
+//! Positional native file I/O and the two durability barriers.
+
+package x.kv
+
+import page
+
+import std.bytes.{Bytes}
+import std.fs.{OsFs, path_dirname}
+
+@no_suspend extern "c" fn open(path: String, flags: i32) -> i32
+@no_suspend extern "c" fn close(fd: i32) -> i32
+@no_suspend extern "c" fn flock(fd: i32, operation: i32) -> i32
+@no_suspend extern "c" fn lseek(fd: i32, offset: i64, whence: i32) -> i64
+@no_suspend @no_alloc extern "c" fn pread(fd: i32, data: i64, length: usize, offset: i64) -> i64
+@no_suspend extern "c" fn pwrite(fd: i32, data: i64, length: usize, offset: i64) -> i64
+@no_suspend extern "c" fn fsync(fd: i32) -> i32
+extern "c" fn mkostemp(path: *mut u8, flags: i32) -> i32
+extern "c" fn link(source: *const u8, dest: String) -> i32
+extern "c" fn unlink(path: *const u8) -> i32
+
+@cfg(target_os: "macos")
+@no_suspend @no_alloc extern "c" fn __error() -> *mut i32
+@cfg(target_os: "linux")
+@no_suspend @no_alloc extern "c" fn __errno_location() -> *mut i32
+
+@cfg(target_os: "macos")
+@no_suspend @no_alloc fn file_errno() -> i32 { return unsafe { *__error() } }
+@cfg(target_os: "linux")
+@no_suspend @no_alloc fn file_errno() -> i32 { return unsafe { *__errno_location() } }
+
+@cfg(target_os: "macos")
+const CLOSE_ON_EXEC: i32 = 0x01000000
+@cfg(target_os: "linux")
+const CLOSE_ON_EXEC: i32 = 0x00080000
+
+// O_RDWR | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC
+@cfg(target_os: "macos")
+const DB_FLAGS: i32 = 0x01000106
+@cfg(target_os: "linux", target_arch: "x86_64")
+const DB_FLAGS: i32 = 0x000a0802
+@cfg(target_os: "linux", target_arch: "aarch64")
+const DB_FLAGS: i32 = 0x00088802
+
+// O_DIRECTORY | O_CLOEXEC
+@cfg(target_os: "macos")
+const DIR_FLAGS: i32 = 0x01100000
+@cfg(target_os: "linux", target_arch: "x86_64")
+const DIR_FLAGS: i32 = 0x00090000
+@cfg(target_os: "linux", target_arch: "aarch64")
+const DIR_FLAGS: i32 = 0x00084000
+
+const EINTR: i32 = 4
+const ENOENT: i32 = 2
+const EEXIST: i32 = 17
+
+@cfg(target_os: "macos")
+const EWOULDBLOCK: i32 = 35
+@cfg(target_os: "linux")
+const EWOULDBLOCK: i32 = 11
+
+fn retry_open(path: String, flags: i32) -> i32 {
+    let mut fd = unsafe { open(path, flags) }
+    while fd < 0 && file_errno() == EINTR {
+        fd = unsafe { open(path, flags) }
+    }
+    return fd
+}
+
+struct Pager { fd: i32 }
+
+impl Pager {
+    fn open_file(path: String) -> Result[Pager, KvErr] {
+        let parent = path_dirname(path)
+        let dir_fd = retry_open(parent, DIR_FLAGS)
+        if dir_fd < 0 { return Err(KvErr.Io) }
+        defer { unsafe { close(dir_fd) } }
+
+        let file = match try Pager.open_existing(path) {
+            Some(opened) => opened,
+            None => match try Pager.create_file(path, parent) {
+                Some(created) => created,
+                // Another opener installed a complete file while we made ours.
+                None => (try Pager.open_existing(path)) orelse { return Err(KvErr.Io) },
+            },
+        }
+        // A prior opener can have died after installing an initialized file
+        // but before syncing its directory. Cover that window on every open.
+        (Pager { fd: dir_fd }).sync() catch |err| {
+            file.destroy()
+            return Err(err)
+        }
+        return Ok(file)
+    }
+
+    fn open_existing(path: String) -> Result[Option[Pager], KvErr] {
+        let fd = retry_open(path, DB_FLAGS)
+        if fd < 0 {
+            if file_errno() == ENOENT { return Ok(None) }
+            return Err(KvErr.Io)
+        }
+        let file = Pager { fd: fd }
+        file.lock() catch |err| {
+            file.destroy()
+            return Err(err)
+        }
+        return Ok(Some(file))
+    }
+
+    fn create_file(path: String, dir: String) -> Result[Option[Pager], KvErr] {
+        let template = Bytes.owned_from_str(dir ++ "/.keel-kv-XXXXXX") catch |_| {
+            return Err(KvErr.OutOfMemory)
+        }
+        defer template.destroy()
+        template.push_byte(0) catch |_| { return Err(KvErr.OutOfMemory) }
+        let name = template.as_mut_ptr()
+        let fd = unsafe { mkostemp(name, CLOSE_ON_EXEC) }
+        if fd < 0 { return Err(KvErr.Io) }
+        let file = Pager { fd: fd }
+        let installed = file.initialize(unsafe { name as *const u8 }, path)
+        let removed = unsafe { unlink(name as *const u8) }
+        let linked = installed catch |err| {
+            file.destroy()
+            return Err(err)
+        }
+        if removed != 0 {
+            file.destroy()
+            return Err(KvErr.Io)
+        }
+        if !linked {
+            file.destroy()
+            return Ok(None)
+        }
+        return Ok(Some(file))
+    }
+
+    fn initialize(self, temp: *const u8, path: String) -> Result[bool, KvErr] {
+        try self.lock()
+        let scratch = try Scratch.create()
+        defer scratch.destroy()
+        let data = scratch.address
+        clear_page(data)
+        try self.write_page(1, data)
+        try self.publish(Root { tx_id: 0, page_id: 0, page_count: 2 }, data)
+        if unsafe { link(temp, path) } != 0 {
+            if file_errno() == EEXIST { return Ok(false) }
+            return Err(KvErr.Io)
+        }
+        return Ok(true)
+    }
+
+    fn lock(self) -> Result[void, KvErr] {
+        while unsafe { flock(self.fd, 6) } != 0 { // LOCK_EX | LOCK_NB
+            let err = file_errno()
+            if err == EWOULDBLOCK { return Err(KvErr.Busy) }
+            if err != EINTR { return Err(KvErr.Io) }
+        }
+        return Ok(void)
+    }
+
+    fn destroy(self) -> void { unsafe { close(self.fd) } }
+
+    fn page_count(self) -> Result[i64, KvErr] {
+        let size = unsafe { lseek(self.fd, 0, 2) } // SEEK_END
+        if size < 0 { return Err(KvErr.Io) }
+        return Ok(size / PAGE_SIZE)
+    }
+
+    @no_suspend @no_alloc
+    fn read_page(self, id: i64, data: i64) -> Result[void, KvErr] {
+        let mut done = 0
+        while done < PAGE_SIZE {
+            let size = unsafe {
+                pread(self.fd, data + done, (PAGE_SIZE - done) as usize, id * PAGE_SIZE + done)
+            }
+            if size == 0 { return Err(KvErr.Corrupt) }
+            if size < 0 {
+                if file_errno() != EINTR { return Err(KvErr.Io) }
+            } else {
+                done += size
+            }
+        }
+        return Ok(void)
+    }
+
+    fn write_page(self, id: i64, data: i64) -> Result[void, KvErr] {
+        let mut done = 0
+        while done < PAGE_SIZE {
+            let size = unsafe {
+                pwrite(self.fd, data + done, (PAGE_SIZE - done) as usize, id * PAGE_SIZE + done)
+            }
+            if size <= 0 {
+                if size == 0 || file_errno() != EINTR { return Err(KvErr.Io) }
+            } else {
+                done += size
+            }
+        }
+        return Ok(void)
+    }
+
+    fn sync(self) -> Result[void, KvErr] {
+        while unsafe { fsync(self.fd) } != 0 {
+            if file_errno() != EINTR { return Err(KvErr.Io) }
+        }
+        return Ok(void)
+    }
+
+    fn read_root(self, slot: i64, file_pages: i64, data: i64) -> Result[Root, KvErr] {
+        try self.read_page(slot, data)
+        return decode_root(data, slot, file_pages)
+    }
+
+    fn invalidate_root(self, slot: i64, data: i64) -> Result[void, KvErr] {
+        clear_page(data)
+        try self.write_page(slot, data)
+        return self.sync()
+    }
+
+    // The caller first fsyncs all referenced data pages. A failure here leaves
+    // publication uncertain and requires a reopen before allocating again.
+    fn publish(self, root: Root, data: i64) -> Result[void, KvErr] {
+        clear_page(data)
+        encode_root(data, root)
+        try self.write_page(root.tx_id % 2, data)
+        return self.sync()
+    }
+}
+
+fn pager_round_trip() -> Result[void, KvErr] {
+    let fs = OsFs.open(".") catch |_| { return Err(KvErr.Io) }
+    defer fs.destroy()
+    let dir = fs.temp_dir() catch |_| { return Err(KvErr.Io) }
+    defer { fs.remove(dir) catch |_| {} }
+    let path = dir ++ "/store"
+    defer { fs.remove(path) catch |_| {} }
+    let file = try Pager.open_file(path)
+    defer file.destroy()
+    match Pager.open_file(path) {
+        Ok(other) => { other.destroy(); assert(false) },
+        Err(err) => assert(err == KvErr.Busy),
+    }
+    let scratch = try Scratch.create()
+    defer scratch.destroy()
+    let pages = try file.page_count()
+    assert_eq(pages, 2)
+    let initial = try file.read_root(0, pages, scratch.address)
+    assert_eq(initial.tx_id, 0)
+    try file.publish(Root { tx_id: 1, page_id: 0, page_count: 2 }, scratch.address)
+    let next = try file.read_root(1, pages, scratch.address)
+    assert_eq(next.tx_id, 1)
+    let previous = try file.read_root(0, pages, scratch.address)
+    assert_eq(previous.tx_id, 0)
+    return Ok(void)
+}
+
+test "pager creates a locked file and alternates superblocks" {
+    pager_round_trip() catch |_| { assert(false) }
+}
