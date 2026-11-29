@@ -1,0 +1,421 @@
+//! Loopback coverage for the signed, bounded S3 byte-range transport.
+
+import x.s3.range_reads.{RangeError, RangeFetch, RangeRequest, RangeSpec, fetch_range}
+import x.s3.{S3Client, S3Config}
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.fmt.{fmt_i64}
+import std.http.{header_value}
+import std.net.{TcpStream, NetErr, tcp_listen_loopback}
+import std.sync.{Channel}
+import std.task.{TaskMgr, monotonic_now_ns}
+import std.text.scan.{byte_len, byte_slice, find_byte_offset}
+import std.text.{split_once}
+
+const DATA = "abcdefghij"
+
+fn require(ok: bool, label: String) -> void {
+    if !ok { eprintln(label) }
+    assert_eq(if ok { 1 } else { 0 }, 1)
+}
+
+fn own (text: String) -> ByteBuffer {
+    return Bytes.owned_from_str(text) catch |_| {
+        require(false, "fixture allocation")
+        return own ("")
+    }
+}
+
+fn receive(stream: TcpStream, out: ByteBuffer, count: i64) -> Result[void, NetErr] {
+    while out.len() < count {
+        let chunk = try stream.recv_owned_bytes(count - out.len())
+        defer chunk.destroy()
+        if chunk.is_empty() { return Err(NetErr.IoFailed) }
+        out.append_bytes(chunk) catch |_| { return Err(NetErr.OutOfMemory) }
+    }
+    return Ok(void)
+}
+
+fn read_head(stream: TcpStream) -> Result[String, NetErr] {
+    let out = own ("")
+    defer out.destroy()
+    while true {
+        let text = out.to_str() catch |_| { return Err(NetErr.IoFailed) }
+        if find_byte_offset(text, "\r\n\r\n", 0) != None {
+            return Ok(text)
+        }
+        if out.len() == 8192 { return Err(NetErr.IoFailed) }
+        try receive(stream, out, out.len() + 1)
+    }
+    return Err(NetErr.IoFailed)
+}
+
+fn send_text(stream: TcpStream, text: String) -> Result[void, NetErr] {
+    let mut offset = 0
+    while offset < byte_len(text) {
+        let count = try stream.send(byte_slice(text, offset, byte_len(text)))
+        if count <= 0 { return Err(NetErr.IoFailed) }
+        offset += count
+    }
+    return Ok(void)
+}
+
+fn respond(stream: TcpStream, status: String, headers: String,
+    body: String,
+) -> Result[void, NetErr] {
+    return send_text(stream, "HTTP/1.1 " ++ status ++ "\r\n" ++ headers ++ "Content-Length: " ++
+        fmt_i64(byte_len(body)) ++ "\r\nConnection: close\r\n\r\n" ++ body,
+    )
+}
+
+fn field(headers: String, name: String) -> String {
+    return header_value(headers, name) orelse ""
+}
+
+fn serve(mode: i64, port: Channel) -> Result[void, NetErr] {
+    let mut listener = try tcp_listen_loopback()
+    defer listener.close()
+    port.send(listener.port) catch |_| { return Err(NetErr.IoFailed) }
+    let mut tcp = try listener.accept()
+    defer tcp.close()
+    let head = try read_head(tcp)
+    let first_end = find_byte_offset(head, "\r\n", 0) orelse { return Err(NetErr.IoFailed) }
+    let (method, rest) = split_once(byte_slice(head, 0, first_end), " ") orelse {
+        return Err(NetErr.IoFailed)
+    }
+    let (target, _version) = split_once(rest, " ") orelse { return Err(NetErr.IoFailed) }
+    let headers = byte_slice(head, first_end + 2, byte_len(head))
+    require(method == "GET" && find_byte_offset(target, "X-Amz-Signature=", 0) != None,
+        "range fetch signed GET",
+    )
+    require(field(headers, "if-match") == "\"pin\"", "range fetch If-Match")
+
+    if mode == 0 {
+        require(field(headers, "range") == "bytes=-4", "suffix Range header")
+        try respond(tcp, "206 Partial Content",
+            "Content-Range: bytes 6-9/10\r\nETag: \"pin\"\r\n", "ghij")
+    } else if mode == 1 {
+        require(field(headers, "range") == "bytes=20-29", "unsatisfiable Range header")
+        try respond(tcp, "416 Range Not Satisfiable",
+            "Content-Range: bytes */10\r\nETag: \"pin\"\r\n", "")
+    } else if mode == 2 {
+        try respond(tcp, "416 Range Not Satisfiable",
+            "Content-Range: bytes 0-3/10\r\nETag: \"pin\"\r\n", "")
+    } else if mode == 3 {
+        try respond(tcp, "416 Range Not Satisfiable",
+            "Content-Range: bytes */11\r\nETag: \"pin\"\r\n", "")
+    } else if mode == 4 {
+        require(field(headers, "range") == "bytes=0-3", "truncated Range header")
+        try send_text(tcp, "HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n" ++
+            "Content-Range: bytes 0-3/10\r\nETag: \"pin\"\r\nConnection: close\r\n\r\nab")
+    } else if mode == 5 {
+        require(field(headers, "range") == "bytes=0-3", "oversized Range header")
+        try respond(tcp, "206 Partial Content",
+            "Content-Range: bytes 0-3/10\r\nETag: \"pin\"\r\n", "abcde")
+    } else if mode == 6 {
+        try respond(tcp, "206 Partial Content", "ETag: \"pin\"\r\n", "abcd")
+    } else if mode == 7 {
+        try respond(tcp, "206 Partial Content",
+            "Content-Range: bytes 0-4/10\r\nETag: \"pin\"\r\n", "abcde")
+    } else if mode == 8 {
+        try respond(tcp, "206 Partial Content",
+            "Content-Range: bytes 0-3/10\r\nETag: \"other\"\r\n", "abcd")
+    } else if mode == 9 {
+        try respond(tcp, "412 Precondition Failed", "ETag: \"other\"\r\n", "")
+    } else if mode == 10 {
+        require(field(headers, "range") == "bytes=0-9", "full Range header")
+        try respond(tcp, "200 OK", "ETag: \"pin\"\r\n", DATA)
+    } else if mode == 11 {
+        require(field(headers, "range") == "bytes=0-3", "partial Range header")
+        try respond(tcp, "200 OK", "ETag: \"pin\"\r\n", "abcd")
+    } else if mode == 12 {
+        require(field(headers, "range") == "bytes=0-3", "chunked Range header")
+        try send_text(tcp, "HTTP/1.1 206 Partial Content\r\nTransfer-Encoding: chunked\r\n" ++
+            "Content-Range: bytes 0-3/10\r\nETag: \"pin\"\r\nConnection: close\r\n\r\n" ++
+            "4\r\nabcd\r\n0\r\n\r\n")
+    } else if mode == 13 {
+        try respond(tcp, "206 Partial Content", "Content-Range: bytes 0-3/10\r\n", "abcd")
+    } else if mode == 14 {
+        try respond(tcp, "206 Partial Content",
+            "Content-Range: bytes 0-3/10\r\nETag: \"pin\"\r\n", "abc")
+    } else if mode == 15 {
+        require(field(headers, "range") == "bytes=4-", "open-ended Range header")
+        try respond(tcp, "206 Partial Content",
+            "Content-Range: bytes 4-9/10\r\nETag: \"pin\"\r\n", "efghij")
+    } else if mode == 16 {
+        try respond(tcp, "416 Range Not Satisfiable", "ETag: \"pin\"\r\n", "")
+    } else if mode == 17 {
+        require(field(headers, "range") == "bytes=5-20", "EOF-clipped Range header")
+        try respond(tcp, "206 Partial Content",
+            "Content-Range: bytes 5-9/10\r\nETag: \"pin\"\r\n", "fghij")
+    } else if mode == 18 || mode == 19 {
+        require(field(headers, "range") == "bytes=0-3", "contradictory 416 Range header")
+        let total = if mode == 18 { "10" } else { "11" }
+        try respond(tcp, "416 Range Not Satisfiable",
+            "Content-Range: bytes */" ++ total ++ "\r\nETag: \"pin\"\r\n", "")
+    }
+    return Ok(void)
+}
+
+fn keel_vthread_entry(entry: i64, arg: i64) -> void {
+    let port = Channel.from_task_arg(arg) orelse {
+        require(false, "range fetch channel")
+        return
+    }
+    serve(entry, port) catch |_| { require(false, "range fetch mock I/O") }
+}
+
+fn client_for(port: i64) -> Result[S3Client, RangeError] {
+    let client = S3Client.create(S3Config.create("http://127.0.0.1:" ++ fmt_i64(port),
+        "us-east-1", "access", "secret",
+    )) catch |e| {
+        return Err(RangeError.S3(e))
+    }
+    return Ok(client)
+}
+
+fn request_for(spec: RangeSpec, total: i64) -> RangeRequest {
+    let mut request = RangeRequest.create("bucket", "dir/object", spec)
+    request.etag = "\"pin\""
+    request.total_length = total
+    return request
+}
+
+fn test_suffix(port: i64) -> Result[void, RangeError] {
+    let client = try client_for(port)
+    let request = request_for(RangeSpec.Suffix(4), 10)
+    let fetched = try fetch_range(client, request, None)
+    defer fetched.destroy()
+    require(fetched.status == 206 && fetched.start == 6 && fetched.end == 9 && fetched.total == 10,
+        "suffix range fields",
+    )
+    require((fetched.body.to_str() catch |e| { return Err(RangeError.Bytes(e)) }) == "ghij",
+        "suffix range bytes",
+    )
+    return Ok(void)
+}
+
+fn test_open_ended(port: i64) -> Result[void, RangeError] {
+    let client = try client_for(port)
+    let request = request_for(RangeSpec.OpenEnded(4), 10)
+    let fetched = try fetch_range(client, request, None)
+    defer fetched.destroy()
+    require(fetched.start == 4 && fetched.end == 9 && fetched.total == 10, "open-ended range fields")
+    require((fetched.body.to_str() catch |e| { return Err(RangeError.Bytes(e)) }) == "efghij",
+        "open-ended range bytes",
+    )
+    return Ok(void)
+}
+
+fn test_eof_clipped(port: i64) -> Result[void, RangeError] {
+    let client = try client_for(port)
+    let request = request_for(RangeSpec.Bounded(5, 20), 10)
+    let fetched = try fetch_range(client, request, None)
+    defer fetched.destroy()
+    require(fetched.status == 206 && fetched.start == 5 && fetched.end == 9 &&
+        fetched.total == 10, "EOF-clipped range fields",
+    )
+    require((fetched.body.to_str() catch |e| { return Err(RangeError.Bytes(e)) }) == "fghij",
+        "EOF-clipped range bytes",
+    )
+    return Ok(void)
+}
+
+fn expect_unsatisfiable(port: i64, mode: i64) -> Result[void, RangeError] {
+    let client = try client_for(port)
+    let request = request_for(RangeSpec.Bounded(20, 29), 10)
+    let result = fetch_range(client, request, None)
+    if mode == 1 {
+        match result {
+            Ok(fetched) => {
+                fetched.destroy()
+                return Err(RangeError.Invalid("satisfiable 416 accepted"))
+            },
+            Err(RangeError.Unsatisfiable(total)) => {
+                require(total == 10, "unsatisfiable total")
+            },
+            Err(e) => { return Err(e) },
+        }
+    } else if mode == 3 {
+        match result {
+            Ok(fetched) => {
+                fetched.destroy()
+                return Err(RangeError.Invalid("drifted 416 accepted"))
+            },
+            Err(RangeError.Mutation(_)) => {},
+            Err(e) => { return Err(e) },
+        }
+    } else {
+        match result {
+            Ok(fetched) => {
+                fetched.destroy()
+                return Err(RangeError.Invalid("missing 416 Content-Range accepted"))
+            },
+            Err(RangeError.Protocol(_)) => {},
+            Err(e) => { return Err(e) },
+        }
+    }
+    return Ok(void)
+}
+
+fn expect_protocol(port: i64, mode: i64) -> Result[void, RangeError] {
+    let client = try client_for(port)
+    let request = request_for(RangeSpec.Bounded(0, 3), 10)
+    let result = fetch_range(client, request, None)
+    match result {
+        Ok(fetched) => {
+            fetched.destroy()
+            return Err(RangeError.Invalid("malformed range response accepted"))
+        },
+        Err(RangeError.Protocol(_)) => {},
+        Err(e) => { return Err(e) },
+    }
+    return Ok(void)
+}
+
+fn test_malformed_416(port: i64) -> Result[void, RangeError] {
+    let client = try client_for(port)
+    let request = request_for(RangeSpec.Bounded(20, 29), 10)
+    match fetch_range(client, request, None) {
+        Ok(fetched) => {
+            fetched.destroy()
+            return Err(RangeError.Invalid("satisfiable 416 Content-Range accepted"))
+        },
+        Err(RangeError.Protocol(_)) => {},
+        Err(e) => { return Err(e) },
+    }
+    return Ok(void)
+}
+
+fn test_contradictory_416(port: i64) -> Result[void, RangeError] {
+    let client = try client_for(port)
+    let request = request_for(RangeSpec.Bounded(0, 3), 10)
+    match fetch_range(client, request, None) {
+        Ok(fetched) => {
+            fetched.destroy()
+            return Err(RangeError.Invalid("contradictory 416 accepted"))
+        },
+        Err(RangeError.Protocol(_)) => {},
+        Err(e) => { return Err(e) },
+    }
+    return Ok(void)
+}
+
+fn expect_mutation(port: i64, mode: i64) -> Result[void, RangeError] {
+    let client = try client_for(port)
+    let request = request_for(RangeSpec.Bounded(0, 3), 10)
+    let result = fetch_range(client, request, None)
+    match result {
+        Ok(fetched) => {
+            fetched.destroy()
+            return Err(RangeError.Invalid("mutated response accepted"))
+        },
+        Err(RangeError.Mutation(_)) => {},
+        Err(e) => { return Err(e) },
+    }
+    return Ok(void)
+}
+
+fn test_precondition(port: i64) -> Result[void, RangeError] {
+    let client = try client_for(port)
+    let request = request_for(RangeSpec.Bounded(0, 3), 10)
+    match fetch_range(client, request, None) {
+        Ok(fetched) => {
+            fetched.destroy()
+            return Err(RangeError.Invalid("412 response accepted"))
+        },
+        Err(RangeError.PreconditionFailed) => {},
+        Err(e) => { return Err(e) },
+    }
+    return Ok(void)
+}
+
+fn test_full_response(port: i64) -> Result[void, RangeError] {
+    let client = try client_for(port)
+    let request = request_for(RangeSpec.Bounded(0, 9), 10)
+    let fetched = try fetch_range(client, request, None)
+    defer fetched.destroy()
+    require(fetched.status == 200 && fetched.start == 0 && fetched.end == 9 && fetched.total == 10,
+        "full response fields",
+    )
+    require((fetched.body.to_str() catch |e| { return Err(RangeError.Bytes(e)) }) == DATA,
+        "full response bytes",
+    )
+    return Ok(void)
+}
+
+fn test_chunked(port: i64) -> Result[void, RangeError] {
+    let client = try client_for(port)
+    let request = request_for(RangeSpec.Bounded(0, 3), 10)
+    let fetched = try fetch_range(client, request, None)
+    defer fetched.destroy()
+    require(fetched.start == 0 && fetched.end == 3 && fetched.total == 10, "chunked response fields")
+    require((fetched.body.to_str() catch |e| { return Err(RangeError.Bytes(e)) }) == "abcd",
+        "chunked response bytes",
+    )
+    return Ok(void)
+}
+
+fn test_partial_full_response_rejected(port: i64) -> Result[void, RangeError] {
+    let client = try client_for(port)
+    let request = request_for(RangeSpec.Bounded(0, 3), 10)
+    match fetch_range(client, request, None) {
+        Ok(fetched) => {
+            fetched.destroy()
+            return Err(RangeError.Invalid("ignored Range on partial request accepted"))
+        },
+        Err(RangeError.Protocol(_)) => {},
+        Err(e) => { return Err(e) },
+    }
+    return Ok(void)
+}
+
+fn run_case(manager: TaskMgr, mode: i64) -> Result[void, RangeError] {
+    let port = Channel.create(1)
+    defer port.destroy()
+    manager.spawn(mode, port.task_arg()) catch |_| {
+        return Err(RangeError.Invalid("spawn range fetch mock"))
+    }
+    let ready = port.recv() catch |_| {
+        return Err(RangeError.Invalid("range fetch mock port"))
+    }
+    if mode == 0 {
+        try test_suffix(ready)
+    } else if mode == 1 || mode == 3 || mode == 16 {
+        try expect_unsatisfiable(ready, mode)
+    } else if mode == 2 {
+        try test_malformed_416(ready)
+    } else if mode == 4 || mode == 5 || mode == 6 || mode == 7 || mode == 13 || mode == 14 {
+        try expect_protocol(ready, mode)
+    } else if mode == 8 {
+        try expect_mutation(ready, mode)
+    } else if mode == 9 {
+        try test_precondition(ready)
+    } else if mode == 10 {
+        try test_full_response(ready)
+    } else if mode == 11 {
+        try test_partial_full_response_rejected(ready)
+    } else if mode == 12 {
+        try test_chunked(ready)
+    } else if mode == 15 {
+        try test_open_ended(ready)
+    } else if mode == 17 {
+        try test_eof_clipped(ready)
+    } else {
+        try test_contradictory_416(ready)
+    }
+    if !manager.join(monotonic_now_ns() + 5000000000) {
+        return Err(RangeError.Invalid("join range fetch mock"))
+    }
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    let manager = TaskMgr.isolated(1, 2)
+    defer manager.destroy()
+    for mode in 0..20 {
+        run_case(manager, mode) catch |_| { return mode + 1 }
+    }
+    println("DWU 084 range fetch PASS")
+    return 0
+}

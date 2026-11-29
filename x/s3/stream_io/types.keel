@@ -1,0 +1,287 @@
+//! Shared streaming configuration, state, and bounded flow-control types.
+
+package x.s3.stream_io
+
+import std.bytes.{BytesErr}
+import std.net.{NetErr}
+import std.tls.{TlsClientConfig, TlsErr}
+
+import x.s3.{S3Error}
+
+pub const MAX_UPLOAD_PARTS: i64 = 1000
+
+pub enum StreamError {
+    Invalid(String),
+    Protocol(String),
+    Closed,
+    Canceled,
+    Network(NetErr),
+    Tls(TlsErr),
+    Bytes(BytesErr),
+    Service(i64, String),
+    S3(S3Error),
+}
+
+pub enum StreamState {
+    Open,
+    Completed,
+    Aborted,
+    Canceled,
+    Failed,
+    Closed,
+}
+
+pub enum CleanupReason {
+    Completed,
+    Aborted,
+    Canceled,
+    Failed,
+}
+
+pub struct ReaderConfig {
+    // Maximum bytes in one range transfer and in the reader's retained chunk.
+    pub chunk_size: i64,
+    // Hard cap shared by the retained chunk and any prefetched transfer.
+    pub high_water_mark: i64,
+    // The current implementation keeps one transfer active and validates this bound.
+    pub max_inflight: i64,
+    // Fresh presigned GET URLs avoid expiring during a long download.
+    pub presign_expires_secs: i64,
+    // Negative means no object-size limit. The declared size is checked before
+    // the first range request.
+    pub max_object_bytes: i64,
+    // Overrides the S3 client's TLS configuration for range requests.
+    pub tls: Option[TlsClientConfig],
+}
+
+impl ReaderConfig {
+    pub fn create() -> ReaderConfig {
+        return ReaderConfig {
+            chunk_size: 65536,
+            high_water_mark: 131072,
+            max_inflight: 1,
+            presign_expires_secs: 300,
+            max_object_bytes: -1,
+            tls: None,
+        }
+    }
+}
+
+pub struct WriterConfig {
+    // The buffered part size must be 5 MiB to 5 GiB. The last part can be shorter.
+    pub part_size: i64,
+    // Total byte credit exposed to callers at any instant.
+    pub high_water_mark: i64,
+    // The current implementation uploads one part at a time.
+    pub max_inflight: i64,
+    // Bounded by MAX_UPLOAD_PARTS because the completion API consumes a slice.
+    pub max_parts: i64,
+}
+
+impl WriterConfig {
+    pub fn create() -> WriterConfig {
+        return WriterConfig {
+            part_size: 8388608,
+            high_water_mark: 16777216,
+            max_inflight: 1,
+            max_parts: MAX_UPLOAD_PARTS,
+        }
+    }
+}
+
+pub struct ReaderStats {
+    pub state: StreamState,
+    pub object_size: i64,
+    pub bytes_read: i64,
+    pub chunks_read: i64,
+    pub buffered: i64,
+    pub peak_buffered: i64,
+    pub max_inflight: i64,
+    pub active_transfers: i64,
+    pub transfers_started: i64,
+    pub transfers_closed: i64,
+    pub credits_yielded: i64,
+    pub released_buffers: i64,
+    pub canceled: bool,
+    pub closed: bool,
+    pub eof: bool,
+}
+
+pub struct WriterStats {
+    pub state: StreamState,
+    pub part_size: i64,
+    pub high_water_mark: i64,
+    pub max_inflight: i64,
+    pub max_parts: i64,
+    pub buffered: i64,
+    pub credit: i64,
+    pub bytes_accepted: i64,
+    pub bytes_uploaded: i64,
+    pub parts_uploaded: i64,
+    pub parts_pending: i64,
+    pub peak_buffered: i64,
+    pub peak_inflight: i64,
+    pub window_yields: i64,
+    pub uploads_started: i64,
+    pub uploads_closed: i64,
+    pub cleanup_aborts: i64,
+    pub cleanup_errors: i64,
+    pub released_buffers: i64,
+    pub canceled: bool,
+    pub completed: bool,
+    pub aborted: bool,
+    pub closed: bool,
+    pub upload_active: bool,
+    pub upload_id_present: bool,
+    pub cleanup_reason: Option[CleanupReason],
+}
+
+pub struct WriteResult {
+    pub accepted: i64,
+    pub remaining: i64,
+    pub credit: i64,
+    pub yielded_parts: i64,
+    pub stalled: bool,
+}
+
+pub struct StreamChunk {
+    pub data: ByteBuffer,
+    pub offset: i64,
+    pub index: i64,
+}
+
+impl StreamChunk {
+    pub fn len(self) -> i64 { return self.data.len() }
+
+    pub fn destroy(self) -> void {
+        self.data.destroy()
+    }
+}
+
+pub struct UploadSummary {
+    pub location: String,
+    pub bucket: String,
+    pub key: String,
+    pub etag: String,
+    pub parts: i64,
+    pub bytes_uploaded: i64,
+}
+
+// A single-consumer credit window. Pause models downstream backpressure;
+// resume releases the next window without retaining unbounded queued bytes.
+pub struct CreditWindow {
+    limit: i64,
+    used: i64,
+    paused: bool,
+    window_yields: i64,
+    pauses: i64,
+    resumes: i64,
+}
+
+impl CreditWindow {
+    pub fn create(limit: i64) -> Result[CreditWindow, StreamError] {
+        if limit <= 0 {
+            return Err(StreamError.Invalid("credit window must be positive"))
+        }
+        return Ok(CreditWindow {
+            limit: limit,
+            used: 0,
+            paused: false,
+            window_yields: 0,
+            pauses: 0,
+            resumes: 0,
+        })
+    }
+
+    pub fn limit(self) -> i64 { return self.limit }
+    pub fn used(self) -> i64 { return self.used }
+    pub fn available(self) -> i64 { return self.limit - self.used }
+    pub fn is_paused(self) -> bool { return self.paused }
+    pub fn window_yields(self) -> i64 { return self.window_yields }
+    pub fn pauses(self) -> i64 { return self.pauses }
+    pub fn resumes(self) -> i64 { return self.resumes }
+
+    pub fn reserve(mut self, requested: i64) -> i64 {
+        if requested <= 0 || self.paused {
+            return 0
+        }
+        let available = self.available()
+        if available <= 0 {
+            return 0
+        }
+        let accepted = if requested < available { requested } else { available }
+        self.used += accepted
+        return accepted
+    }
+
+    pub fn release(mut self, count: i64) -> void {
+        if count <= 0 {
+            return
+        }
+        let released = if count < self.used { count } else { self.used }
+        self.used -= released
+    }
+
+    pub fn pause(mut self) -> void {
+        if !self.paused {
+            self.paused = true
+            self.pauses += 1
+        }
+    }
+
+    pub fn resume(mut self) -> void {
+        if self.paused {
+            self.paused = false
+            self.resumes += 1
+        }
+    }
+
+    pub fn yield_window(mut self) -> void {
+        self.window_yields += 1
+    }
+
+    pub fn reset(mut self) -> void {
+        self.used = 0
+    }
+}
+
+fn stream_validate_reader_config(config: ReaderConfig) -> Result[void, StreamError] {
+    if config.chunk_size <= 0 || config.chunk_size > 16777216 {
+        return Err(StreamError.Invalid("reader chunk_size must be 1..16777216"))
+    }
+    if config.high_water_mark < config.chunk_size {
+        return Err(StreamError.Invalid("reader high_water_mark must hold at least one chunk"))
+    }
+    if config.max_inflight <= 0 || config.max_inflight > 16 {
+        return Err(StreamError.Invalid("reader max_inflight must be 1..16"))
+    }
+    if config.chunk_size > config.high_water_mark / config.max_inflight {
+        return Err(StreamError.Invalid("reader high_water_mark cannot hold max_inflight chunks"))
+    }
+    if config.presign_expires_secs < 1 || config.presign_expires_secs > 604800 {
+        return Err(StreamError.Invalid("reader presign expiry must be 1..604800 seconds"))
+    }
+    if config.max_object_bytes < -1 {
+        return Err(StreamError.Invalid("reader max_object_bytes must be -1 or nonnegative"))
+    }
+    return Ok(void)
+}
+
+fn stream_validate_writer_config(config: WriterConfig) -> Result[void, StreamError] {
+    if config.part_size < 5242880 || config.part_size > 5368709120 {
+        return Err(StreamError.Invalid("writer part_size must be 5 MiB to 5 GiB"))
+    }
+    if config.high_water_mark < config.part_size {
+        return Err(StreamError.Invalid("writer high_water_mark must hold at least one part"))
+    }
+    if config.max_inflight <= 0 || config.max_inflight > 16 {
+        return Err(StreamError.Invalid("writer max_inflight must be 1..16"))
+    }
+    if config.part_size > config.high_water_mark / config.max_inflight {
+        return Err(StreamError.Invalid("writer high_water_mark cannot hold max_inflight parts"))
+    }
+    if config.max_parts <= 0 || config.max_parts > MAX_UPLOAD_PARTS {
+        return Err(StreamError.Invalid("writer max_parts must be 1..1000"))
+    }
+    return Ok(void)
+}

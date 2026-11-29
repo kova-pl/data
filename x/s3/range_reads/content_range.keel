@@ -1,0 +1,148 @@
+//! Strict parser and validator for HTTP Content-Range fields.
+
+package x.s3.range_reads
+
+import errors
+
+import std.fmt.{fmt_i64}
+import std.text.{split_once, to_lower, trim_ascii}
+import std.text.scan.{byte_at, byte_len}
+
+pub struct ContentRange {
+    pub satisfiable: bool,
+    // start and end are -1 for the unsatisfiable `bytes */total` form.
+    pub start: i64,
+    pub end: i64,
+    pub total: i64,
+}
+
+impl ContentRange {
+    pub fn len(self) -> i64 {
+        if !self.satisfiable {
+            return 0
+        }
+        return self.end - self.start + 1
+    }
+}
+
+fn content_range_error(message: String) -> RangeError {
+    return RangeError.Invalid("invalid Content-Range: " ++ message)
+}
+
+fn content_range_number(text: String) -> Result[i64, RangeError] {
+    let value = trim_ascii(text)
+    if value == "" {
+        return Err(content_range_error("empty number"))
+    }
+    let mut result = 0
+    for i in 0..byte_len(value) {
+        let ch = byte_at(value, i)
+        if ch < 48 || ch > 57 {
+            return Err(content_range_error("non-decimal number"))
+        }
+        let digit = ch - 48
+        if result > (9223372036854775807 - digit) / 10 {
+            return Err(content_range_error("number overflow"))
+        }
+        result = result * 10 + digit
+    }
+    return Ok(result)
+}
+
+pub fn parse_content_range(value: String) -> Result[ContentRange, RangeError] {
+    let text = trim_ascii(value)
+    if text == "" {
+        return Err(content_range_error("empty field"))
+    }
+    let (unit, rest) = split_once(text, " ") orelse {
+        return Err(content_range_error("missing unit separator"))
+    }
+    if to_lower(unit) != "bytes" {
+        return Err(content_range_error("unsupported unit"))
+    }
+    let body = rest
+    if body == "" {
+        return Err(content_range_error("missing range"))
+    }
+    for i in 0..byte_len(body) {
+        let ch = byte_at(body, i)
+        if ch == 32 || ch == 9 || ch == 13 || ch == 10 {
+            return Err(content_range_error("whitespace inside range"))
+        }
+    }
+    let (bounds_text, total_text) = split_once(body, "/") orelse {
+        return Err(content_range_error("missing complete length"))
+    }
+    let total = try content_range_number(total_text)
+    let bounds = bounds_text
+    if bounds == "*" {
+        return Ok(ContentRange {
+            satisfiable: false,
+            start: -1,
+            end: -1,
+            total: total,
+        })
+    }
+    if bounds == "" {
+        return Err(content_range_error("missing byte range"))
+    }
+    let (first, last) = split_once(bounds, "-") orelse {
+        return Err(content_range_error("missing range separator"))
+    }
+    let start = try content_range_number(first)
+    let end = try content_range_number(last)
+    if start > end {
+        return Err(content_range_error("inverted bounds"))
+    }
+    if end >= total {
+        return Err(content_range_error("range end exceeds complete length"))
+    }
+    return Ok(ContentRange {
+        satisfiable: true,
+        start: start,
+        end: end,
+        total: total,
+    })
+}
+
+// expected_total may be -1 when the caller has not pinned a length yet.
+pub fn validate_content_range(parsed: ContentRange, start: i64, end: i64,
+    expected_total: i64,
+) -> Result[void, RangeError] {
+    if !parsed.satisfiable {
+        return Err(RangeError.Protocol("206 response has an unsatisfiable Content-Range"))
+    }
+    if parsed.start != start || parsed.end != end {
+        return Err(RangeError.Protocol("Content-Range does not match the requested range"))
+    }
+    if expected_total >= 0 && parsed.total != expected_total {
+        return Err(RangeError.Mutation("Content-Range total length changed"))
+    }
+    return Ok(void)
+}
+
+pub fn validate_unsatisfiable_range(parsed: ContentRange,
+    expected_total: i64,
+) -> Result[void, RangeError] {
+    if parsed.satisfiable {
+        return Err(RangeError.Protocol("416 response has a satisfiable Content-Range"))
+    }
+    if expected_total >= 0 && parsed.total != expected_total {
+        return Err(RangeError.Mutation("416 Content-Range total length changed"))
+    }
+    return Ok(void)
+}
+
+pub fn format_content_range(start: i64, end: i64, total: i64) -> Result[String, RangeError] {
+    if start < 0 || end < start || end >= total {
+        return Err(RangeError.Invalid("invalid Content-Range bounds"))
+    }
+    return Ok("bytes " ++ fmt_i64(start) ++ "-" ++ fmt_i64(end) ++ "/" ++ fmt_i64(total))
+}
+
+pub fn format_unsatisfiable_content_range(total: i64) -> Result[String, RangeError] {
+    if total < 0 {
+        return Err(RangeError.Invalid("invalid complete length"))
+    }
+    return Ok("bytes */" ++ fmt_i64(total))
+}
