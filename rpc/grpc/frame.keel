@@ -1,0 +1,168 @@
+//! Incremental five-byte gRPC frame codec.
+
+package rpc.grpc
+
+import std.bytes.{ByteBuffer, Bytes, BytesErr}
+import std.encoding.{ByteString}
+
+pub const grpc_frame_prefix_bytes: i64 = 5
+pub const grpc_default_max_message_bytes: i64 = 4194304
+
+pub enum FrameError {
+    Truncated,
+    InvalidFlag,
+    MessageTooLarge,
+    UnsupportedCompression,
+    InvalidLimit,
+    OutOfMemory,
+}
+
+pub struct GrpcFrame {
+    pub compressed: bool,
+    pub payload: ByteBuffer,
+}
+
+impl GrpcFrame {
+    pub fn destroy(self) -> void {
+        self.payload.destroy()
+    }
+}
+
+fn frame_alloc_error(_error: BytesErr) -> FrameError {
+    return FrameError.OutOfMemory
+}
+
+pub fn encode_frame(
+    payload: ByteBuffer,
+    compressed: bool,
+    max_message_bytes: i64,
+) -> Result[ByteBuffer, FrameError] {
+    if max_message_bytes < 0 { return Err(FrameError.InvalidLimit) }
+    let size = payload.len()
+    if size > max_message_bytes { return Err(FrameError.MessageTooLarge) }
+    let output = Bytes.owned_with_capacity(grpc_frame_prefix_bytes + size) catch |error| {
+        return Err(frame_alloc_error(error))
+    }
+    let flag: u8 = if compressed { 1 } else { 0 }
+    output.push_byte(flag) catch |error| {
+        output.destroy()
+        return Err(frame_alloc_error(error))
+    }
+    output.push_byte(((size >> 24) & 255) as u8) catch |error| {
+        output.destroy()
+        return Err(frame_alloc_error(error))
+    }
+    output.push_byte(((size >> 16) & 255) as u8) catch |error| {
+        output.destroy()
+        return Err(frame_alloc_error(error))
+    }
+    output.push_byte(((size >> 8) & 255) as u8) catch |error| {
+        output.destroy()
+        return Err(frame_alloc_error(error))
+    }
+    output.push_byte((size & 255) as u8) catch |error| {
+        output.destroy()
+        return Err(frame_alloc_error(error))
+    }
+    output.append_bytes(payload) catch |error| {
+        output.destroy()
+        return Err(frame_alloc_error(error))
+    }
+    return Ok(output)
+}
+
+pub fn encode_frame_bytes(
+    payload: ByteString,
+    compressed: bool,
+    max_message_bytes: i64,
+) -> Result[ByteBuffer, FrameError] {
+    let bytes = payload.to_bytes() catch |_| { return Err(FrameError.OutOfMemory) }
+    let frame = encode_frame(bytes, compressed, max_message_bytes) catch |error| {
+        bytes.destroy()
+        return Err(error)
+    }
+    bytes.destroy()
+    return Ok(frame)
+}
+
+// The decoder accepts arbitrary DATA boundaries. A frame is only reported
+// after its complete prefix and payload have arrived.
+pub struct FrameDecoder {
+    input: ByteBuffer,
+    start: i64,
+    max_message_bytes: i64,
+}
+
+impl FrameDecoder {
+    pub fn create(max_message_bytes: i64) -> Result[FrameDecoder, FrameError] {
+        if max_message_bytes < 0 { return Err(FrameError.InvalidLimit) }
+        let input = Bytes.owned_with_capacity(0) catch |_| { return Err(FrameError.OutOfMemory) }
+        return Ok(FrameDecoder { input: input, start: 0, max_message_bytes: max_message_bytes })
+    }
+
+    pub fn push(self, chunk: ByteBuffer) -> Result[void, FrameError] {
+        self.input.append_bytes(chunk) catch |_| { return Err(FrameError.OutOfMemory) }
+        return Ok(void)
+    }
+
+    pub fn buffered(self) -> i64 {
+        return self.input.len() - self.start
+    }
+
+    pub fn next(mut self) -> Result[Option[GrpcFrame], FrameError] {
+        let available = self.input.len() - self.start
+        if available < grpc_frame_prefix_bytes { return Ok(None) }
+        let flag = self.input.at(self.start) orelse { return Err(FrameError.Truncated) }
+        if flag > 1 { return Err(FrameError.InvalidFlag) }
+        let b1 = self.input.at(self.start + 1) orelse { return Err(FrameError.Truncated) }
+        let b2 = self.input.at(self.start + 2) orelse { return Err(FrameError.Truncated) }
+        let b3 = self.input.at(self.start + 3) orelse { return Err(FrameError.Truncated) }
+        let b4 = self.input.at(self.start + 4) orelse { return Err(FrameError.Truncated) }
+        let size = ((b1 as i64) << 24) | ((b2 as i64) << 16) | ((b3 as i64) << 8) | (b4 as i64)
+        if size > self.max_message_bytes { return Err(FrameError.MessageTooLarge) }
+        if available < grpc_frame_prefix_bytes + size { return Ok(None) }
+        let payload = self.input.slice_owned(self.start + grpc_frame_prefix_bytes,
+            self.start + grpc_frame_prefix_bytes + size,
+        ) catch |_| {
+            return Err(FrameError.OutOfMemory)
+        }
+        let consumed = grpc_frame_prefix_bytes + size
+        self.start += consumed
+        if self.start == self.input.len() {
+            self.input.clear()
+            self.start = 0
+        } else if self.start >= 4096 || self.start * 2 >= self.input.len() {
+            let remaining = self.input.slice_owned(self.start, self.input.len()) catch |_| {
+                payload.destroy()
+                return Err(FrameError.OutOfMemory)
+            }
+            self.input.clear()
+            self.input.append_bytes(remaining) catch |_| {
+                remaining.destroy()
+                payload.destroy()
+                return Err(FrameError.OutOfMemory)
+            }
+            remaining.destroy()
+            self.start = 0
+        }
+        return Ok(Some(GrpcFrame { compressed: flag == 1, payload: payload }))
+    }
+
+    // End of DATA is unambiguous only when no partial prefix or payload remains.
+    pub fn finish(self) -> Result[void, FrameError] {
+        if self.buffered() != 0 { return Err(FrameError.Truncated) }
+        return Ok(void)
+    }
+
+    pub fn destroy(self) -> void {
+        self.input.destroy()
+    }
+}
+
+pub fn require_identity(frame: GrpcFrame) -> Result[ByteBuffer, FrameError] {
+    if frame.compressed {
+        frame.payload.destroy()
+        return Err(FrameError.UnsupportedCompression)
+    }
+    return Ok(frame.payload)
+}

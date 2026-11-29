@@ -1,0 +1,143 @@
+//! Arena-backed collections and references used by generated message bindings.
+package protobuf
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.mem.{ArenaMgr, ArenaRef}
+
+// ByteBuffer allocates 16-byte-aligned storage. The first 16 bytes reserve
+// an aligned word for Keel's pointer-to-address representation.
+pub struct ProtoList[T] {
+    storage: ByteBuffer,
+}
+
+impl[T] ProtoList[T] {
+    pub fn create() -> Result[ProtoList[T], ProtoError] {
+        if alignof[T]() > 16 || sizeof[T]() <= 0 { return Err(ProtoError.InvalidReference) }
+        let storage = Bytes.with_capacity(16) catch |_| { return Err(ProtoError.OutOfMemory) }
+        storage.set_len(16)
+        return Ok(ProtoList[T] { storage: storage })
+    }
+
+    pub fn len(self) -> i64 { return (self.storage.len() - 16) / sizeof[T]() }
+    pub fn destroy(self) -> void { self.storage.destroy() }
+
+    pub fn push(self, value: T) -> Result[void, ProtoError] {
+        self.storage.reserve(sizeof[T]()) catch |_| { return Err(ProtoError.OutOfMemory) }
+        let base = self.storage.as_mut_ptr()
+        let address = unsafe { base as *mut *mut u8 }
+        unsafe { *address = base }
+        self.set(self.len(), value)
+        self.storage.set_len(self.storage.len() + sizeof[T]())
+        return Ok(void)
+    }
+
+    pub fn get(self, index: i64) -> Option[T] {
+        if index < 0 || index >= self.len() { return None }
+        return Some(unsafe { ptr_load[T](self.address(), index) })
+    }
+
+    fn set(self, index: i64, value: T) -> void {
+        unsafe { ptr_store[T](self.address(), index, value) }
+    }
+
+    fn address(self) -> i64 {
+        let word = unsafe { self.storage.as_mut_ptr() as *mut usize }
+        return (unsafe { *word } as i64) + 16
+    }
+}
+
+pub struct ProtoRef[T] {
+    reference: ArenaRef[T],
+}
+
+impl[T] ProtoRef[T] {
+    pub fn store(arena: ArenaMgr, value: T) -> Result[ProtoRef[T], ProtoError] {
+        let reference = ArenaRef[T].try_alloc(arena) orelse { return Err(ProtoError.OutOfMemory) }
+        unsafe { ptr_store[T](reference.address() as i64, 0, value) }
+        return Ok(ProtoRef[T] { reference: reference })
+    }
+
+    pub fn load(self) -> Result[T, ProtoError] {
+        if !self.reference.try_borrow_read() { return Err(ProtoError.InvalidReference) }
+        defer self.reference.end_borrow_read()
+        return Ok(unsafe { ptr_load[T](self.reference.address() as i64, 0) })
+    }
+}
+
+pub struct ProtoMapEntry[K, V] {
+    pub key: K,
+    pub value: V,
+    pub unknown_fields: Option[UnknownFields],
+}
+
+// Keep the keys in deterministic order. Both decoding and user updates
+// replace an existing value for the same key.
+pub struct ProtoMap[K, V] {
+    entries: ProtoList[ProtoMapEntry[K, V]],
+    less: fn(K, K) -> bool,
+}
+
+impl[K, V] ProtoMap[K, V] {
+    pub fn create(less: fn(K, K) -> bool) -> Result[ProtoMap[K, V], ProtoError] {
+        return Ok(ProtoMap[K, V] { entries: try ProtoList[ProtoMapEntry[K, V]].create(), less: less })
+    }
+
+    pub fn len(self) -> i64 { return self.entries.len() }
+    pub fn at(self, index: i64) -> Option[ProtoMapEntry[K, V]] { return self.entries.get(index) }
+    pub fn destroy(self) -> void { self.entries.destroy() }
+
+    pub fn get(self, key: K) -> Option[V] {
+        let entry = self.find(key) orelse { return None }
+        return Some(entry.value)
+    }
+
+    pub fn put(self, key: K, value: V) -> Result[void, ProtoError] {
+        return self.put_entry(ProtoMapEntry[K, V] { key: key, value: value, unknown_fields: None })
+    }
+
+    pub fn put_entry(self, mut entry: ProtoMapEntry[K, V]) -> Result[void, ProtoError] {
+        let index = self.lower_bound(entry.key)
+        if let Some(previous) = self.entries.get(index) {
+            if !self.less(entry.key, previous.key) {
+                if let Some(old_unknown) = previous.unknown_fields {
+                    if let Some(new_unknown) = entry.unknown_fields {
+                        try old_unknown.append_unknown(new_unknown)
+                    }
+                    entry.unknown_fields = Some(old_unknown)
+                }
+                self.entries.set(index, entry)
+                return Ok(void)
+            }
+        }
+        try self.entries.push(entry)
+        let mut cursor = self.len() - 1
+        while cursor > index {
+            let previous = self.entries.get(cursor - 1) orelse { return Err(ProtoError.InvalidReference) }
+            self.entries.set(cursor, previous)
+            cursor -= 1
+        }
+        self.entries.set(index, entry)
+        return Ok(void)
+    }
+
+    fn find(self, key: K) -> Option[ProtoMapEntry[K, V]] {
+        let entry = self.entries.get(self.lower_bound(key)) orelse { return None }
+        if self.less(key, entry.key) { return None }
+        return Some(entry)
+    }
+
+    fn lower_bound(self, key: K) -> i64 {
+        let mut low = 0
+        let mut high = self.len()
+        while low < high {
+            let mid = low + (high - low) / 2
+            let entry = self.entries.get(mid) orelse { return high }
+            if self.less(entry.key, key) {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        return low
+    }
+}

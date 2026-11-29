@@ -1,0 +1,352 @@
+import features.{Empty, EnumFields, Packet, Packet_Item, Packet_selection, Packet_Flavor_BOLD, Packet_Flavor_UNSET,
+    Status_FAILED, Status_STATUS_UNSPECIFIED, Status_ALSO_READY, Status_READY}
+import interop.{UnknownEnvelope}
+import protobuf.{ProtoError, ProtoRef, ProtoString, WireWriter, protobuf_max_depth}
+import std.bytes.{ByteBuffer}
+import std.encoding.{ByteString, hex_decode, hex_encode_bytes}
+import std.mem.{ArenaMgr}
+
+fn input_hex(text: String) -> Result[ByteBuffer, ProtoError] {
+    let bytes = hex_decode(text) catch |_| { return Err(ProtoError.InvalidLength) }
+    let input = bytes.to_bytes() catch |_| { return Err(ProtoError.OutOfMemory) }
+    return Ok(input)
+}
+
+fn text(value: String) -> Result[ProtoString, ProtoError] { return ProtoString.from_str(value) }
+
+fn item(arena: ArenaMgr, name: String) -> Result[ProtoRef[Packet_Item], ProtoError] {
+    let mut value = try Packet_Item.create(arena)
+    value.name = try text(name)
+    return ProtoRef[Packet_Item].store(arena, value)
+}
+
+fn scalar_round_trip(arena: ArenaMgr) -> Result[void, ProtoError] {
+    // Wire from protoc --encode=protobuf_test.v1.Packet.
+    let expected = "0a0affffffff0ffeffffff0f157856341215ffffffff18ffffffffffffffffff01" ++
+        "21ffffffffffffffff2d000000803100000000000000803d0000a03f41000000000000f8bf" ++
+        "48ffffffff0f520300ff80580062006a020100721012050a036361741a050a03646f672007" ++
+        "7a0e0a017810feffffffffffffffff018201009a010c080112080a066b697474656e" ++
+        "a2010408091014aa01036f6e65aa010374776fb20110000000000000f83f00000000000002c0" ++
+        "b801ffffffffffffffffff01c201056669656c64ca0104626f6479"
+    let i32_min = -2147483647 - 1
+    let i64_min = -9223372036854775807 - 1
+    let u64_max = ~(0 as u64)
+    let mut built = try Packet.create(arena)
+    try built.packed.push(i32_min as i32)
+    try built.packed.push(2147483647)
+    try built.unpacked.push(305419896)
+    try built.unpacked.push(4294967295)
+    built.signed_number = i64_min
+    built.bits = u64_max
+    built.signed_fixed32 = i32_min as i32
+    built.signed_fixed64 = i64_min
+    built.ratio = 1.25 as f32
+    built.wide_ratio = -1.5
+    built.count = 4294967295
+    built.payload = hex_decode("00ff80") catch |_| { return Err(ProtoError.InvalidLength) }
+    built.status = Some(Status_STATUS_UNSPECIFIED())
+    built.marker = Some(ByteString.from_str(""))
+    try built.flavors.push(Packet_Flavor_BOLD())
+    try built.flavors.push(Packet_Flavor_UNSET())
+    let mut parent = try Packet_Item.create(arena)
+    parent.child = Some(try item(arena, "cat"))
+    try parent.children.push(try item(arena, "dog"))
+    parent.count = 7
+    built.item = Some(try ProtoRef[Packet_Item].store(arena, parent))
+    try built.labels.put(try text("x"), -2)
+    built.selection = Some(Packet_selection.text(ProtoString.empty()))
+    try built.children.put(true, Some(try item(arena, "kitten")))
+    try built.signed_keys.put(-5, 20)
+    try built.notes.push(try text("one"))
+    try built.notes.push(try text("two"))
+    try built.doubles.push(1.5)
+    try built.doubles.push(-2.25)
+    try built.statuses.push(Status_FAILED())
+    built.pb_type = try text("field")
+    built.pb_unknown_fields = try text("body")
+    let encoded = try built.marshal()
+    defer encoded.destroy()
+    assert(hex_encode_bytes(ByteString.from_bytes(encoded)) == expected)
+
+    let msg = try Packet.unmarshal(encoded, arena)
+    assert(msg.packed.get(0) == Some(i32_min as i32))
+    assert(msg.packed.get(1) == Some(2147483647))
+    assert(msg.unpacked.get(0) == Some(305419896 as u32))
+    assert(msg.unpacked.get(1) == Some(4294967295 as u32))
+    assert(msg.signed_number == i64_min)
+    assert(msg.bits == u64_max)
+    assert(msg.signed_fixed32 == i32_min as i32)
+    assert(msg.signed_fixed64 == i64_min)
+    assert(msg.ratio == 1.25 as f32)
+    assert(msg.wide_ratio == -1.5)
+    assert(msg.count == 4294967295)
+    assert(hex_encode_bytes(msg.payload) == "00ff80")
+    assert(msg.status == Some(0))
+    let marker = msg.marker orelse { return Err(ProtoError.InvalidReference) }
+    assert(marker.len() == 0)
+    assert(msg.flavors.get(0) == Some(1))
+    assert(msg.flavors.get(1) == Some(0))
+    let decoded = try (msg.item orelse { return Err(ProtoError.InvalidReference) }).load()
+    let child = try (decoded.child orelse { return Err(ProtoError.InvalidReference) }).load()
+    let repeated = try (decoded.children.get(0) orelse { return Err(ProtoError.InvalidReference) }).load()
+    assert(child.name.as_str() == Some("cat"))
+    assert(repeated.name.as_str() == Some("dog"))
+    assert(decoded.count == 7)
+    let label = try text("x")
+    assert(msg.labels.get(label) == Some(-2))
+    let selection = msg.selection orelse { return Err(ProtoError.InvalidReference) }
+    assert(match selection { Packet_selection.text(value) => value.len() == 0, _ => false })
+    let map_value = (msg.children.get(true) orelse { return Err(ProtoError.InvalidReference) })
+        orelse { return Err(ProtoError.InvalidReference) }
+    assert((try map_value.load()).name.as_str() == Some("kitten"))
+    assert(msg.signed_keys.get(-5) == Some(20 as i64))
+    assert((msg.notes.get(1) orelse { return Err(ProtoError.InvalidReference) }).as_str() == Some("two"))
+    assert((msg.doubles.get(1) orelse 0.0) == -2.25)
+    assert(msg.statuses.get(0) == Some(-1))
+    assert(msg.pb_type.as_str() == Some("field"))
+    assert(msg.pb_unknown_fields.as_str() == Some("body"))
+    assert(Status_ALSO_READY() == Status_READY())
+    let round_trip = try msg.marshal()
+    defer round_trip.destroy()
+    assert(round_trip.eq(encoded))
+    return Ok(void)
+}
+
+fn packed_mix(arena: ArenaMgr) -> Result[void, ProtoError] {
+    let mixed = try input_hex("08010a020400080615785634121204ffffffff15010000006a01026863")
+    defer mixed.destroy()
+    let msg = try Packet.unmarshal(mixed, arena)
+    assert(msg.packed.len() == 4)
+    assert(msg.packed.get(0) == Some(-1))
+    assert(msg.packed.get(1) == Some(2))
+    assert(msg.packed.get(2) == Some(0))
+    assert(msg.packed.get(3) == Some(3))
+    assert(msg.unpacked.len() == 3)
+    assert(msg.unpacked.get(0) == Some(305419896 as u32))
+    assert(msg.unpacked.get(1) == Some(4294967295 as u32))
+    assert(msg.unpacked.get(2) == Some(1 as u32))
+    assert(msg.flavors.get(0) == Some(2))
+    assert(msg.flavors.get(1) == Some(99))
+    let wire = try msg.marshal()
+    defer wire.destroy()
+    assert(hex_encode_bytes(ByteString.from_bytes(wire)) == "0a0401040006157856341215ffffffff15010000006a020263")
+    return Ok(void)
+}
+
+fn maps_and_merging(arena: ArenaMgr) -> Result[void, ProtoError] {
+    let mut first = try Packet.create(arena)
+    let mut second = try Packet.create(arena)
+    let z = try text("z")
+    let a = try text("a")
+    try first.labels.put(z, 2)
+    try first.labels.put(a, 1)
+    try second.labels.put(a, 1)
+    try second.labels.put(z, 2)
+    try first.signed_keys.put(3, 4)
+    try first.signed_keys.put(-2, 1)
+    try second.signed_keys.put(-2, 1)
+    try second.signed_keys.put(3, 4)
+    first.selection = Some(Packet_selection.serial(0))
+    second.selection = Some(Packet_selection.serial(0))
+    let one = try first.marshal()
+    defer one.destroy()
+    let two = try second.marshal()
+    defer two.destroy()
+    assert(one.eq(two))
+    assert(hex_encode_bytes(ByteString.from_bytes(one)) == "7a050a016110017a050a017a1002900100a2010408031001a2010408061004")
+
+    // Duplicate map key uses the latest value and keeps both unknown slices.
+    // Multiple embedded segments merge. A new oneof case replaces the old case.
+    let mixed = try input_hex("7a070a016b100118017a070a016b1002200272007204200778018201008a01030a01788a01022008")
+    defer mixed.destroy()
+    let msg = try Packet.unmarshal(mixed, arena)
+    let k = try text("k")
+    assert(msg.labels.get(k) == Some(2))
+    let merged = try (msg.item orelse { return Err(ProtoError.InvalidReference) }).load()
+    assert(merged.count == 7)
+    assert(hex_encode_bytes(merged.unknown_fields.wire()) == "7801")
+    let chosen = msg.selection orelse { return Err(ProtoError.InvalidReference) }
+    let reference = match chosen {
+        Packet_selection.selected(value) => value,
+        _ => { return Err(ProtoError.InvalidReference) },
+    }
+    let selected = try reference.load()
+    assert(selected.name.as_str() == Some("x"))
+    assert(selected.count == 8)
+    let reencoded = try msg.marshal()
+    defer reencoded.destroy()
+    assert(hex_encode_bytes(ByteString.from_bytes(reencoded)) == "7204200778017a090a016b1002180120028a01050a01782008")
+    return Ok(void)
+}
+
+fn enum_fields(arena: ArenaMgr) -> Result[void, ProtoError] {
+    let mut built = try EnumFields.create(arena)
+    assert(built.status == Status_STATUS_UNSPECIFIED())
+    let empty = try built.marshal()
+    defer empty.destroy()
+    assert(empty.len() == 0)
+
+    built.status = Status_READY()
+    try built.by_id.put(2, Status_STATUS_UNSPECIFIED())
+    try built.by_id.put(1, Status_READY())
+    let encoded = try built.marshal()
+    defer encoded.destroy()
+    assert(hex_encode_bytes(ByteString.from_bytes(encoded)) == "0801120408011001120408021000")
+    let decoded = try EnumFields.unmarshal(encoded, arena)
+    assert(decoded.status == Status_READY())
+    assert(decoded.by_id.get(1) == Some(Status_READY()))
+    assert(decoded.by_id.get(2) == Some(Status_STATUS_UNSPECIFIED()))
+    let round_trip = try decoded.marshal()
+    defer round_trip.destroy()
+    assert(round_trip.eq(encoded))
+
+    // A map entry with no value uses the enum's zero value.
+    let missing_value = try input_hex("12020802")
+    defer missing_value.destroy()
+    let defaulted = try EnumFields.unmarshal(missing_value, arena)
+    assert(defaulted.by_id.get(2) == Some(Status_STATUS_UNSPECIFIED()))
+    return Ok(void)
+}
+
+fn unknown_round_trip(arena: ArenaMgr) -> Result[void, ProtoError] {
+    // Includes nonminimal varints and tags, nested groups, and the highest legal field number.
+    let raw = "b80081003b4b0881004c3cf8ffffff0f01"
+    let input = try input_hex(raw ++ "0a03700071")
+    defer input.destroy()
+    let msg = try UnknownEnvelope.unmarshal(input, arena)
+    assert(msg.name.len() == 3)
+    assert(hex_encode_bytes(msg.name.bytes()) == "700071")
+    assert(msg.name.as_str() == None)
+    assert(hex_encode_bytes(msg.unknown_fields.wire()) == raw)
+    let output = try msg.marshal()
+    defer output.destroy()
+    assert(hex_encode_bytes(ByteString.from_bytes(output)) == "0a03700071" ++ raw)
+    return Ok(void)
+}
+
+fn expect_envelope_error(arena: ArenaMgr, hex: String, expected: ProtoError) -> Result[void, ProtoError] {
+    let input = try input_hex(hex)
+    defer input.destroy()
+    assert_msg(match UnknownEnvelope.unmarshal(input, arena) {
+        Err(actual) => actual == expected,
+        _ => false,
+    }, hex)
+    return Ok(void)
+}
+
+fn expect_packet_error(arena: ArenaMgr, hex: String, expected: ProtoError) -> Result[void, ProtoError] {
+    let input = try input_hex(hex)
+    defer input.destroy()
+    assert_msg(match Packet.unmarshal(input, arena) {
+        Err(actual) => actual == expected,
+        _ => false,
+    }, hex)
+    return Ok(void)
+}
+
+fn malformed(arena: ArenaMgr) -> Result[void, ProtoError] {
+    try expect_envelope_error(arena, "80", ProtoError.Truncated)
+    try expect_envelope_error(arena, "1080", ProtoError.Truncated)
+    try expect_envelope_error(arena, "108080808080808080808000", ProtoError.VarintOverflow)
+    try expect_envelope_error(arena, "10ffffffffffffffffff02", ProtoError.VarintOverflow)
+    try expect_envelope_error(arena, "8080808080808080808000", ProtoError.VarintOverflow)
+    try expect_envelope_error(arena, "00", ProtoError.InvalidFieldNumber)
+    try expect_envelope_error(arena, "808080801000", ProtoError.InvalidFieldNumber)
+    try expect_envelope_error(arena, "16", ProtoError.InvalidWireType)
+    try expect_envelope_error(arena, "17", ProtoError.InvalidWireType)
+    try expect_envelope_error(arena, "1400", ProtoError.UnexpectedEndGroup)
+    try expect_envelope_error(arena, "131c", ProtoError.UnexpectedEndGroup)
+    try expect_envelope_error(arena, "131b141c", ProtoError.UnexpectedEndGroup)
+    try expect_envelope_error(arena, "130801", ProtoError.UnterminatedGroup)
+    try expect_envelope_error(arena, "1319ff", ProtoError.Truncated)
+    try expect_envelope_error(arena, "15ffffff", ProtoError.Truncated)
+    try expect_envelope_error(arena, "1203ff", ProtoError.Truncated)
+    try expect_envelope_error(arena, "128080808008", ProtoError.InvalidLength)
+    try expect_envelope_error(arena, "12ffffffffffffffffff01", ProtoError.InvalidLength)
+    try expect_envelope_error(arena, "0a02c0af", ProtoError.InvalidUtf8)
+    try expect_envelope_error(arena, "0a03eda080", ProtoError.InvalidUtf8)
+    try expect_envelope_error(arena, "0a04f4908080", ProtoError.InvalidUtf8)
+    try expect_envelope_error(arena, "0a02e298", ProtoError.InvalidUtf8)
+    try expect_envelope_error(arena, "0a000a00", ProtoError.DuplicateScalar)
+    try expect_envelope_error(arena, "0800", ProtoError.WrongWireType)
+    try expect_packet_error(arena, "0a01800801", ProtoError.Truncated)
+    try expect_packet_error(arena, "12030102031500000000", ProtoError.Truncated)
+    try expect_packet_error(arena, "488080808010", ProtoError.NumericOverflow)
+    try expect_packet_error(arena, "7202200172022002", ProtoError.DuplicateScalar)
+    try expect_packet_error(arena, "820100820100", ProtoError.DuplicateScalar)
+
+    let groups = try WireWriter.create()
+    defer groups.destroy()
+    for _index in 0..100 { try groups.write_tag(2, 3) }
+    for _index in 0..100 { try groups.write_tag(2, 4) }
+    let msg = try Empty.unmarshal(groups.buffer(), arena)
+    let encoded = try msg.marshal()
+    defer encoded.destroy()
+    assert(encoded.eq(groups.buffer()))
+    let deeper = try WireWriter.create()
+    defer deeper.destroy()
+    for _index in 0..101 { try deeper.write_tag(2, 3) }
+    for _index in 0..101 { try deeper.write_tag(2, 4) }
+    assert(match Empty.unmarshal(deeper.buffer(), arena) {
+        Err(ProtoError.DepthLimit) => true,
+        _ => false,
+    })
+    return Ok(void)
+}
+
+fn nested_message_wire(depth: i64) -> Result[WireWriter, ProtoError] {
+    let mut inner = try WireWriter.create()
+    for _index in 0..depth {
+        let outer = WireWriter.create() catch |error| {
+            inner.destroy()
+            return Err(error)
+        }
+        outer.write_delimited(2, inner) catch |error| {
+            outer.destroy()
+            inner.destroy()
+            return Err(error)
+        }
+        inner.destroy()
+        inner = outer
+    }
+    return Ok(inner)
+}
+
+fn message_depth(arena: ArenaMgr) -> Result[void, ProtoError] {
+    let limit = protobuf_max_depth()
+    let wire = try nested_message_wire(limit)
+    defer wire.destroy()
+    let msg = try Packet_Item.unmarshal(wire.buffer(), arena)
+    let encoded = try msg.marshal()
+    defer encoded.destroy()
+    assert(encoded.eq(wire.buffer()))
+
+    let deeper = try nested_message_wire(limit + 1)
+    defer deeper.destroy()
+    assert(match Packet_Item.unmarshal(deeper.buffer(), arena) {
+        Err(ProtoError.DepthLimit) => true,
+        _ => false,
+    })
+    return Ok(void)
+}
+
+fn main() -> void {
+    let arena = ArenaMgr.create(4194304)
+    defer arena.destroy()
+    with (mem: arena) {
+        scalar_round_trip(arena) catch |_| { assert_msg(false, "scalar and nested protoc interop") }
+        println("PASS scalar and nested protoc interop")
+        packed_mix(arena) catch |_| { assert_msg(false, "packed and unpacked inputs") }
+        println("PASS packed and unpacked inputs")
+        maps_and_merging(arena) catch |_| { assert_msg(false, "maps, oneof, and nested merging") }
+        println("PASS maps, oneof, and nested merging")
+        enum_fields(arena) catch |_| { assert_msg(false, "implicit enum and enum-valued map") }
+        println("PASS implicit enum and enum-valued map")
+        unknown_round_trip(arena) catch |_| { assert_msg(false, "nonminimal unknowns and UTF-8 NUL") }
+        println("PASS nonminimal unknowns and UTF-8 NUL")
+        malformed(arena) catch |_| { assert_msg(false, "malformed wire") }
+        println("PASS malformed wire")
+        message_depth(arena) catch |_| { assert_msg(false, "recursive message depth limit") }
+        println("PASS recursive message depth limit")
+    }
+}
