@@ -1,0 +1,341 @@
+//! Revisioned Key/Value entries, direct reads, and atomic mutations.
+
+package x.nats.kv
+
+import errors
+import model
+import wire
+import bucket
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.fmt.{fmt_u64}
+import std.text.{parse_i64, split_vec}
+import std.text.scan.{byte_at, byte_len, byte_slice, starts_with}
+import std.time.{DateTime}
+
+pub enum KvOperation {
+    None,
+    Delete,
+    Purge,
+}
+
+pub struct KvEntry {
+    pub bucket: String,
+    pub key: String,
+    pub value: ByteBuffer,
+    pub revision: u64,
+    pub created: String,
+    pub operation: KvOperation,
+}
+
+impl KvEntry {
+    pub fn destroy(self) -> void {
+        let value = self.value
+        value.destroy()
+    }
+
+    pub fn is_active(self) -> bool {
+        return self.operation == KvOperation.None
+    }
+
+    pub fn is_deleted(self) -> bool {
+        return self.operation != KvOperation.None
+    }
+}
+
+fn kv_entry_operation(value: Option[String]) -> Result[KvOperation, KvError] {
+    let operation = value orelse { return Ok(KvOperation.None) }
+    if operation == "DEL" { return Ok(KvOperation.Delete) }
+    if operation == "PURGE" { return Ok(KvOperation.Purge) }
+    return Err(KvError.InvalidResponse("invalid KV-Operation header"))
+}
+
+fn kv_entry_subject(bucket: String, key: String) -> String {
+    return KV_SUBJECT_PREFIX ++ bucket ++ "." ++ key
+}
+
+fn kv_entry_append(out: ByteBuffer, value: String) -> Result[void, KvError] {
+    out.append_str(value) catch |error| {
+        return Err(kv_wire_bytes_error(error))
+    }
+    return Ok(void)
+}
+
+// The returned header block owns its memory and is transferred to the wire
+// only after the publish has been fully validated.
+fn kv_entry_headers(stream: String, operation: KvOperation, expected: Option[u64],
+    rollup: bool,
+) -> Result[ByteBuffer, KvError] {
+    let out = Bytes.owned_with_capacity(128) catch |_| { return Err(KvError.OutOfMemory) }
+    errdefer out.destroy()
+    try kv_entry_append(out, "NATS/1.0\r\nNats-Expected-Stream: " ++ stream ++ "\r\n")
+    if let Some(revision) = expected {
+        try kv_entry_append(out, "Nats-Expected-Last-Subject-Seq: ")
+        try kv_entry_append(out, fmt_u64(revision))
+        try kv_entry_append(out, "\r\n")
+    }
+    if operation == KvOperation.Delete {
+        try kv_entry_append(out, "KV-Operation: DEL\r\n")
+    } else if operation == KvOperation.Purge {
+        try kv_entry_append(out, "KV-Operation: PURGE\r\n")
+    }
+    if rollup { try kv_entry_append(out, "Nats-Rollup: sub\r\n") }
+    try kv_entry_append(out, "\r\n")
+    return Ok(out)
+}
+
+fn kv_entry_from_direct(bucket: String, key: String,
+    requested_revision: Option[u64], message: KvWireMessage,
+) -> Result[KvEntry, KvError] {
+    errdefer message.payload.destroy()
+    let headers = message.headers orelse {
+        return Err(KvError.InvalidResponse("direct get response has no headers"))
+    }
+    defer headers.destroy()
+    let header_meta = try kv_wire_parse_headers(headers)
+    if header_meta.status_code == 404 { return Err(KvError.NotFound) }
+    if header_meta.status_code == 408 || header_meta.status_code == 413 {
+        return Err(KvError.InvalidResponse("direct get request was rejected"))
+    }
+    if header_meta.status_code != 0 {
+        return Err(KvError.InvalidResponse("unexpected JetStream direct response status"))
+    }
+    let sequence = header_meta.sequence orelse {
+        return Err(KvError.InvalidResponse("direct get response has no Nats-Sequence"))
+    }
+    if sequence < 1 {
+        return Err(KvError.InvalidResponse("invalid Nats-Sequence header"))
+    }
+    if let Some(value) = requested_revision {
+        if sequence as u64 != value {
+            return Err(KvError.InvalidResponse("direct get returned the wrong revision"))
+        }
+    }
+    let subject = header_meta.subject orelse {
+        return Err(KvError.InvalidResponse("direct get response has no Nats-Subject"))
+    }
+    let expected_subject = kv_entry_subject(bucket, key)
+    if subject != expected_subject {
+        return Err(KvError.WrongKey(
+            requested_revision orelse (sequence as u64), expected_subject, subject,
+        ))
+    }
+    let stream = header_meta.stream orelse {
+        return Err(KvError.InvalidResponse("direct get response has no Nats-Stream"))
+    }
+    if stream != KV_STREAM_PREFIX ++ bucket {
+        return Err(KvError.InvalidResponse("direct get response has the wrong stream"))
+    }
+    let created = header_meta.timestamp orelse {
+        return Err(KvError.InvalidResponse("direct get response has no Nats-Time-Stamp"))
+    }
+    let operation = try kv_entry_operation(header_meta.operation)
+    return Ok(KvEntry {
+        bucket: bucket, key: key, value: message.payload, revision: sequence as u64,
+        created: created, operation: operation,
+    })
+}
+
+fn kv_entry_delivery_revision(sequence: String) -> Result[u64, KvError] {
+    let mut revision: u64 = 0
+    for i in 0..byte_len(sequence) {
+        let digit = byte_at(sequence, i) - 48
+        if digit < 0 || digit > 9 || revision > (18446744073709551615 - digit as u64) / 10 {
+            return Err(KvError.InvalidResponse("invalid JetStream delivery revision"))
+        }
+        revision = revision * 10 + digit as u64
+    }
+    if revision == 0 {
+        return Err(KvError.InvalidResponse("invalid JetStream delivery revision"))
+    }
+    return Ok(revision)
+}
+
+fn kv_entry_delivery_time(timestamp: String) -> Result[String, KvError] {
+    let nanos = parse_i64(timestamp) orelse {
+        return Err(KvError.InvalidResponse("invalid JetStream delivery timestamp"))
+    }
+    let mut seconds = nanos / 1000000000
+    let mut fraction = nanos % 1000000000
+    if fraction < 0 {
+        seconds -= 1
+        fraction += 1000000000
+    }
+    let mut created = DateTime.from_unix_secs(seconds, 0) catch |_| {
+        return Err(KvError.InvalidResponse("invalid JetStream delivery timestamp"))
+    }
+    created.nanosecond = fraction
+    return Ok(created.format_rfc3339())
+}
+
+fn kv_entry_from_delivery(bucket: String, expected_key: Option[String],
+    message: KvWireMessage,
+) -> Result[KvEntry, KvError] {
+    errdefer message.destroy()
+    let reply = message.reply_to orelse {
+        return Err(KvError.InvalidResponse("JetStream delivery has no ACK subject"))
+    }
+    let fields = split_vec(reply, ".")
+    defer fields.destroy()
+    if (fields.len() != 9 && fields.len() < 11) || !starts_with(reply, "$JS.ACK.") {
+        return Err(KvError.InvalidResponse("invalid JetStream delivery ACK subject"))
+    }
+    // Domain and account hash precede the stream in the extended ACK subject.
+    let stream_index = if fields.len() == 9 { 2 } else { 4 }
+    if fields.iter_get(stream_index) != KV_STREAM_PREFIX ++ bucket {
+        return Err(KvError.InvalidResponse("JetStream delivery has the wrong stream"))
+    }
+    let revision = try kv_entry_delivery_revision(fields.iter_get(stream_index + 3))
+    let created = try kv_entry_delivery_time(fields.iter_get(stream_index + 5))
+
+    let subject = message.subject
+    let prefix = KV_SUBJECT_PREFIX ++ bucket ++ "."
+    if !starts_with(subject, prefix) {
+        return Err(KvError.InvalidResponse("stream entry has the wrong subject"))
+    }
+    let key = byte_slice(subject, byte_len(prefix), byte_len(subject))
+    if !key_valid(key) {
+        return Err(KvError.InvalidResponse("stream entry has an invalid key"))
+    }
+    if let Some(expected) = expected_key {
+        if key != expected {
+            return Err(KvError.WrongKey(revision, kv_entry_subject(bucket, expected), subject))
+        }
+    }
+    let mut operation = KvOperation.None
+    if let Some(headers) = message.headers {
+        let header_text = headers.to_str() catch |error| {
+            return Err(kv_wire_bytes_error(error))
+        }
+        if kv_wire_status(header_text) != 0 {
+            return Err(KvError.InvalidResponse("unexpected JetStream delivery status"))
+        }
+        operation = try kv_entry_operation(try kv_wire_header_value(header_text, "KV-Operation"))
+        headers.destroy()
+    }
+    return Ok(KvEntry {
+        bucket: bucket, key: key, value: message.payload, revision: revision,
+        created: created, operation: operation,
+    })
+}
+
+impl KeyValue {
+    fn direct_get(mut self, key: String,
+        revision: Option[u64],
+    ) -> Result[KvEntry, KvError] {
+        let deadline = kv_deadline_after_ms(self.timeout_ms)
+        let subject = if revision == None {
+            "$JS.API.DIRECT.GET." ++ self.stream ++ "." ++
+            kv_entry_subject(self.bucket, key)
+        } else {
+            "$JS.API.DIRECT.GET." ++ self.stream
+        }
+        let body = match revision {
+            Some(value) => "{\"seq\":" ++ fmt_u64(value) ++ "}",
+            None => "",
+        }
+        let payload = Bytes.owned_from_str(body) catch |error| {
+            return Err(kv_wire_bytes_error(error))
+        }
+        defer payload.destroy()
+        let reply = try self.connection.request(subject, payload, deadline)
+        return kv_entry_from_direct(self.bucket, key, revision, reply)
+    }
+
+    pub fn get(mut self, key: String) -> Result[KvEntry, KvError] {
+        if !key_valid(key) { return Err(KvError.Invalid("invalid KV key")) }
+        let entry = try self.direct_get(key, None)
+        return Ok(entry)
+    }
+
+    pub fn get_revision(mut self, key: String,
+        revision: u64,
+    ) -> Result[KvEntry, KvError] {
+        if !key_valid(key) { return Err(KvError.Invalid("invalid KV key")) }
+        if revision < 1 { return Err(KvError.Invalid("KV revision must be positive")) }
+        let entry = try self.direct_get(key, Some(revision))
+        return Ok(entry)
+    }
+
+    fn mutate(mut self, key: String, value: ByteBuffer, operation: KvOperation,
+        expected: Option[u64], rollup: bool,
+    ) -> Result[u64, KvError] {
+        if !key_valid(key) { return Err(KvError.Invalid("invalid KV key")) }
+        let headers = try kv_entry_headers(self.stream, operation, expected, rollup)
+        let deadline = kv_deadline_after_ms(self.timeout_ms)
+        let revision = try self.connection.publish_ack(
+            self.config.subject_prefix() ++ key, self.stream, value, headers, expected, deadline,
+        )
+        return Ok(revision)
+    }
+
+    pub fn put(mut self, key: String, value: ByteBuffer) -> Result[u64, KvError] {
+        let revision = try self.mutate(key, value, KvOperation.None, None, false)
+        return Ok(revision)
+    }
+
+    pub fn create(mut self, key: String, value: ByteBuffer) -> Result[u64, KvError] {
+        let revision = self.mutate(key, value, KvOperation.None, Some(0), false) catch |error| {
+            match error {
+                KvError.Conflict(_) => {
+                    let latest = self.direct_get(key, None) catch |read_error| {
+                        if let KvError.NotFound = read_error { return Err(error) }
+                        return Err(read_error)
+                    }
+                    let deleted = latest.is_deleted()
+                    let tombstone_revision = latest.revision
+                    latest.destroy()
+                    if deleted {
+                        return self.mutate(
+                            key, value, KvOperation.None, Some(tombstone_revision), false,
+                        )
+                    }
+                },
+                _ => {},
+            }
+            return Err(error)
+        }
+        return Ok(revision)
+    }
+
+    pub fn update(mut self, key: String, value: ByteBuffer,
+        expected_revision: u64,
+    ) -> Result[u64, KvError] {
+        if expected_revision < 1 {
+            return Err(KvError.Invalid("KV expected revision must be positive"))
+        }
+        let revision = try self.mutate(
+            key, value, KvOperation.None, Some(expected_revision), false,
+        )
+        return Ok(revision)
+    }
+
+    fn mutate_empty(mut self, key: String, operation: KvOperation,
+        expected_revision: Option[u64], rollup: bool,
+    ) -> Result[u64, KvError] {
+        let payload = Bytes.create() catch |_| { return Err(KvError.OutOfMemory) }
+        defer payload.destroy()
+        let revision = try self.mutate(
+            key, payload, operation, expected_revision, rollup,
+        )
+        return Ok(revision)
+    }
+
+    pub fn delete(mut self, key: String,
+        expected_revision: Option[u64],
+    ) -> Result[u64, KvError] {
+        let revision = try self.mutate_empty(
+            key, KvOperation.Delete, expected_revision, false,
+        )
+        return Ok(revision)
+    }
+
+    pub fn purge(mut self, key: String,
+        expected_revision: Option[u64],
+    ) -> Result[u64, KvError] {
+        let revision = try self.mutate_empty(
+            key, KvOperation.Purge, expected_revision, true,
+        )
+        return Ok(revision)
+    }
+}

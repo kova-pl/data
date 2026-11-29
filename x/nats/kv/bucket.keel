@@ -1,0 +1,338 @@
+//! NATS Key/Value bucket management over JetStream streams.
+
+package x.nats.kv
+
+import errors
+import model
+import wire
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.json.{
+    JsonBuilder,
+    json_get_bool,
+    json_get_i64,
+    json_get_string,
+}
+import std.tls.{TlsClientConfig}
+import x.nats.{NatsConfig}
+import x.nats.jetstream_admin.json.{JsError, parse_js_api_error}
+import x.nats.jetstream_admin.stream.{DiscardPolicy, StorageType, StreamInfo}
+import x.nats.tls.{
+    NatsEndpoint,
+    NatsTlsConfig,
+    NatsTlsError,
+    nats_select_tls,
+}
+
+const KV_JS_STREAM_INFO: String = "$JS.API.STREAM.INFO."
+const KV_JS_STREAM_CREATE: String = "$JS.API.STREAM.CREATE."
+const KV_JS_STREAM_DELETE: String = "$JS.API.STREAM.DELETE."
+
+pub struct KeyValueManager {
+    host: String,
+    port: i64,
+    config: NatsConfig,
+    tls: Option[TlsClientConfig],
+    connection: KvConnection,
+}
+
+// A bucket handle owns its data connection. Manager and watcher connections
+// remain independently owned so callers can keep all of them open.
+pub struct KeyValue {
+    bucket: String,
+    stream: String,
+    config: KvBucketConfig,
+    connection: KvConnection,
+    timeout_ms: i64,
+    host: String,
+    port: i64,
+    nats_config: NatsConfig,
+    tls: Option[TlsClientConfig],
+}
+
+impl KeyValue {
+    pub fn bucket(self) -> String { return self.bucket }
+    pub fn stream(self) -> String { return self.stream }
+    pub fn is_open(self) -> bool { return self.connection.is_open() }
+
+    pub fn close(mut self) -> void { self.connection.close() }
+    pub fn destroy(mut self) -> void { self.connection.destroy() }
+}
+
+fn kv_manager_config(bucket: String,
+    status: KvBucketStatus,
+) -> Result[KvBucketConfig, KvError] {
+    if !status.is_kv_compatible() {
+        return Err(KvError.Invalid("stream is not a compatible KV bucket"))
+    }
+    let config = KvBucketConfig {
+        bucket: bucket, history: status.history, ttl_ns: status.ttl_ns,
+        storage: status.storage, replicas: status.replicas,
+    }
+    try config.validate()
+    return Ok(config)
+}
+
+fn kv_storage(value: String) -> Result[StorageType, KvError] {
+    if value == "file" { return Ok(StorageType.File) }
+    if value == "memory" { return Ok(StorageType.Memory) }
+    return Err(KvError.InvalidResponse("invalid KV bucket storage type"))
+}
+
+fn kv_json_bool(source: String, path: String) -> Result[bool, KvError] {
+    let value = json_get_bool(source, path) catch |error| { return Err(KvError.Json(error)) }
+    return Ok(value orelse { return Err(KvError.InvalidResponse("missing " ++ path)) })
+}
+
+fn kv_json_i64(source: String, path: String) -> Result[i64, KvError] {
+    let value = json_get_i64(source, path) catch |error| { return Err(KvError.Json(error)) }
+    return Ok(value orelse { return Err(KvError.InvalidResponse("missing " ++ path)) })
+}
+
+fn kv_json_string(source: String, path: String) -> Result[String, KvError] {
+    let value = json_get_string(source, path) catch |error| { return Err(KvError.Json(error)) }
+    return Ok(value orelse { return Err(KvError.InvalidResponse("missing " ++ path)) })
+}
+
+fn kv_check_api_error(source: String) -> Result[void, KvError] {
+    let api = parse_js_api_error(source) catch |error| { return Err(KvError.Admin(error)) }
+    if let Some(value) = api {
+        return Err(kv_admin_error(JsError.Api(value)))
+    }
+    return Ok(void)
+}
+
+fn kv_bucket_status_from_json(bucket: String,
+    source: String,
+) -> Result[KvBucketStatus, KvError] {
+    let info = StreamInfo.from_json(source) catch |error| {
+        return Err(kv_admin_error(error))
+    }
+    defer info.destroy()
+    let stream = info.config.name
+    if stream != KV_STREAM_PREFIX ++ bucket {
+        return Err(KvError.InvalidResponse("stream name does not match KV bucket"))
+    }
+    let subject = info.config.subjects.get(0) orelse {
+        return Err(KvError.InvalidResponse("KV stream has no subject"))
+    }
+    if subject != KV_SUBJECT_PREFIX ++ bucket ++ ".>" {
+        return Err(KvError.InvalidResponse("KV stream subject does not match bucket"))
+    }
+    let history = try kv_json_i64(source, "/config/max_msgs_per_subject")
+    let rollup = try kv_json_bool(source, "/config/allow_rollup_hdrs")
+    let deny = try kv_json_bool(source, "/config/deny_delete")
+    let direct = try kv_json_bool(source, "/config/allow_direct")
+    return Ok(KvBucketStatus {
+        bucket: bucket, stream: stream,
+        subject: subject,
+        history: history,
+        ttl_ns: info.config.max_age_ns,
+        storage: info.config.storage,
+        replicas: info.config.replicas,
+        discard_new: info.config.discard == DiscardPolicy.New,
+        allow_rollup_hdrs: rollup,
+        deny_delete: deny,
+        allow_direct: direct,
+        messages: info.state.messages,
+        bytes: info.state.bytes,
+        first_seq: info.state.first_seq,
+        last_seq: info.state.last_seq,
+        num_subjects: info.state.num_subjects,
+        consumer_count: info.state.consumer_count,
+        created: info.created,
+    })
+}
+
+fn kv_bucket_create_json(config: KvBucketConfig) -> Result[String, KvError] {
+    try config.validate()
+    let mut out = JsonBuilder.create()
+    defer out.close()
+    out.begin_object()
+    out.field_str("name", config.stream_name())
+    out.begin_field_array("subjects")
+    out.elem_str(config.subject_prefix() ++ ">")
+    out.end_array()
+    out.field_str("retention", "limits")
+    out.field_i64("max_consumers", -1)
+    out.field_i64("max_msgs", -1)
+    out.field_i64("max_bytes", -1)
+    out.field_i64("max_age", config.ttl_ns)
+    out.field_i64("max_msgs_per_subject", config.history)
+    out.field_i64("max_msg_size", -1)
+    out.field_str("storage", if config.storage == StorageType.File { "file" } else { "memory" })
+    out.field_str("discard", "new")
+    out.field_i64("num_replicas", config.replicas)
+    out.field_bool("allow_rollup_hdrs", true)
+    out.field_bool("deny_delete", true)
+    out.field_bool("allow_direct", true)
+    out.end_object()
+    return Ok(out.finish())
+}
+
+fn kv_delete_success(source: String) -> Result[void, KvError] {
+    try kv_check_api_error(source)
+    let success = json_get_bool(source, "$.success") catch |error| {
+        return Err(KvError.Json(error))
+    }
+    if success == Some(true) { return Ok(void) }
+    return Err(KvError.InvalidResponse("JetStream delete did not report success"))
+}
+
+fn kv_manager_new_connection(host: String, port: i64, config: NatsConfig,
+    tls: Option[TlsClientConfig],
+) -> Result[KvConnection, KvError] {
+    return KvConnection.connect(host, port, config, tls)
+}
+
+impl KeyValueManager {
+    pub fn connect(host: String, port: i64,
+        config: NatsConfig,
+    ) -> Result[KeyValueManager, KvError] {
+        let connection = try KvConnection.connect(host, port, config, None)
+        return Ok(KeyValueManager {
+            host: host, port: port, config: config, tls: None, connection: connection,
+        })
+    }
+
+    pub fn connect_tls(host: String, port: i64, config: NatsConfig,
+        tls: NatsTlsConfig,
+    ) -> Result[KeyValueManager, KvError] {
+        let endpoint = NatsEndpoint {
+            secure: true, host: host, port: port, username: "", password: None,
+        }
+        let resolved = tls.resolve(endpoint) catch |error| {
+            return Err(kv_tls_error(error))
+        }
+        let connection = try KvConnection.connect(host, port, config, Some(resolved))
+        return Ok(KeyValueManager {
+            host: host, port: port, config: config, tls: Some(resolved),
+            connection: connection,
+        })
+    }
+
+    pub fn connect_url(url: String, config: NatsConfig,
+        tls: Option[NatsTlsConfig],
+    ) -> Result[KeyValueManager, KvError] {
+        let endpoint = NatsEndpoint.parse(url) catch |error| {
+            return Err(kv_tls_error(error))
+        }
+        let selected = nats_select_tls(endpoint, tls) catch |error| {
+            return Err(kv_tls_error(error))
+        }
+        let mut settings = config
+        if endpoint.username != "" {
+            settings.user = Some(endpoint.username)
+            settings.pass = endpoint.password
+            settings.auth_token = None
+        } else if endpoint.password != None {
+            return Err(KvError.Invalid("NATS URL password requires a username"))
+        }
+        let connection = try KvConnection.connect(
+            endpoint.host, endpoint.port, settings, selected,
+        )
+        return Ok(KeyValueManager {
+            host: endpoint.host, port: endpoint.port, config: settings,
+            tls: selected, connection: connection,
+        })
+    }
+
+    pub fn is_open(self) -> bool {
+        return self.connection.is_open()
+    }
+
+    pub fn create_bucket(mut self, config: KvBucketConfig,
+    ) -> Result[KvBucketStatus, KvError] {
+        let request = try kv_bucket_create_json(config)
+        let payload = Bytes.owned_from_str(request) catch |error| {
+            return Err(kv_wire_bytes_error(error))
+        }
+        defer payload.destroy()
+        let reply = self.connection.request(
+            KV_JS_STREAM_CREATE ++ config.stream_name(), payload,
+            kv_deadline_after_ms(self.config.request_timeout_ms),
+        ) catch |error| {
+            return Err(error)
+        }
+        defer reply.destroy()
+        let source = reply.payload.to_str() catch |error| {
+            return Err(kv_wire_bytes_error(error))
+        }
+        let status = try kv_bucket_status_from_json(config.bucket, source)
+        let expected = KvBucketConfig {
+            bucket: config.bucket, history: config.history, ttl_ns: config.ttl_ns,
+            storage: config.storage, replicas: config.replicas,
+        }
+        if !status.is_kv_compatible() || status.subject != expected.subject_prefix() ++ ">" ||
+            status.history != expected.history || status.ttl_ns != expected.ttl_ns ||
+            status.storage != expected.storage || status.replicas != expected.replicas {
+            return Err(KvError.InvalidResponse("JetStream returned a different KV stream config"))
+        }
+        return Ok(status)
+    }
+
+    pub fn open_bucket(mut self, bucket: String) -> Result[KeyValue, KvError] {
+        let status = try self.bucket_status(bucket)
+        let config = try kv_manager_config(bucket, status)
+        let connection = try kv_manager_new_connection(
+            self.host, self.port, self.config, self.tls,
+        )
+        return Ok(KeyValue {
+            bucket: config.bucket, stream: config.stream_name(), config: config,
+            connection: connection, timeout_ms: self.config.request_timeout_ms,
+            host: self.host, port: self.port, nats_config: self.config,
+            tls: self.tls,
+        })
+    }
+
+    pub fn delete_bucket(mut self, bucket: String) -> Result[void, KvError] {
+        if !bucket_name_valid(bucket) {
+            return Err(KvError.Invalid("invalid KV bucket name"))
+        }
+        let payload = Bytes.owned_from_str("") catch |error| {
+            return Err(kv_wire_bytes_error(error))
+        }
+        defer payload.destroy()
+        let reply = self.connection.request(
+            KV_JS_STREAM_DELETE ++ KV_STREAM_PREFIX ++ bucket, payload,
+            kv_deadline_after_ms(self.config.request_timeout_ms),
+        ) catch |error| {
+            return Err(error)
+        }
+        defer reply.destroy()
+        let source = reply.payload.to_str() catch |error| {
+            return Err(kv_wire_bytes_error(error))
+        }
+        return kv_delete_success(source)
+    }
+
+    pub fn bucket_status(mut self, bucket: String,
+    ) -> Result[KvBucketStatus, KvError] {
+        if !bucket_name_valid(bucket) {
+            return Err(KvError.Invalid("invalid KV bucket name"))
+        }
+        let payload = Bytes.owned_from_str("") catch |error| {
+            return Err(kv_wire_bytes_error(error))
+        }
+        defer payload.destroy()
+        let reply = self.connection.request(
+            KV_JS_STREAM_INFO ++ KV_STREAM_PREFIX ++ bucket, payload,
+            kv_deadline_after_ms(self.config.request_timeout_ms),
+        ) catch |error| {
+            return Err(error)
+        }
+        defer reply.destroy()
+        let source = reply.payload.to_str() catch |error| {
+            return Err(kv_wire_bytes_error(error))
+        }
+        return kv_bucket_status_from_json(bucket, source)
+    }
+
+    pub fn close(mut self) -> void {
+        self.connection.close()
+    }
+
+    pub fn destroy(mut self) -> void {
+        self.connection.destroy()
+    }
+}

@@ -1,0 +1,371 @@
+//! Bounded KV snapshots, history, and ordered watches.
+
+package x.nats.kv
+
+import errors
+import model
+import wire
+import bucket
+import entry
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.collections.{Vec}
+import std.crypto.{random_hex}
+import std.json.{JsonBuilder, json_get_bool}
+import std.text.scan.{byte_len}
+import x.nats.jetstream_admin.consumer.{ConsumerInfo}
+import x.nats.jetstream_admin.json.{
+    JsApiErrorKind,
+    JsError,
+    parse_js_api_error,
+}
+
+const KV_KEYS_LIMIT: i64 = 10000
+const KV_HISTORY_LIMIT: i64 = 4096
+const KV_WATCH_CONSUMER_PREFIX: String = "$JS.API.CONSUMER."
+
+struct KvConsumerStart {
+    delivery_sid: i64,
+    name: String,
+    pending: i64,
+}
+
+pub struct KeyValueWatcher {
+    handle: KeyValue,
+    delivery_sid: i64,
+    consumer_name: String,
+    closed: bool,
+}
+
+fn kv_iter_empty_bytes() -> Result[ByteBuffer, KvError] {
+    return Ok(Bytes.owned_with_capacity(0) catch |_| {
+        return Err(KvError.OutOfMemory)
+    })
+}
+
+fn kv_iter_consumer_json(stream: String, delivery: String, filter: String,
+    last_per_subject: bool,
+) -> Result[String, KvError] {
+    let mut out = JsonBuilder.create()
+    defer out.close()
+    out.begin_object()
+    out.field_str("stream_name", stream)
+    out.begin_field_object("config")
+    out.field_str("deliver_subject", delivery)
+    out.field_str("deliver_policy", if last_per_subject { "last_per_subject" } else { "all" })
+    out.field_str("ack_policy", "none")
+    out.field_str("filter_subject", filter)
+    out.field_str("replay_policy", "instant")
+    out.end_object()
+    out.end_object()
+    return Ok(out.finish())
+}
+
+fn kv_iter_delete_success(source: String) -> Result[void, KvError] {
+    let api = parse_js_api_error(source) catch |error| { return Err(KvError.Admin(error)) }
+    if let Some(value) = api {
+        if value.kind() == JsApiErrorKind.NotFound {
+            return Ok(void)
+        }
+        return Err(kv_admin_error(JsError.Api(value)))
+    }
+    let success = json_get_bool(source, "$.success") catch |error| {
+        return Err(KvError.Json(error))
+    }
+    if success == Some(true) { return Ok(void) }
+    return Err(KvError.InvalidResponse("consumer delete did not report success"))
+}
+
+fn kv_iter_destroy_entries(entries: Vec[KvEntry]) -> void {
+    for i in 0..entries.len() {
+        entries.iter_get(i).destroy()
+    }
+    entries.destroy()
+}
+
+impl KeyValue {
+    fn start_consumer(mut self, filter: String,
+        last_per_subject: bool,
+    ) -> Result[KvConsumerStart, KvError] {
+        let token = random_hex(16) catch |error| { return Err(KvError.Random(error)) }
+        let delivery_subject = "_INBOX.KV." ++ token
+        let sid = self.connection.subscribe(delivery_subject) catch |error| {
+            return Err(error)
+        }
+        let encoded = kv_iter_consumer_json(
+            self.stream, delivery_subject, filter, last_per_subject,
+        ) catch |error| {
+            self.connection.unsubscribe(sid) catch |_| {}
+            self.connection.discard_sid(sid)
+            return Err(error)
+        }
+        let payload = Bytes.owned_from_str(encoded) catch |error| {
+            self.connection.unsubscribe(sid) catch |_| {}
+            self.connection.discard_sid(sid)
+            return Err(kv_wire_bytes_error(error))
+        }
+        defer payload.destroy()
+        let reply = self.connection.request(
+            KV_WATCH_CONSUMER_PREFIX ++ "CREATE." ++ self.stream, payload,
+            kv_deadline_after_ms(self.timeout_ms),
+        ) catch |error| {
+            self.connection.unsubscribe(sid) catch |_| {}
+            self.connection.discard_sid(sid)
+            return Err(error)
+        }
+        defer reply.destroy()
+        let source = reply.payload.to_str() catch |error| {
+            self.connection.unsubscribe(sid) catch |_| {}
+            self.connection.discard_sid(sid)
+            return Err(kv_wire_bytes_error(error))
+        }
+        let info = ConsumerInfo.from_json(source) catch |error| {
+            self.connection.unsubscribe(sid) catch |_| {}
+            self.connection.discard_sid(sid)
+            return Err(kv_admin_error(error))
+        }
+        defer info.destroy()
+        if info.stream_name != self.stream || info.name == "" {
+            self.connection.unsubscribe(sid) catch |_| {}
+            self.connection.discard_sid(sid)
+            return Err(KvError.InvalidResponse("consumer identity does not match KV stream"))
+        }
+        return Ok(KvConsumerStart {
+            delivery_sid: sid, name: info.name, pending: info.num_pending,
+        })
+    }
+
+    fn stop_consumer(mut self,
+        start: KvConsumerStart,
+    ) -> Result[void, KvError] {
+        if !self.connection.is_open() {
+            return self.stop_consumer_reconnect(start)
+        }
+        let payload = kv_iter_empty_bytes() catch |error| {
+            self.connection.unsubscribe(start.delivery_sid) catch |_| {}
+            self.connection.discard_sid(start.delivery_sid)
+            return Err(error)
+        }
+        defer payload.destroy()
+        let deleted = self.connection.request(
+            KV_WATCH_CONSUMER_PREFIX ++ "DELETE." ++ self.stream ++ "." ++ start.name,
+            payload, kv_deadline_after_ms(self.timeout_ms),
+        ) catch |error| {
+            self.connection.unsubscribe(start.delivery_sid) catch |_| {}
+            self.connection.discard_sid(start.delivery_sid)
+            if !self.connection.is_open() {
+                return self.stop_consumer_reconnect(start)
+            }
+            return Err(error)
+        }
+        let source = deleted.payload.to_str() catch |error| {
+            deleted.destroy()
+            self.connection.unsubscribe(start.delivery_sid) catch |_| {}
+            self.connection.discard_sid(start.delivery_sid)
+            return Err(kv_wire_bytes_error(error))
+        }
+        let outcome = kv_iter_delete_success(source)
+        deleted.destroy()
+        let unsubscribed = self.connection.unsubscribe(start.delivery_sid)
+        self.connection.discard_sid(start.delivery_sid)
+        let delete_error: Option[KvError] = match outcome {
+            Ok(_) => None,
+            Err(error) => Some(error),
+        }
+        let unsubscribe_error: Option[KvError] = match unsubscribed {
+            Ok(_) => None,
+            Err(error) => Some(error),
+        }
+        if let Some(error) = delete_error { return Err(error) }
+        if let Some(error) = unsubscribe_error { return Err(error) }
+        return Ok(void)
+    }
+
+    fn stop_consumer_reconnect(mut self,
+        start: KvConsumerStart,
+    ) -> Result[void, KvError] {
+        let mut tls = self.tls
+        if let Some(config) = tls {
+            // Cleanup can run long after the original handshake deadline.
+            let mut config = config
+            config.deadline_ns = kv_deadline_after_ms(self.timeout_ms) as u64
+            tls = Some(config)
+        }
+        let mut connection = KvConnection.connect(
+            self.host, self.port, self.nats_config, tls,
+        ) catch |error| {
+            return Err(error)
+        }
+        defer connection.destroy()
+        let payload = kv_iter_empty_bytes() catch |error| {
+            return Err(error)
+        }
+        defer payload.destroy()
+        let deleted = connection.request(
+            KV_WATCH_CONSUMER_PREFIX ++ "DELETE." ++ self.stream ++ "." ++ start.name,
+            payload, kv_deadline_after_ms(self.timeout_ms),
+        ) catch |error| {
+            return Err(error)
+        }
+        defer deleted.destroy()
+        let source = deleted.payload.to_str() catch |error| {
+            return Err(kv_wire_bytes_error(error))
+        }
+        return kv_iter_delete_success(source)
+    }
+
+    pub fn keys(mut self) -> Result[Vec[String], KvError] {
+        let filter = self.config.subject_prefix() ++ ">"
+        let start = try self.start_consumer(filter, true)
+        if start.pending < 0 || start.pending > KV_KEYS_LIMIT {
+            self.stop_consumer(start) catch |_| {}
+            return Err(KvError.InvalidResponse("KV key snapshot exceeds limit"))
+        }
+        let keys = Vec[String].try_owned_with_capacity(start.pending) orelse {
+            self.stop_consumer(start) catch |_| {}
+            return Err(KvError.OutOfMemory)
+        }
+        let deadline = kv_deadline_after_ms(self.timeout_ms)
+        let mut failure: Option[KvError] = None
+        for _ in 0..start.pending {
+            let message = self.connection.take_for(
+                start.delivery_sid, None, deadline,
+            ) catch |error| {
+                failure = Some(error)
+                break
+            }
+            let found = kv_entry_from_delivery(self.bucket, None, message) catch |error| {
+                failure = Some(error)
+                break
+            }
+            if found.is_active() { keys.push(found.key) }
+            found.destroy()
+        }
+        let cleaned = self.stop_consumer(start)
+        let cleanup_error: Option[KvError] = match cleaned {
+            Ok(_) => None,
+            Err(error) => Some(error),
+        }
+        if let Some(error) = failure {
+            keys.destroy()
+            return Err(error)
+        }
+        if let Some(error) = cleanup_error {
+            keys.destroy()
+            return Err(error)
+        }
+        return Ok(keys)
+    }
+
+    pub fn history(mut self,
+        key: String,
+    ) -> Result[Vec[KvEntry], KvError] {
+        if !key_valid(key) { return Err(KvError.Invalid("invalid KV key")) }
+        let filter = self.config.subject_prefix() ++ key
+        let start = try self.start_consumer(filter, false)
+        if start.pending < 0 || start.pending > KV_HISTORY_LIMIT {
+            self.stop_consumer(start) catch |_| {}
+            return Err(KvError.InvalidResponse("KV history exceeds limit"))
+        }
+        let entries = Vec[KvEntry].try_owned_with_capacity(start.pending) orelse {
+            self.stop_consumer(start) catch |_| {}
+            return Err(KvError.OutOfMemory)
+        }
+        let deadline = kv_deadline_after_ms(self.timeout_ms)
+        let mut failure: Option[KvError] = None
+        let mut last_revision: u64 = 0
+        for _ in 0..start.pending {
+            let message = self.connection.take_for(
+                start.delivery_sid, None, deadline,
+            ) catch |error| {
+                failure = Some(error)
+                break
+            }
+            let found = kv_entry_from_delivery(self.bucket, Some(key), message) catch |error| {
+                failure = Some(error)
+                break
+            }
+            if found.revision <= last_revision {
+                found.destroy()
+                failure = Some(KvError.InvalidResponse("KV history is not in stream order"))
+                break
+            }
+            last_revision = found.revision
+            entries.push(found)
+        }
+        let cleaned = self.stop_consumer(start)
+        let cleanup_error: Option[KvError] = match cleaned {
+            Ok(_) => None,
+            Err(error) => Some(error),
+        }
+        if let Some(error) = failure {
+            kv_iter_destroy_entries(entries)
+            return Err(error)
+        }
+        if let Some(error) = cleanup_error {
+            kv_iter_destroy_entries(entries)
+            return Err(error)
+        }
+        return Ok(entries)
+    }
+
+    pub fn watch(mut self,
+        pattern: String,
+    ) -> Result[KeyValueWatcher, KvError] {
+        if !watch_pattern_valid(pattern) {
+            return Err(KvError.Invalid("invalid KV watch pattern"))
+        }
+        let connection = KvConnection.connect(
+            self.host, self.port, self.nats_config, self.tls,
+        ) catch |error| {
+            return Err(error)
+        }
+        let mut handle = KeyValue {
+            bucket: self.bucket, stream: self.stream, config: self.config,
+            connection: connection, timeout_ms: self.timeout_ms,
+            host: self.host, port: self.port, nats_config: self.nats_config,
+            tls: self.tls,
+        }
+        let filter = handle.config.subject_prefix() ++ pattern
+        let start = handle.start_consumer(filter, false) catch |error| {
+            handle.destroy()
+            return Err(error)
+        }
+        return Ok(KeyValueWatcher {
+            handle: handle, delivery_sid: start.delivery_sid,
+            consumer_name: start.name, closed: false,
+        })
+    }
+}
+
+impl KeyValueWatcher {
+    pub fn is_open(self) -> bool {
+        return !self.closed && self.handle.is_open()
+    }
+
+    pub fn next(mut self, timeout_ms: i64) -> Result[KvEntry, KvError] {
+        if self.closed { return Err(KvError.Closed) }
+        if timeout_ms < 0 { return Err(KvError.Invalid("invalid KV watch timeout")) }
+        let effective = if timeout_ms == 0 { self.handle.timeout_ms } else { timeout_ms }
+        let deadline = kv_deadline_after_ms(effective)
+        let message = try self.handle.connection.take_for(
+            self.delivery_sid, None, deadline,
+        )
+        return kv_entry_from_delivery(self.handle.bucket, None, message)
+    }
+
+    pub fn cancel(mut self) -> void {
+        if self.closed { return }
+        self.closed = true
+        let start = KvConsumerStart {
+            delivery_sid: self.delivery_sid, name: self.consumer_name,
+            pending: 0,
+        }
+        self.handle.stop_consumer(start) catch |_| {}
+        self.handle.close()
+    }
+
+    pub fn destroy(mut self) -> void {
+        self.cancel()
+    }
+}

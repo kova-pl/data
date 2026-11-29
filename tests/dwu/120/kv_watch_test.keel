@@ -1,0 +1,677 @@
+//! KV snapshots, history, ordered watches, timeouts, cancellation, and TLS.
+
+import x.nats.kv.{
+    KvEntry,
+    KvError,
+    KvOperation,
+    KeyValueManager,
+    KeyValueWatcher,
+}
+import x.nats.tls.{NatsTlsConfig}
+import x.nats.{NatsConfig}
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.io.{Reactor}
+import std.json.{JsonBuilder, json_get_string}
+import std.mem.{ArenaMgr}
+import std.net.{NetErr, TcpListener, TcpStream, tcp_listen_loopback}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.text.{parse_i64, split_vec}
+import std.text.scan.{byte_len, starts_with}
+import std.tls.{TlsServerConfig, TlsStream, backend_available}
+
+const CERT_DIR: String = "tests/dwu/086/certs/"
+const BUCKET_STATUS: String = "{\"config\":{\"name\":\"KV_alpha\",\"subjects\":[\"$KV.alpha.>\"],\"storage\":\"memory\",\"discard\":\"new\",\"max_age\":0,\"max_msgs_per_subject\":8,\"num_replicas\":1,\"allow_rollup_hdrs\":true,\"deny_delete\":true,\"allow_direct\":true},\"state\":{\"messages\":0,\"bytes\":0,\"first_seq\":0,\"last_seq\":0,\"num_subjects\":0,\"consumer_count\":0}}"
+const TIMESTAMP: String = "2026-11-29T10:00:00.123456789Z"
+
+fn require(condition: bool, label: String) -> void {
+    if !condition { println("FAIL: " ++ label) }
+    assert_eq(if condition { 1 } else { 0 }, 1)
+}
+
+fn label(error: KvError) -> String {
+    return match error {
+        KvError.Invalid(message) => "invalid: " ++ message,
+        KvError.InvalidResponse(message) => "invalid response: " ++ message,
+        KvError.Api(code, err, message) => "api " ++ fmt_i64(code) ++ "/" ++
+        fmt_i64(err) ++ ": " ++ message,
+        KvError.NotFound => "not found",
+        KvError.Conflict(_) => "conflict",
+        KvError.WrongKey(_, _, _) => "wrong key",
+        KvError.Protocol(message) => "protocol: " ++ message,
+        KvError.Server(message) => "server: " ++ message,
+        KvError.Timeout => "timeout",
+        KvError.Canceled => "canceled",
+        KvError.NoResponders => "no responders",
+        KvError.Closed => "closed",
+        _ => "other",
+    }
+}
+
+fn bytes(text: String) -> ByteBuffer {
+    return Bytes.owned_from_str(text) catch |_| {
+        require(false, "fixture allocation")
+        return bytes("")
+    }
+}
+
+fn value_text(value: ByteBuffer) -> String {
+    return value.to_str() catch |_| {
+        require(false, "value decoding")
+        return ""
+    }
+}
+
+enum MockWire {
+    Plain(TcpStream),
+    Tls(TlsStream),
+}
+
+impl MockWire {
+    fn recv(self, count: i64) -> Result[ByteBuffer, NetErr] {
+        return match self {
+            MockWire.Plain(stream) => stream.recv_owned_bytes(count),
+            MockWire.Tls(stream) => Ok(stream.recv_owned_bytes(count) catch |_| {
+                return Err(NetErr.IoFailed)
+            }),
+        }
+    }
+
+    fn send(self, text: String) -> Result[void, NetErr] {
+        let data = bytes(text)
+        defer data.destroy()
+        let mut offset = 0
+        while offset < data.len() {
+            let part = data.slice_owned(offset, data.len()) catch |_| {
+                return Err(NetErr.OutOfMemory)
+            }
+            defer part.destroy()
+            let count = match self {
+                MockWire.Plain(stream) => try stream.send_bytes(part),
+                MockWire.Tls(stream) => stream.send_bytes(part) catch |_| {
+                    return Err(NetErr.IoFailed)
+                },
+            }
+            if count <= 0 { return Err(NetErr.IoFailed) }
+            offset += count
+        }
+        return Ok(void)
+    }
+
+    fn exact(self, count: i64) -> Result[ByteBuffer, NetErr] {
+        let out = bytes("")
+        while out.len() < count {
+            let part = self.recv(count - out.len()) catch |_| {
+                out.destroy()
+                return Err(NetErr.IoFailed)
+            }
+            defer part.destroy()
+            if part.is_empty() {
+                out.destroy()
+                return Err(NetErr.IoFailed)
+            }
+            out.append_bytes(part) catch |_| {
+                out.destroy()
+                return Err(NetErr.OutOfMemory)
+            }
+        }
+        return Ok(out)
+    }
+
+    fn line(self) -> Result[String, NetErr] {
+        let out = bytes("")
+        defer out.destroy()
+        while out.len() < 8192 {
+            let part = try self.exact(1)
+            defer part.destroy()
+            let ch = part.at(0) orelse { return Err(NetErr.IoFailed) }
+            if ch == 10 as u8 {
+                if out.len() < 1 || out.at(out.len() - 1) != Some(13 as u8) {
+                    return Err(NetErr.IoFailed)
+                }
+                out.set_len(out.len() - 1)
+                return Ok(out.to_str() catch |_| { return Err(NetErr.IoFailed) })
+            }
+            out.push_byte(ch) catch |_| { return Err(NetErr.OutOfMemory) }
+        }
+        return Err(NetErr.IoFailed)
+    }
+
+    fn close(self) -> void {
+        return match self {
+            MockWire.Plain(stream) => {
+                let mut stream = stream
+                stream.close()
+            },
+            MockWire.Tls(stream) => {
+                let stream = stream
+                stream.abort()
+            },
+        }
+    }
+}
+
+fn tcp_send(stream: TcpStream, text: String) -> Result[void, NetErr] {
+    let data = bytes(text)
+    defer data.destroy()
+    let mut offset = 0
+    while offset < data.len() {
+        let part = data.slice_owned(offset, data.len()) catch |_| {
+            return Err(NetErr.OutOfMemory)
+        }
+        defer part.destroy()
+        let count = try stream.send_bytes(part)
+        if count <= 0 { return Err(NetErr.IoFailed) }
+        offset += count
+    }
+    return Ok(void)
+}
+
+fn after_info(wire: MockWire) -> Result[MockWire, NetErr] {
+    require(starts_with(try wire.line(), "CONNECT {"), "NATS CONNECT")
+    require(try wire.line() == "PING", "client handshake PING")
+    try wire.send("+OK\r\nPONG\r\n")
+    let sub = try wire.line()
+    require(starts_with(sub, "SUB _INBOX.") && sub.ends_with(".* 1"),
+        "request wildcard subscription",
+    )
+    return Ok(wire)
+}
+
+fn plain_session(listener: TcpListener) -> Result[MockWire, NetErr] {
+    let mut stream = try listener.accept()
+    errdefer stream.close()
+    try tcp_send(stream, "INFO {\"server_id\":\"kv-watch\",\"headers\":true," ++
+        "\"max_payload\":1048576,\"tls_required\":false}\r\n",
+    )
+    let wire = try after_info(MockWire.Plain(stream))
+    return Ok(wire)
+}
+
+fn tls_session(listener: TcpListener) -> Result[MockWire, NetErr] {
+    let mut tcp = try listener.accept()
+    let mut upgraded = false
+    errdefer { if !upgraded { tcp.close() } }
+    try tcp_send(tcp, "INFO {\"server_id\":\"kv-watch-tls\",\"headers\":true," ++
+        "\"max_payload\":1048576,\"tls_required\":true,\"tls_available\":true}\r\n",
+    )
+    let deadline = monotonic_now_ns() + 8000000000
+    let stream = TlsStream.accept(tcp, TlsServerConfig {
+        cert_file: CERT_DIR ++ "server.pem", key_file: CERT_DIR ++ "server.key",
+        deadline_ns: deadline as u64,
+    }) catch |_| {
+        return Err(NetErr.IoFailed)
+    }
+    upgraded = true
+    let wire = MockWire.Tls(stream)
+    errdefer wire.close()
+    let session = try after_info(wire)
+    return Ok(session)
+}
+
+struct Request {
+    subject: String,
+    inbox: String,
+    payload: ByteBuffer,
+}
+
+impl Request {
+    fn destroy(self) -> void {
+        let payload = self.payload
+        payload.destroy()
+    }
+}
+
+fn request(wire: MockWire) -> Result[Request, NetErr] {
+    let command = try wire.line()
+    let fields = split_vec(command, " ")
+    defer fields.destroy()
+    if fields.len() != 4 || fields.iter_get(0) != "PUB" {
+        require(false, "expected consumer PUB, got " ++ command)
+        return Err(NetErr.IoFailed)
+    }
+    let size = parse_i64(fields.iter_get(3)) orelse { return Err(NetErr.IoFailed) }
+    if size < 0 || size > 1048576 { return Err(NetErr.IoFailed) }
+    let payload = try wire.exact(size)
+    let terminator = wire.exact(2) catch |error| {
+        payload.destroy()
+        return Err(error)
+    }
+    defer terminator.destroy()
+    if terminator.at(0) != Some(13 as u8) || terminator.at(1) != Some(10 as u8) {
+        payload.destroy()
+        return Err(NetErr.IoFailed)
+    }
+    return Ok(Request {
+        subject: fields.iter_get(1), inbox: fields.iter_get(2), payload: payload,
+    })
+}
+
+fn reply_message(wire: MockWire, inbox: String, body: String) -> Result[void, NetErr] {
+    return wire.send("MSG " ++ inbox ++ " 1 " ++ fmt_i64(byte_len(body)) ++
+        "\r\n" ++ body ++ "\r\n",
+    )
+}
+
+struct DeliverySub {
+    subject: String,
+    sid: i64,
+    name: String,
+}
+
+fn subscription(wire: MockWire, name: String) -> Result[DeliverySub, NetErr] {
+    let sub = try wire.line()
+    let fields = split_vec(sub, " ")
+    defer fields.destroy()
+    if fields.len() != 3 || fields.iter_get(0) != "SUB" ||
+        !starts_with(fields.iter_get(1), "_INBOX.KV.") {
+        require(false, "delivery subscription shape: " ++ sub)
+        return Err(NetErr.IoFailed)
+    }
+    let sid = parse_i64(fields.iter_get(2)) orelse { return Err(NetErr.IoFailed) }
+    return Ok(DeliverySub { subject: fields.iter_get(1), sid: sid, name: name })
+}
+
+fn path_string(source: String, path: String) -> Option[String] {
+    return json_get_string(source, path) catch |_| { None }
+}
+
+fn consumer_info(stream: String, name: String, delivery: String, filter: String,
+    policy: String, pending: i64,
+) -> String {
+    let mut out = JsonBuilder.create()
+    defer out.close()
+    out.begin_object()
+    out.field_str("stream_name", stream)
+    out.field_str("name", name)
+    out.begin_field_object("config")
+    out.field_str("deliver_subject", delivery)
+    out.field_str("deliver_policy", policy)
+    out.field_str("ack_policy", "none")
+    out.field_str("filter_subject", filter)
+    out.field_str("replay_policy", "instant")
+    out.end_object()
+    out.begin_field_object("delivered")
+    out.field_i64("consumer_seq", 0)
+    out.field_i64("stream_seq", 0)
+    out.end_object()
+    out.begin_field_object("ack_floor")
+    out.field_i64("consumer_seq", 0)
+    out.field_i64("stream_seq", 0)
+    out.end_object()
+    out.field_i64("num_ack_pending", 0)
+    out.field_i64("num_redelivered", 0)
+    out.field_i64("num_waiting", 0)
+    out.field_i64("num_pending", pending)
+    out.end_object()
+    return out.finish()
+}
+
+fn start_consumer(wire: MockWire, filter: String, policy: String,
+    name: String, pending: i64,
+) -> Result[DeliverySub, NetErr] {
+    let sub = try subscription(wire, name)
+    let create = try request(wire)
+    require(create.subject == "$JS.API.CONSUMER.CREATE.KV_alpha",
+        "ephemeral consumer create subject",
+    )
+    let encoded = value_text(create.payload)
+    require(path_string(encoded, "$.stream_name") == Some("KV_alpha"),
+        "consumer stream",
+    )
+    require(path_string(encoded, "$.config.deliver_subject") == Some(sub.subject),
+        "consumer delivery subject",
+    )
+    require(path_string(encoded, "$.config.deliver_policy") == Some(policy),
+        "consumer deliver policy",
+    )
+    require(path_string(encoded, "$.config.filter_subject") == Some(filter),
+        "consumer filter",
+    )
+    require(path_string(encoded, "$.config.ack_policy") == Some("none"),
+        "consumer ack policy",
+    )
+    try reply_message(wire, create.inbox,
+        consumer_info("KV_alpha", name, sub.subject, filter, policy, pending),
+    )
+    create.destroy()
+    return Ok(sub)
+}
+
+fn stop_consumer(wire: MockWire, word: String) -> Result[void, NetErr] {
+    let remove = try request(wire)
+    require(remove.subject == "$JS.API.CONSUMER.DELETE.KV_alpha." ++ word,
+        "consumer delete subject",
+    )
+    try reply_message(wire, remove.inbox, "{\"success\":true}")
+    remove.destroy()
+    let unsub = try wire.line()
+    require(starts_with(unsub, "UNSUB "), "delivery unsubscribe")
+    return Ok(void)
+}
+
+fn reconnect_cleanup(cleanup: MockWire, word: String) -> Result[void, NetErr] {
+    let remove = try request(cleanup)
+    defer remove.destroy()
+    require(remove.subject == "$JS.API.CONSUMER.DELETE.KV_alpha." ++ word,
+        "consumer delete over a fresh connection",
+    )
+    try reply_message(cleanup, remove.inbox, "{\"success\":true}")
+    return Ok(void)
+}
+
+fn deliver(wire: MockWire, sub: DeliverySub, key: String, sequence: i64,
+    operation: String, value: String,
+) -> Result[void, NetErr] {
+    let extended = sub.name == "tls-watch"
+    let route = if extended { "_.account." } else { "" }
+    let ack = "$JS.ACK." ++ route ++ "KV_alpha." ++ sub.name ++ ".1." ++
+        fmt_i64(sequence) ++ ".1.1795946400123456789.0" ++ (if extended { ".token" } else { "" })
+    let address = "$KV.alpha." ++ key ++ " " ++ fmt_i64(sub.sid) ++ " " ++ ack ++ " "
+    if operation == "" {
+        return wire.send("MSG " ++ address ++ fmt_i64(byte_len(value)) ++ "\r\n" ++ value ++ "\r\n")
+    }
+    let headers = "NATS/1.0\r\n" ++ operation ++ "\r\n"
+    return wire.send("HMSG " ++ address ++ fmt_i64(byte_len(headers)) ++ " " ++
+        fmt_i64(byte_len(headers) + byte_len(value)) ++ "\r\n" ++ headers ++ value ++ "\r\n",
+    )
+}
+
+fn manager_info(wire: MockWire) -> Result[void, NetErr] {
+    let info = try request(wire)
+    require(info.subject == "$JS.API.STREAM.INFO.KV_alpha", "bucket info")
+    try reply_message(wire, info.inbox, BUCKET_STATUS)
+    info.destroy()
+    return Ok(void)
+}
+
+fn plain_broker(listener: TcpListener) -> Result[void, NetErr] {
+    let mut manager = try plain_session(listener)
+    defer manager.close()
+    try manager_info(manager)
+    let mut data = try plain_session(listener)
+    defer data.close()
+
+    let keys = try start_consumer(
+        data, "$KV.alpha.>", "last_per_subject", "keys1", 2,
+    )
+    try deliver(data, keys, "one", 3, "", "v1")
+    try deliver(data, keys, "gone", 4, "KV-Operation: DEL\r\n", "")
+    try stop_consumer(data, "keys1")
+
+    let history = try start_consumer(
+        data, "$KV.alpha.orders/1", "all", "history1", 3,
+    )
+    try deliver(data, history, "orders/1", 5, "", "v1")
+    try deliver(data, history, "orders/1", 6, "KV-Operation: DEL\r\n", "")
+    try deliver(data, history, "orders/1", 7, "KV-Operation: PURGE\r\n", "")
+    try stop_consumer(data, "history1")
+
+    let empty_keys = try start_consumer(
+        data, "$KV.alpha.>", "last_per_subject", "keys2", 0,
+    )
+    require(empty_keys.sid > 0, "empty key snapshot consumer")
+    try stop_consumer(data, "keys2")
+
+    let empty_history = try start_consumer(
+        data, "$KV.alpha.empty", "all", "history2", 0,
+    )
+    require(empty_history.sid > 0, "empty history consumer")
+    try stop_consumer(data, "history2")
+
+    let mut watch = try plain_session(listener)
+    defer watch.close()
+    let updates = try start_consumer(
+        watch, "$KV.alpha.orders.*", "all", "watch1", 2,
+    )
+    try deliver(watch, updates, "orders/one", 8, "", "a")
+    try deliver(watch, updates, "orders/two", 9, "KV-Operation: DEL\r\n", "")
+    let reactor = Reactor.create()
+    defer reactor.destroy()
+    reactor.sleep_ns(300000000) catch |_| { return Err(NetErr.IoFailed) }
+    try deliver(watch, updates, "orders/three", 10, "", "c")
+    let reply = "$JS.ACK.KV_alpha.watch1.1.11.4.1795946400123456789.0"
+    try watch.send("MSG $KV.alpha.orders.four " ++ fmt_i64(updates.sid) ++
+        " " ++ reply ++ " 5\r\nab",
+    )
+    let tail = try watch.recv(1)
+    defer tail.destroy()
+    require(tail.is_empty(), "partial delivery closes the connection")
+    let cleanup = try plain_session(listener)
+    defer cleanup.close()
+    try reconnect_cleanup(cleanup, "watch1")
+    let cleanup_tail = try cleanup.recv(1)
+    defer cleanup_tail.destroy()
+    require(cleanup_tail.is_empty(), "cleanup connection released")
+    return Ok(void)
+}
+
+fn tls_broker(listener: TcpListener) -> Result[void, NetErr] {
+    let mut manager = try tls_session(listener)
+    defer manager.close()
+    try manager_info(manager)
+    let mut data = try tls_session(listener)
+    defer data.close()
+    let mut watch = try tls_session(listener)
+    defer watch.close()
+    let updates = try start_consumer(
+        watch, "$KV.alpha.>", "all", "tls-watch", 1,
+    )
+    try deliver(watch, updates, "tls", 11, "", "ok")
+    try stop_consumer(watch, "tls-watch")
+
+    let interrupted = try tls_session(listener)
+    defer interrupted.close()
+    let sub = try start_consumer(
+        interrupted, "$KV.alpha.>", "all", "tls-reconnect", 1,
+    )
+    try interrupted.send("MSG $KV.alpha.tls " ++ fmt_i64(sub.sid) ++ " 2\r\nok!!")
+
+    let cleanup = try tls_session(listener)
+    defer cleanup.close()
+    return reconnect_cleanup(cleanup, "tls-reconnect")
+}
+
+fn destroy_entries(entries: Vec[KvEntry]) -> void {
+    for i in 0..entries.len() { entries.iter_get(i).destroy() }
+    entries.destroy()
+}
+
+fn plain_fixture() -> void {
+    let mut listener = tcp_listen_loopback() catch |_| {
+        require(false, "plain listener")
+        return
+    }
+    defer listener.close()
+    let port = listener.port
+    let manager = TaskMgr.isolated(1, 0)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 15000000000)
+    defer scope.destroy()
+    scope.spawn(move || {
+        plain_broker(listener) catch |_| { require(false, "plain watch broker I/O") }
+    }) catch |_| {
+        require(false, "spawn plain watch broker")
+        return
+    }
+
+    let mut admin = KeyValueManager.connect("127.0.0.1", port, NatsConfig.create()) catch |_| {
+        require(false, "connect manager")
+        return
+    }
+    let mut kv = admin.open_bucket("alpha") catch |_| {
+        require(false, "open bucket")
+        return
+    }
+    admin.close()
+
+    let keys = kv.keys() catch |error| {
+        require(false, "keys snapshot: " ++ label(error))
+        return
+    }
+    defer keys.destroy()
+    require(keys.len() == 1 && keys.iter_get(0) == "one", "latest non-deleted keys")
+
+    let history = kv.history("orders/1") catch |error| {
+        require(false, "history: " ++ label(error))
+        return
+    }
+    defer destroy_entries(history)
+    require(history.len() == 3, "history length")
+    require(history.iter_get(0).revision == 5 &&
+        history.iter_get(0).created == TIMESTAMP &&
+        history.iter_get(0).operation == KvOperation.None, "history active")
+    require(history.iter_get(1).revision == 6 &&
+        history.iter_get(1).operation == KvOperation.Delete, "history delete marker")
+    require(history.iter_get(2).revision == 7 &&
+        history.iter_get(2).operation == KvOperation.Purge, "history purge marker")
+
+    let empty_keys = kv.keys() catch |_| {
+        require(false, "empty keys")
+        return
+    }
+    require(empty_keys.is_empty(), "empty keys snapshot")
+    empty_keys.destroy()
+    let empty_history = kv.history("empty") catch |_| {
+        require(false, "empty history")
+        return
+    }
+    require(empty_history.is_empty(), "empty history")
+    empty_history.destroy()
+
+    require(match kv.watch("orders.>.tail") {
+        Err(KvError.Invalid(_)) => true,
+        _ => false,
+    }, "invalid watch pattern")
+
+    let mut watcher = kv.watch("orders.*") catch |error| {
+        require(false, "watch start: " ++ label(error))
+        return
+    }
+    let first = watcher.next(1000) catch |error| {
+        require(false, "watch active: " ++ label(error))
+        return
+    }
+    require(first.key == "orders/one" && first.is_active() &&
+        value_text(first.value) == "a", "watch active update")
+    first.destroy()
+    let marker = watcher.next(1000) catch |error| {
+        require(false, "watch marker: " ++ label(error))
+        return
+    }
+    require(marker.key == "orders/two" && marker.operation == KvOperation.Delete,
+        "watch delete marker",
+    )
+    marker.destroy()
+    require(match watcher.next(200) { Err(KvError.Timeout) => true, _ => false },
+        "watch read timeout",
+    )
+    let live = watcher.next(1000) catch |error| {
+        require(false, "watch live: " ++ label(error))
+        return
+    }
+    require(live.key == "orders/three" && live.is_active() &&
+        value_text(live.value) == "c", "watch live update")
+    live.destroy()
+    require(match watcher.next(200) { Err(KvError.Timeout) => true, _ => false },
+        "watch timeout within a delivery",
+    )
+    require(!watcher.is_open(), "mid-frame timeout closes the watcher connection")
+    require(match watcher.next(1000) { Err(KvError.Closed) => true, _ => false },
+        "reading after a partial frame returns Closed",
+    )
+    watcher.cancel()
+    kv.close()
+    require(scope.join() == 0, "plain watch broker joined")
+}
+
+fn tls_fixture() -> void {
+    require(backend_available(), "TLS backend available")
+    let mut listener = tcp_listen_loopback() catch |_| {
+        require(false, "TLS listener")
+        return
+    }
+    defer listener.close()
+    let port = listener.port
+    let manager = TaskMgr.isolated(1, 0)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 15000000000)
+    defer scope.destroy()
+    scope.spawn(move || {
+        tls_broker(listener) catch |_| { require(false, "TLS watch broker I/O") }
+    }) catch |_| {
+        require(false, "spawn TLS watch broker")
+        return
+    }
+
+    let deadline = monotonic_now_ns() + 5000000000
+    let tls = NatsTlsConfig.create(CERT_DIR ++ "ca.pem")
+        .with_server_name("localhost")
+        .with_deadline_ns(deadline as u64)
+    let mut admin = KeyValueManager.connect_tls(
+        "127.0.0.1", port, NatsConfig.create(), tls,
+    ) catch |_| {
+        require(false, "connect TLS manager")
+        return
+    }
+    let mut kv = admin.open_bucket("alpha") catch |_| {
+        require(false, "open TLS bucket")
+        return
+    }
+    admin.close()
+    let mut watcher = kv.watch(">") catch |_| {
+        require(false, "TLS watch start")
+        return
+    }
+    let found = watcher.next(1000) catch |error| {
+        require(false, "TLS watch next: " ++ label(error))
+        return
+    }
+    require(found.key == "tls" && found.is_active() &&
+        value_text(found.value) == "ok", "TLS watch update")
+    found.destroy()
+    watcher.cancel()
+
+    let mut interrupted = kv.watch(">") catch |error| {
+        require(false, "TLS watch for cleanup: " ++ label(error))
+        return
+    }
+    let reactor = Reactor.create()
+    defer reactor.destroy()
+    let remaining = deadline - monotonic_now_ns()
+    if remaining > 0 {
+        reactor.sleep_ns(remaining) catch |_| {
+            require(false, "wait for original TLS deadline")
+            return
+        }
+    }
+    require(monotonic_now_ns() >= deadline, "original TLS deadline expired")
+    require(match interrupted.next(1000) {
+        Err(KvError.Protocol(message)) => message == "invalid NATS payload delimiter",
+        _ => false,
+    }, "malformed TLS delivery fails the watch read")
+    require(!interrupted.is_open(), "malformed TLS delivery closes the watcher connection")
+    interrupted.cancel()
+    kv.close()
+    require(scope.join() == 0, "TLS watch broker joined")
+}
+
+fn run_fixtures() -> void {
+    plain_fixture()
+    // Give the TLS sessions a separate arena for their INFO and consumer JSON.
+    let arena = ArenaMgr.create(262144)
+    defer arena.destroy()
+    with (mem: arena) { tls_fixture() }
+}
+
+test "KV snapshots and plain and TLS watches" {
+    run_fixtures()
+}
+
+fn main() -> i32 {
+    run_fixtures()
+    println("DWU 120 KV watch OK")
+    return 0
+}

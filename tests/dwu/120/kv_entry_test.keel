@@ -1,0 +1,638 @@
+//! KV direct reads, revisions, markers, and optimistic concurrency.
+
+import x.nats.kv.{
+    KvError,
+    KvOperation,
+    KeyValueManager,
+}
+import x.nats.{NatsConfig}
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.fmt.{fmt_i64}
+import std.io.{Reactor}
+import std.net.{NetErr, TcpListener, TcpStream, tcp_listen_loopback}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.text.{parse_i64, split_vec}
+import std.text.scan.{byte_len, contains, starts_with}
+
+const BUCKET_STATUS: String = "{\"config\":{\"name\":\"KV_alpha\",\"subjects\":[\"$KV.alpha.>\"],\"storage\":\"memory\",\"discard\":\"new\",\"max_age\":0,\"max_msgs_per_subject\":4,\"num_replicas\":1,\"allow_rollup_hdrs\":true,\"deny_delete\":true,\"allow_direct\":true},\"state\":{\"messages\":0,\"bytes\":0,\"first_seq\":0,\"last_seq\":0,\"num_subjects\":0,\"consumer_count\":0}}"
+const LARGE_VALUE_SIZE: i64 = 16777216
+const TIMESTAMP: String = "2026-11-29T09:00:00.000000000Z"
+
+fn require(condition: bool, label: String) -> void {
+    if !condition { println("FAIL: " ++ label) }
+    assert_eq(if condition { 1 } else { 0 }, 1)
+}
+
+fn label(error: KvError) -> String {
+    return match error {
+        KvError.Invalid(message) => "invalid: " ++ message,
+        KvError.InvalidResponse(message) => "invalid response: " ++ message,
+        KvError.Api(code, err, message) => "api " ++ fmt_i64(code) ++ "/" ++
+        fmt_i64(err) ++ ": " ++ message,
+        KvError.NotFound => "not found",
+        KvError.Conflict(_) => "conflict",
+        KvError.WrongKey(_, _, _) => "wrong key",
+        KvError.Protocol(message) => "protocol: " ++ message,
+        KvError.Server(message) => "server: " ++ message,
+        KvError.Timeout => "timeout",
+        KvError.Canceled => "canceled",
+        KvError.NoResponders => "no responders",
+        KvError.Closed => "closed",
+        _ => "other",
+    }
+}
+
+fn bytes(text: String) -> ByteBuffer {
+    return Bytes.owned_from_str(text) catch |_| {
+        require(false, "fixture allocation")
+        return bytes("")
+    }
+}
+
+fn value_text(value: ByteBuffer) -> String {
+    return value.to_str() catch |_| {
+        require(false, "value decoding")
+        return ""
+    }
+}
+
+fn send(stream: TcpStream, text: String) -> Result[void, NetErr] {
+    let data = bytes(text)
+    defer data.destroy()
+    let mut offset = 0
+    while offset < data.len() {
+        let part = data.slice_owned(offset, data.len()) catch |_| {
+            return Err(NetErr.OutOfMemory)
+        }
+        defer part.destroy()
+        let count = try stream.send_bytes(part)
+        if count <= 0 { return Err(NetErr.IoFailed) }
+        offset += count
+    }
+    return Ok(void)
+}
+
+fn exact(stream: TcpStream, count: i64) -> Result[ByteBuffer, NetErr] {
+    let out = bytes("")
+    while out.len() < count {
+        let part = stream.recv_owned_bytes(count - out.len()) catch |_| {
+            out.destroy()
+            return Err(NetErr.IoFailed)
+        }
+        defer part.destroy()
+        if part.is_empty() {
+            out.destroy()
+            return Err(NetErr.IoFailed)
+        }
+        out.append_bytes(part) catch |_| {
+            out.destroy()
+            return Err(NetErr.OutOfMemory)
+        }
+    }
+    return Ok(out)
+}
+
+fn line(stream: TcpStream) -> Result[String, NetErr] {
+    let out = bytes("")
+    defer out.destroy()
+    while out.len() < 8192 {
+        let part = try exact(stream, 1)
+        defer part.destroy()
+        let ch = part.at(0) orelse { return Err(NetErr.IoFailed) }
+        if ch == 10 as u8 {
+            if out.len() < 1 || out.at(out.len() - 1) != Some(13 as u8) {
+                return Err(NetErr.IoFailed)
+            }
+            out.set_len(out.len() - 1)
+            return Ok(out.to_str() catch |_| { return Err(NetErr.IoFailed) })
+        }
+        out.push_byte(ch) catch |_| { return Err(NetErr.OutOfMemory) }
+    }
+    return Err(NetErr.IoFailed)
+}
+
+fn eof(stream: TcpStream, label: String) -> Result[void, NetErr] {
+    let data = try stream.recv_owned_bytes(1)
+    defer data.destroy()
+    require(data.is_empty(), label)
+    return Ok(void)
+}
+
+fn handshake(stream: TcpStream) -> Result[void, NetErr] {
+    try send(stream, "INFO {\"server_id\":\"kv-entry\",\"headers\":true," ++
+        "\"max_payload\":33554432,\"tls_required\":false}\r\n",
+    )
+    require(starts_with(try line(stream), "CONNECT {"), "NATS CONNECT")
+    require(try line(stream) == "PING", "client handshake PING")
+    try send(stream, "+OK\r\nPONG\r\n")
+    let sub = try line(stream)
+    require(starts_with(sub, "SUB _INBOX.") && sub.ends_with(".* 1"),
+        "request wildcard subscription",
+    )
+    return Ok(void)
+}
+
+struct Request {
+    hpub: bool,
+    subject: String,
+    inbox: String,
+    headers: ByteBuffer,
+    payload: ByteBuffer,
+}
+
+impl Request {
+    fn destroy(self) -> void {
+        let headers = self.headers
+        let payload = self.payload
+        headers.destroy()
+        payload.destroy()
+    }
+
+    fn header_text(self) -> String {
+        return value_text(self.headers)
+    }
+}
+
+fn request(stream: TcpStream) -> Result[Request, NetErr] {
+    let command = try line(stream)
+    let fields = split_vec(command, " ")
+    defer fields.destroy()
+    let hpub = fields.len() == 5 && fields.iter_get(0) == "HPUB"
+    let pub = fields.len() == 4 && fields.iter_get(0) == "PUB"
+    if !hpub && !pub {
+        require(false, "expected PUB or HPUB, got " ++ command)
+        return Err(NetErr.IoFailed)
+    }
+    let header_size = if hpub {
+        parse_i64(fields.iter_get(3)) orelse { return Err(NetErr.IoFailed) }
+    } else {
+        0
+    }
+    let total = parse_i64(fields.iter_get(fields.len() - 1)) orelse {
+        return Err(NetErr.IoFailed)
+    }
+    if header_size < 0 || header_size > total || total > 1048576 {
+        return Err(NetErr.IoFailed)
+    }
+    let headers = try exact(stream, header_size)
+    let payload = exact(stream, total - header_size) catch |error| {
+        headers.destroy()
+        return Err(error)
+    }
+    let terminator = exact(stream, 2) catch |error| {
+        headers.destroy()
+        payload.destroy()
+        return Err(error)
+    }
+    defer terminator.destroy()
+    if terminator.at(0) != Some(13 as u8) || terminator.at(1) != Some(10 as u8) {
+        headers.destroy()
+        payload.destroy()
+        return Err(NetErr.IoFailed)
+    }
+    return Ok(Request {
+        hpub: hpub, subject: fields.iter_get(1), inbox: fields.iter_get(2),
+        headers: headers, payload: payload,
+    })
+}
+
+fn reply_message(stream: TcpStream, inbox: String, body: String) -> Result[void, NetErr] {
+    return send(stream, "MSG " ++ inbox ++ " 1 " ++ fmt_i64(byte_len(body)) ++
+        "\r\n" ++ body ++ "\r\n",
+    )
+}
+
+fn reply_headers(stream: TcpStream, inbox: String, headers: String,
+    payload: String,
+) -> Result[void, NetErr] {
+    return send(stream, "HMSG " ++ inbox ++ " 1 " ++ fmt_i64(byte_len(headers)) ++
+        " " ++ fmt_i64(byte_len(headers) + byte_len(payload)) ++ "\r\n" ++
+        headers ++ payload ++ "\r\n",
+    )
+}
+
+fn ack(stream: TcpStream, request: Request, seq: i64) -> Result[void, NetErr] {
+    return reply_message(stream, request.inbox,
+        "{\"stream\":\"KV_alpha\",\"seq\":" ++ fmt_i64(seq) ++ "}",
+    )
+}
+
+fn conflict_ack(stream: TcpStream, request: Request) -> Result[void, NetErr] {
+    return reply_message(stream, request.inbox,
+        "{\"error\":{\"code\":400,\"err_code\":10071,\"description\":\"wrong last sequence\"}}",
+    )
+}
+
+fn entry_headers(subject: String, sequence: i64, operation: String) -> String {
+    return "NATS/1.0\r\nNats-Stream: KV_alpha\r\nNats-Subject: " ++ subject ++
+    "\r\nNats-Sequence: " ++ fmt_i64(sequence) ++ "\r\nNats-Time-Stamp: " ++
+    TIMESTAMP ++ "\r\n" ++ operation ++ "\r\n"
+}
+
+fn missing_headers() -> String {
+    return "NATS/1.0 404 No Messages\r\n\r\n"
+}
+
+fn expect_direct(stream: TcpStream, subject: String,
+    expected_body: String,
+) -> Result[Request, NetErr] {
+    let request = try request(stream)
+    require(!request.hpub, "direct get is PUB")
+    require(request.subject == subject, "direct get subject")
+    require(value_text(request.payload) == expected_body, "direct get body")
+    return Ok(request)
+}
+
+fn mutation(stream: TcpStream) -> Result[Request, NetErr] {
+    let publish = try request(stream)
+    require(publish.hpub && contains(publish.header_text(), "Nats-Expected-Stream: KV_alpha\r\n"),
+        "mutation expects the bucket stream",
+    )
+    return Ok(publish)
+}
+
+fn recreate(stream: TcpStream, key: String, marker: String, marker_revision: i64,
+    new_revision: Option[i64],
+) -> Result[void, NetErr] {
+    let subject = "$KV.alpha." ++ key
+    let first = try mutation(stream)
+    defer first.destroy()
+    require(first.subject == subject && contains(first.header_text(),
+        "Nats-Expected-Last-Subject-Seq: 0\r\n"), "recreate starts with revision zero")
+    try conflict_ack(stream, first)
+
+    let latest = try expect_direct(stream, "$JS.API.DIRECT.GET.KV_alpha." ++ subject, "")
+    defer latest.destroy()
+    try reply_headers(stream, latest.inbox, entry_headers(subject, marker_revision,
+        "KV-Operation: " ++ marker ++ "\r\n"), "")
+
+    let retry = try mutation(stream)
+    defer retry.destroy()
+    require(retry.subject == subject && contains(retry.header_text(),
+        "Nats-Expected-Last-Subject-Seq: " ++ fmt_i64(marker_revision) ++ "\r\n"),
+        "create retries against the exact marker revision",
+    )
+    require(value_text(retry.payload) == "new", "create retries with the original value")
+    if let Some(revision) = new_revision { return ack(stream, retry, revision) }
+    return conflict_ack(stream, retry)
+}
+
+fn interrupt_publish(stream: TcpStream) -> Result[void, NetErr] {
+    let command = try line(stream)
+    require(starts_with(command, "HPUB $KV.alpha.blocked "), "interrupted publish control line")
+
+    // Keep the client backpressured until its publish deadline has elapsed.
+    let reactor = Reactor.create()
+    defer reactor.destroy()
+    reactor.sleep_ns(1300000000) catch |_| { return Err(NetErr.IoFailed) }
+    let mut received = 0
+    while true {
+        let part = try stream.recv_owned_bytes(32768)
+        defer part.destroy()
+        if part.is_empty() { break }
+        received += part.len()
+    }
+    require(received < LARGE_VALUE_SIZE, "publish stopped before sending all of its payload")
+    return Ok(void)
+}
+
+fn broker(listener: TcpListener) -> Result[void, NetErr] {
+    let mut manager = try listener.accept()
+    defer manager.close()
+    try handshake(manager)
+    let info = try request(manager)
+    require(info.subject == "$JS.API.STREAM.INFO.KV_alpha", "bucket info request")
+    try reply_message(manager, info.inbox, BUCKET_STATUS)
+    info.destroy()
+
+    let mut data = try listener.accept()
+    defer data.close()
+    try handshake(data)
+    try eof(manager, "manager connection released")
+
+    let latest = try expect_direct(
+        data, "$JS.API.DIRECT.GET.KV_alpha.$KV.alpha.foo", "",
+    )
+    try reply_headers(data, latest.inbox,
+        entry_headers("$KV.alpha.foo", 4, ""), "hello",
+    )
+    latest.destroy()
+
+    let exact_read = try expect_direct(data, "$JS.API.DIRECT.GET.KV_alpha", "{\"seq\":4}")
+    try reply_headers(data, exact_read.inbox,
+        entry_headers("$KV.alpha.foo", 4, ""), "old",
+    )
+    exact_read.destroy()
+
+    let wrong = try expect_direct(data, "$JS.API.DIRECT.GET.KV_alpha", "{\"seq\":5}")
+    try reply_headers(data, wrong.inbox,
+        entry_headers("$KV.alpha.other", 5, ""), "other",
+    )
+    wrong.destroy()
+
+    let missing = try expect_direct(
+        data, "$JS.API.DIRECT.GET.KV_alpha.$KV.alpha.missing", "",
+    )
+    try reply_headers(data, missing.inbox, missing_headers(), "")
+    missing.destroy()
+
+    let deleted = try expect_direct(
+        data, "$JS.API.DIRECT.GET.KV_alpha.$KV.alpha.gone", "",
+    )
+    try reply_headers(data, deleted.inbox,
+        entry_headers("$KV.alpha.gone", 6, "KV-Operation: DEL\r\n"), "",
+    )
+    deleted.destroy()
+
+    let purged = try expect_direct(
+        data, "$JS.API.DIRECT.GET.KV_alpha.$KV.alpha.gone", "",
+    )
+    try reply_headers(data, purged.inbox,
+        entry_headers("$KV.alpha.gone", 7, "KV-Operation: PURGE\r\n"), "",
+    )
+    purged.destroy()
+
+    let empty = try expect_direct(
+        data, "$JS.API.DIRECT.GET.KV_alpha.$KV.alpha.empty", "",
+    )
+    try reply_headers(data, empty.inbox,
+        entry_headers("$KV.alpha.empty", 8, ""), "",
+    )
+    empty.destroy()
+
+    let put = try mutation(data)
+    require(put.subject == "$KV.alpha.foo", "put subject")
+    require(value_text(put.payload) == "v1", "put payload")
+    try ack(data, put, 9)
+    put.destroy()
+
+    let create = try mutation(data)
+    require(create.hpub && create.subject == "$KV.alpha.bar", "create is HPUB")
+    require(contains(create.header_text(), "Nats-Expected-Last-Subject-Seq: 0\r\n"),
+        "create expects sequence zero",
+    )
+    require(!contains(create.header_text(), "KV-Operation:"), "create has no marker")
+    require(value_text(create.payload) == "new", "create payload")
+    try ack(data, create, 10)
+    create.destroy()
+
+    let create_race = try mutation(data)
+    require(create_race.hpub && create_race.subject == "$KV.alpha.bar", "create race HPUB")
+    require(contains(create_race.header_text(), "Nats-Expected-Last-Subject-Seq: 0\r\n"),
+        "create race expects zero",
+    )
+    try conflict_ack(data, create_race)
+    create_race.destroy()
+
+    let active = try expect_direct(data, "$JS.API.DIRECT.GET.KV_alpha.$KV.alpha.bar", "")
+    defer active.destroy()
+    try reply_headers(data, active.inbox, entry_headers("$KV.alpha.bar", 10, ""), "new")
+
+    let update = try mutation(data)
+    require(update.hpub && update.subject == "$KV.alpha.bar", "update HPUB")
+    require(contains(update.header_text(), "Nats-Expected-Last-Subject-Seq: 10\r\n"),
+        "update expected revision",
+    )
+    require(value_text(update.payload) == "v2", "update payload")
+    try ack(data, update, 11)
+    update.destroy()
+
+    let update_conflict = try mutation(data)
+    require(contains(update_conflict.header_text(),
+        "Nats-Expected-Last-Subject-Seq: 9\r\n"), "stale update revision",
+    )
+    try conflict_ack(data, update_conflict)
+    update_conflict.destroy()
+
+    let remove = try mutation(data)
+    require(remove.hpub && remove.subject == "$KV.alpha.bar", "delete HPUB")
+    require(contains(remove.header_text(), "Nats-Expected-Last-Subject-Seq: 11\r\n"),
+        "delete expected revision",
+    )
+    require(contains(remove.header_text(), "KV-Operation: DEL\r\n"), "delete marker")
+    require(!contains(remove.header_text(), "Nats-Rollup:"), "delete has no rollup")
+    require(remove.payload.is_empty(), "delete has empty payload")
+    try ack(data, remove, 12)
+    remove.destroy()
+
+    let stale_delete = try mutation(data)
+    require(contains(stale_delete.header_text(),
+        "Nats-Expected-Last-Subject-Seq: 11\r\n"), "stale delete revision",
+    )
+    require(contains(stale_delete.header_text(), "KV-Operation: DEL\r\n"),
+        "stale delete marker",
+    )
+    try conflict_ack(data, stale_delete)
+    stale_delete.destroy()
+
+    let purge = try mutation(data)
+    require(purge.hpub && purge.subject == "$KV.alpha.bar", "purge HPUB")
+    require(contains(purge.header_text(), "Nats-Expected-Last-Subject-Seq: 12\r\n"),
+        "purge expected revision",
+    )
+    require(contains(purge.header_text(), "KV-Operation: PURGE\r\n"), "purge marker")
+    require(contains(purge.header_text(), "Nats-Rollup: sub\r\n"), "purge rollup")
+    require(purge.payload.is_empty(), "purge has empty payload")
+    try ack(data, purge, 13)
+    purge.destroy()
+
+    let unconditional = try mutation(data)
+    require(unconditional.hpub && unconditional.subject == "$KV.alpha.any", "conditional marker HPUB")
+    require(!contains(unconditional.header_text(), "Nats-Expected-Last-Subject-Seq:"),
+        "unconditional delete omits revision",
+    )
+    require(contains(unconditional.header_text(), "KV-Operation: DEL\r\n"),
+        "unconditional delete marker",
+    )
+    try ack(data, unconditional, 14)
+    let completed_inbox = unconditional.inbox
+    unconditional.destroy()
+
+    try recreate(data, "any", "DEL", 14, Some(15))
+    try recreate(data, "bar", "PURGE", 13, Some(16))
+    try recreate(data, "race", "DEL", 17, None)
+
+    let wrong_stream = try mutation(data)
+    defer wrong_stream.destroy()
+    require(wrong_stream.subject == "$KV.alpha.foo", "stale bucket publish subject")
+    try reply_message(data, wrong_stream.inbox, "{\"stream\":\"OTHER\",\"seq\":15}")
+
+    let abandoned = try expect_direct(data, "$JS.API.DIRECT.GET.KV_alpha.$KV.alpha.slow", "")
+    defer abandoned.destroy()
+    let follow_up = try expect_direct(data, "$JS.API.DIRECT.GET.KV_alpha.$KV.alpha.foo", "")
+    defer follow_up.destroy()
+    for _ in 0..2 {
+        try reply_headers(data, abandoned.inbox, missing_headers(), "")
+        try reply_message(data, completed_inbox, "{\"stream\":\"KV_alpha\",\"seq\":14}")
+    }
+    try reply_headers(data, follow_up.inbox, entry_headers("$KV.alpha.foo", 9, ""), "v1")
+
+    try interrupt_publish(data)
+    return Ok(void)
+}
+
+fn expect_conflict(result: Result[u64, KvError], expected: u64,
+    label: String,
+) -> void {
+    match result {
+        Err(KvError.Conflict(conflict)) => {
+            require(conflict.expected == Some(expected), label)
+        },
+        _ => require(false, label),
+    }
+}
+
+fn fixture() -> void {
+    let mut listener = tcp_listen_loopback() catch |_| {
+        require(false, "loopback listener")
+        return
+    }
+    defer listener.close()
+    let port = listener.port
+    let manager = TaskMgr.isolated(1, 0)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 10000000000)
+    defer scope.destroy()
+    scope.spawn(move || {
+        broker(listener) catch |_| { require(false, "entry broker I/O") }
+    }) catch |_| {
+        require(false, "spawn entry broker")
+        return
+    }
+
+    let mut config = NatsConfig.create()
+    config.request_timeout_ms = 1000
+    config.max_pending_messages = 1
+    let mut admin = KeyValueManager.connect("127.0.0.1", port, config) catch |_| {
+        require(false, "connect manager")
+        return
+    }
+    let mut kv = admin.open_bucket("alpha") catch |_| {
+        require(false, "open bucket")
+        return
+    }
+    admin.close()
+
+    require(match kv.get("") { Err(KvError.Invalid(_)) => true, _ => false },
+        "empty key rejected before wire",
+    )
+    require(match kv.get("a..b") { Err(KvError.Invalid(_)) => true, _ => false },
+        "empty key token rejected before wire",
+    )
+
+    let latest = kv.get("foo") catch |error| {
+        require(false, "latest get: " ++ label(error))
+        return
+    }
+    require(latest.revision == 4 && latest.operation == KvOperation.None &&
+        latest.created == TIMESTAMP && value_text(latest.value) == "hello",
+        "latest active entry",
+    )
+    latest.destroy()
+
+    let revision = kv.get_revision("foo", 4) catch |error| {
+        require(false, "revision get: " ++ label(error))
+        return
+    }
+    require(revision.revision == 4 && value_text(revision.value) == "old",
+        "exact revision entry",
+    )
+    revision.destroy()
+
+    require(match kv.get_revision("foo", 5) {
+        Err(KvError.WrongKey(5, _, _)) => true,
+        _ => false,
+    }, "revision of another key rejected")
+    require(match kv.get("missing") { Err(KvError.NotFound) => true, _ => false },
+        "missing key is not found",
+    )
+    let deleted = kv.get("gone") catch |error| {
+        require(false, "deleted marker get: " ++ label(error))
+        return
+    }
+    require(deleted.operation == KvOperation.Delete && deleted.is_deleted() &&
+        deleted.value.is_empty(), "delete marker")
+    deleted.destroy()
+    let purged = kv.get("gone") catch |error| {
+        require(false, "purge marker get: " ++ label(error))
+        return
+    }
+    require(purged.operation == KvOperation.Purge && purged.is_deleted() &&
+        purged.value.is_empty(), "purge marker")
+    purged.destroy()
+    let empty = kv.get("empty") catch |error| {
+        require(false, "empty value get: " ++ label(error))
+        return
+    }
+    require(empty.is_active() && empty.value.is_empty(), "empty value is active")
+    empty.destroy()
+
+    let v1 = bytes("v1")
+    defer v1.destroy()
+    require((kv.put("foo", v1) catch |_| 0) == 9, "put revision")
+    let fresh = bytes("new")
+    defer fresh.destroy()
+    require((kv.create("bar", fresh) catch |_| 0) == 10, "create revision")
+    expect_conflict(kv.create("bar", fresh), 0, "concurrent create conflict")
+    let v2 = bytes("v2")
+    defer v2.destroy()
+    require((kv.update("bar", v2, 10) catch |_| 0) == 11, "update revision")
+    expect_conflict(kv.update("bar", v2, 9), 9, "stale update conflict")
+    require((kv.delete("bar", Some(11)) catch |_| 0) == 12, "delete revision")
+    expect_conflict(kv.delete("bar", Some(11)), 11, "stale delete conflict")
+    require((kv.purge("bar", Some(12)) catch |_| 0) == 13, "purge revision")
+    require((kv.delete("any", None) catch |_| 0) == 14, "unconditional delete revision")
+
+    require((kv.create("any", fresh) catch |_| 0) == 15, "create after delete")
+    require((kv.create("bar", fresh) catch |_| 0) == 16, "create after purge")
+    expect_conflict(kv.create("race", fresh), 17, "recreate preserves a concurrent write")
+
+    require(match kv.put("foo", v1) {
+        Err(KvError.InvalidResponse(_)) => true,
+        _ => false,
+    }, "wrong PubAck stream is rejected")
+
+    require(match kv.get("slow") {
+        Err(KvError.Timeout) => true,
+        Ok(entry) => { entry.destroy(); false },
+        _ => false,
+    }, "request times out while waiting for a reply")
+    let follow_up = kv.get("foo") catch |error| {
+        require(false, "request after late replies: " ++ label(error))
+        return
+    }
+    require(follow_up.revision == 9 && value_text(follow_up.value) == "v1",
+        "late and duplicate replies stay out of the pending queue",
+    )
+    follow_up.destroy()
+
+    let large = Bytes.owned_with_capacity(LARGE_VALUE_SIZE) catch |_| {
+        require(false, "large value allocation")
+        return
+    }
+    defer large.destroy()
+    large.set_len(LARGE_VALUE_SIZE)
+    require(match kv.put("blocked", large) {
+        Err(KvError.Timeout) => true,
+        _ => false,
+    }, "write times out after starting a publish")
+    require(!kv.is_open(), "interrupted publish closes the data connection")
+    require(match kv.put("foo", v1) {
+        Err(KvError.Closed) => true,
+        _ => false,
+    }, "publish after interruption returns Closed")
+
+    kv.close()
+    require(scope.join() == 0, "entry broker joined")
+}
+
+test "KV entries and optimistic concurrency" {
+    fixture()
+}
+
+fn main() -> i32 {
+    fixture()
+    println("DWU 120 KV entries OK")
+    return 0
+}

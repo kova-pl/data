@@ -1,0 +1,174 @@
+//! Bucket configuration and validation for the NATS Key/Value API.
+
+package x.nats.kv
+
+import errors
+
+import std.text.scan.{byte_at, byte_len}
+import x.nats.jetstream_admin.stream.{StorageType}
+
+pub const KV_STREAM_PREFIX: String = "KV_"
+pub const KV_SUBJECT_PREFIX: String = "$KV."
+pub const KV_DEFAULT_HISTORY: i64 = 1
+pub const KV_MAX_HISTORY: i64 = 64
+pub const KV_MAX_BUCKET_NAME_BYTES: i64 = 252
+
+pub struct KvBucketConfig {
+    pub bucket: String,
+    pub history: i64,
+    pub ttl_ns: i64,
+    pub storage: StorageType,
+    pub replicas: i64,
+}
+
+impl KvBucketConfig {
+    pub fn create(bucket: String) -> KvBucketConfig {
+        return KvBucketConfig {
+            bucket: bucket, history: KV_DEFAULT_HISTORY, ttl_ns: 0,
+            storage: StorageType.File, replicas: 1,
+        }
+    }
+
+    pub fn with_history(self, history: i64) -> KvBucketConfig {
+        return KvBucketConfig {
+            bucket: self.bucket, history: history, ttl_ns: self.ttl_ns,
+            storage: self.storage, replicas: self.replicas,
+        }
+    }
+
+    pub fn with_ttl_ns(self, ttl_ns: i64) -> KvBucketConfig {
+        return KvBucketConfig {
+            bucket: self.bucket, history: self.history, ttl_ns: ttl_ns,
+            storage: self.storage, replicas: self.replicas,
+        }
+    }
+
+    pub fn with_ttl_ms(self, ttl_ms: i64) -> KvBucketConfig {
+        return self.with_ttl_ns(ttl_ms * 1000000)
+    }
+
+    pub fn with_storage(self, storage: StorageType) -> KvBucketConfig {
+        return KvBucketConfig {
+            bucket: self.bucket, history: self.history, ttl_ns: self.ttl_ns,
+            storage: storage, replicas: self.replicas,
+        }
+    }
+
+    pub fn with_replicas(self, replicas: i64) -> KvBucketConfig {
+        return KvBucketConfig {
+            bucket: self.bucket, history: self.history, ttl_ns: self.ttl_ns,
+            storage: self.storage, replicas: replicas,
+        }
+    }
+
+    pub fn stream_name(self) -> String {
+        return KV_STREAM_PREFIX ++ self.bucket
+    }
+
+    pub fn subject_prefix(self) -> String {
+        return KV_SUBJECT_PREFIX ++ self.bucket ++ "."
+    }
+
+    pub fn validate(self) -> Result[void, KvError] {
+        if !bucket_name_valid(self.bucket) {
+            return Err(KvError.Invalid("invalid KV bucket name"))
+        }
+        if self.history < 1 || self.history > KV_MAX_HISTORY {
+            return Err(KvError.Invalid("KV history must be between 1 and 64"))
+        }
+        if self.ttl_ns < 0 {
+            return Err(KvError.Invalid("KV TTL must be nonnegative"))
+        }
+        if self.replicas < 1 || self.replicas > 5 {
+            return Err(KvError.Invalid("KV replicas must be between 1 and 5"))
+        }
+        return Ok(void)
+    }
+}
+
+pub struct KvBucketStatus {
+    pub bucket: String,
+    pub stream: String,
+    pub subject: String,
+    pub history: i64,
+    pub ttl_ns: i64,
+    pub storage: StorageType,
+    pub replicas: i64,
+    pub discard_new: bool,
+    pub allow_rollup_hdrs: bool,
+    pub deny_delete: bool,
+    pub allow_direct: bool,
+    pub messages: i64,
+    pub bytes: i64,
+    pub first_seq: i64,
+    pub last_seq: i64,
+    pub num_subjects: i64,
+    pub consumer_count: i64,
+    pub created: Option[String],
+}
+
+impl KvBucketStatus {
+    pub fn config(self) -> KvBucketConfig {
+        return KvBucketConfig {
+            bucket: self.bucket, history: self.history, ttl_ns: self.ttl_ns,
+            storage: self.storage, replicas: self.replicas,
+        }
+    }
+
+    pub fn is_kv_compatible(self) -> bool {
+        return self.subject == (KV_SUBJECT_PREFIX ++ self.bucket ++ ".>") &&
+        self.discard_new && self.allow_rollup_hdrs && self.deny_delete &&
+        self.allow_direct && self.history >= 1
+    }
+}
+
+pub fn bucket_name_valid(value: String) -> bool {
+    let size = byte_len(value)
+    if size < 1 || size > KV_MAX_BUCKET_NAME_BYTES { return false }
+    for i in 0..size {
+        let ch = byte_at(value, i)
+        if !(ch == 45 || ch == 95 || (ch >= 48 && ch <= 57) ||
+            (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)) {
+            return false
+        }
+    }
+    return true
+}
+
+fn kv_tokens_valid(value: String, wildcards: bool) -> bool {
+    let size = byte_len(value)
+    if size < 1 || byte_at(value, 0) == 46 || byte_at(value, size - 1) == 46 {
+        return false
+    }
+    let mut first = 0
+    for i in 0..size {
+        let ch = byte_at(value, i)
+        if ch == 46 {
+            if i == first { return false }
+            first = i + 1
+        } else if ch == 42 || ch == 62 {
+            if !wildcards || first != i {
+                return false
+            }
+            if i + 1 < size && byte_at(value, i + 1) != 46 {
+                return false
+            }
+            if ch == 62 && i != size - 1 {
+                return false
+            }
+        } else if !(ch == 45 || ch == 47 || ch == 61 || ch == 95 ||
+            (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) ||
+            (ch >= 97 && ch <= 122)) {
+            return false
+        }
+    }
+    return true
+}
+
+pub fn key_valid(value: String) -> bool {
+    return kv_tokens_valid(value, false)
+}
+
+pub fn watch_pattern_valid(value: String) -> bool {
+    return kv_tokens_valid(value, true)
+}
