@@ -2,6 +2,9 @@
 
 package x.obs
 
+import latency_histogram
+import hyperloglog
+
 import x.sql.{SqlHook, SqlExecStart, SqlExecEnd, SqlPoolDepth, SqlPoolAcquire, SqlPoolWait, SqlPoolRecycle,
     SqlErrorEvent, SqlRecycleReason, RecycleAction}
 import std.collections.{Vec}
@@ -26,8 +29,12 @@ pub struct PoolMetricSnapshot {
     pub slow_query_count: i64,
 }
 
-pub fn pool_wait_bucket_limits_ns() -> [8]i64 {
+@no_alloc pub fn pool_wait_bucket_limits_ns() -> [8]i64 {
     return [100000, 1000000, 5000000, 10000000, 50000000, 100000000, 1000000000, 9223372036854775807]
+}
+
+@no_alloc fn obs_threshold_ns(ms: i64) -> i64 {
+    return if ms <= 0 { 0 } else { ms.saturating_mul(1000000) }
 }
 
 struct ObservedPoolDepth {
@@ -43,7 +50,45 @@ pub struct PoolMetrics {
     gate: CoMutex,
     totals: Vec[PoolMetricSnapshot],
     pools: Vec[ObservedPoolDepth],
+    sketches: Option[Vec[PoolMetricSketches]],
     slow_threshold_ns: i64,
+}
+
+pub struct PoolMetricSketches {
+    pub wait_latency_us: LatencyHistogram,
+    pub distinct_values: HyperLogLog,
+}
+
+impl PoolMetricSketches {
+    @no_alloc pub fn create() -> PoolMetricSketches {
+        return PoolMetricSketches {
+            wait_latency_us: LatencyHistogram.create(),
+            distinct_values: HyperLogLog.create(),
+        }
+    }
+
+    // Pool wait durations truncate to whole microseconds and clamp to 1 us.
+    @no_alloc pub fn observe_wait_ns(mut self, value_ns: i64) -> void {
+        self.wait_latency_us.observe_ns(value_ns)
+    }
+
+    @no_alloc pub fn observe_distinct_u64(mut self, value: u64) -> void {
+        self.distinct_values.observe_u64(value)
+    }
+
+    pub fn observe_distinct_str(mut self, value: String) -> void {
+        self.distinct_values.observe_str(value)
+    }
+
+    @no_alloc pub fn merge(mut self, other: PoolMetricSketches) -> void {
+        self.wait_latency_us.merge(other.wait_latency_us)
+        self.distinct_values.merge(other.distinct_values)
+    }
+}
+
+pub struct PoolMetricWaitUpdate {
+    pub total: PoolMetricSnapshot,
+    pub sketches: PoolMetricSketches,
 }
 
 impl PoolMetrics {
@@ -58,8 +103,21 @@ impl PoolMetrics {
             exec_count: 0, error_count: 0, slow_query_count: 0,
         })
         return Some(PoolMetrics {
-            gate: gate, totals: totals, pools: pools, slow_threshold_ns: obs_threshold_ns(slow_threshold_ms),
+            gate: gate, totals: totals, pools: pools, sketches: None,
+            slow_threshold_ns: obs_threshold_ns(slow_threshold_ms),
         })
+    }
+
+    // Record latency for the same completed waits as the legacy counters.
+    pub fn create_with_sketches(slow_threshold_ms: i64) -> Option[PoolMetrics] {
+        let mut metrics = PoolMetrics.create(slow_threshold_ms) orelse { return None }
+        let sketches = Vec[PoolMetricSketches].try_owned_with_capacity(1) orelse {
+            metrics.destroy()
+            return None
+        }
+        sketches.push(PoolMetricSketches.create())
+        metrics.sketches = Some(sketches)
+        return Some(metrics)
     }
 
     // A consistent copy of counters and the last reported depths summed
@@ -70,14 +128,52 @@ impl PoolMetrics {
         return self.totals.index_get(0)
     }
 
+    // Return a synchronized, independent copy for merging or JSON export.
+    pub fn sketch_snapshot(self) -> Option[PoolMetricSketches] {
+        let sketches = self.sketches orelse { return None }
+        self.gate.lock()
+        defer self.gate.unlock()
+        return Some(sketches.index_get(0))
+    }
+
+    // Cardinality is based on caller-supplied values when sketches are enabled.
+    pub fn observe_distinct_u64(self, value: u64) -> void {
+        let sketches = self.sketches orelse { return }
+        self.gate.lock()
+        defer self.gate.unlock()
+        let mut current = sketches.index_get(0)
+        current.observe_distinct_u64(value)
+        let _ = sketches.set(0, current)
+    }
+
+    pub fn observe_distinct_str(self, value: String) -> void {
+        let sketches = self.sketches orelse { return }
+        self.gate.lock()
+        defer self.gate.unlock()
+        let mut current = sketches.index_get(0)
+        current.observe_distinct_str(value)
+        let _ = sketches.set(0, current)
+    }
+
     // Call after all attached pools and clients have stopped reporting.
     pub fn destroy(self) -> void {
         let totals = self.totals
         let pools = self.pools
         let gate = self.gate
+        if let Some(sketches) = self.sketches { sketches.destroy() }
         totals.destroy()
         pools.destroy()
         gate.destroy()
+    }
+
+    // The caller holds gate so both views account for this wait together.
+    fn apply_wait(self, total: PoolMetricSnapshot, nanos: i64) -> PoolMetricSnapshot {
+        if let Some(sketches) = self.sketches {
+            let update = metrics_add_wait_with_sketch(total, nanos, sketches.index_get(0))
+            let _ = sketches.set(0, update.sketches)
+            return update.total
+        }
+        return metrics_add_wait(total, nanos)
     }
 
     // The caller holds gate. Hooks may finish out of order on separate fibers.
@@ -109,7 +205,7 @@ impl PoolMetrics {
     }
 }
 
-fn metrics_add_wait(mut total: PoolMetricSnapshot, nanos: i64) -> PoolMetricSnapshot {
+@no_alloc fn metrics_add_wait(mut total: PoolMetricSnapshot, nanos: i64) -> PoolMetricSnapshot {
     let duration = if nanos < 0 { 0 } else { nanos }
     let limits = pool_wait_bucket_limits_ns()
     let mut bucket = 0
@@ -119,6 +215,14 @@ fn metrics_add_wait(mut total: PoolMetricSnapshot, nanos: i64) -> PoolMetricSnap
     total.wait_duration_total_ns = total.wait_duration_total_ns.saturating_add(duration)
     if duration > total.wait_duration_max_ns { total.wait_duration_max_ns = duration }
     return total
+}
+
+// Opt-in path for callers that own a sketch bundle. The legacy aggregate is
+// updated exactly once and the same duration is recorded in the histogram.
+@no_alloc pub fn metrics_add_wait_with_sketch(total: PoolMetricSnapshot, nanos: i64,
+    mut sketches: PoolMetricSketches) -> PoolMetricWaitUpdate {
+    sketches.observe_wait_ns(nanos)
+    return PoolMetricWaitUpdate { total: metrics_add_wait(total, nanos), sketches: sketches }
 }
 
 impl SqlHook for PoolMetrics {
@@ -144,7 +248,7 @@ impl SqlHook for PoolMetrics {
         } else {
             total.fresh_connect_count = total.fresh_connect_count.saturating_add(1)
         }
-        if event.queued { total = metrics_add_wait(total, event.wait_ns) }
+        if event.queued { total = self.apply_wait(total, event.wait_ns) }
         let _ = self.totals.set(0, total)
     }
 
@@ -175,7 +279,7 @@ impl SqlHook for PoolMetrics {
         defer self.gate.unlock()
         let mut total = self.totals.index_get(0)
         if let Some(pool) = event.pool { total = self.apply_depth(total, pool) }
-        if let Some(wait) = event.pool_wait_ns { total = metrics_add_wait(total, wait) }
+        if let Some(wait) = event.pool_wait_ns { total = self.apply_wait(total, wait) }
         total.error_count = total.error_count.saturating_add(1)
         let _ = self.totals.set(0, total)
     }

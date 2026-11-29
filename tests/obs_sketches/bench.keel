@@ -1,0 +1,114 @@
+//! Deterministic 10^7-sample accuracy, merge, throughput, and allocation run.
+
+import x.obs
+import std.bytes.{Bytes}
+import std.fmt.{fmt_i64}
+import std.task.{monotonic_now_ns}
+
+extern "c" fn keel_rt_audit_alloc_total() -> i64
+
+const SAMPLE_COUNT: i64 = 10_000_000
+const HALF_SAMPLE_COUNT: i64 = 5_000_000
+const MAX_LATENCY_US: i64 = 3_600_000_000
+
+// Strictly increasing across the supported range, so exact quantiles can
+// be calculated from their ranks without storing or sorting the samples.
+fn latency_at_rank(rank: i64) -> i64 {
+    return 1 + (rank - 1) * (MAX_LATENCY_US - 1) / (SAMPLE_COUNT - 1)
+}
+
+fn exact_percentile(numerator: i64, denominator: i64) -> i64 {
+    return latency_at_rank((SAMPLE_COUNT * numerator + denominator - 1) / denominator)
+}
+
+fn check_relative_error(actual: i64, expected: i64, max_ppm: i64, label: String) -> void {
+    let difference = if actual >= expected { actual - expected } else { expected - actual }
+    let scaled_error = difference * 1_000_000
+    println(label ++ " actual=" ++ fmt_i64(actual) ++ " expected=" ++ fmt_i64(expected) ++
+        " error_ppm=" ++ fmt_i64(scaled_error / expected))
+    assert_msg(scaled_error <= expected * max_ppm, label ++ " exceeds relative error budget")
+}
+
+fn samples_per_second(elapsed_ns: i64) -> i64 {
+    let elapsed = if elapsed_ns <= 0 { 1 } else { elapsed_ns }
+    return SAMPLE_COUNT * 1_000_000_000 / elapsed
+}
+
+fn main() -> i64 {
+    assert_msg(sizeof[LatencyHistogram]() <= 4096, "histogram footprint")
+    assert_eq(sizeof[HyperLogLog](), 3072)
+
+    let mut histogram_left = LatencyHistogram.create()
+    let mut histogram_right = LatencyHistogram.create()
+    let mut hll_left = HyperLogLog.create()
+    let mut hll_right = HyperLogLog.create()
+    let mut strings = HyperLogLog.create()
+
+    let probe_before = unsafe { keel_rt_audit_alloc_total() }
+    let probe = Bytes.owned_with_capacity(64) catch |_| {
+        assert_msg(false, "allocate audit counter probe")
+        return 1
+    }
+    probe.destroy()
+    assert_msg(unsafe { keel_rt_audit_alloc_total() } > probe_before, "allocation audit detects a known allocation")
+
+    let allocation_before = unsafe { keel_rt_audit_alloc_total() }
+
+    let histogram_started = monotonic_now_ns()
+    let mut value = SAMPLE_COUNT
+    while value > HALF_SAMPLE_COUNT {
+        histogram_left.observe_us(latency_at_rank(value))
+        value -= 1
+    }
+    while value > 0 {
+        histogram_right.observe_us(latency_at_rank(value))
+        value -= 1
+    }
+    let histogram_elapsed = monotonic_now_ns() - histogram_started
+    histogram_left.merge(histogram_right)
+    let p50 = histogram_left.quantile(0.50)
+    let p90 = histogram_left.quantile(0.90)
+    let p99 = histogram_left.quantile(0.99)
+    let p999 = histogram_left.quantile(0.999)
+    let hll_started = monotonic_now_ns()
+    value = 0
+    while value < HALF_SAMPLE_COUNT {
+        hll_left.observe_u64(value as u64)
+        value += 1
+    }
+    while value < SAMPLE_COUNT {
+        hll_right.observe_u64(value as u64)
+        value += 1
+    }
+    let hll_elapsed = monotonic_now_ns() - hll_started
+    hll_left.merge(hll_right)
+    let estimate = hll_left.estimate()
+
+    strings.observe_str("distinct UTF-8 key: 独立的记录")
+    strings.observe_str("distinct UTF-8 key: 独立的记录")
+    let string_estimate = strings.estimate()
+
+    let allocation_delta = unsafe { keel_rt_audit_alloc_total() } - allocation_before
+
+    assert_eq(histogram_left.count(), SAMPLE_COUNT as u64)
+    assert_eq(histogram_left.min(), 1)
+    assert_eq(histogram_left.max(), MAX_LATENCY_US)
+    check_relative_error(p50, exact_percentile(1, 2), 10_000, "P50")
+    check_relative_error(p90, exact_percentile(9, 10), 10_000, "P90")
+    check_relative_error(p99, exact_percentile(99, 100), 10_000, "P99")
+    check_relative_error(p999, exact_percentile(999, 1000), 10_000, "P99.9")
+    check_relative_error(estimate as i64, SAMPLE_COUNT, 50_000, "HLL merged")
+    assert_eq(string_estimate, 1 as u64)
+    assert_eq(allocation_delta, 0)
+
+    println("LatencyHistogram bytes=" ++ fmt_i64(sizeof[LatencyHistogram]()) ++
+        " samples=" ++ fmt_i64(SAMPLE_COUNT) ++
+        " elapsed_ns=" ++ fmt_i64(histogram_elapsed) ++
+        " samples_per_sec=" ++ fmt_i64(samples_per_second(histogram_elapsed)))
+    println("HyperLogLog bytes=" ++ fmt_i64(sizeof[HyperLogLog]()) ++
+        " samples=" ++ fmt_i64(SAMPLE_COUNT) ++
+        " elapsed_ns=" ++ fmt_i64(hll_elapsed) ++
+        " samples_per_sec=" ++ fmt_i64(samples_per_second(hll_elapsed)))
+    println("post_init_allocations=" ++ fmt_i64(allocation_delta))
+    return 0
+}

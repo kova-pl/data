@@ -42,10 +42,11 @@ KEELC=/path/to/keelc ./scripts/test.sh
 ```
 
 Omit `KEELC` to use `keelc` from `PATH`. The runner builds the `x/sql` and
-`x/sqlite` native archives, runs 20 fixtures covering SQL types and scanning,
+`x/sqlite` native archives, runs the observability sketch tests in normal and
+`--sanitize=mem` modes, then runs 20 fixtures covering SQL types and scanning,
 connection pools, SQLite, PostgreSQL, MySQL protocol and compression, Redis
-Cluster/Sentinel/scripting/scans, Kafka, S3, NATS, and AMQP, and asserts zero
-`std.internal` or `keel/runtime/` header references.
+Cluster/Sentinel/scripting/scans, Kafka, S3, NATS, and AMQP. It also asserts
+zero `std.internal` or `keel/runtime/` header references.
 
 To build or run `x/sqlite` individually:
 
