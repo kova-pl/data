@@ -1,0 +1,171 @@
+//! Storage and pager contract for the copy-on-write MVCC key-value store.
+//!
+//! This file is a preflight interface. It defines the storage vocabulary and
+//! invariants used by later implementation waves; no page I/O, locking,
+//! durability, or recovery is implemented here.
+
+package x.kv
+
+import std.bytes.{ByteBuffer}
+
+/// Fixed page size for every current-format database file.
+pub const PAGE_SIZE: i64 = 4096
+/// Maximum encoded key length accepted by the tree and typed accessors.
+pub const MAX_KEY_BYTES: i64 = 67108864
+/// Maximum encoded value length accepted by the tree and typed accessors.
+pub const MAX_VALUE_BYTES: i64 = 67108864
+/// Maximum combined key and value length for one record.
+pub const MAX_RECORD_BYTES: i64 = 67108864
+/// Legacy import name retained for existing tree consumers.
+pub const MAX_RECORD_SIZE: i64 = MAX_RECORD_BYTES
+/// Number of alternating root slots reserved at the start of a database file.
+pub const ROOT_SLOT_COUNT: i64 = 2
+/// Supported on-disk format version. Compatibility is checked on every open.
+pub const FORMAT_VERSION: i64 = 1
+/// Largest addressable page ID exclusive bound for a version-1 database.
+pub const MAX_PAGE_COUNT: i64 = 2251799813685247
+
+/// Stable error surface shared by the consumer API and future storage backends.
+///
+/// `Unimplemented` is returned by every preflight operation whose observable
+/// behavior depends on page I/O, snapshots, transactions, persistence, or
+/// typed encoding. It is not a durability or concurrency guarantee.
+pub enum KvErr {
+    Io,
+    Busy,
+    Corrupt,
+    UnsupportedVersion,
+    Limit,
+    OutOfMemory,
+    FailedTransaction,
+    CommitUncertain,
+    BufferTooSmall,
+    Codec,
+    Unimplemented,
+}
+
+/// The page classes reserved by the current file format.
+pub enum PageKind {
+    Superblock,
+    Branch,
+    Leaf,
+    Overflow,
+}
+
+/// A zero-based page identifier. Page 0 and page 1 are the root slots.
+pub struct PageId {
+    pub value: i64,
+}
+
+impl PageId {
+    pub fn create(value: i64) -> PageId { return PageId { value: value } }
+}
+
+/// A committed root descriptor as stored in one of the two root slots.
+pub struct CommitRoot {
+    pub tx_id: i64,
+    pub root_page: PageId,
+    pub page_count: i64,
+}
+
+impl CommitRoot {
+    pub fn create(tx_id: i64, root_page: PageId, page_count: i64) -> CommitRoot {
+        return CommitRoot { tx_id: tx_id, root_page: root_page, page_count: page_count }
+    }
+}
+
+/// A page reference used by future copy-on-write allocation and reclaim code.
+pub struct PageRef {
+    pub page: PageId,
+}
+
+impl PageRef {
+    pub fn create(page: PageId) -> PageRef { return PageRef { page: page } }
+}
+
+/// Read and write individual pages. Implementations must validate the payload
+/// before use and must not publish a partially written page.
+pub trait PageStore {
+    fn page_size(self) -> i64
+    fn page_count(self) -> Result[i64, KvErr]
+    fn read_page(self, page: PageId) -> Result[ByteBuffer, KvErr]
+    fn write_page(self, page: PageId, data: ByteBuffer) -> Result[void, KvErr]
+    fn sync(self) -> Result[void, KvErr]
+}
+
+/// Read and publish alternating root slots. A successful publish observes the
+/// caller's committed root; a failed publish is ambiguous and leaves recovery
+/// to the next open.
+pub trait RootStore {
+    fn read_root(self, slot: i64) -> Result[Option[CommitRoot], KvErr]
+    fn publish_root(self, slot: i64, root: CommitRoot) -> Result[void, KvErr]
+    fn invalidate_root(self, slot: i64) -> Result[void, KvErr]
+}
+
+/// Configuration frozen for a storage instance.
+pub struct StorageConfig {
+    pub page_size: i64,
+    pub sync_on_commit: bool,
+}
+
+impl StorageConfig {
+    pub fn create(page_size: i64, sync_on_commit: bool) -> StorageConfig {
+        return StorageConfig { page_size: page_size, sync_on_commit: sync_on_commit }
+    }
+
+    pub fn defaults() -> StorageConfig {
+        return StorageConfig { page_size: PAGE_SIZE, sync_on_commit: true }
+    }
+}
+
+/// A conservative snapshot of storage state. Values are observations, not
+/// guarantees about concurrent writers.
+pub struct StorageStats {
+    pub page_count: i64,
+    pub retired_pages: i64,
+    pub oldest_reader_tx: i64,
+    pub current_tx: i64,
+}
+
+impl StorageStats {
+    pub fn empty() -> StorageStats {
+        return StorageStats { page_count: 0, retired_pages: 0, oldest_reader_tx: 0, current_tx: 0 }
+    }
+}
+
+/// Page allocation, root publication, and epoch-based reclaim.
+pub trait Storage {
+    fn config(self) -> StorageConfig
+    fn stats(self) -> StorageStats
+    fn read_root(self, slot: i64) -> Result[Option[CommitRoot], KvErr]
+    fn publish_root(self, slot: i64, root: CommitRoot) -> Result[void, KvErr]
+    fn reclaim(self, oldest_reader_tx: i64, fallback_tx: i64) -> Result[i64, KvErr]
+    fn close(self) -> void
+}
+
+/// Computes the little-endian CRC-32C stored in every page trailer.
+/// Preflight stub: always returns `KvErr.Unimplemented`.
+pub fn page_checksum(data: ByteBuffer) -> Result[u32, KvErr] {
+    return Err(KvErr.Unimplemented)
+}
+
+/// Fills the checksum trailer of a complete page image in place.
+/// Preflight stub: always returns `KvErr.Unimplemented`.
+pub fn seal_page(data: ByteBuffer) -> Result[void, KvErr] {
+    return Err(KvErr.Unimplemented)
+}
+
+/// Validates page framing, kind, bounds, and checksum.
+/// Preflight stub: always returns `KvErr.Unimplemented`.
+pub fn validate_page(data: ByteBuffer) -> Result[void, KvErr] {
+    return Err(KvErr.Unimplemented)
+}
+
+/// Selects the newest complete and valid root from the two root slots.
+/// Preflight stub: always returns `KvErr.Unimplemented`.
+pub fn validate_root_pair(
+    first: Option[CommitRoot],
+    second: Option[CommitRoot],
+) -> Result[Option[CommitRoot], KvErr] {
+    return Err(KvErr.Unimplemented)
+}
