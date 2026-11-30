@@ -1,0 +1,293 @@
+//! Minimal Arrow columnar-batch contract for SQL bulk interchange.
+//!
+//! This package locks the C Data ABI, the supported logical types, null
+//! semantics, and descriptor ownership. It is intentionally not a general
+//! Arrow implementation: IPC, dictionary arrays, chunked streams, schema
+//! metadata, and conversion engines are out of scope.
+//!
+//! The ABI can represent borrowed buffers, but this contract does not promise
+//! zero-copy export/import, allocation behaviour, throughput, or memory use.
+//! The validation and conversion entry points below are placeholders and
+//! always return ArrowError.NotImplemented in this wave.
+
+package x.arrow
+
+import std.bytes.{ByteBuffer, Bytes}
+
+pub const ARROW_ABI_VERSION: i64 = 1
+
+pub const ARROW_FLAG_DICTIONARY_ORDERED: i64 = 1
+pub const ARROW_FLAG_NULLABLE: i64 = 2
+pub const ARROW_FLAG_MAP_KEYS_SORTED: i64 = 4
+
+pub const ARROW_FORMAT_BOOL: String = "b"
+pub const ARROW_FORMAT_INT64: String = "l"
+pub const ARROW_FORMAT_FLOAT64: String = "g"
+pub const ARROW_FORMAT_TIMESTAMP_NS: String = "tsn:"
+pub const ARROW_FORMAT_UTF8_VIEW: String = "vu"
+pub const ARROW_FORMAT_BINARY_VIEW: String = "vz"
+pub const ARROW_FORMAT_STRUCT: String = "+s"
+pub const ARROW_FORMAT_DECIMAL128_PREFIX: String = "d:"
+pub const ARROW_FORMAT_DECIMAL128_SUFFIX: String = ",128"
+
+pub const ARROW_VIEW_BYTES: i64 = 16
+pub const ARROW_VIEW_INLINE_BYTES: i64 = 12
+
+pub enum ArrowError {
+    // The operation is part of the contract but has no implementation yet.
+    NotImplemented,
+    OutOfMemory,
+    InvalidShape,
+    InvalidBitmap,
+    InvalidView,
+    OutOfBounds,
+    InvalidSchema,
+    InvalidArrow,
+    UnsupportedType,
+    // A descriptor or buffer was used after its single release.
+    Released,
+}
+
+pub struct DecimalType {
+    pub precision: i32,
+    pub scale: i32,
+}
+
+// A signed two's-complement coefficient in little-endian Arrow storage. The
+// scale and precision belong to the field type, not to each value.
+@repr(.c)
+pub struct Decimal128 {
+    pub lo: u64,
+    pub hi: i64,
+}
+
+pub enum DataType {
+    Bool,
+    Int64,
+    Float64,
+    Decimal128(DecimalType),
+    TimestampNs,
+    Utf8View,
+    BinaryView,
+}
+
+pub type ColumnType = DataType
+pub type ArrowType = DataType
+
+pub struct Field {
+    pub name: String,
+    pub data_type: DataType,
+    pub nullable: bool,
+}
+
+pub type FieldSpec = Field
+
+// A positional schema. Child order is the batch's column order. Field names
+// must be valid UTF-8 and must not contain a NUL byte.
+@view
+pub struct Schema {
+    pub fields: []Field,
+}
+
+pub type SchemaSpec = Schema
+
+// Arrow's 16-byte Utf8View/BinaryView descriptor. The wire layout is a signed
+// 32-bit length followed by 12 payload bytes. For an inline value
+// (`0 <= len <= 12`), the payload is the complete value, zero-padded. For an
+// out-of-line value (`13 <= len <= INT32_MAX`), the payload starts with a
+// four-byte prefix, followed by little-endian signed 32-bit variadic-buffer
+// index and byte offset fields. All three signed fields must be in
+// `0..=INT32_MAX` for a valid live slot. Null-slot payloads may be arbitrary.
+@repr(.c)
+pub struct View {
+    pub len: i32,
+    pub payload: [12]u8,
+}
+
+pub type StringView = View
+pub type BinaryView = View
+
+// An LSB-first validity bitmap copied from a borrowed byte slice. Bit one
+// means valid and bit zero means null. Readers ignore the final byte's unused
+// high bits; producers should zero them. `bit_len` is the number of logical
+// rows represented by a present bitmap. An absent bitmap is represented by an
+// empty slice with zero bit length. A present bitmap requires a positive bit
+// length and a slice covering every byte needed by that length. Construction
+// copies the bytes; call destroy once when the bitmap is no longer needed.
+pub struct NullBitmap {
+    bytes: ByteBuffer,
+    bit_len: i64,
+}
+
+impl NullBitmap {
+    // Construct an absent bitmap from an empty slice and zero bit length, or a
+    // present bitmap whose slice covers the declared positive logical row count.
+    pub fn from_bytes(bytes: []u8, bit_len: i64) -> Result[NullBitmap, ArrowError] {
+        if bit_len < 0 || (bit_len == 0 && bytes.len != 0) { return Err(ArrowError.InvalidBitmap) }
+        let mut byte_len = 0
+        if bit_len > 0 {
+            let needed = bit_len / 8 + (if bit_len % 8 == 0 { 0 } else { 1 })
+            if bytes.len < needed { return Err(ArrowError.InvalidBitmap) }
+            byte_len = needed
+        }
+        let bitmap = Bytes.owned_with_capacity(byte_len) catch |_| { return Err(ArrowError.OutOfMemory) }
+        let mut i = 0
+        while i < byte_len {
+            bitmap.push_byte(bytes[i]) catch |_| {
+                bitmap.destroy()
+                return Err(ArrowError.OutOfMemory)
+            }
+            i += 1
+        }
+        return Ok(NullBitmap { bytes: bitmap, bit_len: bit_len })
+    }
+
+    // Logical rows represented by a present bitmap, or zero when absent.
+    pub fn bit_len(self) -> i64 { return self.bit_len }
+
+    pub fn byte_len(self) -> i64 {
+        if self.bit_len <= 0 { return 0 }
+        return self.bit_len / 8 + (if self.bit_len % 8 == 0 { 0 } else { 1 })
+    }
+
+    pub fn is_valid(self, row: i64) -> Option[bool] {
+        if self.bit_len <= 0 || row < 0 || row >= self.bit_len { return None }
+        let byte = self.bytes.at(row / 8) orelse { return None }
+        let bit = (byte >> ((row % 8) as u8)) & 1
+        return Some(bit != 0)
+    }
+
+    pub fn destroy(self) -> void { self.bytes.destroy() }
+}
+
+// A batch either has no nulls or has one validity bitmap shared by its rules:
+// `null_count == 0` means no bitmap is required; `null_count == -1` means the
+// producer did not count nulls; a non-negative count must equal the number of
+// zero bits in the logical row range. A Bitmap variant owns its copy; destroy
+// the contained NullBitmap once when it is no longer needed.
+pub enum Validity {
+    AllValid,
+    Bitmap(NullBitmap),
+}
+
+// The exact Arrow C Data schema descriptor. A descriptor is live while
+// `release` is non-null; `private_data` is producer-defined and may be null.
+// The callback is represented as an opaque function pointer in Keel;
+// native/arrow.h exposes its exact C signature. A consumer invokes release only
+// on a live root descriptor it owns, exactly once. Child descriptors are owned
+// by their root and must not be released independently; the root callback owns
+// them and must set its own `release` to null before releasing its children and
+// private data.
+@repr(.c)
+pub struct ArrowSchema {
+    pub format: *mut u8,
+    pub name: *mut u8,
+    pub metadata: *mut u8,
+    pub flags: i64,
+    pub n_children: i64,
+    pub children: *mut * mut ArrowSchema,
+    pub dictionary: *mut ArrowSchema,
+    pub release: *mut void,
+    pub private_data: *mut void,
+}
+
+// The exact Arrow C Data array descriptor. The root struct array has format
+// "+s", one buffer (the root validity bitmap), and one child per field. Child
+// layouts are fixed-width (two buffers) or view (validity, views, variadic
+// payloads, then a trailing int64 size table). Dictionary arrays are rejected.
+@repr(.c)
+pub struct ArrowArray {
+    pub length: i64,
+    pub null_count: i64,
+    pub offset: i64,
+    pub n_buffers: i64,
+    pub n_children: i64,
+    pub buffers: *mut * mut void,
+    pub children: *mut * mut ArrowArray,
+    pub dictionary: *mut ArrowArray,
+    pub release: *mut void,
+    pub private_data: *mut void,
+}
+
+// A borrowed root schema/array pair. It owns neither descriptor and must not be
+// retained after the producer releases either one. A consumer never releases a
+// borrowed root. Both pointers must refer to live, validated descriptors for the
+// duration of a consumer callback.
+pub struct Batch {
+    pub schema: *mut ArrowSchema,
+    pub array: *mut ArrowArray,
+}
+
+pub type BatchView = Batch
+
+// A sink borrows the batch only for the duration of the call. Returning does
+// not transfer either descriptor. A sink that needs the data beyond the call
+// must copy it or acquire an explicitly documented retained owner.
+pub type BatchSink = fn(ref Batch) -> Result[void, ArrowError]
+
+// Wrap an already validated pair without taking ownership. This helper does no
+// validation by itself; call validate_batch first when descriptors cross a
+// trust boundary.
+pub fn borrow_batch(schema: *mut ArrowSchema, array: *mut ArrowArray) -> Batch {
+    return Batch { schema: schema, array: array }
+}
+
+// Validate a borrowed pair against this contract. Placeholder in this wave.
+pub fn validate_batch(batch: ref Batch) -> Result[void, ArrowError] {
+    return Err(ArrowError.NotImplemented)
+}
+
+// Validate caller-owned descriptors and return a borrowed view. Descriptors
+// remain owned by the caller on both success and failure; import never moves or
+// releases them. `sizes` supplies actual byte capacities in root-first order,
+// starting with the root validity buffer and then each child's buffers,
+// including the trailing variadic size table. `schema_children_len` and
+// `array_children_len` are the readable slot counts of the two child tables.
+// Placeholder in this wave.
+pub fn import_batch(schema: *mut ArrowSchema, array: *mut ArrowArray,
+    sizes: *mut i64, n_sizes: i64, schema_children_len: i64,
+    array_children_len: i64,
+) -> Result[Batch, ArrowError] {
+    return Err(ArrowError.NotImplemented)
+}
+
+// Equivalent to import_batch. Descriptors remain caller-owned.
+pub fn import_batch_checked(schema: *mut ArrowSchema, array: *mut ArrowArray,
+    sizes: *mut i64, n_sizes: i64, schema_children_len: i64,
+    array_children_len: i64,
+) -> Result[Batch, ArrowError] {
+    return import_batch(schema, array, sizes, n_sizes, schema_children_len, array_children_len)
+}
+
+// Import a pair whose producer guarantees readable descriptors, child tables,
+// strings, and buffers of the declared sizes. The producer still owns both
+// descriptors. Placeholder in this wave.
+pub fn import_batch_trusted(schema: *mut ArrowSchema,
+    array: *mut ArrowArray,
+) -> Result[Batch, ArrowError] {
+    return Err(ArrowError.NotImplemented)
+}
+
+// Populate caller-owned descriptors from a borrowed batch. On success the
+// caller becomes responsible for both new root descriptors and must release
+// each exactly once; on failure both remain zero-initialized and caller-owned.
+// Placeholder in this wave.
+pub fn export_batch(batch: ref Batch, schema: *mut ArrowSchema,
+    array: *mut ArrowArray,
+) -> Result[void, ArrowError] {
+    return Err(ArrowError.NotImplemented)
+}
+
+// Release a live schema root owned by the caller. Placeholder in this wave.
+// Root callbacks handle their children; callers must not release child
+// descriptors separately.
+pub fn release_schema(schema: *mut ArrowSchema) -> Result[void, ArrowError] {
+    return Err(ArrowError.NotImplemented)
+}
+
+// Release a live array root owned by the caller. Placeholder in this wave.
+// Root callbacks handle their children and owned buffers; callers must not
+// release child descriptors separately.
+pub fn release_array(array: *mut ArrowArray) -> Result[void, ArrowError] {
+    return Err(ArrowError.NotImplemented)
+}
