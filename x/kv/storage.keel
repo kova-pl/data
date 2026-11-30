@@ -61,7 +61,11 @@ impl PageId {
     pub fn create(value: i64) -> PageId { return PageId { value: value } }
 }
 
-/// A committed root descriptor as stored in one of the two root slots.
+/// An untrusted root descriptor decoded from one of the two root slots.
+///
+/// A descriptor carries no proof that its slot checksum, format version,
+/// slot binding, root page checksum, or reachable tree is valid. It MUST be
+/// passed through `validate_root` before it can become a `VerifiedRoot`.
 pub struct CommitRoot {
     pub tx_id: i64,
     pub root_page: PageId,
@@ -69,9 +73,28 @@ pub struct CommitRoot {
 }
 
 impl CommitRoot {
+    /// Builds a descriptor from caller-supplied values only. This does not
+    /// read, checksum, or otherwise validate a root slot.
     pub fn create(tx_id: i64, root_page: PageId, page_count: i64) -> CommitRoot {
         return CommitRoot { tx_id: tx_id, root_page: root_page, page_count: page_count }
     }
+}
+
+/// An opaque root proof produced only by `validate_root`.
+///
+/// The descriptor field is private: consumers cannot fabricate a proof from a
+/// bare `CommitRoot`, and `validate_root_pair` accepts only this type.
+pub struct VerifiedRoot {
+    slot: i64,
+    root: CommitRoot,
+}
+
+impl VerifiedRoot {
+    /// Returns the validated descriptor. The proof itself remains owned.
+    pub fn descriptor(self) -> CommitRoot { return self.root }
+
+    /// Returns the root slot (`0` or `1`) validated by `validate_root`.
+    pub fn slot(self) -> i64 { return self.slot }
 }
 
 /// A page reference used by future copy-on-write allocation and reclaim code.
@@ -97,6 +120,8 @@ pub trait PageStore {
 /// caller's committed root; a failed publish is ambiguous and leaves recovery
 /// to the next open.
 pub trait RootStore {
+    /// Returns an untrusted descriptor for one slot. `Some` does not imply
+    /// that the slot or its reachable tree is complete or valid.
     fn read_root(self, slot: i64) -> Result[Option[CommitRoot], KvErr]
     fn publish_root(self, slot: i64, root: CommitRoot) -> Result[void, KvErr]
     fn invalidate_root(self, slot: i64) -> Result[void, KvErr]
@@ -137,7 +162,10 @@ impl StorageStats {
 pub trait Storage {
     fn config(self) -> StorageConfig
     fn stats(self) -> StorageStats
+    /// Returns an untrusted descriptor for one slot; see `RootStore.read_root`.
     fn read_root(self, slot: i64) -> Result[Option[CommitRoot], KvErr]
+    /// Acquires a page-backed proof for one slot; see `validate_root`.
+    fn validate_root(self, slot: i64) -> Result[Option[VerifiedRoot], KvErr]
     fn publish_root(self, slot: i64, root: CommitRoot) -> Result[void, KvErr]
     fn reclaim(self, oldest_reader_tx: i64, fallback_tx: i64) -> Result[i64, KvErr]
     fn close(self) -> void
@@ -161,11 +189,43 @@ pub fn validate_page(data: ByteBuffer) -> Result[void, KvErr] {
     return Err(KvErr.Unimplemented)
 }
 
-/// Selects the newest complete and valid root from the two root slots.
+/// Validates one root slot against the backing pages.
+///
+/// The function reads the superblock in `slot` through `pages`; the caller
+/// cannot supply a descriptor. It rejects a checksum, format-version, slot,
+/// transaction-ID, or page-bound mismatch. It also reads the decoded
+/// `root_page` and validates the root page and every reachable tree page,
+/// including overflow links. `Ok(None)` marks a missing, torn, corrupt, or
+/// incomplete slot. `Err(KvErr.UnsupportedVersion)` is terminal for the file
+/// and MUST be propagated rather than folded into `Ok(None)`. Other errors
+/// propagate unchanged.
+///
 /// Preflight stub: always returns `KvErr.Unimplemented`.
+pub fn validate_root(
+    pages: dyn PageStore,
+    slot: i64,
+) -> Result[Option[VerifiedRoot], KvErr] {
+    return Err(KvErr.Unimplemented)
+}
+
+/// Selects the newest complete and valid root from verified slot proofs.
+///
+/// `first` and `second` MUST come from `validate_root` for slots `0` and `1`
+/// respectively; a bare `CommitRoot` cannot be passed here. `None` values mark
+/// invalid slots and do not suppress an otherwise valid slot. If neither slot
+/// is valid, the result is `Err(KvErr.Corrupt)`. Two proofs from the same slot
+/// or two valid roots with the same transaction ID are also
+/// `Err(KvErr.Corrupt)` rather than an arbitrary choice.
+///
+/// `validate_root` MUST be called for both slots before this selector and its
+/// errors propagated; `KvErr.UnsupportedVersion` from either slot is terminal
+/// and is never represented as a valid proof.
+///
+/// Preflight stub: always returns `KvErr.Unimplemented` without inspecting
+/// the proofs.
 pub fn validate_root_pair(
-    first: Option[CommitRoot],
-    second: Option[CommitRoot],
-) -> Result[Option[CommitRoot], KvErr] {
+    first: Option[VerifiedRoot],
+    second: Option[VerifiedRoot],
+) -> Result[Option[VerifiedRoot], KvErr] {
     return Err(KvErr.Unimplemented)
 }

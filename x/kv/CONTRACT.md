@@ -26,7 +26,9 @@ In this preflight, `Database.open`, `begin_read`, `begin_write`, every
 tree/transaction accessor, typed decode, page checksum/seal/validate, and
 root selection return `KvErr.Unimplemented`. Pure constructors such as
 `TableDef.create`, `StorageConfig.defaults`, and `CommitRoot.create` carry
-caller data only. They neither allocate storage nor promise later success.
+caller data only. They neither allocate storage nor promise later success;
+`CommitRoot.create` in particular builds an untrusted descriptor, not a
+validated root.
 
 ## 2. Public surface
 
@@ -43,12 +45,15 @@ caller data only. They neither allocate storage nor promise later success.
 | `KvErr` | Stable error taxonomy in section 7. `KvError` aliases it. |
 | `PageKind` | `Superblock`, `Branch`, `Leaf`, `Overflow`; each valid page declares exactly one kind. |
 | `PageId`, `PageRef` | Zero-based page identity; pages `0` and `1` are the two root slots. Page ID `0` inside a tree ALSO means the empty root; tree pages therefore start at `2`. |
-| `CommitRoot` | `tx_id`, root page, and exclusive page-count limit for one committed root. |
+| `CommitRoot` | Untrusted `tx_id`, root page, and exclusive page-count descriptor decoded from one root slot. It is not validation evidence. |
+| `VerifiedRoot` | Opaque proof produced only by page-backed `validate_root`; has private descriptor state, a `descriptor()` accessor, and its slot. |
 | `StorageConfig` | Page size (must equal `PAGE_SIZE`) and the commit-sync policy. |
 | `StorageStats` | Observable counters: allocated pages, retired pages, oldest registered reader epoch, current committed epoch. |
 | `PageStore` | Read/write one whole page and sync. Implementations validate before use. |
-| `RootStore` | Read, publish, or invalidate one root slot. |
-| `Storage` | Expose config/stats, root slot access, epoch reclaim, and close. |
+| `RootStore` | Read, publish, or invalidate one root slot; `read_root` returns an untrusted descriptor. |
+| `validate_root` | Page-backed read of one slot, root page, and reachable tree; returns `VerifiedRoot` or `None`. Preflight returns `Unimplemented`. |
+| `validate_root_pair` | Accepts only `VerifiedRoot` proofs and selects the newest verified root. Preflight returns `Unimplemented`. |
+| `Storage` | Expose config/stats, root slot access, epoch reclaim, verified-root acquisition, and close. |
 
 All storage traits are interface declarations only. No concrete pager or
 filesystem backend exists in preflight.
@@ -146,6 +151,13 @@ bad child fence, out-of-order keys, or invalid overflow linkage.
 `page_checksum`, `seal_page`, and `validate_page` are frozen entry points but
 return `Unimplemented` in preflight.
 
+`CommitRoot` values contain no validation evidence. `VerifiedRoot` has private
+state and no public constructor, so consumers outside `x.kv` cannot fabricate
+a proof. Later implementation code in `x.kv` that constructs `VerifiedRoot`
+MUST do so only in `validate_root`, after reading the backing pages. Root pair
+selection MUST accept only `VerifiedRoot` proofs; validating a bare descriptor
+in isolation is insufficient.
+
 ### 5.2 Root slots and two-root publication
 
 - The file reserves slots `0` and `1`. Each future superblock records the
@@ -161,8 +173,16 @@ return `Unimplemented` in preflight.
   contains a complete valid root, opening returns `KvErr.Corrupt`. A newer
   valid root supersedes a damaged older root. A version mismatch returns
   `KvErr.UnsupportedVersion`.
-- `validate_root_pair` selects the newest complete root. Invalid slot contents
-  do not suppress an otherwise valid slot; two invalid slots are
+- `validate_root(pages, slot)` reads the superblock slot through the backing
+  `PageStore`, validates its checksum, version, slot and transaction binding,
+  then validates the root page and every reachable page. `Ok(None)` or
+  `Err(KvErr.Corrupt)` marks that slot invalid; `UnsupportedVersion` and other
+  errors propagate. It returns a `VerifiedRoot` proof only after full
+  validation.
+- `validate_root_pair(first, second)` accepts only `VerifiedRoot` proofs from
+  `validate_root` and selects the newest one. Invalid slot contents do not
+  suppress an otherwise valid slot; two invalid slots, two proofs from the
+  same slot, or equal transaction IDs across two valid slots are
   `KvErr.Corrupt`. It MUST NOT use a partially written or unvalidated root.
 
 ### 5.3 Durability and recovery
@@ -249,6 +269,15 @@ Additional rules:
 - **Read-only compatibility.** `storage.keel` uses names that can coexist with
   future pager/tree implementation files. No legacy private type name is
   exported through public construction.
+- **Root-selection hardening.** `VerifiedRoot`, `validate_root`, and the
+  proof-only `validate_root_pair` are additive storage exports. `CommitRoot`
+  remains an importable untrusted descriptor; no legacy consumer calls root
+  selection.
+- **Root-selection compatibility.** This changes the preflight
+  `validate_root_pair` signature from descriptor inputs to proof-only inputs.
+  No legacy fixture calls it, and `CommitRoot` remains constructible for
+  non-selection uses. Future implementation code must route slot selection
+  through `validate_root` and must not reintroduce a descriptor-only selector.
 
 ## 9. Validation record
 
@@ -259,7 +288,10 @@ keelc check x/kv/kv.keel
 keelc check x/kv/storage.keel
 ```
 
-Both owned interface files check cleanly. A temporary consumer fixture importing
+Both owned interface files check cleanly. The root-selection surface was also
+checked after adding `VerifiedRoot`: `validate_root_pair` now accepts only
+opaque proofs and cannot be called with two bare `CommitRoot` descriptors. A
+temporary consumer fixture importing
 `x.kv.{Database, KvErr, TableDef, PAGE_SIZE}` also checked and ran cleanly,
 observing `KvErr.Unimplemented` from `Database.open`.
 
@@ -276,10 +308,10 @@ would assert unimplemented persistence semantics.
 
 The local acceptance attempt reached and passed the native SQL/SQLite builds,
 `tests/test_rt_sqlite.cpp`, all three sketch tests in normal and
-`--sanitize=mem` modes, and the initial SQLite fixtures. It then stopped in
-`x_sql_pool_demo` with the pre-existing PostgreSQL listen runtime trap; that
-fixture failure is outside the owned files and `x.kv` is not imported by that
-path.
+`--sanitize=mem` modes, `x_sqlite_demo`, `x_sqlite_prod_demo`, and
+`x_sql_pool_demo`. It then stopped in `x_sql_hook_demo` with the pre-existing
+PostgreSQL listen runtime trap; that fixture failure is outside the owned
+files and `x.kv` is not imported by that path.
 
 A directory-wide `keelc check x/kv` also visits legacy implementation files
 outside this write set; legacy `table.keel` references `ReadTxn` without a
