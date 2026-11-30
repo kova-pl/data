@@ -1,0 +1,185 @@
+//! Version 1 page images shared by the pager and recovery walk.
+
+package x.kv
+
+import storage
+import std.bytes.{Bytes, ByteBuffer}
+
+const PAGE_TRAILER: i64 = PAGE_SIZE - 4
+const ROOT_MAGIC: u64 = 0x0031564b4c45454b // "KEELKV1\0"
+const PAGE_HEADER_BYTES: i64 = 16
+const LEAF_RECORD_BYTES: i64 = 80
+const BRANCH_LINK_BYTES: i64 = 16
+const RECORD_INLINE_BYTES: i64 = 64
+const OVERFLOW_PAYLOAD_BYTES: i64 = PAGE_TRAILER - PAGE_HEADER_BYTES
+const OVERFLOW_MARKER: u64 = 0xffffffff
+const PAGE_MAX_CELLS: i64 = 49
+const PAGE_MIN_CELLS: i64 = 24
+const PAGE_MAX_LEVEL: i64 = 16
+
+struct PageFrame {
+    kind: PageKind,
+    level: i64,
+    count: i64,
+}
+
+fn page_byte(data: ByteBuffer, offset: i64) -> u8 {
+    return data.at(offset) orelse 0
+}
+
+// The caller has checked that the entire field is within the page image.
+fn page_word(data: ByteBuffer, offset: i64, width: i64) -> u64 {
+    let mut word: u64 = 0
+    for index in 0..width {
+        word |= (page_byte(data, offset + index) as u64) << ((8 * index) as u64)
+    }
+    return word
+}
+
+fn set_page_word(data: ByteBuffer, offset: i64, width: i64, mut word: u64) -> Result[void, KvErr] {
+    for index in 0..width {
+        data.set(offset + index, word as u8) catch |_| { return Err(KvErr.Corrupt) }
+        word >>= 8
+    }
+    return Ok(void)
+}
+
+fn new_page_image() -> Result[ByteBuffer, KvErr] {
+    let data = Bytes.owned_with_capacity(PAGE_SIZE) catch |_| { return Err(KvErr.OutOfMemory) }
+    data.set_len(PAGE_SIZE)
+    return Ok(data)
+}
+
+fn page_image_checksum(data: ByteBuffer) -> Result[u32, KvErr] {
+    if data.len() != PAGE_SIZE { return Err(KvErr.Corrupt) }
+    // Reflected Castagnoli (0x82f63b78), advancing four bits per lookup.
+    let table: [16]u32 = [
+        0x00000000, 0x105ec76f, 0x20bd8ede, 0x30e349b1,
+        0x417b1dbc, 0x5125dad3, 0x61c69362, 0x7198540d,
+        0x82f63b78, 0x92a8fc17, 0xa24bb5a6, 0xb21572c9,
+        0xc38d26c4, 0xd3d3e1ab, 0xe330a81a, 0xf36e6f75,
+    ]
+    let mut crc: u32 = 0xffffffff
+    for index in 0..PAGE_TRAILER {
+        crc ^= page_byte(data, index) as u32
+        crc = (crc >> 4) ^ table[(crc & 15) as i64]
+        crc = (crc >> 4) ^ table[(crc & 15) as i64]
+    }
+    return Ok(~crc)
+}
+
+fn seal_page_image(data: ByteBuffer) -> Result[void, KvErr] {
+    let crc = try page_image_checksum(data)
+    return set_page_word(data, PAGE_TRAILER, 4, crc as u64)
+}
+
+fn check_page_trailer(data: ByteBuffer) -> Result[void, KvErr] {
+    let crc = try page_image_checksum(data)
+    if page_word(data, PAGE_TRAILER, 4) != crc as u64 { return Err(KvErr.Corrupt) }
+    return Ok(void)
+}
+
+fn tree_page_id(id: i64, limit: i64) -> bool {
+    return id >= ROOT_SLOT_COUNT && id < limit
+}
+
+fn check_root_descriptor(root: CommitRoot, slot: i64, limit: i64) -> Result[void, KvErr] {
+    if slot < 0 || slot >= ROOT_SLOT_COUNT || root.tx_id < 0 ||
+        root.tx_id % ROOT_SLOT_COUNT != slot ||
+        root.page_count < ROOT_SLOT_COUNT || root.page_count > limit ||
+        (root.root_page.value != 0 && !tree_page_id(root.root_page.value, root.page_count)) ||
+        (root.tx_id == 0 && root.root_page.value != 0) {
+        return Err(KvErr.Corrupt)
+    }
+    return Ok(void)
+}
+
+fn parse_superblock(data: ByteBuffer, slot: i64, limit: i64) -> Result[CommitRoot, KvErr] {
+    if page_word(data, 0, 8) != ROOT_MAGIC { return Err(KvErr.Corrupt) }
+    if page_word(data, 8, 4) != FORMAT_VERSION as u64 { return Err(KvErr.UnsupportedVersion) }
+    if page_word(data, 12, 4) != slot as u64 { return Err(KvErr.Corrupt) }
+    let root = CommitRoot.create(
+        page_word(data, 16, 8) as i64,
+        PageId.create(page_word(data, 24, 8) as i64),
+        page_word(data, 32, 8) as i64,
+    )
+    try check_root_descriptor(root, slot, limit)
+    return Ok(root)
+}
+
+fn read_superblock(data: ByteBuffer, slot: i64, limit: i64) -> Result[CommitRoot, KvErr] {
+    try check_page_trailer(data)
+    return parse_superblock(data, slot, limit)
+}
+
+fn write_superblock(root: CommitRoot, limit: i64) -> Result[ByteBuffer, KvErr] {
+    if root.page_count > MAX_PAGE_COUNT { return Err(KvErr.Limit) }
+    let slot = root.tx_id % ROOT_SLOT_COUNT
+    try check_root_descriptor(root, slot, limit)
+    let data = try new_page_image()
+    errdefer data.destroy()
+    try set_page_word(data, 0, 8, ROOT_MAGIC)
+    try set_page_word(data, 8, 4, FORMAT_VERSION as u64)
+    try set_page_word(data, 12, 4, slot as u64)
+    try set_page_word(data, 16, 8, root.tx_id as u64)
+    try set_page_word(data, 24, 8, root.root_page.value as u64)
+    try set_page_word(data, 32, 8, root.page_count as u64)
+    try seal_page_image(data)
+    return Ok(data)
+}
+
+fn leaf_cell_offset(index: i64) -> i64 { return PAGE_HEADER_BYTES + index * LEAF_RECORD_BYTES }
+fn branch_cell_offset(index: i64) -> i64 { return PAGE_HEADER_BYTES + index * BRANCH_LINK_BYTES }
+
+fn parse_tree_frame(data: ByteBuffer, limit: i64) -> Result[PageFrame, KvErr] {
+    let marker = page_word(data, 0, 4)
+    let count = page_word(data, 4, 4) as i64
+    if marker == OVERFLOW_MARKER {
+        let next = page_word(data, 8, 8) as i64
+        if count < 1 || count > OVERFLOW_PAYLOAD_BYTES ||
+            (next != 0 && (count != OVERFLOW_PAYLOAD_BYTES || !tree_page_id(next, limit))) {
+            return Err(KvErr.Corrupt)
+        }
+        return Ok(PageFrame { kind: PageKind.Overflow, level: -1, count: count })
+    }
+    if marker > PAGE_MAX_LEVEL as u64 || count < 1 || count > PAGE_MAX_CELLS ||
+        page_word(data, 8, 8) != 0 {
+        return Err(KvErr.Corrupt)
+    }
+    if marker == 0 {
+        for index in 0..count {
+            let cell = leaf_cell_offset(index)
+            let size = page_word(data, cell, 4) + page_word(data, cell + 4, 4)
+            let next = page_word(data, cell + 8, 8) as i64
+            if size > MAX_RECORD_BYTES as u64 ||
+                (size > RECORD_INLINE_BYTES as u64) != (next != 0) ||
+                (next != 0 && !tree_page_id(next, limit)) {
+                return Err(KvErr.Corrupt)
+            }
+        }
+        return Ok(PageFrame { kind: PageKind.Leaf, level: 0, count: count })
+    }
+    for index in 0..count {
+        let cell = branch_cell_offset(index)
+        if !tree_page_id(page_word(data, cell, 8) as i64, limit) ||
+            !tree_page_id(page_word(data, cell + 8, 8) as i64, limit) {
+            return Err(KvErr.Corrupt)
+        }
+    }
+    return Ok(PageFrame { kind: PageKind.Branch, level: marker as i64, count: count })
+}
+
+fn read_tree_frame(data: ByteBuffer, limit: i64) -> Result[PageFrame, KvErr] {
+    try check_page_trailer(data)
+    return parse_tree_frame(data, limit)
+}
+
+fn validate_page_image(data: ByteBuffer) -> Result[void, KvErr] {
+    try check_page_trailer(data)
+    if page_word(data, 0, 8) == ROOT_MAGIC {
+        let _ = try parse_superblock(data, page_word(data, 12, 4) as i64, MAX_PAGE_COUNT)
+    } else {
+        let _ = try parse_tree_frame(data, MAX_PAGE_COUNT)
+    }
+    return Ok(void)
+}
