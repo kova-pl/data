@@ -1,0 +1,179 @@
+//! Fixed-footprint histogram for clamped latency samples.
+
+package x.kv
+
+const BUCKET_COUNT: i64 = 967
+const ANCHOR_STRIDE: i64 = 19
+const ANCHOR_COUNT: i64 = 51
+const MIN_LATENCY_US: i64 = 1
+const MAX_LATENCY_US: i64 = 3_600_000_000
+const MAX_COUNT: u64 = 0xffffffffffffffff
+
+/// Allocation-free histogram with an 8 KiB footprint bound. It reports the
+/// nearest-rank sample in microseconds with at most 1% relative error on the
+/// clamped domain, provided every bucket weight is representable.
+pub struct LatencyHistogram {
+    buckets: [967]u64,
+    anchors: [51]u32,
+    retained: u128,
+    overflow: u64,
+    min_us: i64,
+    max_us: i64,
+}
+
+impl LatencyHistogram {
+    @no_alloc pub fn create() -> LatencyHistogram {
+        let mut histogram = LatencyHistogram {
+            buckets: [0 as u64; 967],
+            anchors: [0 as u32; 51],
+            retained: 0,
+            overflow: 0,
+            min_us: 0,
+            max_us: 0,
+        }
+        let mut lower = MIN_LATENCY_US
+        for index in 0..BUCKET_COUNT {
+            if index % ANCHOR_STRIDE == 0 {
+                histogram.anchors[index / ANCHOR_STRIDE] = lower as u32
+            }
+            lower = bucket_upper(lower) + 1
+        }
+        return histogram
+    }
+
+    /// Records one sample, clamped to the inclusive range [1 us, 1 hour].
+    @no_alloc pub fn observe_us(mut self, value_us: i64) -> void {
+        let value = if value_us < MIN_LATENCY_US {
+            MIN_LATENCY_US
+        } else if value_us > MAX_LATENCY_US {
+            MAX_LATENCY_US
+        } else {
+            value_us
+        }
+        let bucket = self.bucket_for(value)
+        self.add_weight(bucket, 1)
+        self.extend_extrema(value, value)
+    }
+
+    /// Converts to whole microseconds before clamping and recording.
+    @no_alloc pub fn observe_ns(mut self, value_ns: i64) -> void {
+        self.observe_us(value_ns / 1_000)
+    }
+
+    /// Total observations, including dropped bucket weight, capped at u64 max.
+    @no_alloc pub fn count(self) -> u64 {
+        let total = self.retained + self.overflow as u128
+        if total > MAX_COUNT as u128 { return MAX_COUNT }
+        return total as u64
+    }
+
+    /// True once the total observation count exceeds u64 max.
+    @no_alloc pub fn saturated(self) -> bool {
+        return self.retained > MAX_COUNT as u128 || self.overflow != 0
+    }
+
+    /// Observations beyond their individual bucket's capacity, capped at u64 max.
+    @no_alloc pub fn dropped(self) -> u64 { return self.overflow }
+
+    /// Exact clamped minimum, or zero for an empty histogram.
+    @no_alloc pub fn min(self) -> i64 { return self.min_us }
+
+    /// Exact clamped maximum, or zero for an empty histogram.
+    @no_alloc pub fn max(self) -> i64 { return self.max_us }
+
+    /// Returns zero for an empty histogram or for NaN. Values of q at or below
+    /// zero select the minimum, and values at or above one select the maximum.
+    /// Interior ranks use the retained weights when dropped() is nonzero.
+    @no_alloc pub fn quantile(self, q: f64) -> i64 {
+        if self.retained == 0 || q != q { return 0 }
+        if q <= 0.0 { return self.min_us }
+        if q >= 1.0 { return self.max_us }
+
+        let rank = quantile_rank(q, self.retained)
+        let mut cumulative: u128 = 0
+        let mut lower = MIN_LATENCY_US
+        for index in 0..BUCKET_COUNT {
+            cumulative += self.buckets[index] as u128
+            if cumulative >= rank {
+                let estimate = bucket_estimate(lower)
+                if estimate < self.min_us { return self.min_us }
+                if estimate > self.max_us { return self.max_us }
+                return estimate
+            }
+            lower = bucket_upper(lower) + 1
+        }
+        return self.max_us
+    }
+
+    /// Adds bucket weights and extrema. Excess weight from a full bucket stays
+    /// in dropped(), so repeated merges preserve the saturation information.
+    @no_alloc pub fn merge(mut self, other: LatencyHistogram) -> void {
+        if other.retained == 0 { return }
+        for index in 0..BUCKET_COUNT {
+            self.add_weight(index, other.buckets[index])
+        }
+        self.overflow = self.overflow.saturating_add(other.overflow)
+        self.extend_extrema(other.min_us, other.max_us)
+    }
+
+    @no_alloc fn add_weight(mut self, index: i64, weight: u64) -> void {
+        let previous = self.buckets[index]
+        let next = previous.saturating_add(weight)
+        let added = next - previous
+        self.buckets[index] = next
+        self.retained += added as u128
+        self.overflow = self.overflow.saturating_add(weight - added)
+    }
+
+    @no_alloc fn extend_extrema(mut self, low: i64, high: i64) -> void {
+        if self.min_us == 0 || low < self.min_us { self.min_us = low }
+        if high > self.max_us { self.max_us = high }
+    }
+
+    @no_alloc fn bucket_for(self, value: i64) -> i64 {
+        // The first 98 buckets each contain one integer latency.
+        if value <= 98 { return value - 1 }
+        let mut left = 0
+        let mut right = ANCHOR_COUNT - 1
+        while left < right {
+            let middle = (left + right + 1) / 2
+            if self.anchors[middle] as i64 <= value { left = middle } else { right = middle - 1 }
+        }
+        let mut index = left * ANCHOR_STRIDE
+        let mut lower = self.anchors[left] as i64
+        let mut upper = bucket_upper(lower)
+        while value > upper {
+            index += 1
+            upper = bucket_upper(upper + 1)
+        }
+        return index
+    }
+}
+
+// The estimate is at most 101% of the lower edge. The upper edge is the
+// largest integer whose 99% is at most that estimate. This gives 967 buckets.
+@no_alloc fn bucket_estimate(lower: i64) -> i64 {
+    let estimate = lower + lower / 100
+    return if estimate > MAX_LATENCY_US { MAX_LATENCY_US } else { estimate }
+}
+
+@no_alloc fn bucket_upper(lower: i64) -> i64 {
+    let upper = bucket_estimate(lower) * 100 / 99
+    return if upper > MAX_LATENCY_US { MAX_LATENCY_US } else { upper }
+}
+
+// ceil(q * total) for a binary64 q strictly between zero and one. The 53-bit
+// significand times the sum of at most 967 u64 weights fits in u128.
+@no_alloc fn quantile_rank(q: f64, total: u128) -> u128 {
+    let mut fraction = q
+    let mut shift: u128 = 52
+    while fraction < 1.0 {
+        fraction *= 2.0
+        shift += 1
+        if shift == 128 { return 1 }
+    }
+    let significand = (fraction * 4_503_599_627_370_496.0) as u128
+    let product = significand * total
+    let whole = product >> shift
+    return if (whole << shift) == product { whole } else { whole + 1 }
+}
