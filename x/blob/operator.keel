@@ -201,12 +201,16 @@ impl BlobReader {
     pub fn destroy(self) -> void { self.source.close() }
 }
 
-// Staging is private. `append` consumes the part; on success the stage owns it
-// until commit or abort, and on failure the stage must release it. `commit`
-// consumes the stage and atomically publishes on success. `abort` releases an
-// unpublished stage and must be idempotent. The writer calls abort exactly once
-// on every exit path, including after a successful commit, so commit must leave
-// the stage abort-safe.
+// Staging is private. `append` borrows `part` for the duration of the call; it
+// must copy any bytes retained after returning, because the caller may reuse or
+// destroy `part` immediately. On successful append the stage owns that staged
+// copy until commit or abort; on failure it must release any partial copy.
+// `commit` atomically publishes on success and leaves the stage live for exactly
+// one subsequent `abort` cleanup call, whether it succeeds or fails. `abort`
+// releases the stage and any unpublished copy; after a successful commit it is
+// resource-only cleanup and must not remove or modify the published object. The
+// writer calls abort exactly once for every stage it owns, so backends must keep
+// the stage valid until that cleanup call.
 pub trait BlobUploadStage {
     fn append(self, part: Bytes) -> Result[void, BlobErr]
     fn commit(self) -> Result[String, BlobErr]
@@ -215,9 +219,11 @@ pub trait BlobUploadStage {
 
 // Bind with `using let mut writer` to abort uncommitted parts on scope exit,
 // including cancellation. Every part except the last must be at least
-// `min_part_bytes`; the writer may also enforce a total byte bound. `complete`
-// and `abort` consume the writer. A successful complete transfers the published
-// object; a failed complete, write, or abandoned scope aborts the stage.
+// `min_part_bytes`; the writer may also enforce a total byte bound, which callers
+// opening a backend-neutral writer can set with `set_max_bytes` before the first
+// part. `complete` and `abort` consume the writer. A successful complete transfers
+// the published object and then performs the stage's one cleanup abort; a failed
+// complete, write, or abandoned scope also performs exactly one cleanup abort.
 @unique
 pub struct MultipartWriter {
     stage: dyn BlobUploadStage,
@@ -230,6 +236,19 @@ pub struct MultipartWriter {
 }
 
 impl MultipartWriter {
+    // Set the total byte bound before staging the first part. A negative limit is
+    // normalized to zero. A closed writer or one that already staged a part
+    // rejects the change with `Corrupt`, so a limit can never be loosened after
+    // bytes have been accepted.
+    pub fn set_max_bytes(mut self, max_bytes: i64) -> Result[void, BlobErr] {
+        if self.closed || self.parts > 0 { return Err(BlobErr.Corrupt) }
+        self.max_bytes = if max_bytes < 0 { 0 } else { max_bytes }
+        return Ok(void)
+    }
+
+    // Borrow `data` for the duration of the call. On success the stage owns its
+    // own staged copy; the caller retains ownership and may reuse or destroy
+    // `data` immediately after this returns.
     pub fn write_part(mut self, data: Bytes) -> Result[void, BlobErr] {
         if self.closed { return Err(BlobErr.Canceled) }
         if is_canceled() {
