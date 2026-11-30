@@ -37,17 +37,17 @@ validated root.
 | Name | Contract |
 | --- | --- |
 | `PAGE_SIZE` | Exactly `4096` bytes for every page. |
-| `MAX_KEY_BYTES`, `MAX_VALUE_BYTES` | `67108864` (64 MiB) each; a byte length is encoded, not a character count. |
-| `MAX_RECORD_BYTES` | `67108864` combined key plus value bytes. A key that leaves no room for its value is rejected with `KvErr.Limit`. |
+| `MAX_KEY_BYTES`, `MAX_VALUE_BYTES` | Inclusive `67108864` (64 MiB) each; a byte length is encoded, not a character count. |
+| `MAX_RECORD_BYTES` | Inclusive `67108864` upper bound on combined key plus value bytes. A record with `key_len + value_len == 67108864` is valid, including a maximum-length key with an empty value; only a larger sum is `KvErr.Limit`. |
 | `ROOT_SLOT_COUNT` | `2`; slots are page IDs `0` and `1`. |
 | `FORMAT_VERSION` | `1`; any other version is `KvErr.UnsupportedVersion`. |
 | `MAX_PAGE_COUNT` | Exclusive upper bound `2251799813685247`; exceeding it is `KvErr.Limit`. |
 | `KvErr` | Stable error taxonomy in section 7. `KvError` aliases it. |
 | `PageKind` | `Superblock`, `Branch`, `Leaf`, `Overflow`; each valid page declares exactly one kind. |
-| `PageId`, `PageRef` | Zero-based page identity; pages `0` and `1` are the two root slots. Page ID `0` inside a tree ALSO means the empty root; tree pages therefore start at `2`. |
+| `PageId`, `PageRef` | Zero-based page identity; pages `0` and `1` are the two root slots. Page ID `0` inside a tree ALSO means the empty root; tree pages therefore start at `2`, and a root page of `0` is never read as a tree page. |
 | `CommitRoot` | Untrusted `tx_id`, root page, and exclusive page-count descriptor decoded from one root slot. It is not validation evidence. |
 | `VerifiedRoot` | Opaque record of a root observed during validation, with `descriptor()` and `slot()` accessors. |
-| `StorageConfig` | Page size (must equal `PAGE_SIZE`) and the commit-sync policy. |
+| `StorageConfig` | Page size (must equal `PAGE_SIZE`) and a commit-sync policy fixed to `true`. `create` accepts its boolean argument for source compatibility but always returns `true`; backends MUST perform both barriers. |
 | `StorageStats` | Observable counters: allocated pages, retired pages, oldest registered reader epoch, current committed epoch. |
 | `PageStore` | Read/write one whole page and sync. Implementations validate before use. |
 | `RecoveryPageView` | Reads the page count and whole pages from one backing file with stable contents for the life of the view. |
@@ -63,7 +63,7 @@ filesystem backend exists in preflight.
 
 | Name | Contract |
 | --- | --- |
-| `Database` | Owner of one open file. `open(path)` creates/opens it; `destroy()` releases the owner and transactions keep their file alive. |
+| `Database` | Sole owner of one open file. `open(path)` returns the owning handle; `destroy()` on that handle releases it, and active transaction handles keep their file alive. |
 | `ReadTxn` | Pinned snapshot. `root_tx_id()` identifies the committed root. Bind with `using let` or call `destroy()`. |
 | `WriteTxn` | The sole staged writer for a database at a time. Bind with `using let mut` to roll back on scope exit. |
 | `RangeScan` | Owns `KvEntry` buffers. Bind with `using let`; `destroy()` releases all entries. |
@@ -72,10 +72,14 @@ filesystem backend exists in preflight.
 
 Ownership and aliasing:
 
-- `Database` is an opaque, copyable shared owner: copies refer to the same
-  file owner state, and the last `destroy` releases the file. `ReadTxn`,
-  `WriteTxn`, and `RangeScan` are opaque `@unique` resources. All placeholder
-  storage is private so consumers cannot fabricate live handles.
+- `Database` is a copyable handle with exactly one owner. `open` returns the
+  owning handle. Ordinary copies are borrowed aliases: they refer to the same
+  owner state, do not own or retain it, MUST NOT call `destroy`, and MUST NOT
+  outlive the owner. `destroy` on the owning handle releases the owner;
+  active `ReadTxn` and `WriteTxn` handles independently retain the underlying
+  file until they finish. `ReadTxn`, `WriteTxn`, and `RangeScan` are opaque
+  `@unique` resources. All placeholder storage is private so consumers cannot
+  fabricate live handles.
 - `ByteBuffer` arguments and results follow Keel's normal ownership rules. Read
   results (`get`, `RangeScan`) return owned bytes that the caller/scan destroys.
   Do not retain a `KvEntry` after destroying its scan.
@@ -126,9 +130,12 @@ Ownership and aliasing:
 6. **No partial discard.** A write-stage allocation or tree-edit failure
    marks the transaction failed; only abort is safe thereafter. It MUST NOT
    publish a partial root or make aborted pages reachable.
-7. **Owner lifetime.** `Database.destroy` releases the owner, but active
-   transaction handles keep the underlying file alive until they finish. After
-   all handles release, the exclusive file lock is released.
+7. **Owner lifetime.** Exactly one `Database` handle owns an open file;
+   ordinary copies are borrowed aliases and must not outlive it or call
+   `destroy`. `Database.destroy` on the owner releases its reference, but
+   active transaction handles keep the underlying file alive until they
+   finish. After the owner and all transactions release, the exclusive file
+   lock is released.
 8. **Commit uncertainty.** Once superblock publication has begun, an I/O
    error is ambiguous: return `KvErr.CommitUncertain`, mark the database
    uncertain, and require reopen/recovery to determine the durable root. A
@@ -161,7 +168,9 @@ reachable pages. It records what validation observed in that view.
 - The file reserves slots `0` and `1`. Each future superblock records the
   format version, slot number, transaction ID, root page ID, and exclusive
   page-count bound.
-- Initial publication is transaction `0`, an empty root, in slot `0`.
+- Initial publication is transaction `0`, an empty root, in slot `0`. Its
+  root page is `0`; that value denotes an empty reachable set and MUST NOT be
+  read as a tree page after the slot-0 superblock validates.
 - A commit writes the data pages, performs a durability barrier, writes slot
   `tx_id % 2`, performs a second barrier, and only then reports success.
 - The slots are not a user-visible multi-database or two-version API. They are
@@ -180,10 +189,13 @@ reachable pages. It records what validation observed in that view.
   validation with a fresh view.
 - `validate_root(pages, slot)` reads the superblock slot through that view,
   validates its checksum, version, slot and transaction binding, then
-  validates the root page and every reachable page. `Ok(None)` marks a
-  missing, torn, corrupt, or incomplete slot. `UnsupportedVersion` and
-  operational errors such as `Io` propagate. It returns `Some(VerifiedRoot)`
-  only after full validation.
+  validates the root page and every reachable page. A decoded root page of
+  `0` is the empty tree: after the superblock validates, it has an empty
+  reachable set and is not read or validated as a tree page. This is required
+  for the initial transaction-0 root in slot `0`, whose root page `0` aliases
+  the slot-0 superblock. `Ok(None)` marks a missing, torn, corrupt, or
+  incomplete slot. `UnsupportedVersion` and operational errors such as `Io`
+  propagate. It returns `Some(VerifiedRoot)` only after full validation.
 - `validate_root_pair(pages)` validates slots `0` and `1` within the same
   call and view. It returns `Ok(Some(root))` for the newest complete root.
   A missing or corrupt newer slot leaves a valid older slot eligible. Two
@@ -192,8 +204,11 @@ reachable pages. It records what validation observed in that view.
 
 ### 5.3 Durability and recovery
 
-- A successful commit is reported only after both the data barrier and the
-  root publication have returned success.
+- A successful commit is reported only after the data barrier and the
+  post-publication barrier have both returned success.
+- The commit-sync policy is not configurable in format version 1.
+  `StorageConfig.sync_on_commit` is always `true`; a backend must not skip
+  either barrier.
 - After the first root write, any error is `KvErr.CommitUncertain`; callers
   must reopen to discover which root won. Recovery MUST choose a complete root
   and must not accept pages merely because another valid root references them.
@@ -274,6 +289,11 @@ Additional rules:
 - **Read-only compatibility.** `storage.keel` uses names that can coexist with
   future pager/tree implementation files. No legacy private type name is
   exported through public construction.
+- **Database ownership.** `Database` remains copyable for borrowing, but only
+  the handle returned by `open` owns the file. Copies are borrowed aliases;
+  transaction handles retain the file independently.
+- **Commit sync fixed.** `StorageConfig.create` retains its two-argument shape
+  for source compatibility, but the returned policy is always `true`.
 - **Root-selection compatibility.** `validate_root` now takes a
   `RecoveryPageView`. `validate_root_pair` takes one such view in place of
   the earlier two proof arguments, so cached results from different files or
@@ -292,6 +312,11 @@ keelc check x/kv/storage.keel
 Both owned interface files check cleanly. A temporary consumer fixture importing
 `x.kv.{Database, KvErr, TableDef, PAGE_SIZE}` also checked and ran cleanly,
 observing `KvErr.Unimplemented` from `Database.open`.
+
+During the cross-review repair, both `keelc check` commands still passed, and a
+temporary fixture confirmed that `StorageConfig.create(PAGE_SIZE, false)`
+returns `sync_on_commit == true` and that `MAX_RECORD_BYTES` is the inclusive
+64 MiB bound.
 
 All five legacy consumers under `tests/issues/004_kv/` (`transactions`, `typed`,
 `recovery`, `mvcc`, and `overflow`) still type-check against the frozen
