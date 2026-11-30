@@ -163,7 +163,7 @@ static void set_bit(uint8_t *bits, int64_t row) {
 static int32_t check_bitmap(const struct ArrowArray *array, const int64_t *sizes) {
     const void *bitmap = array->buffers[0];
     int64_t end = array->length ? array->offset + array->length : 0;
-    int64_t needed = bitmap || array->null_count > 0 ? bitmap_bytes(end) : 0;
+    int64_t needed = bitmap || array->null_count != 0 ? bitmap_bytes(end) : 0;
     return check_buffer(bitmap, needed, 1, sizes, 0) ? ARROW_OK : ARROW_BITMAP;
 }
 

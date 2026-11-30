@@ -283,6 +283,14 @@ static void check_malformed(void) {
     REJECT(f.fields[DECIMAL].format = "d:38,0,256");
 #undef REJECT
     make_foreign(&f);
+    f.root_buffers[0] = NULL;
+    f.capacities[0] = 0;
+    assert(validate(&f, N_CAPACITIES, N_FIELDS, N_FIELDS) == 2);
+    make_foreign(&f);
+    f.columns[INT].null_count = -1;
+    assert(validate(&f, N_CAPACITIES, N_FIELDS, N_FIELDS) == 2);
+
+    make_foreign(&f);
     assert(validate(&f, N_CAPACITIES, N_FIELDS - 1, N_FIELDS) != 0);
     assert(validate(&f, N_CAPACITIES, N_FIELDS, N_FIELDS - 1) != 0);
     assert(validate(&f, N_CAPACITIES - 1, N_FIELDS, N_FIELDS) != 0);
@@ -298,6 +306,8 @@ static void check_empty(void) {
     make_foreign(&f);
     f.array.length = 0;
     f.array.offset = 5;
+    f.root_buffers[0] = NULL;
+    f.capacities[0] = 0;
     assert(validate(&f, N_CAPACITIES, N_FIELDS, N_FIELDS) == 0);
     Pair p = {0};
     assert(keel_arrow_export(&f.schema, &f.array, &p.schema, &p.array) == 0);
