@@ -9,6 +9,8 @@ import std.io.{IoErr, Reactor}
 import std.task.{is_canceled}
 import std.text.{byte_at}
 
+// Backend-neutral failures. Backends map transport-specific errors into this
+// set and must not report success after a partial publication.
 pub enum BlobErr {
     NotFound,
     PreconditionFailed,
@@ -33,6 +35,47 @@ pub fn blob_sleep(reactor: Reactor, ns: i64) -> Result[void, BlobErr] {
     }
 }
 
+// Conditional write policy. `if_none_match_star` is a create-only compare and
+// `if_match_etag` requires an existing object whose opaque ETag equals the
+// supplied token. Callers should not combine both conditions.
+pub struct PutOpts {
+    pub content_type: String,
+    pub if_none_match_star: bool,
+    pub if_match_etag: Option[String],
+}
+
+impl PutOpts {
+    pub fn create(content_type: String, if_none_match_star: bool,
+                  if_match_etag: Option[String]) -> PutOpts {
+        return PutOpts {
+            content_type: content_type, if_none_match_star: if_none_match_star,
+            if_match_etag: if_match_etag,
+        }
+    }
+
+    pub fn plain() -> PutOpts {
+        return PutOpts { content_type: "", if_none_match_star: false, if_match_etag: None }
+    }
+
+    pub fn create_only(content_type: String) -> PutOpts {
+        return PutOpts {
+            content_type: content_type, if_none_match_star: true, if_match_etag: None,
+        }
+    }
+
+    pub fn requires_if_none_match(self) -> bool { return self.if_none_match_star }
+
+    pub fn requires_if_match(self) -> bool { return self.if_match_etag != None }
+
+    pub fn has_conflicting_conditions(self) -> bool {
+        return self.if_none_match_star && self.if_match_etag != None
+    }
+}
+
+// Optional operations and limits advertised by a backend. Plain read, put, and
+// delete exist on every operator; the flags below say which extended methods
+// and write conditions are legal. `min_part_bytes` applies to every multipart
+// part except the final part; zero disables the lower-bound check.
 pub struct BlobCapability {
     pub read_range: bool,
     pub write_multipart: bool,
@@ -64,34 +107,29 @@ impl BlobCapability {
     pub fn none() -> BlobCapability {
         return BlobCapability.create(false, false, false, false, false, false, false, false, 0)
     }
-}
 
-pub struct PutOpts {
-    pub content_type: String,
-    pub if_none_match_star: bool,
-    pub if_match_etag: Option[String],
-}
-
-impl PutOpts {
-    pub fn create(content_type: String, if_none_match_star: bool,
-                  if_match_etag: Option[String]) -> PutOpts {
-        return PutOpts {
-            content_type: content_type, if_none_match_star: if_none_match_star,
-            if_match_etag: if_match_etag,
-        }
+    pub fn supports_put(self, opts: PutOpts) -> bool {
+        return (!opts.if_none_match_star || self.write_if_none_match) &&
+               (opts.if_match_etag == None || self.write_if_match)
     }
 
-    pub fn plain() -> PutOpts {
-        return PutOpts { content_type: "", if_none_match_star: false, if_match_etag: None }
-    }
-
-    pub fn create_only(content_type: String) -> PutOpts {
-        return PutOpts {
-            content_type: content_type, if_none_match_star: true, if_match_etag: None,
-        }
+    pub fn supports_multipart(self, opts: PutOpts) -> bool {
+        return self.write_multipart && self.supports_put(opts)
     }
 }
 
+pub fn blob_check_put(capability: BlobCapability, opts: PutOpts) -> Result[void, BlobErr] {
+    if !capability.supports_put(opts) { return Err(BlobErr.UnsupportedCapability) }
+    return Ok(void)
+}
+
+pub fn blob_check_multipart(capability: BlobCapability, opts: PutOpts) -> Result[void, BlobErr] {
+    if !capability.supports_multipart(opts) { return Err(BlobErr.UnsupportedCapability) }
+    return Ok(void)
+}
+
+// Metadata is a point-in-time snapshot. ETags are opaque CAS tokens, not
+// necessarily content hashes, and content_type may be empty.
 pub struct BlobStat {
     pub key: String,
     pub size: i64,
@@ -105,7 +143,8 @@ pub struct BlobEntry {
     pub etag: String,
 }
 
-// A source owns a stable snapshot until close.
+// A source owns a stable snapshot until close. Later overwrites or deletes of
+// the key must not change bytes observed through this source.
 pub trait BlobReadSource {
     fn read_into(self, offset: i64, dst: []mut u8) -> Result[usize, BlobErr]
     fn read_bytes(self, offset: i64, count: i64) -> Result[Bytes, BlobErr]
@@ -113,6 +152,8 @@ pub trait BlobReadSource {
 }
 
 // Bind with `using let mut reader` to release the snapshot on scope exit.
+// Reads copy into caller-owned storage, never write beyond `dst`, and return a
+// short count only at end of snapshot. `close` and `destroy` consume the reader.
 @unique
 pub struct BlobReader {
     source: dyn BlobReadSource,
@@ -126,6 +167,7 @@ impl BlobReader {
     pub fn read(mut self, dst: []mut u8) -> Result[usize, BlobErr] {
         if is_canceled() { return Err(BlobErr.Canceled) }
         let remaining = self.remaining()
+        if remaining < 0 { return Err(BlobErr.Corrupt) }
         let count = if dst.len < remaining { dst.len } else { remaining }
         if count == 0 { return Ok(0) }
         let actual = try self.source.read_into(self.offset, dst[0..count])
@@ -136,7 +178,9 @@ impl BlobReader {
 
     pub fn read_all(mut self, max_bytes: i64) -> Result[Bytes, BlobErr] {
         if is_canceled() { return Err(BlobErr.Canceled) }
+        if max_bytes < 0 { return Err(BlobErr.Corrupt) }
         let count = self.remaining()
+        if count < 0 { return Err(BlobErr.Corrupt) }
         if count > max_bytes { return Err(BlobErr.Corrupt) }
         let output = try self.source.read_bytes(self.offset, count)
         if output.len() != count {
@@ -156,8 +200,12 @@ impl BlobReader {
     pub fn destroy(self) -> void { self.source.close() }
 }
 
-// Staging is private. A successful commit publishes atomically; abort releases
-// the stage and is called once even when commit succeeds.
+// Staging is private. `append` consumes the part; on success the stage owns it
+// until commit or abort, and on failure the stage must release it. `commit`
+// consumes the stage and atomically publishes on success. `abort` releases an
+// unpublished stage and must be idempotent. The writer calls abort exactly once
+// on every exit path, including after a successful commit, so commit must leave
+// the stage abort-safe.
 pub trait BlobUploadStage {
     fn append(self, part: Bytes) -> Result[void, BlobErr]
     fn commit(self) -> Result[String, BlobErr]
@@ -165,7 +213,10 @@ pub trait BlobUploadStage {
 }
 
 // Bind with `using let mut writer` to abort uncommitted parts on scope exit,
-// including cancellation. complete and abort consume the writer.
+// including cancellation. Every part except the last must be at least
+// `min_part_bytes`; the writer may also enforce a total byte bound. `complete`
+// and `abort` consume the writer. A successful complete transfers the published
+// object; a failed complete, write, or abandoned scope aborts the stage.
 @unique
 pub struct MultipartWriter {
     stage: dyn BlobUploadStage,
@@ -173,6 +224,7 @@ pub struct MultipartWriter {
     parts: i64,
     size: i64,
     last_part_bytes: i64,
+    max_bytes: i64,
     closed: bool,
 }
 
@@ -191,6 +243,10 @@ impl MultipartWriter {
             self.close_stage()
             return Err(BlobErr.Corrupt)
         }
+        if size > self.max_bytes {
+            self.close_stage()
+            return Err(BlobErr.Corrupt)
+        }
         self.stage.append(data) catch |error| {
             self.close_stage()
             return Err(error)
@@ -204,6 +260,7 @@ impl MultipartWriter {
     pub fn part_count(self) -> i64 { return self.parts }
     pub fn bytes_written(self) -> i64 { return self.size }
     pub fn min_part_bytes(self) -> i64 { return self.min_part_bytes }
+    pub fn max_bytes(self) -> i64 { return self.max_bytes }
 
     pub fn complete(move self) -> Result[String, BlobErr] {
         defer self.destroy()
@@ -223,6 +280,14 @@ impl MultipartWriter {
     }
 }
 
+// The shared object-storage interface. Plain read/put are mandatory; methods
+// backed by an optional capability must return `UnsupportedCapability` before
+// side effects when the corresponding flag is false. `put` and `put_with` leave
+// `data` caller-owned and must not retain it after returning. `read` and
+// `get_reader_bounded` reject an object larger than `max_bytes` with `Corrupt`;
+// range reads clamp at end of object and return an empty result past EOF.
+// `delete` is idempotent. ETags returned by put and complete are opaque CAS
+// tokens accepted by `PutOpts.if_match_etag`.
 pub trait BlobOperator {
     fn capability(self) -> BlobCapability
     fn read_range_into(self, key: String, offset: i64, dst: []mut u8) -> Result[usize, BlobErr]
@@ -327,9 +392,19 @@ pub fn blob_reader(source: dyn BlobReadSource, key: String, etag: String, size: 
 }
 
 pub fn blob_multipart_writer(stage: dyn BlobUploadStage, min_part_bytes: i64) -> MultipartWriter {
+    return blob_multipart_writer_bounded(stage, min_part_bytes, 9223372036854775807)
+}
+
+// A negative limit is normalized to zero. Use blob_multipart_writer for an
+// effectively unbounded writer.
+pub fn blob_multipart_writer_bounded(stage: dyn BlobUploadStage, min_part_bytes: i64,
+                                     max_bytes: i64) -> MultipartWriter {
     return MultipartWriter {
-        stage: stage, min_part_bytes: min_part_bytes, parts: 0, size: 0,
-        last_part_bytes: 0, closed: false,
+        stage: stage,
+        min_part_bytes: if min_part_bytes < 0 { 0 } else { min_part_bytes },
+        parts: 0, size: 0, last_part_bytes: 0,
+        max_bytes: if max_bytes < 0 { 0 } else { max_bytes },
+        closed: false,
     }
 }
 
