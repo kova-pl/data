@@ -13,7 +13,8 @@ enum PowerCut {
 }
 
 // Writes go to pending images, barriers copy them to durable images, and a
-// power cut drops pending images. Recovery reads only the durable images.
+// power cut drops pending images. Tests can expose pending writes to model a
+// reopened file cache.
 struct CrashStore {
     pending: Vec[ByteBuffer],
     durable: Vec[ByteBuffer],
@@ -21,6 +22,7 @@ struct CrashStore {
     fault: PowerCut,
     unreadable: i64,
     file_pages: i64,
+    visible_pending: bool,
 }
 
 fn copy_image(image: ByteBuffer) -> Result[ByteBuffer, KvErr] {
@@ -51,7 +53,7 @@ impl CrashStore {
         }
         return Ok(CrashStore {
             pending: pending, durable: durable, events: Vec[i64].create(), fault: fault, unreadable: unreadable,
-            file_pages: count,
+            file_pages: count, visible_pending: false,
         })
     }
 
@@ -81,7 +83,8 @@ impl PageStore for CrashStore {
 
     fn read_page(self, id: PageId) -> Result[ByteBuffer, KvErr] {
         if id.value == self.unreadable { return Err(KvErr.Io) }
-        let data = self.durable.get(id.value) orelse { return Err(KvErr.Corrupt) }
+        let images = if self.visible_pending { self.pending } else { self.durable }
+        let data = images.get(id.value) orelse { return Err(KvErr.Corrupt) }
         return copy_image(data)
     }
 
@@ -175,6 +178,30 @@ fn publication_outcome(fault: PowerCut, tx: i64) -> Result[void, KvErr] {
     try store.power_off()
     assert_eq(page_byte(store.durable[2], 32) as i64, 1)
     try expect_generation(crash_view(store), tx, if tx == 1 { 2 } else { 3 })
+    return Ok(void)
+}
+
+fn check_pending_root_adoption() -> Result[void, KvErr] {
+    let mut store = try CrashStore.create(6, PowerCut.RootBarrierBeforeFlush, -1)
+    defer store.destroy()
+    try seed_previous(store)
+    replace_image(store.pending, 3, try leaf_image(2, 1))
+    let result = publish_page_root(store, CommitRoot.create(2, PageId.create(3), 6))
+    assert(match result { Err(KvErr.CommitUncertain) => true, _ => false })
+
+    // The failed root barrier left the new slot readable through the cache.
+    store.visible_pending = true
+    store.fault = PowerCut.None
+    store.events.clear()
+    let recovered = try recover_page_sets(store)
+    defer recovered.destroy()
+    assert_eq(recovered.current.descriptor().tx_id, 2)
+    assert_eq(recovered.current.descriptor().root_page.value, 3)
+    assert_eq(store.events.len(), 1)
+    assert_eq(store.events[0], -1)
+
+    try store.power_off()
+    try expect_generation(crash_view(store), 2, 3)
     return Ok(void)
 }
 
@@ -387,7 +414,8 @@ fn check_sparse_file_recovery() -> Result[void, KvErr] {
     assert_eq(published.free[0].end, 4)
     assert_eq(published.free[1].start, 5)
     assert_eq(published.free[1].end, store.file_pages)
-    assert_eq(store.events.len(), 0)
+    assert_eq(store.events.len(), 1)
+    assert_eq(store.events[0], -1)
     return Ok(void)
 }
 
@@ -432,6 +460,10 @@ test "publication barriers recover one complete generation at every cut" {
     publication_outcome(PowerCut.RootBarrierBeforeFlush, 1) catch |_| { assert(false) }
     publication_outcome(PowerCut.RootBarrierAfterFlush, 2) catch |_| { assert(false) }
     publication_outcome(PowerCut.None, 2) catch |_| { assert(false) }
+}
+
+test "recovery makes a cached winning root durable before adoption" {
+    check_pending_root_adoption() catch |_| { assert(false) }
 }
 
 test "recovery accepts the empty root and propagates incompatible versions and I/O" {
