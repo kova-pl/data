@@ -327,11 +327,24 @@ struct RecoveredRetiredPage {
     retired_tx: i64,
 }
 
+struct RecoveredPageRange {
+    start: i64,
+    end: i64, // Exclusive.
+}
+
+fn append_recovered_free_range(free: Vec[RecoveredPageRange], start: i64, end: i64) -> Result[void, KvErr] {
+    if start < end {
+        if !free.try_reserve(free.len() + 1) { return Err(KvErr.OutOfMemory) }
+        free.push(RecoveredPageRange { start: start, end: end })
+    }
+    return Ok(void)
+}
+
 struct RecoveredPages {
     current: VerifiedRoot,
     fallback: Option[VerifiedRoot],
     page_count: i64,
-    free: Vec[i64],
+    free: Vec[RecoveredPageRange],
     retired: Vec[RecoveredRetiredPage],
 }
 
@@ -352,23 +365,40 @@ fn recover_page_sets(store: dyn PageStore) -> Result[RecoveredPages, KvErr] {
     defer pair.destroy()
     let root = pair.winner
     let prior = pair.prior
-    let free = Vec[i64].try_owned_with_capacity(0) orelse { return Err(KvErr.OutOfMemory) }
+    let free = Vec[RecoveredPageRange].try_owned_with_capacity(0) orelse { return Err(KvErr.OutOfMemory) }
     errdefer free.destroy()
     let retired = Vec[RecoveredRetiredPage].try_owned_with_capacity(0) orelse { return Err(KvErr.OutOfMemory) }
     errdefer retired.destroy()
 
     let has_fallback = match prior.root { Some(_) => true, None => false }
-    for id in ROOT_SLOT_COUNT..pair.page_count {
-        if !pair.live.contains(id) {
-            if has_fallback && prior.pages.contains(id) {
-                if !retired.try_reserve(retired.len() + 1) { return Err(KvErr.OutOfMemory) }
-                retired.push(RecoveredRetiredPage { id: id, retired_tx: root.descriptor().tx_id })
-            } else {
-                if !free.try_reserve(free.len() + 1) { return Err(KvErr.OutOfMemory) }
-                free.push(id)
-            }
+    let fallback_count = if has_fallback { prior.pages.length } else { 0 }
+    let occupied = Vec[i64].try_owned_with_capacity(pair.live.length + fallback_count) orelse {
+        return Err(KvErr.OutOfMemory)
+    }
+    defer occupied.destroy()
+    for id in pair.live.slots {
+        if id != 0 { occupied.push(id) }
+    }
+    if has_fallback {
+        for id in prior.pages.slots {
+            if id != 0 && !pair.live.contains(id) { occupied.push(id) }
         }
     }
+    occupied.sort_by(|a, b| a < b)
+
+    // Walk only the reachable IDs. Each gap is free, including any abandoned
+    // tail past both valid roots, regardless of the size of those gaps.
+    let mut start = ROOT_SLOT_COUNT
+    for id in occupied {
+        try append_recovered_free_range(free, start, id)
+        if !pair.live.contains(id) {
+            if !retired.try_reserve(retired.len() + 1) { return Err(KvErr.OutOfMemory) }
+            retired.push(RecoveredRetiredPage { id: id, retired_tx: root.descriptor().tx_id })
+        }
+        start = id + 1
+    }
+    try append_recovered_free_range(free, start, pair.page_count)
+
     if !has_fallback {
         let invalid = try new_page_image()
         defer invalid.destroy()
