@@ -37,22 +37,41 @@ fn expect_empty(result: Result[Bytes, BlobErr], label: String) -> void {
     }
 }
 
-fn check_capabilities(op: dyn BlobOperator) -> void {
+fn check_capabilities(op: dyn BlobOperator, expected: BlobCapability) -> void {
     let caps: BlobCapability = op.capability()
-    assert_msg(caps.read_range, "read_range capability")
-    assert_msg(caps.write_multipart, "write_multipart capability")
-    assert_msg(caps.write_if_none_match, "write_if_none_match capability")
-    assert_msg(caps.write_if_match, "write_if_match capability")
-    assert_msg(caps.list_prefix, "list_prefix capability")
-    assert_msg(caps.stat, "stat capability")
-    assert_msg(caps.delete, "delete capability")
-    assert_msg(!caps.presign, "presign capability")
-    assert_eq(caps.min_part_bytes, 1)
-    expect_error(op.presign("capabilities", 60), BlobErr.UnsupportedCapability,
-                 "presign must be unsupported")
+    assert_msg(caps.read_range == expected.read_range, "read_range capability")
+    assert_msg(caps.write_multipart == expected.write_multipart, "write_multipart capability")
+    assert_msg(caps.write_if_none_match == expected.write_if_none_match, "write_if_none_match capability")
+    assert_msg(caps.write_if_match == expected.write_if_match, "write_if_match capability")
+    assert_msg(caps.list_prefix == expected.list_prefix, "list_prefix capability")
+    assert_msg(caps.stat == expected.stat, "stat capability")
+    assert_msg(caps.delete == expected.delete, "delete capability")
+    assert_msg(caps.presign == expected.presign, "presign capability")
+    assert_eq(caps.min_part_bytes, expected.min_part_bytes)
+
+    if expected.presign {
+        let data = owned("presign payload")
+        defer data.destroy()
+        let _ = need(op.put("capabilities/presign", data), "presign fixture put")
+        let url = need(op.presign("capabilities/presign", 60), "presign fixture object")
+        assert_msg(url != "", "presign returns a URL")
+        if expected.delete { need(op.delete("capabilities/presign"), "presign fixture delete") }
+    } else {
+        expect_error(op.presign("capabilities/presign", 60), BlobErr.UnsupportedCapability,
+                     "presign must be unsupported")
+    }
+    if !expected.stat {
+        expect_error(op.stat("capabilities/object"), BlobErr.UnsupportedCapability, "stat must be unsupported")
+    }
+    if !expected.list_prefix {
+        expect_error(op.list_prefix("capabilities/"), BlobErr.UnsupportedCapability, "listing must be unsupported")
+    }
+    if !expected.delete {
+        expect_error(op.delete("capabilities/object"), BlobErr.UnsupportedCapability, "delete must be unsupported")
+    }
 }
 
-fn check_range_boundaries(op: dyn BlobOperator) -> void {
+fn check_range_boundaries(op: dyn BlobOperator, expected: BlobCapability) -> void {
     let data = owned("abcdef")
     defer data.destroy()
     let _ = need(op.put("ranges/object", data), "range fixture put")
@@ -86,17 +105,18 @@ fn check_range_boundaries(op: dyn BlobOperator) -> void {
                  "negative range-into offset")
     expect_error(op.read_range_into("ranges/missing", 0, dst), BlobErr.NotFound,
                  "missing range object")
-    need(op.delete("ranges/object"), "range fixture delete")
+    if expected.delete { need(op.delete("ranges/object"), "range fixture delete") }
 }
 
 struct CasCounts {
     accepted: i64,
     rejected: i64,
     other: i64,
+    winner: i64,
 }
 
-fn cas_attempt(op: dyn BlobOperator, key: String, data: Bytes, opts: PutOpts, ready: WaitGroup,
-               start: Completion, counts: Mutex[CasCounts]) -> void {
+fn cas_attempt(op: dyn BlobOperator, key: String, data: Bytes, opts: PutOpts, writer: i64,
+               ready: WaitGroup, start: Completion, counts: Mutex[CasCounts]) -> void {
     ready.done()
     start.wait() catch |_| { return }
     let outcome = match op.put_with(key, data, opts) {
@@ -106,19 +126,22 @@ fn cas_attempt(op: dyn BlobOperator, key: String, data: Bytes, opts: PutOpts, re
     }
     let _ = counts.update(|current| {
         let mut next = current
-        if outcome == 0 { next.accepted += 1 }
-        else if outcome == 1 { next.rejected += 1 }
+        if outcome == 0 {
+            next.accepted += 1
+            next.winner = writer
+        } else if outcome == 1 { next.rejected += 1 }
         else { next.other += 1 }
         return next
     })
 }
 
-fn check_conditional_race(op: dyn BlobOperator) -> void {
+fn check_conditional_race(op: dyn BlobOperator, key: String, opts: PutOpts,
+                          expected: BlobCapability) -> void {
     let first = owned("alpha")
     defer first.destroy()
     let second = owned("beta")
     defer second.destroy()
-    let counts = Mutex[CasCounts].create(CasCounts { accepted: 0, rejected: 0, other: 0 })
+    let counts = Mutex[CasCounts].create(CasCounts { accepted: 0, rejected: 0, other: 0, winner: 0 })
     defer counts.destroy()
     let start = Completion.create()
     defer start.destroy()
@@ -131,13 +154,13 @@ fn check_conditional_race(op: dyn BlobOperator) -> void {
     let scope = TaskScope.create(workers, deadline)
     defer scope.destroy()
     scope.spawn(move || {
-        cas_attempt(op, "conditional/race", first, PutOpts.create_only(""), ready, start, counts)
+        cas_attempt(op, key, first, opts, 1, ready, start, counts)
     }) catch |_| {
         assert_msg(false, "spawn first conditional writer")
         return
     }
     scope.spawn(move || {
-        cas_attempt(op, "conditional/race", second, PutOpts.create_only(""), ready, start, counts)
+        cas_attempt(op, key, second, opts, 2, ready, start, counts)
     }) catch |_| {
         assert_msg(false, "spawn second conditional writer")
         return
@@ -149,80 +172,104 @@ fn check_conditional_race(op: dyn BlobOperator) -> void {
     assert_eq(outcome.accepted, 1)
     assert_eq(outcome.rejected, 1)
     assert_eq(outcome.other, 0)
-    let winner = need(op.read("conditional/race", 5), "conditional race winner")
+    let winner = need(op.read(key, 5), "conditional race winner")
     defer winner.destroy()
-    assert_msg(winner.eq(first) || winner.eq(second), "conditional race published one payload")
-    need(op.delete("conditional/race"), "conditional race delete")
+    let accepted = if outcome.winner == 1 { first } else { second }
+    assert_msg(winner.eq(accepted), "conditional race published the successful writer's payload")
+    if expected.delete { need(op.delete(key), "conditional race delete") }
 }
 
-fn check_conditional_writes(op: dyn BlobOperator) -> void {
-    let data = owned("conditional")
+fn check_conditional_writes(op: dyn BlobOperator, expected: BlobCapability) -> void {
+    let data = owned("seed")
     defer data.destroy()
-    let tag = need(op.put_with("conditional/object", data, PutOpts.create_only("text/plain")),
-                   "create-only write")
-    expect_error(op.put_with("conditional/object", data, PutOpts.create_only("")),
-                 BlobErr.PreconditionFailed, "create-only rejects an existing object")
-    expect_error(op.put_with("conditional/missing", data,
-                             PutOpts.create("", false, Some(tag))),
-                 BlobErr.PreconditionFailed, "if-match requires an existing object")
-    expect_error(op.put_with("conditional/object", data,
-                             PutOpts.create("", false, Some("stale"))),
-                 BlobErr.PreconditionFailed, "stale if-match is rejected")
-    let unchanged = need(op.stat("conditional/object"), "conditional unchanged stat")
-    assert_eq(unchanged.etag, tag)
-    assert_eq(unchanged.size, data.len())
+    let replacement = owned("replacement payload")
+    defer replacement.destroy()
+    let key = "conditional/object"
+    let seed_opts = PutOpts.create("text/plain", expected.write_if_none_match, None)
+    let tag = need(op.put_with(key, data, seed_opts), "conditional fixture put")
+    let create_error = if expected.write_if_none_match { BlobErr.PreconditionFailed }
+                       else { BlobErr.UnsupportedCapability }
+    expect_error(op.put_with(key, replacement, PutOpts.create_only("")), create_error,
+                 "create-only rejects an existing object or unsupported condition")
+    if expected.stat {
+        let unchanged = need(op.stat(key), "conditional unchanged stat")
+        assert_eq(unchanged.etag, tag)
+        assert_eq(unchanged.size, data.len())
+    }
 
-    let next_tag = need(op.put_with("conditional/object", data,
-                                    PutOpts.create("text/html", false, Some(tag))),
-                        "if-match write")
-    assert_msg(next_tag != tag, "successful conditional write issues a new ETag")
-    expect_error(op.put_with("conditional/object", data,
-                             PutOpts.create("", false, Some(tag))),
-                 BlobErr.PreconditionFailed, "successful write invalidates the old ETag")
-    let current = need(op.stat("conditional/object"), "conditional current stat")
-    assert_eq(current.etag, next_tag)
-    assert_eq(current.content_type, "text/html")
-    need(op.delete("conditional/object"), "conditional fixture delete")
-    check_conditional_race(op)
+    let match_opts = PutOpts.create("text/html", false, Some(tag))
+    if expected.write_if_match {
+        expect_error(op.put_with("conditional/missing", data, match_opts), BlobErr.PreconditionFailed,
+                     "if-match requires an existing object")
+        let next_tag = need(op.put_with(key, replacement, match_opts), "if-match write")
+        assert_msg(next_tag != tag, "conditional replacement issues a new ETag")
+        expect_error(op.put_with(key, data, match_opts), BlobErr.PreconditionFailed,
+                     "successful replacement invalidates the old ETag")
+        let current = need(op.read(key, replacement.len()), "conditional replacement read")
+        defer current.destroy()
+        assert_msg(current.eq(replacement), "conditional replacement published the new payload")
+        if expected.stat {
+            let info = need(op.stat(key), "conditional replacement stat")
+            assert_eq(info.etag, next_tag)
+            assert_eq(info.content_type, "text/html")
+        }
+
+        let race_key = "conditional/match-race"
+        let race_tag = need(op.put(race_key, data), "seed if-match race")
+        check_conditional_race(op, race_key, PutOpts.create("", false, Some(race_tag)), expected)
+    } else {
+        expect_error(op.put_with(key, replacement, match_opts), BlobErr.UnsupportedCapability,
+                     "if-match must be unsupported")
+    }
+    if expected.write_if_none_match {
+        check_conditional_race(op, "conditional/create-race", PutOpts.create_only(""), expected)
+    }
+    if expected.delete { need(op.delete(key), "conditional fixture delete") }
 }
 
-fn check_writer_lifecycle(op: dyn BlobOperator) -> void {
+fn check_writer_lifecycle(op: dyn BlobOperator, expected: BlobCapability) -> void {
     let data = owned("writer payload")
     defer data.destroy()
+    let content_type = "application/octet-stream"
+    let opts = PutOpts.create(content_type, expected.write_if_none_match, None)
     using let mut writer = need(op.open_multipart_writer_with(
-        "writers/complete", "application/octet-stream", PutOpts.create_only("application/octet-stream")),
-        "open completing writer")
+        "writers/complete", content_type, opts), "open completing writer")
+    assert_eq(writer.min_part_bytes(), expected.min_part_bytes)
     assert_eq(writer.part_count(), 0)
     assert_eq(writer.bytes_written(), 0)
     need(writer.write_part(data), "stage completing writer")
     assert_eq(writer.part_count(), 1)
     assert_eq(writer.bytes_written(), data.len())
-    expect_error(op.stat("writers/complete"), BlobErr.NotFound,
+    expect_error(op.read("writers/complete", data.len()), BlobErr.NotFound,
                  "uncommitted writer is not visible")
     let tag = need(writer.complete(), "complete writer")
     assert_msg(tag != "", "writer completion returns an ETag")
-    let info = need(op.stat("writers/complete"), "completed writer stat")
-    assert_eq(info.size, data.len())
-    assert_eq(info.etag, tag)
+
+    if expected.write_if_none_match {
+        let replacement = owned("other payload")
+        defer replacement.destroy()
+        using let mut failed = need(op.open_multipart_writer_with(
+            "writers/complete", "text/plain", PutOpts.create_only("text/plain")),
+            "open conditional writer")
+        need(failed.write_part(replacement), "stage conditional writer")
+        expect_error(failed.complete(), BlobErr.PreconditionFailed,
+                     "writer completion enforces create-only")
+    }
+    if expected.stat {
+        let info = need(op.stat("writers/complete"), "completed writer stat")
+        assert_eq(info.size, data.len())
+        assert_eq(info.etag, tag)
+        assert_eq(info.content_type, content_type)
+    }
     let output = need(op.read("writers/complete", data.len()), "completed writer read")
     defer output.destroy()
     assert_msg(output.eq(data), "completed writer publishes staged bytes")
-
-    using let mut failed = need(op.open_multipart_writer_with(
-        "writers/complete", "text/plain", PutOpts.create_only("text/plain")),
-        "open conditional writer")
-    need(failed.write_part(data), "stage conditional writer")
-    expect_error(failed.complete(), BlobErr.PreconditionFailed,
-                 "writer completion enforces create-only")
-    let unchanged = need(op.stat("writers/complete"), "conditional writer unchanged stat")
-    assert_eq(unchanged.etag, tag)
-    assert_eq(unchanged.content_type, "application/octet-stream")
 
     using let mut aborted = need(op.open_multipart_writer("writers/aborted", "text/plain"),
                                  "open aborted writer")
     need(aborted.write_part(data), "stage aborted writer")
     aborted.abort()
-    expect_error(op.stat("writers/aborted"), BlobErr.NotFound,
+    expect_error(op.read("writers/aborted", data.len()), BlobErr.NotFound,
                  "aborted writer is not visible")
 
     {
@@ -230,9 +277,9 @@ fn check_writer_lifecycle(op: dyn BlobOperator) -> void {
                                        "open abandoned writer")
         need(abandoned.write_part(data), "stage abandoned writer")
     }
-    expect_error(op.stat("writers/abandoned"), BlobErr.NotFound,
+    expect_error(op.read("writers/abandoned", data.len()), BlobErr.NotFound,
                  "abandoned writer is not visible")
-    need(op.delete("writers/complete"), "completed writer delete")
+    if expected.delete { need(op.delete("writers/complete"), "completed writer delete") }
 }
 
 fn canceled_range_reads(op: dyn BlobOperator, ready: Completion, stop: Completion) -> void {
@@ -249,7 +296,7 @@ fn canceled_range_reads(op: dyn BlobOperator, ready: Completion, stop: Completio
                  "canceled owned range reports cancellation")
 }
 
-fn check_canceled_range_reads(op: dyn BlobOperator) -> void {
+fn check_canceled_range_reads(op: dyn BlobOperator, expected: BlobCapability) -> void {
     let data = owned("abcdef")
     defer data.destroy()
     let _ = need(op.put("cancellation/object", data), "cancellation fixture put")
@@ -272,35 +319,51 @@ fn check_canceled_range_reads(op: dyn BlobOperator) -> void {
     }
     scope.cancel()
     assert_eq(scope.join(), -1)
-    need(op.delete("cancellation/object"), "cancellation fixture delete")
+    if expected.delete { need(op.delete("cancellation/object"), "cancellation fixture delete") }
 }
 
-test "MemBlob reports the full BlobOperator capability matrix" {
-    let mem = MemBlob.create()
-    defer mem.destroy()
-    check_capabilities(mem)
+fn check_blob_operator(op: dyn BlobOperator, expected: BlobCapability) -> void {
+    check_capabilities(op, expected)
+    if expected.read_range {
+        check_range_boundaries(op, expected)
+        check_canceled_range_reads(op, expected)
+    } else {
+        let dst: []mut u8 = [255]
+        expect_error(op.read_range_into("ranges/object", 0, dst), BlobErr.UnsupportedCapability,
+                     "range-into must be unsupported")
+        assert_eq(dst[0] as i64, 255)
+        expect_error(op.read_range("ranges/object", 0, 1), BlobErr.UnsupportedCapability,
+                     "range must be unsupported")
+    }
+    check_conditional_writes(op, expected)
+    if expected.write_multipart {
+        check_writer_lifecycle(op, expected)
+    } else {
+        expect_error(op.open_multipart_writer("writers/complete", "text/plain"),
+                     BlobErr.UnsupportedCapability, "multipart must be unsupported")
+    }
 }
 
-test "MemBlob range reads clamp at object boundaries" {
+test "MemBlob conforms to BlobOperator" {
     let mem = MemBlob.create()
     defer mem.destroy()
-    check_range_boundaries(mem)
+    check_blob_operator(mem, BlobCapability.full(1))
 }
 
-test "MemBlob conditional writes are atomic" {
+test "MemBlob changes the ETag on a metadata-only overwrite" {
     let mem = MemBlob.create()
     defer mem.destroy()
-    check_conditional_writes(mem)
-}
-
-test "MemBlob multipart writer completes and aborts" {
-    let mem = MemBlob.create()
-    defer mem.destroy()
-    check_writer_lifecycle(mem)
-}
-
-test "MemBlob canceled range reads do not mutate destinations" {
-    let mem = MemBlob.create()
-    defer mem.destroy()
-    check_canceled_range_reads(mem)
+    let op: dyn BlobOperator = mem
+    let data = owned("same payload")
+    defer data.destroy()
+    let key = "metadata/object"
+    let tag = need(op.put_with(key, data, PutOpts.create("text/plain", false, None)), "metadata fixture put")
+    let next_tag = need(op.put_with(key, data, PutOpts.create("text/html", false, Some(tag))),
+                        "metadata-only if-match write")
+    assert_msg(next_tag != tag, "MemBlob changes the ETag after a metadata-only write")
+    expect_error(op.put_with(key, data, PutOpts.create("", false, Some(tag))), BlobErr.PreconditionFailed,
+                 "MemBlob invalidates the previous ETag after a metadata-only write")
+    let info = need(op.stat(key), "metadata-only overwrite stat")
+    assert_eq(info.etag, next_tag)
+    assert_eq(info.content_type, "text/html")
 }
