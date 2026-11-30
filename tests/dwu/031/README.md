@@ -17,7 +17,11 @@ points `TMP`/`TEMP` at job-private scratch space.
 The compatibility shim exists only for this Windows gate. `x/kafka` currently
 requests Unix library names through `dlopen`, `dlsym`, and `dlclose`; the shim
 maps those names to the vcpkg DLLs and refuses to search `PATH` or the current
-directory for an alternative.
+directory for an alternative. Staging accepts either `zlib1.dll` or `libz.dll`
+from vcpkg and names the staged copy `zlib1.dll`. The shim adapts Kafka's
+112-byte stream layout to Windows zlib's 88-byte layout for init, step, and end
+calls, using the staged DLL's real entry points and retaining a stable native
+stream until end.
 
 ## Acceptance prerequisites
 

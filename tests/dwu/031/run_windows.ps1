@@ -47,9 +47,13 @@ foreach ($name in $touched) {
 }
 
 try {
+    $zlib = @('zlib1.dll', 'libz.dll') | ForEach-Object {
+        Join-Path $VcpkgRoot "installed/$triplet/bin/$_"
+    } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+    if (-not $zlib) { throw 'Missing zlib runtime library (zlib1.dll or libz.dll).' }
     $staged = @(
         @{ Name = 'sqlite3.dll'; Source = Join-Path $VcpkgRoot "installed/$triplet/bin/sqlite3.dll" },
-        @{ Name = 'zlib1.dll'; Source = Join-Path $VcpkgRoot "installed/$triplet/bin/zlib1.dll" },
+        @{ Name = 'zlib1.dll'; Source = $zlib },
         @{ Name = 'lz4.dll'; Source = Join-Path $VcpkgRoot "installed/$triplet/bin/lz4.dll" },
         @{ Name = 'zstd.dll'; Source = Join-Path $VcpkgRoot "installed/$triplet/bin/zstd.dll" }
     )
