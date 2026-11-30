@@ -55,6 +55,23 @@ class SQLiteSanitizers(unittest.TestCase):
                 self.assertIn(expected, command["command"])
                 self.assertNotIn(other, command["command"])
 
+            # The runner configures from the caller's directory but links in a
+            # private build directory. Relative runtime overrides must survive.
+            runtime = next(line.split("=", 1)[1]
+                           for line in (build / "CMakeCache.txt").read_text().splitlines()
+                           if line.startswith("KEEL_RT_LIB:FILEPATH="))
+            override = Path("toolchain with spaces/lib/libkeel_rt.a")
+            (project / override).parent.mkdir(parents=True)
+            (project / override).symlink_to(runtime)
+            scratch = project / "runner-tmp"
+            scratch.mkdir()
+            output = self.run_command(
+                project, "bash", "tests/dwu/138/run.sh", mode,
+                env={**os.environ, "KEEL_RT_LIB": str(override), "TMPDIR": str(scratch)},
+            )
+            self.assertIn(f"PASS SQLite bridge and real C++ test ({mode})", output)
+            self.assertEqual(list(scratch.iterdir()), [])
+
             source = (project / BRIDGE).read_text()
             self.assertEqual(source.count(BACKEND), 1)
             for declarations, body, diagnostic in probes:

@@ -23,7 +23,12 @@ endif()
 # Use the actual installed runtime, including through a symlinked keelc.
 # The bridge below is rebuilt from C; no cached Keel native archive is used.
 set(KEEL_RT_LIB "$ENV{KEEL_RT_LIB}" CACHE FILEPATH "Installed libkeel_rt.a")
-if(NOT KEEL_RT_LIB)
+if(KEEL_RT_LIB)
+  # Match scripts/test.sh: resolve relative overrides from the caller's
+  # directory before validation or linking from a private build directory.
+  file(REAL_PATH "${KEEL_RT_LIB}" runtime_real BASE_DIRECTORY "$ENV{PWD}")
+  set(KEEL_RT_LIB "${runtime_real}" CACHE FILEPATH "Installed libkeel_rt.a" FORCE)
+else()
   if(DEFINED ENV{KEELC} AND NOT "$ENV{KEELC}" STREQUAL "")
     find_program(keelc_path NAMES "$ENV{KEELC}" REQUIRED)
   else()
