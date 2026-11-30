@@ -64,6 +64,12 @@ fn blob_fs_error(status: i64) -> BlobErr {
 
 fn blob_fs_capability() -> BlobCapability { return BlobCapability.full(1) }
 
+// Writers on one root serialize through an advisory exclusive root lock held
+// across the ETag comparison and atomic rename publication. The supported
+// domain is cooperating FsBlob writers, including independent handles in one
+// process or separate processes, together with lock-free snapshot readers that
+// observe either the previous or the newly published complete object. Direct
+// filesystem mutation that bypasses this lock is outside the domain.
 fn blob_fs_lock(root: i64) -> Result[void, BlobErr] {
     let mut status = unsafe { keel_blob_fs_try_lock(root) }
     if status == -6 {
@@ -103,8 +109,8 @@ fn blob_fs_file_info(handle: i64) -> Result[FsFile, BlobErr] {
     })
 }
 
+// Callers validate the key before lookup.
 fn blob_fs_open_file(fs: FsBlob, key: String) -> Result[FsFile, BlobErr] {
-    if !blob_valid_key(key) { return Err(BlobErr.PermissionDenied) }
     if is_canceled() { return Err(BlobErr.Canceled) }
     return blob_fs_file_info(unsafe { keel_blob_fs_file(fs.root, fs.read_slots, key, blob_fs_record_name(key)) })
 }
@@ -195,6 +201,7 @@ impl BlobReadSource for FsReadSource {
 
 fn blob_fs_get_reader(fs: FsBlob, key: String, max_bytes: i64) -> Result[BlobReader, BlobErr] {
     if max_bytes < 0 { return Err(BlobErr.Corrupt) }
+    if !blob_valid_key(key) { return Err(BlobErr.PermissionDenied) }
     let file = try blob_fs_open_file(fs, key)
     errdefer blob_fs_close_file(file)
     if file.size > max_bytes { return Err(BlobErr.Corrupt) }
@@ -357,18 +364,23 @@ impl BlobOperator for FsBlob {
     pub fn capability(self) -> BlobCapability { return blob_fs_capability() }
 
     pub fn read_range_into(self, key: String, offset: i64, dst: []mut u8) -> Result[usize, BlobErr] {
+        if !blob_valid_key(key) { return Err(BlobErr.PermissionDenied) }
+        if offset < 0 { return Err(BlobErr.Corrupt) }
         let file = try blob_fs_open_file(self, key)
         defer blob_fs_close_file(file)
         return blob_fs_read_into(file, offset, dst)
     }
 
     pub fn read_range(self, key: String, offset: i64, max_bytes: i64) -> Result[Bytes, BlobErr] {
+        if !blob_valid_key(key) { return Err(BlobErr.PermissionDenied) }
+        if offset < 0 || max_bytes < 0 { return Err(BlobErr.Corrupt) }
         let file = try blob_fs_open_file(self, key)
         defer blob_fs_close_file(file)
         return blob_fs_range_bytes(file, offset, max_bytes)
     }
 
     pub fn stat(self, key: String) -> Result[BlobStat, BlobErr] {
+        if !blob_valid_key(key) { return Err(BlobErr.PermissionDenied) }
         let file = try blob_fs_open_file(self, key)
         defer blob_fs_close_file(file)
         let etag = try blob_fs_file_etag(file)
