@@ -11,6 +11,38 @@ case "$keelc_bin" in
     *) keelc_bin="$PWD/$keelc_bin" ;;
 esac
 
+cxx=${CXX:-c++}
+if ! cxx_bin=$(command -v -- "$cxx") || [[ ! -x "$cxx_bin" ]]; then
+    printf 'Cannot find executable C++ compiler %s\n' "$cxx" >&2
+    exit 1
+fi
+case "$cxx_bin" in
+    /*) ;;
+    *) cxx_bin="$PWD/$cxx_bin" ;;
+esac
+
+# Match installed (bin/../lib) and build-tree (adjacent archive) toolchains,
+# including keelc reached through a symlink. Allow an explicit runtime archive
+# for toolchain wrappers or nonstandard installations, without runtime stubs.
+runtime_lib=$(python3 - "$keelc_bin" "${KEEL_RT_LIB:-}" <<'PY'
+from pathlib import Path
+import sys
+
+compiler_dir = Path(sys.argv[1]).resolve().parent
+override = sys.argv[2]
+candidates = ([Path(override)] if override else [
+    compiler_dir.parent / "lib" / "libkeel_rt.a",
+    compiler_dir / "libkeel_rt.a",
+])
+for candidate in candidates:
+    if candidate.is_file():
+        print(candidate.resolve())
+        break
+else:
+    sys.exit("Cannot find libkeel_rt.a; set KEEL_RT_LIB to the installed runtime archive")
+PY
+)
+
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 issue_dir=tests/issues/002_sql_row
 scratch=$(mktemp -d "$repo/.keel-test.XXXXXX")
@@ -21,7 +53,7 @@ trap 'rm -rf -- "$scratch"' EXIT
 mkdir "$scratch/project" "$scratch/tmp"
 (
     cd -- "$repo"
-    tar -c --exclude=.keel-cache -f - keel.mod x tests/fixtures tests/obs_sketches "$issue_dir"
+    tar -c --exclude=.keel-cache -f - keel.mod x tests/test_rt_sqlite.cpp tests/fixtures tests/obs_sketches "$issue_dir"
 ) | tar -x -f - -C "$scratch/project"
 cd -- "$scratch/project"
 export TMPDIR="$scratch/tmp"
@@ -41,6 +73,18 @@ printf 'PASS x/sql native build\n'
 printf 'Building x/sqlite with build.keel\n'
 "$keelc_bin" build x/sqlite -o "$scratch/libsqlite.a"
 printf 'PASS x/sqlite native build\n'
+
+printf '\nBuilding tests/test_rt_sqlite.cpp\n'
+native_libs=(-pthread)
+if [[ $(uname -s) == Linux ]]; then
+    native_libs+=(-ldl -lm)
+fi
+"$cxx_bin" -std=c++17 -O2 tests/test_rt_sqlite.cpp \
+    "$scratch/libsqlite.a" "$runtime_lib" "${native_libs[@]}" \
+    -o "$scratch/test_rt_sqlite"
+printf 'Running tests/test_rt_sqlite.cpp\n'
+"$scratch/test_rt_sqlite"
+printf 'PASS tests/test_rt_sqlite.cpp\n'
 
 printf '\nRunning obs sketch tests\n'
 for sketch_test in latency_histogram_test hyperloglog_test integration_test; do
@@ -110,4 +154,4 @@ assert_no_matches() {
 printf '\n'
 assert_no_matches 'std.internal'
 assert_no_matches 'keel/runtime/'
-printf '\nPASS 2 native builds, 3 sketch test files in both modes, 20 fixtures, %d issue 002 test files in both modes, and 2 source scans\n' "$issue_tests"
+printf '\nPASS 2 native builds, 1 SQLite C++ runtime test, 3 sketch test files in both modes, 20 fixtures, %d issue 002 test files in both modes, and 2 source scans\n' "$issue_tests"
