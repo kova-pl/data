@@ -1,0 +1,81 @@
+//! Arrow C Data operations for the descriptor types in x.arrow.
+
+package x.arrow.interop
+
+import x.arrow.{ArrowArray, ArrowError, ArrowSchema, Batch, borrow_batch}
+
+extern "c" fn keel_arrow_validate(schema: *mut ArrowSchema, array: *mut ArrowArray) -> i32
+extern "c" fn keel_arrow_validate_checked(schema: *mut ArrowSchema, array: *mut ArrowArray,
+    sizes: *mut i64, n_sizes: i64, schema_children_len: i64, array_children_len: i64) -> i32
+extern "c" fn keel_arrow_export(schema: *mut ArrowSchema, array: *mut ArrowArray,
+    out_schema: *mut ArrowSchema, out_array: *mut ArrowArray) -> i32
+extern "c" fn keel_arrow_release_schema(schema: *mut ArrowSchema) -> i32
+extern "c" fn keel_arrow_release_array(array: *mut ArrowArray) -> i32
+
+fn arrow_status(status: i32) -> Result[void, ArrowError] {
+    match status {
+        0 => { return Ok(void) },
+        1 => { return Err(ArrowError.OutOfMemory) },
+        2 => { return Err(ArrowError.InvalidBitmap) },
+        3 => { return Err(ArrowError.InvalidView) },
+        4 => { return Err(ArrowError.InvalidSchema) },
+        6 => { return Err(ArrowError.UnsupportedType) },
+        7 => { return Err(ArrowError.Released) },
+        _ => { return Err(ArrowError.InvalidArrow) },
+    }
+}
+
+pub struct ArrowInterop {}
+
+impl ArrowInterop {
+    // Descriptors, strings, tables, and the buffers described by the array must
+    // be readable for this call. For foreign buffer capacity checks use import_batch.
+    pub fn validate_batch(batch: Batch) -> Result[void, ArrowError] {
+        return arrow_status(unsafe { keel_arrow_validate(batch.schema, batch.array) })
+    }
+
+    // The capacities are in root-first order, with every child buffer represented,
+    // including unused slots and the variadic size table. The caller guarantees
+    // readable descriptors, strings, and buffer pointer tables. Both roots remain
+    // caller-owned and must stay live while the returned view is used.
+    pub fn import_batch(schema: *mut ArrowSchema, array: *mut ArrowArray,
+        sizes: *mut i64, n_sizes: i64, schema_children_len: i64,
+        array_children_len: i64) -> Result[Batch, ArrowError] {
+        try arrow_status(unsafe {
+            keel_arrow_validate_checked(schema, array, sizes, n_sizes, schema_children_len, array_children_len)
+        })
+        return Ok(borrow_batch(schema, array))
+    }
+
+    pub fn import_batch_checked(schema: *mut ArrowSchema, array: *mut ArrowArray,
+        sizes: *mut i64, n_sizes: i64, schema_children_len: i64,
+        array_children_len: i64) -> Result[Batch, ArrowError] {
+        return ArrowInterop.import_batch(schema, array, sizes, n_sizes, schema_children_len, array_children_len)
+    }
+
+    // The producer guarantees readable descriptors, child tables, strings, and
+    // buffers. The returned batch borrows both roots.
+    pub fn import_batch_trusted(schema: *mut ArrowSchema, array: *mut ArrowArray) -> Result[Batch, ArrowError] {
+        let batch = borrow_batch(schema, array)
+        try ArrowInterop.validate_batch(batch)
+        return Ok(batch)
+    }
+
+    // Pass separate zero-initialized output descriptors. Export rebases the root
+    // and child offsets to zero and owns copies of its schema and buffers. Each
+    // output has its own release callback and can outlive either input root.
+    pub fn export_batch(batch: Batch, schema: *mut ArrowSchema,
+        array: *mut ArrowArray) -> Result[void, ArrowError] {
+        return arrow_status(unsafe { keel_arrow_export(batch.schema, batch.array, schema, array) })
+    }
+
+    // Release a caller-owned root. Its callback releases its children.
+    pub fn release_schema(schema: *mut ArrowSchema) -> Result[void, ArrowError] {
+        return arrow_status(unsafe { keel_arrow_release_schema(schema) })
+    }
+
+    // Release a caller-owned root. Its callback releases its children and buffers.
+    pub fn release_array(array: *mut ArrowArray) -> Result[void, ArrowError] {
+        return arrow_status(unsafe { keel_arrow_release_array(array) })
+    }
+}
