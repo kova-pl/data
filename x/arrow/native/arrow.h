@@ -71,6 +71,9 @@ struct ArrowArray {
  *   - fixed-width children have two buffers: validity and values
  *   - Utf8View/BinaryView children have validity, views, zero or more variadic
  *     buffers, and a trailing int64 variadic-size table
+ *   - view slots use signed int32 length and, out of line, signed int32
+ *     variadic-buffer-index and byte-offset fields; valid live slots require
+ *     all three values in [0, INT32_MAX]
  *
  * Supported child formats: "b", "l", "g", "d:<precision>,<scale>[,128]",
  * "tsn:", "vu", and "vz". Other formats, dictionary arrays, metadata, and
@@ -79,19 +82,26 @@ struct ArrowArray {
  * Null contract:
  *   - root null_count is zero on export; readers may accept -1 when every
  *     logical root row is valid
- *   - -1 means unknown; otherwise null_count must equal the bitmap popcount
+ *   - -1 means unknown; otherwise null_count must equal the number of zero
+ *     (null) bits in the logical row range [offset, offset + length)
  *   - validity bits are LSB-first and one means valid
  *   - readers ignore unused high bits in the final bitmap byte
  *   - null_count == 0 permits a null validity buffer
  *   - a non-nullable field must have no nulls
  *
  * Ownership contract:
- *   - a populated descriptor has a non-null release callback and private_data
- *   - release is called exactly once and must set release = NULL
- *   - release must free every buffer/child owned by private_data
+ *   - a descriptor is live only while release is non-null; when release is
+ *     NULL, ignore the other fields; private_data is producer-defined and may
+ *     be NULL
+ *   - consumers release only a root descriptor whose ownership they hold;
+ *     borrowed roots are never released, and children are never released
+ *     independently of their root
+ *   - a root release callback handles its children, is called exactly once,
+ *     and must set release = NULL before freeing its owned private state
+ *   - release must free the buffers, children, and private state it owns
  *   - a failed import leaves ownership with the caller
- *   - a successful export transfers each new descriptor to the caller
- *   - borrowed buffers live only until the owning descriptor is released
+ *   - a successful export transfers each new root descriptor to the caller
+ *   - borrowed buffers live only until the owning root is released
  *
  * This contract permits copying implementations. It makes no zero-copy,
  * allocation, throughput, or peak-memory claim.
