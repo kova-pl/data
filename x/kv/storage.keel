@@ -80,17 +80,17 @@ impl CommitRoot {
     }
 }
 
-/// An opaque root proof produced only by `validate_root`.
+/// An opaque result of validating a root in a recovery view.
 ///
-/// The descriptor field is private: consumers cannot fabricate a proof from a
-/// bare `CommitRoot`, and `validate_root_pair` accepts only this type.
+/// It describes the slot as observed during validation. Using it to recover a
+/// database requires the same view and continued protection against mutation.
 pub struct VerifiedRoot {
     slot: i64,
     root: CommitRoot,
 }
 
 impl VerifiedRoot {
-    /// Returns the validated descriptor. The proof itself remains owned.
+    /// Returns the descriptor observed during validation.
     pub fn descriptor(self) -> CommitRoot { return self.root }
 
     /// Returns the root slot (`0` or `1`) validated by `validate_root`.
@@ -114,6 +114,14 @@ pub trait PageStore {
     fn read_page(self, page: PageId) -> Result[ByteBuffer, KvErr]
     fn write_page(self, page: PageId, data: ByteBuffer) -> Result[void, KvErr]
     fn sync(self) -> Result[void, KvErr]
+}
+
+/// Read-only view of one backing file during recovery. Implementations keep
+/// the page count, both root slots, and all tree pages stable for the lifetime
+/// of the view, including across aliases to the backing file.
+pub trait RecoveryPageView {
+    fn page_count(self) -> Result[i64, KvErr]
+    fn read_page(self, page: PageId) -> Result[ByteBuffer, KvErr]
 }
 
 /// Read and publish alternating root slots. A successful publish observes the
@@ -164,7 +172,7 @@ pub trait Storage {
     fn stats(self) -> StorageStats
     /// Returns an untrusted descriptor for one slot; see `RootStore.read_root`.
     fn read_root(self, slot: i64) -> Result[Option[CommitRoot], KvErr]
-    /// Acquires a page-backed proof for one slot; see `validate_root`.
+    /// Validates one slot in a stable recovery view; see `validate_root`.
     fn validate_root(self, slot: i64) -> Result[Option[VerifiedRoot], KvErr]
     fn publish_root(self, slot: i64, root: CommitRoot) -> Result[void, KvErr]
     fn reclaim(self, oldest_reader_tx: i64, fallback_tx: i64) -> Result[i64, KvErr]
@@ -189,7 +197,7 @@ pub fn validate_page(data: ByteBuffer) -> Result[void, KvErr] {
     return Err(KvErr.Unimplemented)
 }
 
-/// Validates one root slot against the backing pages.
+/// Validates one root slot against a stable view of the backing pages.
 ///
 /// The function reads the superblock in `slot` through `pages`; the caller
 /// cannot supply a descriptor. It rejects a checksum, format-version, slot,
@@ -202,30 +210,27 @@ pub fn validate_page(data: ByteBuffer) -> Result[void, KvErr] {
 ///
 /// Preflight stub: always returns `KvErr.Unimplemented`.
 pub fn validate_root(
-    pages: dyn PageStore,
+    pages: dyn RecoveryPageView,
     slot: i64,
 ) -> Result[Option[VerifiedRoot], KvErr] {
     return Err(KvErr.Unimplemented)
 }
 
-/// Selects the newest complete and valid root from verified slot proofs.
+/// Validates both root slots in one recovery view and selects the newest
+/// complete root.
 ///
-/// `first` and `second` MUST come from `validate_root` for slots `0` and `1`
-/// respectively; a bare `CommitRoot` cannot be passed here. `None` values mark
-/// invalid slots and do not suppress an otherwise valid slot. If neither slot
-/// is valid, the result is `Err(KvErr.Corrupt)`. Two proofs from the same slot
-/// or two valid roots with the same transaction ID are also
-/// `Err(KvErr.Corrupt)` rather than an arbitrary choice.
+/// Both slots and their reachable pages are validated within this call, even
+/// if the first slot is valid. An invalid slot does not suppress an otherwise
+/// valid slot. If neither slot is valid or both valid roots have the same
+/// transaction ID, the result is `Err(KvErr.Corrupt)`. A winner is `Ok(Some(root))`.
 ///
-/// `validate_root` MUST be called for both slots before this selector and its
-/// errors propagated; `KvErr.UnsupportedVersion` from either slot is terminal
-/// and is never represented as a valid proof.
+/// `KvErr.UnsupportedVersion` from either slot is terminal. Other errors from
+/// `validate_root` also propagate. Recovery must keep the backing file stable
+/// through adoption of the selected root into that same file's open state.
 ///
-/// Preflight stub: always returns `KvErr.Unimplemented` without inspecting
-/// the proofs.
+/// Preflight stub: always returns `KvErr.Unimplemented` without reading pages.
 pub fn validate_root_pair(
-    first: Option[VerifiedRoot],
-    second: Option[VerifiedRoot],
+    pages: dyn RecoveryPageView,
 ) -> Result[Option[VerifiedRoot], KvErr] {
     return Err(KvErr.Unimplemented)
 }

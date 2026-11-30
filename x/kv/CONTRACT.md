@@ -46,14 +46,15 @@ validated root.
 | `PageKind` | `Superblock`, `Branch`, `Leaf`, `Overflow`; each valid page declares exactly one kind. |
 | `PageId`, `PageRef` | Zero-based page identity; pages `0` and `1` are the two root slots. Page ID `0` inside a tree ALSO means the empty root; tree pages therefore start at `2`. |
 | `CommitRoot` | Untrusted `tx_id`, root page, and exclusive page-count descriptor decoded from one root slot. It is not validation evidence. |
-| `VerifiedRoot` | Opaque proof produced only by page-backed `validate_root`; has private descriptor state, a `descriptor()` accessor, and its slot. |
+| `VerifiedRoot` | Opaque record of a root observed during validation, with `descriptor()` and `slot()` accessors. |
 | `StorageConfig` | Page size (must equal `PAGE_SIZE`) and the commit-sync policy. |
 | `StorageStats` | Observable counters: allocated pages, retired pages, oldest registered reader epoch, current committed epoch. |
 | `PageStore` | Read/write one whole page and sync. Implementations validate before use. |
+| `RecoveryPageView` | Reads the page count and whole pages from one backing file with stable contents for the life of the view. |
 | `RootStore` | Read, publish, or invalidate one root slot; `read_root` returns an untrusted descriptor. |
 | `validate_root` | Page-backed read of one slot, root page, and reachable tree; returns `VerifiedRoot` or `None`. Preflight returns `Unimplemented`. |
-| `validate_root_pair` | Accepts only `VerifiedRoot` proofs and selects the newest verified root. Preflight returns `Unimplemented`. |
-| `Storage` | Expose config/stats, root slot access, epoch reclaim, verified-root acquisition, and close. |
+| `validate_root_pair` | Validates both slots through one `RecoveryPageView` and selects the newest complete root. Preflight returns `Unimplemented`. |
+| `Storage` | Expose config/stats, root slot access and validation, epoch reclaim, and close. |
 
 All storage traits are interface declarations only. No concrete pager or
 filesystem backend exists in preflight.
@@ -152,11 +153,8 @@ bad child fence, out-of-order keys, or invalid overflow linkage.
 return `Unimplemented` in preflight.
 
 `CommitRoot` values contain no validation evidence. `VerifiedRoot` has private
-state and no public constructor, so consumers outside `x.kv` cannot fabricate
-a proof. Later implementation code in `x.kv` that constructs `VerifiedRoot`
-MUST do so only in `validate_root`, after reading the backing pages. Root pair
-selection MUST accept only `VerifiedRoot` proofs; validating a bare descriptor
-in isolation is insufficient.
+state and is created by `validate_root` only after checking a slot and its
+reachable pages. It records what validation observed in that view.
 
 ### 5.2 Root slots and two-root publication
 
@@ -173,17 +171,24 @@ in isolation is insufficient.
   contains a complete valid root, opening returns `KvErr.Corrupt`. A newer
   valid root supersedes a damaged older root. A version mismatch returns
   `KvErr.UnsupportedVersion`.
-- `validate_root(pages, slot)` reads the superblock slot through the backing
-  `PageStore`, validates its checksum, version, slot and transaction binding,
-  then validates the root page and every reachable page. `Ok(None)` or
-  `Err(KvErr.Corrupt)` marks that slot invalid; `UnsupportedVersion` and other
-  errors propagate. It returns a `VerifiedRoot` proof only after full
-  validation.
-- `validate_root_pair(first, second)` accepts only `VerifiedRoot` proofs from
-  `validate_root` and selects the newest one. Invalid slot contents do not
-  suppress an otherwise valid slot; two invalid slots, two proofs from the
-  same slot, or equal transaction IDs across two valid slots are
-  `KvErr.Corrupt`. It MUST NOT use a partially written or unvalidated root.
+- A `RecoveryPageView` serves one file and holds the page count, root slots,
+  and tree pages stable for its entire lifetime. Backends must enforce this
+  across all aliases. Recovery holds the file's exclusive lock and prevents
+  local writes, root publication, invalidation, and reclamation while
+  validating the pair and adopting the selected root into that file's open
+  state. If that protection lapses before adoption, recovery must repeat
+  validation with a fresh view.
+- `validate_root(pages, slot)` reads the superblock slot through that view,
+  validates its checksum, version, slot and transaction binding, then
+  validates the root page and every reachable page. `Ok(None)` marks a
+  missing, torn, corrupt, or incomplete slot. `UnsupportedVersion` and
+  operational errors such as `Io` propagate. It returns `Some(VerifiedRoot)`
+  only after full validation.
+- `validate_root_pair(pages)` validates slots `0` and `1` within the same
+  call and view. It returns `Ok(Some(root))` for the newest complete root.
+  A missing or corrupt newer slot leaves a valid older slot eligible. Two
+  invalid slots or equal transaction IDs across valid slots yield
+  `KvErr.Corrupt`. `KvErr.UnsupportedVersion` from either slot is terminal.
 
 ### 5.3 Durability and recovery
 
@@ -269,15 +274,11 @@ Additional rules:
 - **Read-only compatibility.** `storage.keel` uses names that can coexist with
   future pager/tree implementation files. No legacy private type name is
   exported through public construction.
-- **Root-selection hardening.** `VerifiedRoot`, `validate_root`, and the
-  proof-only `validate_root_pair` are additive storage exports. `CommitRoot`
-  remains an importable untrusted descriptor; no legacy consumer calls root
-  selection.
-- **Root-selection compatibility.** This changes the preflight
-  `validate_root_pair` signature from descriptor inputs to proof-only inputs.
-  No legacy fixture calls it, and `CommitRoot` remains constructible for
-  non-selection uses. Future implementation code must route slot selection
-  through `validate_root` and must not reintroduce a descriptor-only selector.
+- **Root-selection compatibility.** `validate_root` now takes a
+  `RecoveryPageView`. `validate_root_pair` takes one such view in place of
+  the earlier two proof arguments, so cached results from different files or
+  earlier reads cannot enter selection. `CommitRoot` remains constructible
+  for publication. No legacy fixture calls the root validators.
 
 ## 9. Validation record
 
@@ -288,10 +289,7 @@ keelc check x/kv/kv.keel
 keelc check x/kv/storage.keel
 ```
 
-Both owned interface files check cleanly. The root-selection surface was also
-checked after adding `VerifiedRoot`: `validate_root_pair` now accepts only
-opaque proofs and cannot be called with two bare `CommitRoot` descriptors. A
-temporary consumer fixture importing
+Both owned interface files check cleanly. A temporary consumer fixture importing
 `x.kv.{Database, KvErr, TableDef, PAGE_SIZE}` also checked and ran cleanly,
 observing `KvErr.Unimplemented` from `Database.open`.
 
@@ -299,6 +297,11 @@ All five legacy consumers under `tests/issues/004_kv/` (`transactions`, `typed`,
 `recovery`, `mvcc`, and `overflow`) still type-check against the frozen
 signatures. They are not run in this preflight because their assertions require
 the deferred implementation.
+
+For the recovery-view signature, an isolated consumer passed a
+`RecoveryPageView` with trapping read methods to both validators and observed
+`KvErr.Unimplemented` without a page read. Compiler checks rejected attempts
+to pass a cached `VerifiedRoot` option or a `CommitRoot` to the pair selector.
 
 `./scripts/test.sh` is the host acceptance check. It builds `x/sql`, `x/sqlite`,
 the SQLite C++ runtime test, sketch tests, fixtures, and SQL-row issue tests.
@@ -310,8 +313,8 @@ The local acceptance attempt reached and passed the native SQL/SQLite builds,
 `tests/test_rt_sqlite.cpp`, all three sketch tests in normal and
 `--sanitize=mem` modes, `x_sqlite_demo`, `x_sqlite_prod_demo`, and
 `x_sql_pool_demo`. It then stopped in `x_sql_hook_demo` with the pre-existing
-PostgreSQL listen runtime trap; that fixture failure is outside the owned
-files and `x.kv` is not imported by that path.
+PostgreSQL listen runtime trap. Running the fixture from the unchanged
+baseline reproduced the trap with exit status `101`.
 
 A directory-wide `keelc check x/kv` also visits legacy implementation files
 outside this write set; legacy `table.keel` references `ReadTxn` without a
