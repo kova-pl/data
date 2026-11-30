@@ -1,0 +1,217 @@
+//! Filesystem backend parity for ranges, atomic publication, and conditional writes.
+
+package main
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.fs.{OsFs}
+import std.sync.{Completion, Mutex, WaitGroup}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+
+import x.blob.{BlobErr, BlobOperator, FsBlob, PutOpts}
+
+extern "c" fn keel_blob_fs_open(root: String) -> i64
+extern "c" fn keel_blob_fs_close(fd: i64) -> void
+extern "c" fn keel_blob_fs_open_dir(parent: i64, name: String) -> i64
+extern "c" fn keel_blob_fs_next_record(dir: i64, name: *mut u8) -> i64
+extern "c" fn keel_blob_fs_close_dir(dir: i64) -> void
+
+fn remove_fs_fixture(cwd: OsFs, root: String) -> void {
+    let fd = unsafe { keel_blob_fs_open(root) }
+    assert_msg(fd >= 0, "open filesystem fixture for cleanup")
+    defer { unsafe { keel_blob_fs_close(fd) } }
+    let dir = unsafe { keel_blob_fs_open_dir(fd, ".") }
+    assert_msg(dir >= 0, "open fixture directory for cleanup")
+    defer { unsafe { keel_blob_fs_close_dir(dir) } }
+    let buffer = Bytes.owned_with_capacity(255) catch |_| { assert_msg(
+        false,
+        "allocate entry buffer",
+    ); return }
+    defer buffer.destroy()
+    let names = Vec[String].create()
+    defer names.destroy()
+    while true {
+        let size = unsafe { keel_blob_fs_next_record(dir, buffer.as_mut_ptr()) }
+        assert_msg(size >= 0, "list records and tombstones for cleanup")
+        if size == 0 { break }
+        buffer.set_len(size)
+        let name = buffer.to_str() catch |_| { assert_msg(false, "get fixture filename"); return }
+        names.push(name)
+    }
+    let mut i = 0
+    while i < names.len() {
+        cwd.remove(root ++ "/" ++ names.index_get(i)) catch |_| { assert_msg(
+            false,
+            "remove fixture record",
+        ) }
+        i += 1
+    }
+    cwd.remove(root) catch |_| { assert_msg(false, "remove filesystem fixture") }
+}
+
+fn expect_error[T](result: Result[T, BlobErr], expected: BlobErr, operation: String) -> void {
+    match result {
+        Err(error) => assert_msg(error == expected, operation),
+        Ok(_) => assert_msg(false, operation),
+    }
+}
+
+struct RaceCounts { accepted: i64, rejected: i64, other: i64 }
+
+fn race_outcome(result: Result[String, BlobErr]) -> i64 {
+    return match result {
+        Ok(_) => 0,
+        Err(BlobErr.PreconditionFailed) => 1,
+        Err(_) => 2,
+    }
+}
+
+fn filesystem_behaviour() -> void {
+    let cwd = OsFs.open(".") catch |_| { assert_msg(false, "open cwd"); return }
+    defer cwd.destroy()
+    let root = cwd.temp_dir() catch |_| { assert_msg(false, "create filesystem root"); return }
+    defer remove_fs_fixture(cwd, root)
+    let a = FsBlob.open(root) catch |_| { assert_msg(false, "open first operator"); return }
+    defer a.destroy()
+    let b = FsBlob.open(root) catch |_| { assert_msg(false, "open second operator"); return }
+    defer b.destroy()
+
+    let range = Bytes.owned_from_str("0123456789") catch |_| { return }
+    defer range.destroy()
+    let range_tag = a.put("range", range) catch |_| { return }
+    let range_info = b.stat("range") catch |_| { return }
+    assert_eq(range_info.size, 10)
+    assert_eq(range_info.etag, range_tag)
+
+    let destination: []mut u8 = [0, 0, 0, 0]
+    let count = b.read_range_into("range", 3, destination) catch |_| { return }
+    assert_eq(count as i64, 4)
+    assert_eq(destination[0] as i64, 51)
+    assert_eq(destination[3] as i64, 54)
+    let tail: []mut u8 = [0, 0, 255, 255]
+    let tail_count = b.read_range_into("range", 8, tail) catch |_| { return }
+    assert_eq(tail_count as i64, 2)
+    assert_eq(tail[0] as i64, 56)
+    assert_eq(tail[1] as i64, 57)
+    assert_eq(tail[2] as i64, 255)
+    assert_eq(tail[3] as i64, 255)
+
+    let suffix = a.read_range("range", 7, 100) catch |_| { return }
+    defer suffix.destroy()
+    assert_eq(suffix.len(), 3)
+    assert_eq(suffix.to_str() catch |_| { "" }, "789")
+
+    let past = a.read_range("range", 10, 3) catch |_| { return }
+    defer past.destroy()
+    assert_eq(past.len(), 0)
+
+    let payload = Bytes.owned_from_str("new payload") catch |_| { return }
+    defer payload.destroy()
+    using let mut writer = a.open_multipart_writer("visible", "text/plain") catch |_| { return }
+    writer.write_part(payload) catch |_| { return }
+    expect_error(b.stat("visible"), BlobErr.NotFound, "staged bytes must stay private")
+    let visible_tag = writer.complete() catch |_| { return }
+    let visible = b.read("visible", 11) catch |_| { return }
+    defer visible.destroy()
+    assert_msg(visible.eq(payload), "publication must expose the complete payload")
+    assert_eq((b.stat("visible") catch |_| { range_info }).etag, visible_tag)
+
+    let first = Bytes.owned_from_str("alpha") catch |_| { return }
+    defer first.destroy()
+    let second = Bytes.owned_from_str("beta") catch |_| { return }
+    defer second.destroy()
+    let created = a.put_with(
+        "conditional",
+        first,
+        PutOpts.create_only("text/plain"),
+    ) catch |_| { return }
+    expect_error(b.put_with("conditional", second, PutOpts.create_only("text/plain")),
+        BlobErr.PreconditionFailed, "create-only existing object",
+    )
+    expect_error(a.put_with("missing", first, PutOpts.create("", false, Some(created))),
+        BlobErr.PreconditionFailed, "If-Match requires an existing object",
+    )
+    expect_error(b.put_with("conditional", second, PutOpts.create("", false, Some("stale"))),
+        BlobErr.PreconditionFailed, "stale If-Match",
+    )
+    let replaced = b.put_with(
+        "conditional",
+        second,
+        PutOpts.create("text/html", false, Some(created)),
+    ) catch |_| {
+        return
+    }
+    assert_msg(replaced != created, "replacement must issue a new ETag")
+    let current = a.stat("conditional") catch |_| { return }
+    assert_eq(current.etag, replaced)
+    assert_eq(current.size, 4)
+    assert_eq(current.content_type, "text/html")
+
+    let seed = Bytes.owned_from_str("seed") catch |_| { return }
+    defer seed.destroy()
+    let race_tag = a.put("race", seed) catch |_| { return }
+
+    let ready = WaitGroup.create()
+    defer ready.destroy()
+    ready.add(2)
+    let start = Completion.create()
+    defer start.destroy()
+    let counts = Mutex[RaceCounts].create(RaceCounts { accepted: 0, rejected: 0, other: 0 })
+    defer counts.destroy()
+    let workers = TaskMgr.isolated(2, 2)
+    defer workers.destroy()
+    let scope = TaskScope.create(workers, monotonic_now_ns() + 5000000000)
+    defer scope.destroy()
+
+    // Supported concurrency domain: cooperating in-process tasks using
+    // independent FsBlob handles opened on the same root directory.
+    scope.spawn(move || {
+        ready.done()
+        start.wait() catch |_| { return }
+        let outcome = race_outcome(a.put_with(
+            "race",
+            first,
+            PutOpts.create("", false, Some(race_tag)),
+        ))
+        let _ = counts.update(|current| {
+            let mut next = current
+            if outcome == 0 { next.accepted += 1 }
+            else if outcome == 1 { next.rejected += 1 }
+            else { next.other += 1 }
+            return next
+        })
+    }) catch |_| { return }
+    scope.spawn(move || {
+        ready.done()
+        start.wait() catch |_| { return }
+        let outcome = race_outcome(b.put_with(
+            "race",
+            second,
+            PutOpts.create("", false, Some(race_tag)),
+        ))
+        let _ = counts.update(|current| {
+            let mut next = current
+            if outcome == 0 { next.accepted += 1 }
+            else if outcome == 1 { next.rejected += 1 }
+            else { next.other += 1 }
+            return next
+        })
+    }) catch |_| { return }
+
+    ready.wait() catch |_| { return }
+    start.complete()
+    assert_eq(scope.join(), 0)
+    let outcome = counts.get()
+    assert_eq(outcome.accepted, 1)
+    assert_eq(outcome.rejected, 1)
+    assert_eq(outcome.other, 0)
+    let winner = a.read("race", 6) catch |_| { return }
+    defer winner.destroy()
+    assert_msg(winner.eq(first) || winner.eq(second), "one complete payload must win")
+    let after = b.stat("race") catch |_| { return }
+    assert_msg(after.etag != race_tag, "successful CAS must invalidate the old ETag")
+}
+
+test "filesystem ranges, atomic publication, and independent same-root ETag race" {
+    filesystem_behaviour()
+}
