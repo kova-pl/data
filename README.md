@@ -9,10 +9,12 @@ All packages depend strictly on public `std.*` APIs (zero `std.internal` imports
 | Package | Description |
 | :--- | :--- |
 | `x.sql` | Parameterized SQL rewriting, URI/DSN parsing, retry/backoff policies, and generic connection pooling (`SqlConnPool`) |
+| `x.migrate` | Versioned SQL migration planning and execution for PostgreSQL, MySQL, and SQLite with checksums, advisory locks, and offline schema snapshots |
 | `x.sqlite` | SQLite client with prepared statements, transactions, online backups, incremental BLOB I/O, and reader/writer pools |
 | `x.pg` | PostgreSQL wire-protocol client and pool with TLS, prepared statements, pipelined batches, `COPY`, and `LISTEN`/`NOTIFY` |
 | `x.mysql` | MySQL wire-protocol client and pool with TLS, prepared statements, streaming results, RSA authentication, and zlib/zstd compression |
 | `x.redis` | Redis RESP2/RESP3 client and pool with TLS, pipelining, Pub/Sub, Cluster and Sentinel discovery, Lua script caching, and cursor-based scans |
+| `x.obs` | SQL and Redis observability with redaction, structured slow-query logging, pool metrics, latency histograms, HyperLogLog sketches, and OTLP trace export |
 | `x.kafka` | Kafka producer and consumer-group client with broker discovery and record-batch compression |
 | `x.s3` | S3-compatible object client with SigV4 request and presigned-URL signing, TLS, listings, and multipart uploads |
 | `x.nats` | NATS Core client with authentication, queue subscriptions, and request/reply |
