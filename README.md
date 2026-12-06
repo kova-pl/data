@@ -1,8 +1,8 @@
-# kovar-lang/data
+# kova-pl/data
 
-> **Experimental:** Kovar and its ecosystem packages are under active early development. APIs, syntax, tooling, and binary formats may change without notice and are not yet recommended for production use.
+> **Experimental:** Kova and its ecosystem packages are under active early development. APIs, syntax, tooling, and binary formats may change without notice and are not yet recommended for production use.
 
-Standalone typed data access, storage, messaging, and wire-protocol driver packages for the Kovar programming language. The repository provides modular packages for SQL utilities, database and cache protocol clients, object storage, embedded key-value storage, and observability primitives built on public Kovar standard library APIs.
+Standalone typed data access, storage, messaging, and wire-protocol driver packages for the Kova programming language. The repository provides modular packages for SQL utilities, database and cache protocol clients, object storage, embedded key-value storage, and observability primitives built on public Kova standard library APIs.
 
 ## License
 
