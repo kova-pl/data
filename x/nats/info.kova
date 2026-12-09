@@ -1,0 +1,196 @@
+//! JSON fields used by NATS INFO and CONNECT.
+
+package x.nats
+
+import std.bytes.{ByteBuffer}
+import std.text.{parse_i64}
+import std.text.scan.{byte_at, byte_len, byte_slice}
+
+struct NatsInfo {
+    max_payload: Option[i64],
+    tls_required: bool,
+    headers: bool,
+}
+
+struct NatsJson {
+    source: String,
+    pos: i64,
+}
+
+fn invalid_nats_info() -> NatsError { return NatsError.Protocol("invalid NATS INFO") }
+
+fn nats_hex(ch: i64) -> bool {
+    return (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 70) || (ch >= 97 && ch <= 102)
+}
+
+fn nats_digit(ch: i64) -> bool { return ch >= 48 && ch <= 57 }
+
+impl NatsJson {
+    fn peek(self) -> i64 { return byte_at(self.source, self.pos) }
+
+    fn whitespace(mut self) -> void {
+        while true {
+            let ch = self.peek()
+            if ch != 32 && ch != 9 && ch != 10 && ch != 13 { return }
+            self.pos += 1
+        }
+    }
+
+    fn need(mut self, ch: i64) -> Result[void, NatsError] {
+        self.whitespace()
+        if self.peek() != ch { return Err(invalid_nats_info()) }
+        self.pos += 1
+        return Ok(void)
+    }
+
+    fn string_span(mut self) -> Result[String, NatsError] {
+        try self.need(34)
+        let first = self.pos
+        while true {
+            let ch = self.peek()
+            self.pos += 1
+            if ch == 34 { return Ok(byte_slice(self.source, first, self.pos - 1)) }
+            if ch < 32 { return Err(invalid_nats_info()) }
+            if ch == 92 {
+                let escape = self.peek()
+                self.pos += 1
+                if escape == 117 {
+                    for _ in 0..4 {
+                        if !nats_hex(self.peek()) { return Err(invalid_nats_info()) }
+                        self.pos += 1
+                    }
+                } else if escape != 34 && escape != 92 && escape != 47 && escape != 98 &&
+                    escape != 102 && escape != 110 && escape != 114 && escape != 116 {
+                    return Err(invalid_nats_info())
+                }
+            }
+        }
+        return Err(invalid_nats_info())
+    }
+
+    fn digits(mut self) -> Result[void, NatsError] {
+        if !nats_digit(self.peek()) { return Err(invalid_nats_info()) }
+        while nats_digit(self.peek()) { self.pos += 1 }
+        return Ok(void)
+    }
+
+    fn skip_number(mut self) -> Result[void, NatsError] {
+        if self.peek() == 45 { self.pos += 1 }
+        if self.peek() == 48 { self.pos += 1 } else { try self.digits() }
+        if self.peek() == 46 { self.pos += 1; try self.digits() }
+        if self.peek() == 69 || self.peek() == 101 {
+            self.pos += 1
+            if self.peek() == 43 || self.peek() == 45 { self.pos += 1 }
+            try self.digits()
+        }
+        return Ok(void)
+    }
+
+    fn literal(mut self, text: String) -> Result[void, NatsError] {
+        let end = self.pos + byte_len(text)
+        if byte_slice(self.source, self.pos, end) != text { return Err(invalid_nats_info()) }
+        self.pos = end
+        return Ok(void)
+    }
+
+    fn skip_value(mut self, depth: i64) -> Result[void, NatsError] {
+        if depth > 32 { return Err(invalid_nats_info()) }
+        self.whitespace()
+        let ch = self.peek()
+        if ch == 34 { try self.string_span(); return Ok(void) }
+        if ch == 116 { return self.literal("true") }
+        if ch == 102 { return self.literal("false") }
+        if ch == 110 { return self.literal("null") }
+        if ch != 123 && ch != 91 { return self.skip_number() }
+        self.pos += 1
+        let last = if ch == 123 { 125 } else { 93 }
+        self.whitespace()
+        if self.peek() != last {
+            while true {
+                if ch == 123 { try self.string_span(); try self.need(58) }
+                try self.skip_value(depth + 1)
+                self.whitespace()
+                if self.peek() == last { break }
+                try self.need(44)
+            }
+        }
+        self.pos += 1
+        return Ok(void)
+    }
+}
+
+fn parse_nats_info(source: String) -> Result[NatsInfo, NatsError] {
+    let mut reader = NatsJson { source: source, pos: 0 }
+    let mut info = NatsInfo { max_payload: None, tls_required: false, headers: false }
+    try reader.need(123)
+    reader.whitespace()
+    if reader.peek() != 125 {
+        while true {
+            let key = try reader.string_span()
+            try reader.need(58)
+            reader.whitespace()
+            let first = reader.pos
+            try reader.skip_value(0)
+            if key == "max_payload" {
+                let size = parse_i64(byte_slice(source, first, reader.pos)) ?? { return Err(invalid_nats_info()) }
+                if size < 1 { return Err(invalid_nats_info()) }
+                info.max_payload = Some(size)
+            } else if key == "headers" || key == "tls_required" {
+                let value = byte_slice(source, first, reader.pos)
+                if value != "true" && value != "false" { return Err(invalid_nats_info()) }
+                if key == "headers" { info.headers = value == "true" } else { info.tls_required = value == "true" }
+            }
+            reader.whitespace()
+            if reader.peek() == 125 { break }
+            try reader.need(44)
+        }
+    }
+    try reader.need(125)
+    reader.whitespace()
+    if reader.pos != byte_len(source) { return Err(invalid_nats_info()) }
+    return Ok(info)
+}
+
+fn nats_json_field(out: ByteBuffer, name: String, value: Option[String]) -> Result[void, NatsError] {
+    if let Some(text) = value {
+        try nats_append(out, ",\"" + name + "\":\"")
+        let digits = "0123456789abcdef"
+        for i in 0..byte_len(text) {
+            let ch = byte_at(text, i)
+            if ch == 34 || ch == 92 { try nats_put(out, 92) }
+            if ch < 32 {
+                let high = ch / 16
+                let low = ch % 16
+                try nats_append(out, "\\u00" + byte_slice(digits, high, high + 1) + byte_slice(digits, low, low + 1))
+            } else { try nats_put(out, ch as u8) }
+        }
+        try nats_put(out, 34)
+    }
+    return Ok(void)
+}
+
+fn nats_put(out: ByteBuffer, value: u8) -> Result[void, NatsError] {
+    out.push_byte(value) catch e { return Err(NatsError.Bytes(e)) }
+    return Ok(void)
+}
+
+fn nats_append(out: ByteBuffer, value: String) -> Result[void, NatsError] {
+    out.append_str(value) catch e { return Err(NatsError.Bytes(e)) }
+    return Ok(void)
+}
+
+fn nats_connect_line(config: NatsConfig, headers: bool) -> Result[String, NatsError] {
+    let out = try nats_buffer(128)
+    defer out.destroy()
+    try nats_append(out, "CONNECT {\"verbose\":" + (if config.verbose { "true" } else { "false" }) +
+        ",\"pedantic\":" + (if config.pedantic { "true" } else { "false" }) +
+        ",\"lang\":\"keel\",\"version\":\"0.1\",\"protocol\":1")
+    if headers { try nats_append(out, ",\"headers\":true,\"no_responders\":true") }
+    try nats_json_field(out, "user", config.user)
+    try nats_json_field(out, "pass", config.pass)
+    try nats_json_field(out, "auth_token", config.auth_token)
+    try nats_json_field(out, "name", config.name)
+    try nats_append(out, "}\r\n")
+    if out.len() > 4096 { return Err(NatsError.Invalid("NATS CONNECT exceeds control line limit")) }
+    return Ok(out.to_str() catch e { return Err(NatsError.Bytes(e)) })
+}

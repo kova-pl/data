@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-compiler=$(command -v -- "${KEELC:-keelc}")
+compiler=$(command -v -- "${KOVA_BIN:-${KEELC:-kova}}")
 case "$compiler" in
     /*) ;;
     *) compiler="$PWD/$compiler" ;;
@@ -14,18 +14,19 @@ trap 'rm -rf -- "$scratch"' EXIT
 
 # Native object caches live next to the project manifest.
 mkdir -p "$scratch/project/x" "$scratch/project/tests/issues" "$scratch/tmp"
-cp "$repo/keel.mod" "$scratch/project/"
+cp "$repo/mod.kova" "$scratch/project/"
 cp -R "$repo/x/columnar" "$scratch/project/x/"
 cp -R "$repo/$issue" "$scratch/project/tests/issues/"
 cd "$scratch/project"
 export TMPDIR="$scratch/tmp"
+while IFS= read -r -d '' s; do cp "$s" "${s%.kova}.keel"; done < <(find "$scratch" -type f -name '*.kova' ! -name 'mod.kova' -print0)
 export KEEL_CACHE_DIR="$scratch/cache"
 export KEEL_GLOBAL_CACHE_DIR="$scratch/global-cache"
 
-"$compiler" check x/columnar/columnar.keel
-"$compiler" check "$issue/columnar.keel"
+"$compiler" check x/columnar/columnar.kova
+"$compiler" check "$issue/columnar.kova"
 "$compiler" build x/columnar -o "$scratch/libcolumnar.a"
-"$compiler" run "$issue/columnar.keel" --sanitize=mem
+"$compiler" run "$issue/columnar.kova" --sanitize=mem
 
 "${CC:-clang}" -std=c11 -g -O1 -Wall -Wextra -Werror \
     -fsanitize=address,undefined -fno-sanitize-recover=all -I x/columnar/native \

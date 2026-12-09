@@ -1,0 +1,141 @@
+//! Clean-runtime SQLite and Kafka dynamic-codec checks for Windows CI.
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.collections.{Vec}
+import std.os.{env_get}
+import std.text.scan.{byte_at, byte_len}
+import x.kafka
+import x.sqlite
+
+extern "c" fn dwu031_last_module_path() -> String
+extern "c" fn dwu031_is_staged_module(filename: String) -> i32
+
+const RUNTIME_ENV: String = "DWU031_RUNTIME"
+const PAYLOAD: String = "dwu-031 Kafka dynamic codec payload with repeated bytes"
+
+fn require(label: String, condition: bool) -> void {
+    assert_msg(condition, label)
+}
+
+fn owned(text: String) -> ByteBuffer {
+    return Bytes.owned_from_str(text) catch {
+        require("allocate Kafka payload", false)
+        return owned("")
+    }
+}
+
+fn runtime_directory() -> String {
+    return match env_get(RUNTIME_ENV) {
+        Some(path) => path,
+        None => {
+            require("DWU031_RUNTIME is set", false)
+            ""
+        },
+    }
+}
+
+fn expected_module(codec: KafkaCompression) -> String {
+    return match codec {
+        KafkaCompression.Gzip => "zlib1.dll",
+        KafkaCompression.Lz4 => "lz4.dll",
+        KafkaCompression.Zstd => "zstd.dll",
+        _ => "",
+    }
+}
+
+fn expected_code(codec: KafkaCompression) -> i64 {
+    return match codec {
+        KafkaCompression.Gzip => 1,
+        KafkaCompression.Lz4 => 3,
+        KafkaCompression.Zstd => 4,
+        _ => -1,
+    }
+}
+
+fn lowercase(value: String) -> String {
+    let bytes = Bytes.owned_with_capacity(byte_len(value)) catch { return "" }
+    let mut index = 0
+    while index < byte_len(value) {
+        let byte = byte_at(value, index)
+        let folded = if byte >= 65 && byte <= 90 { byte + 32 } else { byte }
+        bytes.push_byte(folded as u8) catch { bytes.destroy(); return "" }
+        index += 1
+    }
+    let text = bytes.to_str() catch { bytes.destroy(); return "" }
+    return text + ""
+}
+
+fn check_staged_sqlite() -> void {
+    let db = SqliteDb.open_memory() catch {
+        require("open in-memory SQLite", false)
+        return
+    }
+    defer db.close() catch {}
+    let rows = db.query("SELECT 42") catch {
+        require("run SQLite query", false)
+        return
+    }
+    defer rows.destroy()
+    require("SQLite returns the checked value", rows.get_i64(0, 0) == Some(42))
+    require("loaded sqlite3.dll from the staged runtime",
+        unsafe { dwu031_is_staged_module("sqlite3.dll") } == 1)
+}
+
+fn check_kafka_codec(codec: KafkaCompression, runtime: String) -> void {
+    let value = owned(PAYLOAD)
+    defer value.destroy()
+    let headers = Vec[KafkaHeader].create()
+    defer headers.destroy()
+    headers.push(KafkaHeader { key: "dwu-031", value: Some(value) })
+    let records = Vec[KafkaProduceRecord].create()
+    defer records.destroy()
+    records.push(KafkaProduceRecord {
+        topic: "dwu-031",
+        partition: 0,
+        key: Some(value),
+        value: Some(value),
+        headers: headers,
+    })
+
+    let batch = encode_kafka_batch(records, codec, KafkaProducerId { id: 31, epoch: 1 }, 0, 0) catch error {
+        require("encode " + expected_module(codec) + ": " + error.message, false)
+        return
+    }
+    defer batch.destroy()
+    let expected_path = runtime + "\\" + expected_module(codec)
+    require("loaded " + expected_module(codec) + " from the staged runtime",
+        lowercase(unsafe { dwu031_last_module_path() }) == lowercase(expected_path))
+    require("Kafka batch advertises " + expected_module(codec),
+        batch.at(21) == Some(0) && batch.at(22) == Some(expected_code(codec) as u8))
+
+    let decoded = decode_kafka_batches(batch, "dwu-031", 0, 0) catch error {
+        require("decode " + expected_module(codec) + ": " + error.message, false)
+        return
+    }
+    defer destroy_kafka_records(decoded)
+    require("Kafka roundtrip returned one record", decoded.len() == 1)
+    let record = decoded.iter_get(0)
+    let decoded_value = record.value ?? {
+        require("Kafka roundtrip retained the payload", false)
+        return
+    }
+    require("Kafka payload roundtrip is byte-identical", decoded_value.eq(value))
+    require("Kafka record carries one header", record.headers.len() == 1)
+    let header_value = record.headers.iter_get(0).value ?? {
+        require("Kafka header value is present", false)
+        return
+    }
+    require("Kafka header roundtrip is byte-identical", header_value.eq(value))
+    require("the same staged DLL remained loaded",
+        lowercase(unsafe { dwu031_last_module_path() }) == lowercase(expected_path))
+}
+
+pub fn main() -> i64 {
+    let runtime = runtime_directory()
+    check_staged_sqlite()
+    check_kafka_codec(KafkaCompression.Gzip, runtime)
+    check_kafka_codec(KafkaCompression.Lz4, runtime)
+    check_kafka_codec(KafkaCompression.Zstd, runtime)
+    println("DWU 031 Windows SQLite and Kafka runtime PASS")
+    return 0
+}

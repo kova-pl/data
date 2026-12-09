@@ -1,0 +1,222 @@
+//! JetStream account, stream, and consumer management calls.
+
+package x.nats.jetstream_admin
+
+import json
+import stream
+import consumer
+import page
+import transport
+
+import std.json.{JsonBuilder, JsonCursor}
+
+const JS_INFO: String = "$JS.API.INFO"
+const JS_STREAM: String = "$JS.API.STREAM."
+const JS_CONSUMER: String = "$JS.API.CONSUMER."
+
+pub struct AccountInfo {
+    pub memory: i64,
+    pub storage: i64,
+    pub reserved_memory: i64,
+    pub reserved_storage: i64,
+    pub streams: i64,
+    pub consumers: i64,
+    pub api_total: i64,
+    pub api_errors: i64,
+    pub domain: Option[String],
+}
+
+fn js_read_api_usage(cursor: JsonCursor) -> Result[(i64, i64), JsError] {
+    let object = try JsObject.read(cursor)
+    defer object.destroy()
+    let mut total = -1
+    let mut errors = -1
+    while let Some(key) = try object.next(cursor) {
+        if key == "total" {
+            total = try js_int(cursor, key, 0, JS_I64_MAX)
+        } else if key == "errors" {
+            errors = try js_int(cursor, key, 0, JS_I64_MAX)
+        } else { try js_skip(cursor) }
+    }
+    if errors < 0 || total < errors { return Err(JsError.InvalidResponse("invalid JetStream API usage")) }
+    return Ok((total, errors))
+}
+
+fn js_read_account(source: String) -> Result[AccountInfo, JsError] {
+    let cursor = try js_response(source)
+    let object = try JsObject.read(cursor)
+    defer object.destroy()
+    let mut info = AccountInfo {
+        memory: -1, storage: -1, reserved_memory: 0, reserved_storage: 0,
+        streams: -1, consumers: -1, api_total: -1, api_errors: -1, domain: None,
+    }
+    while let Some(key) = try object.next(cursor) {
+        if key == "memory" {
+            info.memory = try js_int(cursor, key, 0, JS_I64_MAX)
+        } else if key == "storage" {
+            info.storage = try js_int(cursor, key, 0, JS_I64_MAX)
+        } else if key == "reserved_memory" {
+            info.reserved_memory = try js_int(cursor, key, 0, JS_I64_MAX)
+        } else if key == "reserved_storage" {
+            info.reserved_storage = try js_int(cursor, key, 0, JS_I64_MAX)
+        } else if key == "streams" {
+            info.streams = try js_int(cursor, key, 0, JS_I64_MAX)
+        } else if key == "consumers" {
+            info.consumers = try js_int(cursor, key, 0, JS_I64_MAX)
+        } else if key == "api" {
+            let (total, errors) = try js_read_api_usage(cursor)
+            info.api_total = total
+            info.api_errors = errors
+        } else if key == "domain" {
+            info.domain = Some(try js_string(cursor, key, 255))
+        } else { try js_skip(cursor) }
+    }
+    if info.memory < 0 || info.storage < 0 || info.streams < 0 || info.consumers < 0 || info.api_total < 0 {
+        return Err(JsError.InvalidResponse("incomplete JetStream account info"))
+    }
+    try js_end(cursor)
+    return Ok(info)
+}
+
+fn js_read_success(source: String) -> Result[bool, JsError] {
+    let cursor = try js_response(source)
+    let object = try JsObject.read(cursor)
+    defer object.destroy()
+    let mut success: Option[bool] = None
+    while let Some(key) = try object.next(cursor) {
+        if key == "success" {
+            success = Some(try js_bool(cursor))
+        } else { try js_skip(cursor) }
+    }
+    try js_end(cursor)
+    return Ok(success ?? { return Err(JsError.InvalidResponse("missing JetStream success status")) })
+}
+
+fn js_stream_subject(operation: String, stream: String) -> Result[String, JsError] {
+    if !js_name_valid(stream) { return Err(JsError.Invalid("invalid stream name")) }
+    return Ok(JS_STREAM + operation + "." + stream)
+}
+
+fn js_consumer_subject(operation: String, stream: String, consumer: Option[String]) -> Result[String, JsError] {
+    if !js_name_valid(stream) { return Err(JsError.Invalid("invalid stream name")) }
+    let base = JS_CONSUMER + operation + "." + stream
+    if let Some(name) = consumer {
+        if !js_name_valid(name) { return Err(JsError.Invalid("invalid consumer name")) }
+        return Ok(base + "." + name)
+    }
+    return Ok(base)
+}
+
+fn js_expect_stream(info: StreamInfo, stream: String) -> Result[StreamInfo, JsError] {
+    if info.config.name != stream {
+        info.destroy()
+        return Err(JsError.InvalidResponse("stream name does not match request"))
+    }
+    return Ok(info)
+}
+
+fn js_expect_consumer(info: ConsumerInfo, stream: String, consumer: Option[String]) -> Result[ConsumerInfo, JsError] {
+    if info.stream_name != stream || (consumer != None && consumer != Some(info.name)) {
+        info.destroy()
+        return Err(JsError.InvalidResponse("consumer identity does not match request"))
+    }
+    return Ok(info)
+}
+
+impl JetStreamAdmin {
+    pub fn account_info(mut self) -> Result[AccountInfo, JsError] {
+        return js_read_account(try self.request(JS_INFO, ""))
+    }
+
+    pub fn create_stream(mut self, config: StreamConfig) -> Result[StreamInfo, JsError] {
+        return self.put_stream("CREATE", config)
+    }
+
+    pub fn update_stream(mut self, config: StreamConfig) -> Result[StreamInfo, JsError] {
+        return self.put_stream("UPDATE", config)
+    }
+
+    fn put_stream(mut self, operation: String, config: StreamConfig) -> Result[StreamInfo, JsError] {
+        let subject = try js_stream_subject(operation, config.name)
+        let response = try self.request(subject, try config.to_json())
+        return js_expect_stream(try StreamInfo.from_json(response), config.name)
+    }
+
+    pub fn stream_info(mut self, stream: String) -> Result[StreamInfo, JsError] {
+        let subject = try js_stream_subject("INFO", stream)
+        return js_expect_stream(try StreamInfo.from_json(try self.request(subject, "")), stream)
+    }
+
+    pub fn delete_stream(mut self, stream: String) -> Result[bool, JsError] {
+        let subject = try js_stream_subject("DELETE", stream)
+        return js_read_success(try self.request(subject, ""))
+    }
+
+    pub fn purge_stream(mut self, stream: String, request: PurgeRequest) -> Result[PurgeResponse, JsError] {
+        let subject = try js_stream_subject("PURGE", stream)
+        return PurgeResponse.from_json(try self.request(subject, try request.to_json()))
+    }
+
+    pub fn stream_names(mut self, offset: i64) -> Result[JsPage[String], JsError] {
+        let response = try self.request(JS_STREAM + "NAMES", try js_page_request(offset))
+        return js_read_page(response, "streams", offset, js_read_name, js_release_name, js_name_string, js_skip)
+    }
+
+    pub fn stream_list(mut self, offset: i64) -> Result[JsPage[StreamInfo], JsError] {
+        let response = try self.request(JS_STREAM + "LIST", try js_page_request(offset))
+        return js_read_page(response, "streams", offset, js_read_stream_info, js_release_stream,
+            js_stream_name, js_skip_stream_value)
+    }
+
+    pub fn create_consumer(mut self, stream: String, config: ConsumerConfig) -> Result[ConsumerInfo, JsError] {
+        return self.put_consumer("CREATE", stream, config)
+    }
+
+    pub fn create_durable_consumer(mut self, stream: String, config: ConsumerConfig) -> Result[ConsumerInfo, JsError] {
+        if config.durable_name == None { return Err(JsError.Invalid("durable consumer requires a name")) }
+        return self.put_consumer("DURABLE.CREATE", stream, config)
+    }
+
+    fn put_consumer(mut self, operation: String, stream: String, config: ConsumerConfig) -> Result[ConsumerInfo, JsError] {
+        let subject = try js_consumer_subject(operation, stream, config.durable_name)
+        let encoded = try config.to_json()
+        let mut request = JsonBuilder.create()
+        defer request.close()
+        request.begin_object()
+        request.field_str("stream_name", stream)
+        request.field_raw("config", encoded)
+        request.end_object()
+        let reply = try self.request(subject, request.finish())
+        return js_expect_consumer(try ConsumerInfo.from_json(reply), stream, config.durable_name)
+    }
+
+    pub fn consumer_info(mut self, stream: String, consumer: String) -> Result[ConsumerInfo, JsError] {
+        let subject = try js_consumer_subject("INFO", stream, Some(consumer))
+        return js_expect_consumer(try ConsumerInfo.from_json(try self.request(subject, "")), stream, Some(consumer))
+    }
+
+    pub fn delete_consumer(mut self, stream: String, consumer: String) -> Result[bool, JsError] {
+        let subject = try js_consumer_subject("DELETE", stream, Some(consumer))
+        return js_read_success(try self.request(subject, ""))
+    }
+
+    pub fn consumer_names(mut self, stream: String, offset: i64) -> Result[JsPage[String], JsError] {
+        let subject = try js_consumer_subject("NAMES", stream, None)
+        let response = try self.request(subject, try js_page_request(offset))
+        return js_read_page(response, "consumers", offset, js_read_name, js_release_name, js_name_string, js_skip)
+    }
+
+    pub fn consumer_list(mut self, stream: String, offset: i64) -> Result[JsPage[ConsumerInfo], JsError] {
+        let subject = try js_consumer_subject("LIST", stream, None)
+        let response = try self.request(subject, try js_page_request(offset))
+        let page = try js_read_page(response, "consumers", offset, js_read_consumer_info, js_release_consumer,
+            js_consumer_name, js_skip)
+        errdefer page.destroy()
+        for i in 0..page.items.len() {
+            if page.items.iter_get(i).stream_name != stream {
+                return Err(JsError.InvalidResponse("consumer page contains a different stream"))
+            }
+        }
+        return Ok(page)
+    }
+}

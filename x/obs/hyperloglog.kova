@@ -1,0 +1,164 @@
+//! Fixed-footprint HyperLogLog cardinality sketch.
+
+package x.obs
+
+import std.text.{byte_at}
+
+extern "c" fn log(value: f64) -> f64
+
+const HLL_PRECISION: i64 = 12
+const HLL_REGISTERS: i64 = 4096
+const HLL_REGISTER_BYTES: i64 = 3072
+const HLL_SUFFIX_BITS: i64 = 64 - HLL_PRECISION
+const HLL_MAX_RANK: i64 = HLL_SUFFIX_BITS + 1
+const HLL_TWO_TO_64: f64 = 18446744073709551616.0
+
+// 0.7213 / (1 + 1.079 / 4096), the standard alpha_m correction for p = 12.
+const HLL_ALPHA: f64 = 0.7211100396160289
+
+pub struct HyperLogLog {
+    // Four 6-bit registers are packed into each three-byte group.
+    registers: [3072]u8,
+}
+
+impl HyperLogLog {
+    @no_alloc
+    pub fn create() -> HyperLogLog {
+        return HyperLogLog { registers: [0 as u8; 3072] }
+    }
+
+    @no_alloc
+    pub fn observe_u64(mut self, value: u64) -> void {
+        self.observe_hash(hll_mix_u64(value))
+    }
+
+    pub fn observe_str(mut self, value: String) -> void {
+        self.observe_hash(hll_mix_str(value))
+    }
+
+    // Accepts an already mixed 64-bit hash. The high 12 bits select the
+    // register and the other 52 bits determine the leading-zero rank.
+    @no_alloc
+    pub fn observe_hash(mut self, hash: u64) -> void {
+        let index = (hash >> HLL_SUFFIX_BITS as u64) as i64
+        let rank = hll_rank(hash)
+        if rank <= self.packed_register(index) { return }
+        self.set_register(index, rank)
+    }
+
+    @no_alloc
+    pub fn register(self, index: i64) -> i64 {
+        if index < 0 || index >= HLL_REGISTERS { return 0 }
+        return self.packed_register(index)
+    }
+
+    @no_alloc
+    pub fn merge(mut self, other: HyperLogLog) -> void {
+        let mut index = 0
+        while index < HLL_REGISTERS {
+            let value = other.packed_register(index)
+            if value > self.packed_register(index) { self.set_register(index, value) }
+            index += 1
+        }
+    }
+
+    @no_alloc
+    pub fn registers_equal(self, other: HyperLogLog) -> bool {
+        let mut index = 0
+        while index < HLL_REGISTER_BYTES {
+            if self.registers[index] != other.registers[index] { return false }
+            index += 1
+        }
+        return true
+    }
+
+    // Standard HLL harmonic-mean estimate with alpha_m bias correction.
+    // LinearCounting handles sparse sketches; the final guard applies the
+    // 64-bit large-range correction only while raw < 2^64.
+    pub fn estimate(self) -> u64 {
+        let mut inverse_powers: [64]f64 = [0.0; 64]
+        inverse_powers[0] = 1.0
+        let mut power = 1
+        while power < 64 {
+            inverse_powers[power] = inverse_powers[power - 1] * 0.5
+            power += 1
+        }
+
+        let mut harmonic: f64 = 0.0
+        let mut zero_registers = 0
+        let mut index = 0
+        while index < HLL_REGISTERS {
+            let rank = self.packed_register(index)
+            harmonic += inverse_powers[rank]
+            if rank == 0 { zero_registers += 1 }
+            index += 1
+        }
+        let register_count = HLL_REGISTERS as f64
+        let raw = HLL_ALPHA * register_count * register_count / harmonic
+        let mut estimate = raw
+        if zero_registers > 0 && raw <= 2.5 * register_count {
+            estimate = register_count * unsafe { log(register_count / zero_registers as f64) }
+        } else if estimate >= HLL_TWO_TO_64 {
+            return 0xffffffffffffffff
+        } else if estimate > HLL_TWO_TO_64 / 30.0 {
+            let ratio = estimate / HLL_TWO_TO_64
+            estimate = -HLL_TWO_TO_64 * unsafe { log(1.0 - ratio) }
+        }
+        if estimate >= HLL_TWO_TO_64 { return 0xffffffffffffffff }
+        return (estimate + 0.5) as u64
+    }
+
+    @no_alloc
+    fn packed_register(self, index: i64) -> i64 {
+        let bit = index * 6
+        let byte = bit / 8
+        let shift = (bit % 8) as u16
+        let mut word = self.registers[byte] as u16
+        if shift > 2 { word |= (self.registers[byte + 1] as u16) << 8 as u16 }
+        return ((word >> shift) & 63 as u16) as i64
+    }
+
+    @no_alloc
+    fn set_register(mut self, index: i64, value: i64) -> void {
+        let bit = index * 6
+        let byte = bit / 8
+        let shift = (bit % 8) as u16
+        let mut word = self.registers[byte] as u16
+        if shift > 2 { word |= (self.registers[byte + 1] as u16) << 8 as u16 }
+        let mask = (63 as u16) << shift
+        word = (word & ((65535 as u16) ^ mask)) | ((value as u16) << shift)
+        self.registers[byte] = word as u8
+        if shift > 2 { self.registers[byte + 1] = (word >> 8 as u16) as u8 }
+    }
+}
+
+@no_alloc
+fn hll_rank(hash: u64) -> i64 {
+    let suffix = hash & ((1 as u64 << HLL_SUFFIX_BITS as u64) - 1)
+    if suffix == 0 { return HLL_MAX_RANK }
+    let mut rank = 1
+    let mut mask = 1 as u64 << (HLL_SUFFIX_BITS - 1) as u64
+    while (suffix & mask) == 0 {
+        rank += 1
+        mask >>= 1 as u64
+    }
+    return rank
+}
+
+@no_alloc
+fn hll_mix_u64(value: u64) -> u64 {
+    let mut mixed = value.wrapping_add(0x9e3779b97f4a7c15)
+    mixed = (mixed ^ (mixed >> 30 as u64)).wrapping_mul(0xbf58476d1ce4e5b9)
+    mixed = (mixed ^ (mixed >> 27 as u64)).wrapping_mul(0x94d049bb133111eb)
+    return mixed ^ (mixed >> 31 as u64)
+}
+
+fn hll_mix_str(value: String) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325
+    let mut index = 0
+    while index < value.len {
+        hash = (hash ^ byte_at(value, index) as u64).wrapping_mul(0x100000001b3)
+        index += 1
+    }
+    return hll_mix_u64(hash ^ value.len as u64)
+}

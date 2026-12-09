@@ -1,0 +1,220 @@
+//! Database ownership, recovery, snapshot registration and page reclamation.
+
+package x.kv
+
+import page
+import pager
+import tree
+import edit
+import verify
+
+import std.collections.{HashSet, Vec}
+import std.sync.{CoMutex}
+
+struct StoreState {
+    current: Root,
+    fallback_tx_id: i64,
+    refs: i64,
+    writing: bool,
+    uncertain: bool,
+}
+
+struct RetiredPage {
+    tx_id: i64,
+    page_id: i64,
+}
+
+// One owner per open file. Copies may be borrowed by tasks that finish
+// before the owner calls destroy. Transactions keep the file alive.
+pub struct Database {
+    file: Pager,
+    gate: CoMutex,
+    state: Vec[StoreState],
+    readers: Vec[i64],
+    free_pages: Vec[i64],
+    retired: Vec[RetiredPage],
+}
+
+impl Database {
+    pub fn open(path: String) -> Result[Database, KvErr] {
+        let file = try Pager.open_file(path)
+        let db = Database.recover(file) catch err {
+            file.destroy()
+            return Err(err)
+        }
+        return Ok(db)
+    }
+
+    fn recover(file: Pager) -> Result[Database, KvErr] {
+        let scratch = try Scratch.create()
+        defer scratch.destroy()
+        let file_pages = try file.page_count()
+        let first_pages = with (mem: scratch.arena) { HashSet[i64].create() }
+        let second_pages = with (mem: scratch.arena) { HashSet[i64].create() }
+        let first = try recover_slot(file, file_pages, 0, scratch.address, first_pages)
+        let second = try recover_slot(file, file_pages, 1, scratch.address, second_pages)
+        let a = first ?? Root { tx_id: -1, page_id: 0, page_count: 2 }
+        let b = second ?? Root { tx_id: -1, page_id: 0, page_count: 2 }
+        if a.tx_id < 0 && b.tx_id < 0 { return Err(KvErr.Corrupt) }
+        let second_newer = b.tx_id > a.tx_id
+        let current = if second_newer { b } else { a }
+        let fallback = if second_newer { a } else { b }
+        if fallback.tx_id < 0 {
+            // Reusing pages could make a rejected root verifiable again.
+            let rejected_slot = if second_newer { 0 } else { 1 }
+            try file.invalidate_root(rejected_slot, scratch.address)
+        }
+        let live = if second_newer { second_pages } else { first_pages }
+        let prior = if second_newer { first_pages } else { second_pages }
+        let limit = if current.page_count > fallback.page_count { current.page_count } else { fallback.page_count }
+
+        let free = Vec[i64].try_owned_with_capacity(0) ?? { return Err(KvErr.OutOfMemory) }
+        errdefer free.destroy()
+        let retired = Vec[RetiredPage].try_owned_with_capacity(0) ?? { return Err(KvErr.OutOfMemory) }
+        errdefer retired.destroy()
+        for id in 2..limit {
+            if !live.contains(id) {
+                if fallback.tx_id >= 0 && prior.contains(id) {
+                    try push_retired(retired, RetiredPage { tx_id: current.tx_id, page_id: id })
+                } else {
+                    try push_page(free, id)
+                }
+            }
+        }
+
+        let readers = Vec[i64].try_owned_with_capacity(0) ?? { return Err(KvErr.OutOfMemory) }
+        errdefer readers.destroy()
+        let state = Vec[StoreState].try_owned_with_capacity(1) ?? { return Err(KvErr.OutOfMemory) }
+        errdefer state.destroy()
+        let gate = CoMutex.try_create() ?? { return Err(KvErr.OutOfMemory) }
+        let fallback_tx_id = if fallback.tx_id >= 0 { fallback.tx_id } else { current.tx_id }
+        state.push(StoreState {
+            current: Root { tx_id: current.tx_id, page_id: current.page_id, page_count: limit },
+            fallback_tx_id: fallback_tx_id, refs: 1, writing: false, uncertain: false,
+        })
+        return Ok(Database {
+            file: file, gate: gate, state: state, readers: readers, free_pages: free, retired: retired,
+        })
+    }
+
+    pub fn destroy(self) -> void { self.release() }
+
+    fn release(self) -> void {
+        self.gate.lock()
+        let mut state = self.state[0]
+        state.refs -= 1
+        let last = state.refs == 0
+        let _ = self.state.set(0, state)
+        self.gate.unlock()
+        if last {
+            let readers = self.readers
+            let states = self.state
+            let free_pages = self.free_pages
+            let retired = self.retired
+            let file = self.file
+            let gate = self.gate
+            readers.destroy()
+            states.destroy()
+            free_pages.destroy()
+            retired.destroy()
+            file.destroy()
+            gate.destroy()
+        }
+    }
+
+    fn pin_reader(self) -> Result[Root, KvErr] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let mut state = self.state[0]
+        if state.uncertain { return Err(KvErr.CommitUncertain) }
+        try push_page(self.readers, state.current.tx_id)
+        state.refs += 1
+        let _ = self.state.set(0, state)
+        return Ok(state.current)
+    }
+
+    fn unpin_reader(self, tx_id: i64) -> void {
+        self.gate.lock()
+        for index in 0..self.readers.len() {
+            if self.readers[index] == tx_id {
+                let _ = self.readers.swap_remove(index)
+                break
+            }
+        }
+        self.gate.unlock()
+        self.release()
+    }
+
+    fn claim_writer(self) -> Result[WriterBase, KvErr] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let mut state = self.state[0]
+        if state.uncertain { return Err(KvErr.CommitUncertain) }
+        if state.writing { return Err(KvErr.Busy) }
+        let next = state.current.tx_id.checked_add(1) ?? { return Err(KvErr.Limit) }
+        let mut oldest_reader = next
+        for epoch in self.readers { oldest_reader = min_int(oldest_reader, epoch) }
+        state.writing = true
+        state.refs += 1
+        let _ = self.state.set(0, state)
+        return Ok(WriterBase {
+            root: state.current, next: next, oldest_reader: oldest_reader, fallback: state.fallback_tx_id,
+        })
+    }
+
+    fn finish_writer(self, published: Option[Root], uncertain: bool) -> void {
+        self.gate.lock()
+        let mut state = self.state[0]
+        if let Some(root) = published {
+            state.fallback_tx_id = state.current.tx_id
+            state.current = root
+        }
+        state.uncertain = uncertain
+        state.writing = false
+        let _ = self.state.set(0, state)
+        self.gate.unlock()
+        self.release()
+    }
+
+    // The writer owns both lists. Reader epochs acquired after claim_writer
+    // can only be newer than or equal to the captured floor.
+    fn reclaim(self, base: WriterBase) -> Result[void, KvErr] {
+        let mut index = 0
+        while index < self.retired.len() {
+            let page = self.retired[index]
+            if page.tx_id < base.oldest_reader && page.tx_id <= base.fallback {
+                try push_page(self.free_pages, page.page_id)
+                let _ = self.retired.swap_remove(index)
+            } else {
+                index += 1
+            }
+        }
+        return Ok(void)
+    }
+}
+
+struct WriterBase {
+    root: Root,
+    next: i64,
+    oldest_reader: i64,
+    fallback: i64,
+}
+
+fn recover_slot(file: Pager, file_pages: i64, slot: i64, scratch: i64, seen: HashSet[i64]) -> Result[Option[Root], KvErr] {
+    let root = file.read_root(slot, file_pages, scratch) catch err {
+        if err == KvErr.Corrupt { return Ok(None) }
+        return Err(err)
+    }
+    let tree = TreeRead { file: file, page_count: root.page_count, scratch: scratch }
+    verify_tree(tree, root.page_id, seen) catch err {
+        if err == KvErr.Corrupt { return Ok(None) }
+        return Err(err)
+    }
+    return Ok(Some(root))
+}
+
+fn push_retired(retired: Vec[RetiredPage], page: RetiredPage) -> Result[void, KvErr] {
+    if !retired.try_reserve(retired.len() + 1) { return Err(KvErr.OutOfMemory) }
+    retired.push(page)
+    return Ok(void)
+}

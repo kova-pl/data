@@ -1,0 +1,269 @@
+import std.bytes.{Bytes, ByteBuffer}
+import std.fs.{OsFs}
+import x.kv.{Database, KvErr, PAGE_SIZE}
+
+const FILE_LIMIT: i64 = 1048576
+
+fn buffer(capacity: i64) -> Result[ByteBuffer, KvErr] {
+    let out = Bytes.owned_with_capacity(capacity) catch { return Err(KvErr.OutOfMemory) }
+    return Ok(out)
+}
+
+fn set_key(key: ByteBuffer, index: i64) -> Result[void, KvErr] {
+    key.clear()
+    key.push_byte(index as u8) catch { return Err(KvErr.OutOfMemory) }
+    return Ok(void)
+}
+
+fn uint(image: ByteBuffer, offset: i64, width: i64) -> i64 {
+    let mut out = 0
+    for index in 0..width {
+        out |= ((image.at(offset + index) ?? 0) as i64) << (8 * index)
+    }
+    return out
+}
+
+// Independent bit-at-a-time reference over exact bytes read from the file.
+fn check_crc(image: ByteBuffer, offset: i64) -> void {
+    let mut crc: u32 = 0xffffffff
+    for index in 0..(PAGE_SIZE - 4) {
+        crc ^= (image.at(offset + index) ?? 0) as u32
+        for bit in 0..8 {
+            let polynomial: u32 = if (crc & 1) == 0 { 0 } else { 0x82f63b78 }
+            crc = (crc >> 1) ^ polynomial
+        }
+    }
+    assert_eq((~crc) as i64, uint(image, offset + PAGE_SIZE - 4, 4))
+}
+
+fn flip(image: ByteBuffer, offset: i64) -> Result[void, KvErr] {
+    let previous = image.at(offset) ?? { return Err(KvErr.Corrupt) }
+    image.set(offset, previous ^ 1) catch { return Err(KvErr.Corrupt) }
+    return Ok(void)
+}
+
+fn seed_branch(path: String, key: ByteBuffer, previous: ByteBuffer, updated: ByteBuffer) -> Result[void, KvErr] {
+    let db = try Database.open(path)
+    defer db.destroy()
+    {
+        using let mut writer = try db.begin_write()
+        for index in 0..120 {
+            try set_key(key, index)
+            try writer.put(key, previous)
+        }
+        assert_eq(try writer.commit(), 1)
+    }
+    using let mut writer = try db.begin_write()
+    try set_key(key, 2)
+    try writer.put(key, updated)
+    try set_key(key, 116)
+    assert(try writer.delete(key))
+    try set_key(key, 200)
+    try writer.put(key, updated)
+    assert_eq(try writer.commit(), 2)
+    return Ok(void)
+}
+
+fn assert_branch(path: String, previous: ByteBuffer, expected_tx: i64) -> Result[void, KvErr] {
+    let db = try Database.open(path)
+    defer db.destroy()
+    using let reader = try db.begin_read()
+    assert_eq(reader.root_tx_id(), expected_tx)
+    using let result = try reader.scan_range(None, None)
+    assert_eq(result.len(), 120)
+    for index in 0..120 {
+        let row = result.get(index) ?? { return Err(KvErr.Corrupt) }
+        assert_eq(row.key.len(), 1)
+        assert_eq((row.key.at(0) ?? 255) as i64, index)
+        assert(row.value.eq(previous))
+    }
+    return Ok(void)
+}
+
+fn branch_recovery(damage_leaf: bool) -> Result[void, KvErr] {
+    let fs = OsFs.open(".") catch { return Err(KvErr.Io) }
+    defer fs.destroy()
+    let dir = fs.temp_dir() catch { return Err(KvErr.Io) }
+    defer { fs.remove(dir) catch {} }
+    let path = dir + "/store"
+    defer { fs.remove(path) catch {} }
+    let key = try buffer(1)
+    defer key.destroy()
+    let previous = Bytes.owned_from_str("previous") catch { return Err(KvErr.OutOfMemory) }
+    defer previous.destroy()
+    let updated = Bytes.owned_from_str("new") catch { return Err(KvErr.OutOfMemory) }
+    defer updated.destroy()
+    try seed_branch(path, key, previous, updated)
+
+    let image = fs.read_bytes(path, FILE_LIMIT) catch { return Err(KvErr.Io) }
+    defer image.destroy()
+    check_crc(image, 0)
+    check_crc(image, PAGE_SIZE)
+    assert_eq(uint(image, 16, 8), 2)
+    assert_eq(uint(image, PAGE_SIZE + 16, 8), 1)
+    let root = uint(image, 24, 8) * PAGE_SIZE
+    let prior_root = uint(image, PAGE_SIZE + 24, 8) * PAGE_SIZE
+    assert_eq(uint(image, root, 4), 1)
+    assert_eq(uint(image, prior_root, 4), 1)
+    let leaf = uint(image, root + 16, 8) * PAGE_SIZE
+    assert(leaf != uint(image, prior_root + 16, 8) * PAGE_SIZE)
+    assert_eq(uint(image, leaf, 4), 0)
+    check_crc(image, root)
+    check_crc(image, leaf)
+    if damage_leaf {
+        try flip(image, leaf + 32)
+    } else {
+        try flip(image, PAGE_SIZE - 1)
+    }
+    fs.write_bytes_atomic(path, image) catch { return Err(KvErr.Io) }
+    try assert_branch(path, previous, 1)
+
+    // Publishing again over the damaged slot must restore normal operation.
+    {
+        let db = try Database.open(path)
+        defer db.destroy()
+        using let mut writer = try db.begin_write()
+        assert_eq(try writer.commit(), 2)
+    }
+    try assert_branch(path, previous, 2)
+    return Ok(void)
+}
+
+fn truncated_recovery(truncate_header: bool) -> Result[void, KvErr] {
+    let fs = OsFs.open(".") catch { return Err(KvErr.Io) }
+    defer fs.destroy()
+    let dir = fs.temp_dir() catch { return Err(KvErr.Io) }
+    defer { fs.remove(dir) catch {} }
+    let path = dir + "/store"
+    defer { fs.remove(path) catch {} }
+    let key = Bytes.owned_from_str("key") catch { return Err(KvErr.OutOfMemory) }
+    defer key.destroy()
+    let previous = Bytes.owned_from_str("before") catch { return Err(KvErr.OutOfMemory) }
+    defer previous.destroy()
+    let updated = Bytes.owned_from_str("after") catch { return Err(KvErr.OutOfMemory) }
+    defer updated.destroy()
+    {
+        let db = try Database.open(path)
+        defer db.destroy()
+        {
+            using let mut writer = try db.begin_write()
+            try writer.put(key, previous)
+            assert_eq(try writer.commit(), 1)
+        }
+        if !truncate_header {
+            using let mut writer = try db.begin_write()
+            try writer.put(key, updated)
+            assert_eq(try writer.commit(), 2)
+        }
+    }
+    let image = fs.read_bytes(path, FILE_LIMIT) catch { return Err(KvErr.Io) }
+    defer image.destroy()
+    let offset = if truncate_header { PAGE_SIZE } else { uint(image, 24, 8) * PAGE_SIZE }
+    assert_eq(offset + PAGE_SIZE, if truncate_header { 2 * PAGE_SIZE } else { image.len() })
+    let prefix = image.slice_owned(0, offset + 128) catch { return Err(KvErr.OutOfMemory) }
+    defer prefix.destroy()
+    fs.write_bytes_atomic(path, prefix) catch { return Err(KvErr.Io) }
+
+    let db = try Database.open(path)
+    defer db.destroy()
+    using let reader = try db.begin_read()
+    assert_eq(reader.root_tx_id(), if truncate_header { 0 } else { 1 })
+    if truncate_header {
+        assert((try reader.get(key)) == None)
+    } else {
+        let found = (try reader.get(key)) ?? { return Err(KvErr.Corrupt) }
+        defer found.destroy()
+        assert(found.eq(previous))
+    }
+    return Ok(void)
+}
+
+fn aborted_reuse_after_fallback() -> Result[void, KvErr] {
+    let fs = OsFs.open(".") catch { return Err(KvErr.Io) }
+    defer fs.destroy()
+    let dir = fs.temp_dir() catch { return Err(KvErr.Io) }
+    defer { fs.remove(dir) catch {} }
+    let path = dir + "/store"
+    defer { fs.remove(path) catch {} }
+    let key = Bytes.owned_from_str("key") catch { return Err(KvErr.OutOfMemory) }
+    defer key.destroy()
+    let previous = Bytes.owned_from_str("previous") catch { return Err(KvErr.OutOfMemory) }
+    defer previous.destroy()
+    let updated = Bytes.owned_from_str("new") catch { return Err(KvErr.OutOfMemory) }
+    defer updated.destroy()
+    let aborted = Bytes.owned_from_str("aborted") catch { return Err(KvErr.OutOfMemory) }
+    defer aborted.destroy()
+    {
+        let db = try Database.open(path)
+        defer db.destroy()
+        {
+            using let mut writer = try db.begin_write()
+            try writer.put(key, previous)
+            assert_eq(try writer.commit(), 1)
+        }
+        using let mut writer = try db.begin_write()
+        try writer.put(key, updated)
+        assert_eq(try writer.commit(), 2)
+    }
+    let image = fs.read_bytes(path, FILE_LIMIT) catch { return Err(KvErr.Io) }
+    defer image.destroy()
+    check_crc(image, 0)
+    let rejected_root = uint(image, 24, 8) * PAGE_SIZE
+    assert(rejected_root != uint(image, PAGE_SIZE + 24, 8) * PAGE_SIZE)
+    check_crc(image, rejected_root)
+    try flip(image, rejected_root + 32)
+    fs.write_bytes_atomic(path, image) catch { return Err(KvErr.Io) }
+
+    {
+        let db = try Database.open(path)
+        defer db.destroy()
+        using let reader = try db.begin_read()
+        assert_eq(reader.root_tx_id(), 1)
+        using let mut writer = try db.begin_write()
+        try writer.put(key, aborted)
+        writer.abort()
+    }
+    // The aborted write left a valid leaf at the rejected root's page ID.
+    let after_abort = fs.read_bytes(path, FILE_LIMIT) catch { return Err(KvErr.Io) }
+    defer after_abort.destroy()
+    check_crc(after_abort, rejected_root)
+
+    let db = try Database.open(path)
+    defer db.destroy()
+    using let reader = try db.begin_read()
+    assert_msg(reader.root_tx_id() == 1, "reopen selected the rejected transaction")
+    let found = (try reader.get(key)) ?? { return Err(KvErr.Corrupt) }
+    defer found.destroy()
+    assert(found.eq(previous))
+    return Ok(void)
+}
+
+@test("recovers the previous snapshot after newest superblock CRC damage")
+fn __test_tests_issues_004_kv_recovery_0_53() -> void {
+    branch_recovery(false) catch { assert_msg(false, "superblock CRC recovery failed") }
+}
+
+@test("recovers the previous snapshot after newest dirty leaf CRC damage")
+fn __test_tests_issues_004_kv_recovery_0_54() -> void {
+    branch_recovery(true) catch { assert_msg(false, "leaf CRC recovery failed") }
+}
+
+@test("recovers after truncation inside a superblock or newest data page")
+fn __test_tests_issues_004_kv_recovery_0_55() -> void {
+    truncated_recovery(true) catch { assert_msg(false, "truncated superblock recovery failed") }
+    truncated_recovery(false) catch { assert_msg(false, "truncated leaf recovery failed") }
+}
+
+@test("aborted reuse of a rejected root page stays invisible after reopen")
+fn __test_tests_issues_004_kv_recovery_0_56() -> void {
+    aborted_reuse_after_fallback() catch { assert_msg(false, "recovery exposed an aborted write") }
+}
+
+fn main() -> void {
+    branch_recovery(false) catch { assert_msg(false, "superblock CRC recovery failed") }
+    branch_recovery(true) catch { assert_msg(false, "leaf CRC recovery failed") }
+    truncated_recovery(true) catch { assert_msg(false, "truncated superblock recovery failed") }
+    truncated_recovery(false) catch { assert_msg(false, "truncated leaf recovery failed") }
+    aborted_reuse_after_fallback() catch { assert_msg(false, "recovery exposed an aborted write") }
+    println("corrupt and truncated commit recovery PASS")
+}

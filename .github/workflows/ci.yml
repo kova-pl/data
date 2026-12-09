@@ -4,14 +4,27 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
-env:
-  KEEL_VERSION: 0.2.0
-
 jobs:
+  contracts:
+    name: Protocol Contracts & Schemas
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Verify 5-domain data-protocol contracts and 15 JSON schemas
+        run: python3 contracts/data-protocols/verify.py
+
   unix-full:
     name: Full suite (${{ matrix.platform }})
     strategy:
@@ -30,7 +43,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v4
         with:
           persist-credentials: false
 
@@ -44,14 +57,12 @@ jobs:
             brew install lz4 zstd
           fi
 
-      - name: Install Keel compiler
-        run: |
-          set -euo pipefail
-          curl -fsSL https://raw.githubusercontent.com/jihuayu/keel/main/scripts/install.sh \
-            | sh -s -- --version "v$KEEL_VERSION" --prefix "$RUNNER_TEMP/keel"
-          echo "$RUNNER_TEMP/keel/bin" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/keel/bin/keelc" --version
-          echo "KEELC=$RUNNER_TEMP/keel/bin/keelc" >> "$GITHUB_ENV"
+      - name: Install Kova nightly toolchain
+        id: setup-kova
+        uses: kova-pl/setup-kova@main
+        with:
+          channel: nightly
+          token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Verify the host architecture
         run: |
@@ -63,6 +74,8 @@ jobs:
           fi
 
       - name: Run the full standalone suite
+        env:
+          KOVA_BIN: ${{ steps.setup-kova.outputs.kova-path }}
         run: ./scripts/test.sh
 
   windows-x64:
@@ -73,7 +86,7 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v4
         with:
           persist-credentials: false
 
@@ -81,22 +94,12 @@ jobs:
         with:
           arch: x64
 
-      - name: Install the Keel compiler release
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $version = $env:KEEL_VERSION
-          $archive = "keel-v$version-windows-x86_64.zip"
-          $install = Join-Path $env:RUNNER_TEMP 'keel'
-          New-Item -ItemType Directory -Path $install -Force | Out-Null
-          $url = "https://github.com/jihuayu/keel/releases/download/v$version/$archive"
-          Invoke-WebRequest -Uri $url -OutFile (Join-Path $install $archive)
-          Expand-Archive -LiteralPath (Join-Path $install $archive) -DestinationPath $install
-          $keelc = Join-Path $install "keel-v$version-windows-x86_64/bin/keelc.exe"
-          if (-not (Test-Path -LiteralPath $keelc -PathType Leaf)) { throw 'Missing keelc.exe.' }
-          & $keelc --version
-          if ($LASTEXITCODE -ne 0) { throw "keelc --version failed with exit code $LASTEXITCODE" }
-          "KEELC=$keelc" >> $env:GITHUB_ENV
+      - name: Install Kova nightly toolchain
+        id: setup-kova
+        uses: kova-pl/setup-kova@main
+        with:
+          channel: nightly
+          token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Locate Clang for native builds
         shell: pwsh
@@ -145,6 +148,8 @@ jobs:
 
       - name: Build and run the clean-runtime gate
         shell: pwsh
+        env:
+          KOVA_BIN: ${{ steps.setup-kova.outputs.kova-path }}
         run: |
           $ErrorActionPreference = 'Stop'
           $runtime = Join-Path $env:RUNNER_TEMP 'dwu031-runtime'
@@ -152,7 +157,7 @@ jobs:
           Remove-Item -LiteralPath $runtime, $work -Recurse -Force -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Path $runtime, $work -Force | Out-Null
           & (Join-Path $PWD 'tests/dwu/031/run_windows.ps1') `
-            -Keelc $env:KEELC `
+            -Kova $env:KOVA_BIN `
             -VcpkgRoot $env:VCPKG_ROOT `
             -Runtime $runtime `
             -Work $work

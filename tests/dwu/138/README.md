@@ -37,7 +37,7 @@ cmake --workflow --preset sqlite-asan-ubsan
 cmake --workflow --preset sqlite-tsan
 ```
 
-These use separate directories under `.keel-test.sqlite-sanitizers/`. The job
+These use separate directories under `.kova-test.sqlite-sanitizers/`. The job
 runner overrides those locations with job-private temporary directories.
 
 Run the gate regressions with the same dependencies:

@@ -1,0 +1,343 @@
+//! Bounded pull-based S3 object reader backed by byte-range GETs.
+
+package x.s3.stream_io
+
+import cancel
+import client_tls
+import http
+import types
+
+import std.bytes.{ByteBuffer}
+import std.fmt.{fmt_i64}
+import std.time.{UtcDateTime, unix_now_secs}
+
+import x.s3.{S3Client, S3Error}
+
+@unique
+pub struct Reader {
+    client: S3Client,
+    bucket: String,
+    key: String,
+    etag: String,
+    object_size: i64,
+    config: ReaderConfig,
+    cancel: Option[CancelToken],
+    current: Option[ByteBuffer],
+    current_pos: i64,
+    offset: i64,
+    state: StreamState,
+    canceled: bool,
+    closed: bool,
+    eof: bool,
+    bytes_read: i64,
+    chunks_read: i64,
+    peak_buffered: i64,
+    active_transfers: i64,
+    transfers_started: i64,
+    transfers_closed: i64,
+    credits_yielded: i64,
+    released_buffers: i64,
+}
+
+impl Reader {
+    pub fn create(
+        client: S3Client,
+        bucket: String,
+        key: String,
+        config: ReaderConfig,
+    ) -> Result[Reader, StreamError] {
+        try stream_validate_reader_config(config)
+        if key == "" { return Err(StreamError.Invalid("object key is empty")) }
+        let head = client.head_object(bucket, key) catch e { return Err(StreamError.S3(e)) }
+        if config.max_object_bytes >= 0 && head.content_length > config.max_object_bytes {
+            return Err(StreamError.Invalid("object exceeds max_object_bytes"))
+        }
+        return Ok(stream_reader(client, bucket, key, head.content_length, head.etag, config, None))
+    }
+
+    // Skips the initial HEAD for callers that already have object metadata.
+    pub fn open_known(client: S3Client, bucket: String, key: String, object_size: i64, etag: String,
+        config: ReaderConfig, cancel: Option[CancelToken],
+    ) -> Result[Reader, StreamError] {
+        try stream_validate_reader_config(config)
+        if key == "" { return Err(StreamError.Invalid("object key is empty")) }
+        if object_size < 0 { return Err(StreamError.Invalid("object size must be nonnegative")) }
+        if config.max_object_bytes >= 0 && object_size > config.max_object_bytes {
+            return Err(StreamError.Invalid("object exceeds max_object_bytes"))
+        }
+        return Ok(stream_reader(client, bucket, key, object_size, etag, config, cancel))
+    }
+
+    pub fn create_with_cancel(client: S3Client, bucket: String, key: String, config: ReaderConfig,
+        cancel: CancelToken,
+    ) -> Result[Reader, StreamError] {
+        try stream_validate_reader_config(config)
+        if key == "" { return Err(StreamError.Invalid("object key is empty")) }
+        let head = client.head_object(bucket, key) catch e { return Err(StreamError.S3(e)) }
+        if config.max_object_bytes >= 0 && head.content_length > config.max_object_bytes {
+            return Err(StreamError.Invalid("object exceeds max_object_bytes"))
+        }
+        return Ok(stream_reader(
+            client,
+            bucket,
+            key,
+            head.content_length,
+            head.etag,
+            config,
+            Some(cancel),
+        ))
+    }
+
+    pub fn object_size(self) -> i64 { return self.object_size }
+    pub fn etag(self) -> String { return self.etag }
+    pub fn position(self) -> i64 { return self.offset - self.buffered() }
+    pub fn remaining(self) -> i64 { return self.object_size - self.position() }
+    pub fn is_eof(self) -> bool { return self.offset >= self.object_size && self.buffered() == 0 }
+    pub fn state(self) -> StreamState { return self.state }
+    pub fn canceled(self) -> bool { return self.canceled }
+
+    pub fn cancel(mut self) -> void {
+        if self.closed { return }
+        self.mark_canceled()
+    }
+
+    fn mark_canceled(mut self) -> void {
+        self.canceled = true
+        self.state = StreamState.Canceled
+        self.release_current()
+    }
+
+    fn release_current(mut self) -> void {
+        if self.current != None {
+            self.released_buffers += 1
+        }
+        if let Some(data) = self.current { data.destroy() }
+        self.current = None
+        self.current_pos = 0
+    }
+
+    fn buffered(self) -> i64 {
+        if let Some(data) = self.current {
+            return data.len() - self.current_pos
+        }
+        return 0
+    }
+
+    fn check_open(mut self) -> Result[void, StreamError] {
+        if self.canceled || stream_cancel_requested(self.cancel) {
+            self.mark_canceled()
+            return Err(StreamError.Canceled)
+        }
+        if self.closed {
+            return Err(StreamError.Closed)
+        }
+        if self.state != StreamState.Open {
+            return Err(StreamError.Closed)
+        }
+        return Ok(void)
+    }
+
+    // The caller owns each returned chunk and must destroy it.
+    pub fn read_chunk(mut self) -> Result[Option[StreamChunk], StreamError] {
+        try self.check_open()
+        if self.current != None {
+            let buffered = match self.current { Some(data) => data, None => try stream_bytes(0) }
+            let position = self.current_pos
+            let start = self.offset - buffered.len() + position
+            let chunk = if position == 0 {
+                buffered
+            } else {
+                buffered.slice_owned(position, buffered.len()) catch e {
+                    return Err(StreamError.Bytes(e))
+                }
+            }
+            self.current = None
+            self.current_pos = 0
+            if position != 0 {
+                buffered.destroy()
+                self.released_buffers += 1
+            }
+            let index = self.chunks_read
+            self.chunks_read += 1
+            return Ok(Some(StreamChunk { data: chunk, offset: start, index: index }))
+        }
+        if self.offset >= self.object_size {
+            self.eof = true
+            return Ok(None)
+        }
+        let chunk = try self.fetch_chunk()
+        let index = self.chunks_read
+        self.chunks_read += 1
+        return Ok(Some(StreamChunk {
+            data: chunk,
+            offset: self.offset - chunk.len(),
+            index: index,
+        }))
+    }
+
+    pub fn read_into(mut self, dst: ByteBuffer, max_bytes: i64) -> Result[i64, StreamError] {
+        if max_bytes < 0 { return Err(StreamError.Invalid("read size must be nonnegative")) }
+        if max_bytes == 0 { return Ok(0) }
+        try self.check_open()
+        if self.current == None {
+            if self.offset >= self.object_size {
+                self.eof = true
+                return Ok(0)
+            }
+            let chunk = try self.fetch_chunk()
+            self.current = Some(chunk)
+            self.current_pos = 0
+        }
+        let source = match self.current {
+            Some(data) => data,
+            None => { return Ok(0) },
+        }
+        let available = source.len() - self.current_pos
+        let take = if max_bytes < available { max_bytes } else { available }
+        let part = source.slice(self.current_pos, self.current_pos + take) catch e {
+            return Err(StreamError.Bytes(e))
+        }
+        defer part.destroy()
+        dst.append_bytes(part) catch e { return Err(StreamError.Bytes(e)) }
+        self.current_pos += take
+        if self.current_pos == source.len() {
+            self.release_current()
+        }
+        return Ok(take)
+    }
+
+    fn fetch_chunk(mut self) -> Result[ByteBuffer, StreamError] {
+        let count = if self.object_size - self.offset < self.config.chunk_size {
+            self.object_size - self.offset
+        } else {
+            self.config.chunk_size
+        }
+        if count <= 0 {
+            self.eof = true
+            return Err(StreamError.Closed)
+        }
+        if self.active_transfers >= self.config.max_inflight {
+            self.credits_yielded += 1
+            return Err(StreamError.Protocol("reader inflight credit exhausted"))
+        }
+        let now = UtcDateTime.from_unix_secs(unix_now_secs())
+        let url = self.client.presign_get(
+            self.bucket,
+            self.key,
+            self.config.presign_expires_secs,
+            now,
+        ) catch e {
+            return Err(StreamError.S3(e))
+        }
+        self.active_transfers = 1
+        self.transfers_started += 1
+        let end = self.offset + count - 1
+        let result = stream_http_get_range(url, self.offset, end,
+            self.etag, self.config.tls, self.cancel,
+        )
+        self.active_transfers = 0
+        self.transfers_closed += 1
+        let reply = match result {
+            Ok(value) => value,
+            Err(e) => {
+                if self.canceled || stream_cancel_requested(self.cancel) {
+                    self.mark_canceled()
+                    return Err(StreamError.Canceled)
+                }
+                return Err(e)
+            },
+        }
+        let status = reply.status
+        let body = reply.body
+        if stream_cancel_requested(self.cancel) {
+            body.destroy()
+            self.mark_canceled()
+            return Err(StreamError.Canceled)
+        }
+        if status != 206 && ! (status == 200 && self.offset == 0 && count == self.object_size) {
+            body.destroy()
+            if status >= 400 { return Err(StreamError.Service(status, "")) }
+            return Err(StreamError.Protocol("S3 range request did not return partial content"))
+        }
+        if status == 206 {
+            stream_validate_content_range(reply.content_range, self.offset, end, self.object_size) catch e {
+                body.destroy()
+                return Err(e)
+            }
+        }
+        if body.len() != count {
+            let length = body.len()
+            body.destroy()
+            return Err(StreamError.Protocol("S3 range body length mismatch for " + fmt_i64(length) + " bytes"))
+        }
+        self.offset += count
+        self.bytes_read += count
+        let buffered = body.len()
+        if buffered > self.peak_buffered { self.peak_buffered = buffered }
+        if self.offset >= self.object_size { self.eof = true }
+        return Ok(body)
+    }
+
+    pub fn stats(self) -> ReaderStats {
+        return ReaderStats {
+            state: self.state,
+            object_size: self.object_size,
+            bytes_read: self.bytes_read,
+            chunks_read: self.chunks_read,
+            buffered: self.buffered(),
+            peak_buffered: self.peak_buffered,
+            max_inflight: self.config.max_inflight,
+            active_transfers: self.active_transfers,
+            transfers_started: self.transfers_started,
+            transfers_closed: self.transfers_closed,
+            credits_yielded: self.credits_yielded,
+            released_buffers: self.released_buffers,
+            canceled: self.canceled,
+            closed: self.closed,
+            eof: self.offset >= self.object_size && self.buffered() == 0,
+        }
+    }
+
+    pub fn close(mut self) -> void {
+        if self.closed { return }
+        self.release_current()
+        self.closed = true
+        if self.state == StreamState.Open { self.state = StreamState.Closed }
+    }
+
+    pub fn destroy(self) -> void {
+        if let Some(data) = self.current { data.destroy() }
+    }
+}
+
+fn stream_reader(client: S3Client, bucket: String, key: String, object_size: i64, etag: String,
+    config: ReaderConfig, cancel: Option[CancelToken],
+) -> Reader {
+    let canceled = stream_cancel_requested(cancel)
+    let mut effective_config = config
+    if effective_config.tls == None { effective_config.tls = stream_client_tls(client) }
+    return Reader {
+        client: client,
+        bucket: bucket,
+        key: key,
+        etag: etag,
+        object_size: object_size,
+        config: effective_config,
+        cancel: cancel,
+        current: None,
+        current_pos: 0,
+        offset: 0,
+        state: if canceled { StreamState.Canceled } else { StreamState.Open },
+        canceled: canceled,
+        closed: false,
+        eof: false,
+        bytes_read: 0,
+        chunks_read: 0,
+        peak_buffered: 0,
+        active_transfers: 0,
+        transfers_started: 0,
+        transfers_closed: 0,
+        credits_yielded: 0,
+        released_buffers: 0,
+    }
+}

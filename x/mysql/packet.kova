@@ -1,0 +1,162 @@
+//! Shared packet fields and byte operations.
+
+package x.mysql
+
+import types
+
+import std.bytes.{ByteBuffer}
+
+fn mysql_put(out: ByteBuffer, byte: u8) -> Result[void, MysqlError] {
+    out.push_byte(byte) catch { return Err(mysql_memory()) }
+    return Ok(void)
+}
+
+fn mysql_uint(out: ByteBuffer, word: u64, width: i64) -> Result[void, MysqlError] {
+    let mut i = 0
+    while i < width {
+        try mysql_put(out, (word >> (i * 8) as u64) as u8)
+        i += 1
+    }
+    return Ok(void)
+}
+
+fn mysql_lenenc(out: ByteBuffer, number: u64) -> Result[void, MysqlError] {
+    if number < 251 { return mysql_put(out, number as u8) }
+    if number <= 0xffff {
+        try mysql_put(out, 252)
+        return mysql_uint(out, number, 2)
+    }
+    if number <= 0xffffff {
+        try mysql_put(out, 253)
+        return mysql_uint(out, number, 3)
+    }
+    try mysql_put(out, 254)
+    return mysql_uint(out, number, 8)
+}
+
+fn mysql_append(out: ByteBuffer, bytes: ByteBuffer) -> Result[void, MysqlError] {
+    out.append_bytes(bytes) catch { return Err(mysql_memory()) }
+    return Ok(void)
+}
+
+fn mysql_append_text(out: ByteBuffer, text: String) -> Result[void, MysqlError] {
+    out.append_str(text) catch { return Err(mysql_memory()) }
+    return Ok(void)
+}
+
+fn mysql_cstring(out: ByteBuffer, text: String) -> Result[void, MysqlError] {
+    try mysql_append_text(out, text)
+    return mysql_put(out, 0)
+}
+
+fn mysql_slice(input: ByteBuffer, start: i64, end: i64) -> Result[ByteBuffer, MysqlError] {
+    if start < 0 || end < start || end > input.len() { return Err(mysql_protocol("invalid field length")) }
+    let bytes = input.slice_owned(start, end) catch { return Err(mysql_memory()) }
+    return Ok(bytes)
+}
+
+fn mysql_uint_at(input: ByteBuffer, index: i64, width: i64) -> Result[u64, MysqlError] {
+    if index < 0 || width > input.len() - index { return Err(mysql_protocol("truncated integer")) }
+    let mut value: u64 = 0
+    let mut i = 0
+    while i < width {
+        value |= ((input.at(index + i) ?? 0) as u64) << (i * 8) as u64
+        i += 1
+    }
+    return Ok(value)
+}
+
+struct MysqlCursor {
+    data: ByteBuffer,
+    offset: i64,
+}
+
+impl MysqlCursor {
+    fn start(data: ByteBuffer) -> MysqlCursor { return MysqlCursor { data: data, offset: 0 } }
+    fn remaining(self) -> i64 { return self.data.len() - self.offset }
+    fn peek(self) -> Option[u8] { return self.data.at(self.offset) }
+
+    fn uint(mut self, width: i64) -> Result[u64, MysqlError] {
+        let number = try mysql_uint_at(self.data, self.offset, width)
+        self.offset += width
+        return Ok(number)
+    }
+
+    fn skip(mut self, size: i64) -> Result[void, MysqlError] {
+        if size < 0 || size > self.remaining() { return Err(mysql_protocol("truncated field")) }
+        self.offset += size
+        return Ok(void)
+    }
+
+    fn lenenc(mut self) -> Result[u64, MysqlError] {
+        let first = try self.uint(1)
+        return match first {
+            252 => self.uint(2),
+            253 => self.uint(3),
+            254 => self.uint(8),
+            251 => Err(mysql_protocol("unexpected NULL length")),
+            255 => Err(mysql_protocol("invalid length prefix")),
+            _ => Ok(first),
+        }
+    }
+
+    fn length(mut self) -> Result[i64, MysqlError] {
+        let size = try self.lenenc()
+        if size > self.remaining() as u64 { return Err(mysql_protocol("truncated length-encoded field")) }
+        return Ok(size as i64)
+    }
+
+    fn take(mut self, size: i64) -> Result[ByteBuffer, MysqlError] {
+        let start = self.offset
+        try self.skip(size)
+        return mysql_slice(self.data, start, self.offset)
+    }
+
+    fn field(mut self) -> Result[ByteBuffer, MysqlError] {
+        let size = try self.length()
+        return self.take(size)
+    }
+
+    fn nul_length(self) -> Result[i64, MysqlError] {
+        let end = self.data.index_of_byte(0, self.offset) ?? {
+            return Err(mysql_protocol("unterminated MySQL string"))
+        }
+        return Ok(end - self.offset)
+    }
+}
+
+struct MysqlBits {
+    bytes: ByteBuffer,
+    bit: i64,
+    end: i64,
+}
+
+impl MysqlBits {
+    fn take(mut self, width: i64) -> Result[u32, MysqlError] {
+        if width > self.end - self.bit { return Err(mysql_protocol("truncated compression bitstream")) }
+        let mut left = width
+        let mut value: u32 = 0
+        while left > 0 {
+            let offset = self.bit % 8
+            let available = 8 - offset
+            let count = if left < available { left } else { available }
+            let octet = (self.bytes.at(self.bit / 8) ?? 0) as u32
+            let part = (octet >> offset as u32) & (((1 as u32) << count as u32) - 1)
+            value |= part << (width - left) as u32
+            left -= count
+            self.bit += count
+        }
+        return Ok(value)
+    }
+}
+
+fn mysql_copy_range(out: ByteBuffer, input: ByteBuffer, start: i64, count: i64) -> Result[void, MysqlError] {
+    for i in start..(start + count) { try mysql_put(out, input.at(i) ?? 0) }
+    return Ok(void)
+}
+
+fn mysql_copy_match(out: ByteBuffer, length: i64, distance: i64) -> Result[void, MysqlError] {
+    let start = out.len() - distance
+    for i in start..(start + length) { try mysql_put(out, out.at(i) ?? 0) }
+    return Ok(void)
+}

@@ -1,0 +1,310 @@
+//! W3C trace context and OpenTelemetry client spans.
+
+package x.obs
+
+import buffer
+import json
+
+import x.sql.{SqlObserver, SqlHook, SqlTraceContext, SqlExecStart, SqlExecEnd, SqlPoolAcquire,
+    SqlPoolWait, SqlPoolRecycle, SqlErrorEvent, SqlHookError}
+import std.bytes.{Bytes, ByteBuffer, BytesErr}
+import std.crypto.{random_hex}
+import std.mem.{ArenaMgr}
+import std.text.{byte_at}
+
+fn trace_hex(byte: i64) -> i64 {
+    if byte >= 48 && byte <= 57 { return byte - 48 }
+    if byte >= 97 && byte <= 102 { return byte - 87 }
+    return -1
+}
+
+fn trace_hex_byte(text: String, offset: i64) -> i64 {
+    let first = trace_hex(byte_at(text, offset))
+    let second = trace_hex(byte_at(text, offset + 1))
+    if first < 0 || second < 0 { return -1 }
+    return first * 16 + second
+}
+
+fn trace_valid_id(text: String, offset: i64, width: i64) -> bool {
+    let mut nonzero = false
+    for i in offset..offset + width {
+        let digit = trace_hex(byte_at(text, i))
+        if digit < 0 { return false }
+        if digit != 0 { nonzero = true }
+    }
+    return nonzero
+}
+
+fn trace_valid(trace: SqlTraceContext) -> bool {
+    return trace.trace_id.len == 32 && trace.span_id.len == 16 &&
+        trace_valid_id(trace.trace_id, 0, 32) && trace_valid_id(trace.span_id, 0, 16) &&
+        trace.flags >= 0 && trace.flags <= 255
+}
+
+// Parse version 00 strictly. For newer versions, use the fields understood
+// by version 00 and accept an optional extension after the flags delimiter.
+pub fn parse_traceparent(header: String) -> Option[SqlTraceContext] {
+    let size = header.len
+    if size < 55 || byte_at(header, 2) != 45 || byte_at(header, 35) != 45 || byte_at(header, 52) != 45 {
+        return None
+    }
+    let version = trace_hex_byte(header, 0)
+    let flags = trace_hex_byte(header, 53)
+    if version < 0 || version == 255 || flags < 0 { return None }
+    if size != 55 && (version == 0 || byte_at(header, 55) != 45 || size == 56) { return None }
+    if !trace_valid_id(header, 3, 32) || !trace_valid_id(header, 36, 16) { return None }
+    let trace_id = trace_read_id(header, 3, 32) ?? { return None }
+    let span_id = trace_read_id(header, 36, 16) ?? { return None }
+    return Some(SqlTraceContext { trace_id: trace_id, span_id: span_id, flags: flags })
+}
+
+fn trace_read_id(header: String, offset: i64, size: i64) -> Option[String] {
+    let out = Bytes.owned_with_capacity(size) catch { return None }
+    defer out.destroy()
+    for i in offset..offset + size {
+        out.push_byte(byte_at(header, i) as u8) catch { return None }
+    }
+    let id = out.to_str() catch { return None }
+    return Some(id)
+}
+
+pub fn format_traceparent(trace: SqlTraceContext) -> Option[String] {
+    if !trace_valid(trace) { return None }
+    let out = Bytes.owned_with_capacity(55) catch { return None }
+    defer out.destroy()
+    trace_write_header(out, trace) catch { return None }
+    let header = out.to_str() catch { return None }
+    return Some(header)
+}
+
+fn trace_write_header(out: ByteBuffer, trace: SqlTraceContext) -> Result[void, BytesErr] {
+    try out.append_str("00-")
+    try out.append_str(trace.trace_id)
+    try out.push_byte(45)
+    try out.append_str(trace.span_id)
+    try out.push_byte(45)
+    return obs_append_hex(out, trace.flags)
+}
+
+// Generate a sampled root or a child that inherits its parent's sampled bit.
+pub fn new_sql_trace(parent: Option[SqlTraceContext]) -> Option[SqlTraceContext] {
+    let span_id = random_hex(8) catch { return None }
+    if span_id.len != 16 || !trace_valid_id(span_id, 0, 16) { return None }
+    if let Some(parent_trace) = parent {
+        if trace_valid(parent_trace) {
+            if span_id == parent_trace.span_id { return None }
+            return Some(SqlTraceContext { trace_id: parent_trace.trace_id, span_id: span_id, flags: parent_trace.flags & 1 })
+        }
+    }
+    let trace_id = random_hex(16) catch { return None }
+    if trace_id.len != 32 || !trace_valid_id(trace_id, 0, 32) { return None }
+    return Some(SqlTraceContext { trace_id: trace_id, span_id: span_id, flags: 1 })
+}
+
+pub struct Span {
+    pub trace: SqlTraceContext,
+    pub parent_span_id: Option[String],
+    pub driver: String,
+    pub operation: String,
+    pub statement: String,
+    pub start_unix_ns: i64,
+    pub end_unix_ns: i64,
+    pub pool_wait_ns: Option[i64],
+    pub rows_affected: Option[i64],
+    pub param_count: i64,
+    pub error: Option[SqlHookError],
+}
+
+// The span borrows strings for the duration of export. Implementations may
+// be called concurrently and must copy strings they intend to retain.
+pub trait SpanExporter {
+    fn export(self, span: Span) -> void
+}
+
+pub struct OtelTracer {
+    exporter: dyn SpanExporter,
+}
+
+impl OtelTracer {
+    pub fn create(exporter: dyn SpanExporter) -> OtelTracer {
+        return OtelTracer { exporter: exporter }
+    }
+
+    pub fn observer(self) -> SqlObserver {
+        return SqlObserver.create(self).with_trace_factory(new_sql_trace)
+    }
+}
+
+impl SqlHook for OtelTracer {
+    pub fn before_exec(self, event: SqlExecStart) -> void {}
+    pub fn after_exec(self, event: SqlExecEnd) -> void {
+        let trace = event.start.trace ?? { return }
+        if (trace.flags & 1) == 0 { return }
+        let mut parent: Option[String] = None
+        if let Some(upstream) = event.start.parent {
+            if trace_valid(upstream) && upstream.trace_id == trace.trace_id {
+                if upstream.span_id == trace.span_id { return }
+                parent = Some(upstream.span_id)
+            }
+        }
+        self.exporter.export(Span {
+            trace: trace, parent_span_id: parent, driver: event.start.driver, operation: event.start.operation,
+            statement: event.start.statement, param_count: event.start.param_count, error: event.error,
+            start_unix_ns: event.start.unix_start_ns,
+            end_unix_ns: event.start.unix_start_ns.saturating_add(event.duration_ns),
+            pool_wait_ns: event.start.pool_wait_ns, rows_affected: event.rows_affected,
+        })
+    }
+    pub fn on_pool_acquire(self, event: SqlPoolAcquire) -> void {}
+    pub fn on_pool_wait(self, event: SqlPoolWait) -> void {}
+    pub fn on_pool_recycle(self, event: SqlPoolRecycle) -> void {}
+    pub fn on_error(self, event: SqlErrorEvent) -> void {}
+}
+
+pub struct SpanBuffer {
+    records: ObsBuffer[Span],
+}
+
+impl SpanBuffer {
+    // Retains the most recent capacity spans.
+    pub fn create(capacity: i64) -> Option[SpanBuffer] {
+        let records = ObsBuffer[Span].create(capacity) ?? { return None }
+        return Some(SpanBuffer { records: records })
+    }
+
+    pub fn len(self) -> i64 { return self.records.len() }
+
+    // Index 0 is the oldest retained span. The result owns copies in the
+    // caller's memory scope and survives subsequent writes to the buffer.
+    pub fn get(self, index: i64) -> Option[Span] { return self.records.get(index, copy_span) }
+
+    pub fn destroy(self) -> void { self.records.destroy() }
+}
+
+impl SpanExporter for SpanBuffer {
+    pub fn export(self, span: Span) -> void { self.records.append(span, span_size(span), copy_span) }
+}
+
+fn span_size(span: Span) -> i64 {
+    return span.statement.len.saturating_add(span.driver.len).saturating_add(span.operation.len)
+        .saturating_add(span.trace.trace_id.len).saturating_add(span.trace.span_id.len)
+        .saturating_add((span.parent_span_id ?? "").len).saturating_add(obs_error_size(span.error))
+}
+
+fn copy_span(span: Span) -> Result[Span, BytesErr] {
+    let mut copy = span
+    copy.driver = try obs_copy_text(span.driver)
+    copy.operation = try obs_copy_text(span.operation)
+    copy.statement = try obs_copy_text(span.statement)
+    copy.trace = try obs_copy_context(span.trace)
+    if let Some(parent) = span.parent_span_id { copy.parent_span_id = Some(try obs_copy_text(parent)) }
+    copy.error = try obs_copy_error(span.error)
+    return Ok(copy)
+}
+
+// The callback receives an OTLP/HTTP JSON request body for one span. Copy
+// the string before retaining it beyond the callback.
+pub struct OtlpJsonExporter {
+    write_payload: fn(String) -> void,
+}
+
+impl OtlpJsonExporter {
+    pub fn create(write_payload: fn(String) -> void) -> OtlpJsonExporter {
+        return OtlpJsonExporter { write_payload: write_payload }
+    }
+}
+
+impl SpanExporter for OtlpJsonExporter {
+    pub fn export(self, span: Span) -> void {
+        let budget = span_size(span).saturating_mul(6).saturating_add(4096)
+        let arena = ArenaMgr.try_create(budget) ?? { return }
+        defer arena.destroy()
+        let encoded = with (mem: arena) { otlp_json(span) }
+        let payload = encoded catch { return }
+        self.write_payload(payload)
+    }
+}
+
+pub fn otlp_json(span: Span) -> Result[String, BytesErr] {
+    if !trace_valid(span.trace) { return Err(BytesErr.InvalidText) }
+    let out = try Bytes.owned_with_capacity(512)
+    defer out.destroy()
+    try otlp_write_span(out, span)
+    return out.to_str()
+}
+
+fn otlp_write_span(out: ByteBuffer, span: Span) -> Result[void, BytesErr] {
+    try out.append_str("{\"resourceSpans\":[{\"scopeSpans\":[{\"scope\":{\"name\":\"x.obs\"},\"spans\":[{\"traceId\":")
+    try obs_json_string(out, span.trace.trace_id)
+    try out.append_str(",\"spanId\":")
+    try obs_json_string(out, span.trace.span_id)
+    if let Some(parent) = span.parent_span_id {
+        if parent.len != 16 || !trace_valid_id(parent, 0, 16) { return Err(BytesErr.InvalidText) }
+        try out.append_str(",\"parentSpanId\":")
+        try obs_json_string(out, parent)
+    }
+    try out.append_str(",\"flags\":")
+    try obs_json_integer(out, span.trace.flags)
+    try out.append_str(",\"kind\":3,\"name\":")
+    try obs_json_string(out, span.operation)
+    try out.append_str(",\"startTimeUnixNano\":\"")
+    try obs_json_integer(out, span.start_unix_ns)
+    try out.append_str("\",\"endTimeUnixNano\":\"")
+    try obs_json_integer(out, span.end_unix_ns)
+    try out.append_str("\",\"attributes\":[")
+    try otlp_string_attribute(out, "db.system", span.driver)
+    try out.push_byte(44)
+    try otlp_string_attribute(out, "db.statement", span.statement)
+    try out.push_byte(44)
+    try otlp_string_attribute(out, "db.operation", span.operation)
+    try otlp_integer_attribute(out, "db.param_count", span.param_count)
+    if let Some(rows) = span.rows_affected { try otlp_integer_attribute(out, "db.rows_affected", rows) }
+    if let Some(wait) = span.pool_wait_ns {
+        try out.append_str(",{\"key\":\"db.pool.wait_ms\",\"value\":{\"doubleValue\":")
+        try otlp_wait_ms(out, wait)
+        try out.append_str("}}")
+    }
+    if let Some(error) = span.error {
+        try out.push_byte(44)
+        try otlp_string_attribute(out, "error.type", error.kind)
+        try out.push_byte(44)
+        try otlp_string_attribute(out, "error.message", error.message)
+        try out.append_str("],\"status\":{\"code\":2,\"message\":")
+        try obs_json_string(out, error.message)
+        try out.push_byte(125)
+    } else {
+        try out.append_str("],\"status\":{\"code\":1}")
+    }
+    return out.append_str("}]}]}]}")
+}
+
+fn otlp_string_attribute(out: ByteBuffer, key: String, value: String) -> Result[void, BytesErr] {
+    try out.append_str("{\"key\":")
+    try obs_json_string(out, key)
+    try out.append_str(",\"value\":{\"stringValue\":")
+    try obs_json_string(out, value)
+    return out.append_str("}}")
+}
+
+fn otlp_integer_attribute(out: ByteBuffer, key: String, value: i64) -> Result[void, BytesErr] {
+    try out.append_str(",{\"key\":")
+    try obs_json_string(out, key)
+    try out.append_str(",\"value\":{\"intValue\":\"")
+    try obs_json_integer(out, value)
+    return out.append_str("\"}}")
+}
+
+fn otlp_wait_ms(out: ByteBuffer, nanos: i64) -> Result[void, BytesErr] {
+    let wait = if nanos < 0 { 0 } else { nanos }
+    try obs_json_integer(out, wait / 1000000)
+    let mut remainder = wait % 1000000
+    if remainder == 0 { return Ok(void) }
+    try out.push_byte(46)
+    let mut place = 100000
+    while remainder > 0 {
+        try out.push_byte((remainder / place) as u8 + 48)
+        remainder %= place
+        place /= 10
+    }
+    return Ok(void)
+}

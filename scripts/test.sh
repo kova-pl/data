@@ -2,14 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0 OR MIT
 set -euo pipefail
 
-compiler=${KEELC:-keelc}
-if ! keelc_bin=$(command -v -- "$compiler") || [[ ! -x "$keelc_bin" ]]; then
-    printf 'Cannot find executable Keel compiler %s\n' "$compiler" >&2
+compiler=${KOVA_BIN:-${KEEL_BIN:-${KEELC:-kova}}}
+if ! kova_bin=$(command -v -- "$compiler") || [[ ! -x "$kova_bin" ]]; then
+    printf 'Cannot find executable Kova compiler %s\n' "$compiler" >&2
     exit 1
 fi
-case "$keelc_bin" in
+case "$kova_bin" in
     /*) ;;
-    *) keelc_bin="$PWD/$keelc_bin" ;;
+    *) kova_bin="$PWD/$kova_bin" ;;
 esac
 
 cxx=${CXX:-c++}
@@ -22,16 +22,15 @@ case "$cxx_bin" in
     *) cxx_bin="$PWD/$cxx_bin" ;;
 esac
 
-# Match installed (bin/../lib) and build-tree (adjacent archive) toolchains,
-# including keelc reached through a symlink. Allow an explicit runtime archive
-# for toolchain wrappers or nonstandard installations, without runtime stubs.
-runtime_lib=$(python3 - "$keelc_bin" "${KEEL_RT_LIB:-}" <<'PY'
+runtime_lib=$(python3 - "$kova_bin" "${KOVA_RT_LIB:-${KEEL_RT_LIB:-}}" <<'PY'
 from pathlib import Path
 import sys
 
 compiler_dir = Path(sys.argv[1]).resolve().parent
 override = sys.argv[2]
 candidates = ([Path(override)] if override else [
+    compiler_dir.parent / "lib" / "libkova_rt.a",
+    compiler_dir / "libkova_rt.a",
     compiler_dir.parent / "lib" / "libkeel_rt.a",
     compiler_dir / "libkeel_rt.a",
 ])
@@ -40,48 +39,64 @@ for candidate in candidates:
         print(candidate.resolve())
         break
 else:
-    sys.exit("Cannot find libkeel_rt.a; set KEEL_RT_LIB to the installed runtime archive")
+    sys.exit("Cannot find Kova runtime archive (libkova_rt.a / libkeel_rt.a); set KOVA_RT_LIB")
 PY
 )
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 issue_dir=tests/issues/002_sql_row
-scratch=$(mktemp -d "$repo/.keel-test.XXXXXX")
+scratch=$(mktemp -d "${TMPDIR:-$repo}/.kova-test.XXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 
-# Keel places native objects next to the project manifest. Give this run a
-# fresh copy of the sources so it starts cold and can clean up its own cache.
 mkdir "$scratch/project" "$scratch/tmp"
 (
     cd -- "$repo"
-    tar -c --exclude=.keel-cache -f - keel.mod x tests/test_rt_sqlite.cpp tests/fixtures tests/obs_sketches "$issue_dir"
+    tar -c --exclude=.kova-cache --exclude=.keel-cache -f - mod.kova x tests/test_rt_sqlite.cpp tests/fixtures tests/obs_sketches "$issue_dir"
 ) | tar -x -f - -C "$scratch/project"
 cd -- "$scratch/project"
 export TMPDIR="$scratch/tmp"
+export KOVA_CACHE_DIR="$scratch/cache"
+export KOVA_LOCAL_CACHE_DIR="$scratch/local-cache"
+export KOVA_GLOBAL_CACHE_DIR="$scratch/global-cache"
 export KEEL_CACHE_DIR="$scratch/cache"
 export KEEL_LOCAL_CACHE_DIR="$scratch/local-cache"
 export KEEL_GLOBAL_CACHE_DIR="$scratch/global-cache"
+export KEEL_CGU_COUNT=1
 
-for model_source in "$issue_dir"/*.keel.in; do
+# Stage .keel module aliases in temporary scratch until Stage-1 loader resolves .kova imports directly.
+while IFS= read -r -d '' src; do
+    compat="${src%.kova}.keel"
+    [[ -e "$compat" ]] || cp "$src" "$compat"
+done < <(find "$scratch/project" -type f -name '*.kova' ! -name 'mod.kova' -print0)
+
+for model_source in "$issue_dir"/*.kova.in; do
     printf 'Deriving SQL row models from %s\n' "$model_source"
-    python3 x/sql/derive_sql_row.py "$model_source" "${model_source%.in}" --keelc "$keelc_bin"
+    derived="${model_source%.in}"
+    python3 x/sql/derive_sql_row.py "$model_source" "$derived" --kova "$kova_bin"
+    cp "$derived" "${derived%.kova}.keel"
 done
 
-printf 'Building x/sql with build.keel\n'
-"$keelc_bin" build x/sql -o "$scratch/libsql.a"
+printf 'Building x/sql with mod.kova\n'
+"$kova_bin" build x/sql -o "$scratch/libsql.a"
 printf 'PASS x/sql native build\n'
 
-printf 'Building x/sqlite with build.keel\n'
-"$keelc_bin" build x/sqlite -o "$scratch/libsqlite.a"
+printf 'Building x/sqlite with mod.kova\n'
+"$kova_bin" build x/sqlite -o "$scratch/libsqlite.a"
 printf 'PASS x/sqlite native build\n'
 
 printf '\nBuilding tests/test_rt_sqlite.cpp\n'
 native_libs=(-pthread)
+kova_libc_flags=()
 if [[ $(uname -s) == Linux ]]; then
     native_libs+=(-ldl -lm)
+    kova_libc_flags+=(--libc=gnu)
+fi
+runtime_extra=()
+if [[ -f "$(dirname "$runtime_lib")/libkova_rt_core.a" ]]; then
+    runtime_extra+=("$(dirname "$runtime_lib")/libkova_rt_core.a" "$runtime_lib")
 fi
 "$cxx_bin" -std=c++17 -O2 tests/test_rt_sqlite.cpp \
-    "$scratch/libsqlite.a" "$runtime_lib" "${native_libs[@]}" \
+    "$scratch/libsqlite.a" "$runtime_lib" "${runtime_extra[@]}" "${native_libs[@]}" \
     -o "$scratch/test_rt_sqlite"
 printf 'Running tests/test_rt_sqlite.cpp\n'
 "$scratch/test_rt_sqlite"
@@ -90,18 +105,18 @@ printf 'PASS tests/test_rt_sqlite.cpp\n'
 printf '\nRunning obs sketch tests\n'
 for sketch_test in latency_histogram_test hyperloglog_test integration_test; do
     printf '\nRunning %s (normal)\n' "$sketch_test"
-    "$keelc_bin" test "tests/obs_sketches/$sketch_test.keel"
+    "$kova_bin" test "${kova_libc_flags[@]}" "tests/obs_sketches/$sketch_test.kova"
     printf 'PASS %s (normal)\n' "$sketch_test"
 
     printf '\nRunning %s (--sanitize=mem)\n' "$sketch_test"
-    "$keelc_bin" test "tests/obs_sketches/$sketch_test.keel" --sanitize=mem
+    "$kova_bin" test "${kova_libc_flags[@]}" "tests/obs_sketches/$sketch_test.kova" --sanitize=mem
     printf 'PASS %s (--sanitize=mem)\n' "$sketch_test"
 done
 
 run_fixture() {
     local name=$1
     printf '\nRunning %s\n' "$name"
-    "$keelc_bin" run "tests/fixtures/$name.keel"
+    "$kova_bin" run "${kova_libc_flags[@]}" "tests/fixtures/$name.kova"
     printf 'PASS %s\n' "$name"
 }
 
@@ -127,14 +142,14 @@ run_fixture x_s3_demo
 run_fixture x_nats_amqp_demo
 
 issue_tests=0
-for fixture in "$issue_dir"/*.keel; do
-    if ! grep -qE '^[[:space:]]*test[[:space:]]' "$fixture"; then
+for fixture in "$issue_dir"/*.kova; do
+    if ! grep -qE '^[[:space:]]*(@test[[:space:]]*\(|test[[:space:]])' "$fixture"; then
         continue
     fi
     printf '\nRunning %s\n' "$fixture"
-    "$keelc_bin" test "$fixture"
+    "$kova_bin" test "${kova_libc_flags[@]}" "$fixture"
     printf 'Running %s with memory sanitizer\n' "$fixture"
-    "$keelc_bin" test "$fixture" --sanitize=mem
+    "$kova_bin" test "${kova_libc_flags[@]}" "$fixture" --sanitize=mem
     issue_tests=$((issue_tests + 1))
 done
 if [[ $issue_tests -eq 0 ]]; then

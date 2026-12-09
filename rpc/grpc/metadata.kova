@@ -1,0 +1,718 @@
+//! gRPC HTTP/2 request, response, trailer, timeout, and metadata rules.
+
+package rpc.grpc
+
+import status
+
+import std.bytes.{ByteBuffer, Bytes}
+import std.collections.{Vec}
+import std.encoding.{ByteString, base64_decode, base64_encode_bytes}
+import std.fmt.{fmt_i64}
+import std.text.scan.{byte_slice, ends_with, find_byte_offset, starts_with}
+
+pub enum MetadataError {
+    InvalidHeaderName,
+    InvalidHeaderValue,
+    InvalidPseudoHeader,
+    DuplicateHeader,
+    MissingHeader,
+    InvalidMethod,
+    InvalidScheme,
+    InvalidPath,
+    InvalidContentType,
+    InvalidTe,
+    InvalidTimeout,
+    InvalidStatus,
+    InvalidMessage,
+    MissingStatus,
+    UnsupportedEncoding,
+    InvalidBinary,
+    OutOfMemory,
+}
+
+pub struct Metadata {
+    pub name: String,
+    pub value: String,
+}
+
+pub struct RequestMetadata {
+    pub method: String,
+    pub scheme: String,
+    pub path: String,
+    pub authority: String,
+    pub content_type: String,
+    pub timeout_ms: Option[i64],
+    pub grpc_encoding: String,
+    pub grpc_accept_encoding: String,
+    pub extra: Vec[Metadata],
+}
+
+impl RequestMetadata {
+    pub fn destroy(self) -> void {
+        self.extra.destroy()
+    }
+}
+
+pub struct ResponseMetadata {
+    pub http_status: i64,
+    pub content_type: String,
+    pub grpc_encoding: String,
+    pub grpc_accept_encoding: String,
+    pub extra: Vec[Metadata],
+}
+
+impl ResponseMetadata {
+    pub fn destroy(self) -> void {
+        self.extra.destroy()
+    }
+}
+
+pub struct Trailers {
+    pub status: StatusCode,
+    pub message: String,
+    pub extra: Vec[Metadata],
+}
+
+impl Trailers {
+    pub fn destroy(self) -> void {
+        self.extra.destroy()
+    }
+}
+
+fn metadata_byte(text: String, index: i64) -> i64 {
+    return unsafe { keel_str_byte_at(text, index) }
+}
+
+fn metadata_slice(text: String, start: i64, end: i64) -> String {
+    if start <= 0 && end >= text.len { return text }
+    return byte_slice(text, start, end)
+}
+
+fn is_lower_token(text: String) -> bool {
+    let size = text.len
+    if size == 0 { return false }
+    let mut i = 0
+    while i < size {
+        let ch = metadata_byte(text, i)
+        let valid = (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) ||
+        ch == 33 || ch == 35 || ch == 36 || ch == 37 || ch == 38 || ch == 39 ||
+        ch == 42 || ch == 43 || ch == 45 || ch == 46 || ch == 94 || ch == 95 ||
+        ch == 96 || ch == 124 || ch == 126
+        if !valid { return false }
+        i += 1
+    }
+    return true
+}
+
+fn is_ascii_value(text: String) -> bool {
+    let mut i = 0
+    while i < text.len {
+        let ch = metadata_byte(text, i)
+        if (ch < 32 && ch != 9) || ch > 126 { return false }
+        i += 1
+    }
+    return true
+}
+
+fn is_metadata_name(name: String) -> bool {
+    return is_lower_token(name) && !starts_with(name, ":")
+}
+
+fn is_binary_name(name: String) -> bool {
+    return ends_with(name, "-bin")
+}
+
+fn metadata_trim_bounds(text: String, start: i64, end: i64) -> (i64, i64) {
+    let mut first = start
+    while first < end {
+        let ch = metadata_byte(text, first)
+        if ch != 32 && ch != 9 { break }
+        first += 1
+    }
+    let mut last = end
+    while last > first {
+        let ch = metadata_byte(text, last - 1)
+        if ch != 32 && ch != 9 { break }
+        last -= 1
+    }
+    return (first, last)
+}
+
+fn binary_base64_value_valid(value: String) -> bool {
+    if value.len == 0 { return true }
+    let mut padding = 0
+    let mut index = value.len
+    while index > 0 {
+        if metadata_byte(value, index - 1) != 61 { break }
+        padding += 1
+        if padding > 2 { return false }
+        index -= 1
+    }
+    let data_len = value.len - padding
+    if data_len == 0 || data_len % 4 == 1 { return false }
+    if padding > 0 {
+        if value.len % 4 != 0 { return false }
+        let _ = base64_decode(value) catch { return false }
+        return true
+    }
+    if data_len % 4 == 0 {
+        let _ = base64_decode(value) catch { return false }
+        return true
+    }
+    let padded = if data_len % 4 == 2 { value + "==" } else { value + "=" }
+    let _ = base64_decode(padded) catch { return false }
+    return true
+}
+
+fn binary_metadata_values_valid(value: String) -> bool {
+    let mut start = 0
+    while start <= value.len {
+        let comma = find_byte_offset(value, ",", start) ?? value.len
+        let (first, last) = metadata_trim_bounds(value, start, comma)
+        if !binary_base64_value_valid(metadata_slice(value, first, last)) {
+            return false
+        }
+        if comma == value.len { return true }
+        start = comma + 1
+    }
+    return false
+}
+
+fn push_binary_metadata(
+    headers: Vec[Metadata],
+    name: String,
+    value: String,
+) -> Result[void, MetadataError] {
+    if !binary_metadata_values_valid(value) { return Err(MetadataError.InvalidBinary) }
+    let mut start = 0
+    while start <= value.len {
+        let comma = find_byte_offset(value, ",", start) ?? value.len
+        let (first, last) = metadata_trim_bounds(value, start, comma)
+        headers.push(Metadata { name: name, value: metadata_slice(value, first, last) })
+        if comma == value.len { break }
+        start = comma + 1
+    }
+    return Ok(void)
+}
+
+fn reserved_name(name: String) -> bool {
+    return name == "connection" || name == "content-length" || name == "transfer-encoding" ||
+    name == "host" || name == "upgrade" || name == "keep-alive" ||
+    name == "proxy-connection" || name == "te"
+}
+
+pub fn metadata(name: String, value: String) -> Result[Metadata, MetadataError] {
+    if !is_metadata_name(name) || reserved_name(name) || name == "content-type" ||
+    name == "grpc-timeout" || name == "grpc-encoding" || name == "grpc-accept-encoding" ||
+    name == "grpc-status" || name == "grpc-message" {
+        return Err(MetadataError.InvalidHeaderName)
+    }
+    if is_binary_name(name) {
+        if !binary_metadata_values_valid(value) { return Err(MetadataError.InvalidBinary) }
+    } else if !is_ascii_value(value) {
+        return Err(MetadataError.InvalidHeaderValue)
+    }
+    return Ok(Metadata { name: name, value: value })
+}
+
+pub fn binary_metadata(name: String, value: ByteBuffer) -> Result[Metadata, MetadataError] {
+    if !is_metadata_name(name) || !is_binary_name(name) || reserved_name(name) {
+        return Err(MetadataError.InvalidHeaderName)
+    }
+    let string = ByteString.from_bytes(value)
+    return Ok(Metadata { name: name, value: base64_encode_bytes(string) })
+}
+
+fn push_header(headers: Vec[Metadata], name: String, value: String) -> Result[void, MetadataError] {
+    headers.push(Metadata { name: name, value: value })
+    return Ok(void)
+}
+
+fn valid_path(path: String) -> bool {
+    if path.len < 3 || !starts_with(path, "/") { return false }
+    let second = find_byte_offset(path, "/", 1)
+    if second == None { return false }
+    let slash = second ?? { return false }
+    return slash > 1 && slash + 1 < path.len
+}
+
+fn header_value(headers: Vec[Metadata], name: String) -> Option[String] {
+    let mut i = 0
+    while i < headers.len() {
+        let header = headers.index_get(i)
+        if header.name == name { return Some(header.value) }
+        i += 1
+    }
+    return None
+}
+
+fn has_header(headers: Vec[Metadata], name: String) -> bool {
+    return header_value(headers, name) != None
+}
+
+fn valid_content_type(value: String) -> bool {
+    if value == "application/grpc" { return true }
+    let prefix = "application/grpc+"
+    return starts_with(value, prefix) && is_lower_token(metadata_slice(value, prefix.len, value.len))
+}
+
+fn valid_encoding(value: String) -> bool {
+    if value == "" { return false }
+    let mut start = 0
+    while start < value.len {
+        let comma = find_byte_offset(value, ",", start) ?? value.len
+        let token = metadata_slice(value, start, comma)
+        if !is_lower_token(token) { return false }
+        start = comma + 1
+    }
+    return true
+}
+
+fn parse_deadline_digits(
+    wire: String,
+    unit_at: i64,
+    multiplier: i64,
+) -> Result[i64, MetadataError] {
+    let digits = metadata_slice(wire, 0, unit_at)
+    if digits.len == 0 || digits.len > 8 { return Err(MetadataError.InvalidTimeout) }
+    let mut value: i64 = 0
+    let mut i = 0
+    while i < digits.len {
+        let ch = metadata_byte(digits, i)
+        if ch < 48 || ch > 57 { return Err(MetadataError.InvalidTimeout) }
+        value = value * 10 + (ch - 48)
+        i += 1
+    }
+    if value <= 0 { return Err(MetadataError.InvalidTimeout) }
+    let nanos = value.checked_mul(multiplier) ?? { return Err(MetadataError.InvalidTimeout) }
+    return Ok((nanos + 999999) / 1000000)
+}
+
+// Returns milliseconds rounded up, matching the wire verifier's contract.
+pub fn parse_timeout(wire: String) -> Result[i64, MetadataError] {
+    let size = wire.len
+    if size < 2 { return Err(MetadataError.InvalidTimeout) }
+    let unit = metadata_slice(wire, size - 1, size)
+    let mut multiplier = 0
+    if unit == "H" { multiplier = 3600000000000 }
+    else if unit == "M" { multiplier = 60000000000 }
+    else if unit == "S" { multiplier = 1000000000 }
+    else if unit == "m" { multiplier = 1000000 }
+    else if unit == "u" { multiplier = 1000 }
+    else if unit == "n" { multiplier = 1 }
+    else { return Err(MetadataError.InvalidTimeout) }
+    return parse_deadline_digits(wire, size - 1, multiplier)
+}
+
+fn timeout_wire(value: String, nanos: i64) -> String {
+    return fmt_i64(nanos) + value
+}
+
+// Prefer the coarsest exact unit so fixture values remain canonical.
+pub fn encode_timeout(nanos: i64) -> Result[String, MetadataError] {
+    if nanos <= 0 { return Err(MetadataError.InvalidTimeout) }
+    if nanos % 3600000000000 == 0 && nanos / 3600000000000 <= 99999999 {
+        return Ok(timeout_wire("H", nanos / 3600000000000))
+    }
+    if nanos % 60000000000 == 0 && nanos / 60000000000 <= 99999999 {
+        return Ok(timeout_wire("M", nanos / 60000000000))
+    }
+    if nanos % 1000000000 == 0 && nanos / 1000000000 <= 99999999 {
+        return Ok(timeout_wire("S", nanos / 1000000000))
+    }
+    if nanos % 1000000 == 0 && nanos / 1000000 <= 99999999 {
+        return Ok(timeout_wire("m", nanos / 1000000))
+    }
+    if nanos % 1000 == 0 && nanos / 1000 <= 99999999 {
+        return Ok(timeout_wire("u", nanos / 1000))
+    }
+    let units = ["n", "u", "m", "S", "M", "H"]
+    let divisors = [1, 1000, 1000000, 1000000000, 60000000000, 3600000000000]
+    let mut index = 0
+    while index < units.len {
+        let divisor = divisors[index]
+        let quotient = nanos / divisor
+        let rounded = if nanos % divisor == 0 { quotient } else { quotient + 1 }
+        if rounded <= 99999999 {
+            return Ok(timeout_wire(units[index], rounded))
+        }
+        index += 1
+    }
+    return Err(MetadataError.InvalidTimeout)
+}
+
+pub fn encode_request_headers(scheme: String, path: String, authority: String,
+    timeout_ns: Option[i64], extra: Vec[Metadata],
+) -> Result[Vec[Metadata], MetadataError] {
+    if scheme != "https" && scheme != "http" { return Err(MetadataError.InvalidScheme) }
+    if !valid_path(path) { return Err(MetadataError.InvalidPath) }
+    if authority == "" || !is_ascii_value(authority) { return Err(MetadataError.InvalidHeaderValue) }
+    let headers = Vec[Metadata].create()
+    try push_header(headers, ":method", "POST")
+    try push_header(headers, ":scheme", scheme)
+    try push_header(headers, ":path", path)
+    try push_header(headers, ":authority", authority)
+    try push_header(headers, "content-type", "application/grpc+proto")
+    try push_header(headers, "te", "trailers")
+    if let Some(deadline) = timeout_ns {
+        try push_header(headers, "grpc-timeout", try encode_timeout(deadline))
+    }
+    let mut i = 0
+    while i < extra.len() {
+        let item = extra.index_get(i)
+        try push_header(headers, item.name, item.value)
+        i += 1
+    }
+    return Ok(headers)
+}
+
+fn pseudo_allowed(name: String) -> bool {
+    return name == ":method" || name == ":scheme" || name == ":path" || name == ":authority"
+}
+
+pub fn parse_request_headers(headers: Vec[Metadata]) -> Result[RequestMetadata, MetadataError] {
+    let extra = Vec[Metadata].create()
+    let mut method = ""
+    let mut scheme = ""
+    let mut path = ""
+    let mut authority = ""
+    let mut content_type = ""
+    let mut timeout: Option[i64] = None
+    let mut encoding = ""
+    let mut accept = ""
+    let mut te = ""
+    let mut regular_seen = false
+    let mut i = 0
+    while i < headers.len() {
+        let header = headers.index_get(i)
+        if starts_with(header.name, ":") {
+            if regular_seen || !pseudo_allowed(header.name) {
+                extra.destroy()
+                return Err(MetadataError.InvalidPseudoHeader)
+            }
+            if header.name == ":method" {
+                if method != "" { extra.destroy(); return Err(MetadataError.DuplicateHeader) }
+                method = header.value
+            } else if header.name == ":scheme" {
+                if scheme != "" { extra.destroy(); return Err(MetadataError.DuplicateHeader) }
+                scheme = header.value
+            } else if header.name == ":path" {
+                if path != "" { extra.destroy(); return Err(MetadataError.DuplicateHeader) }
+                path = header.value
+            } else {
+                if authority != "" { extra.destroy(); return Err(MetadataError.DuplicateHeader) }
+                authority = header.value
+            }
+        } else {
+            regular_seen = true
+            if !is_lower_token(header.name) ||
+            (reserved_name(header.name) && header.name != "te") {
+                extra.destroy()
+                return Err(MetadataError.InvalidHeaderName)
+            }
+            if header.name == "content-type" {
+                if content_type != "" { extra.destroy(); return Err(MetadataError.DuplicateHeader) }
+                content_type = header.value
+            } else if header.name == "te" {
+                if te != "" { extra.destroy(); return Err(MetadataError.DuplicateHeader) }
+                te = header.value
+            } else if header.name == "grpc-timeout" {
+                if timeout != None { extra.destroy(); return Err(MetadataError.DuplicateHeader) }
+                timeout = Some(try parse_timeout(header.value))
+            } else if header.name == "grpc-encoding" {
+                if encoding != "" { extra.destroy(); return Err(MetadataError.DuplicateHeader) }
+                if !is_lower_token(header.value) { extra.destroy(); return Err(MetadataError.UnsupportedEncoding) }
+                encoding = header.value
+            } else if header.name == "grpc-accept-encoding" {
+                if accept != "" { extra.destroy(); return Err(MetadataError.DuplicateHeader) }
+                if !valid_encoding(header.value) { extra.destroy(); return Err(MetadataError.UnsupportedEncoding) }
+                accept = header.value
+            } else if is_binary_name(header.name) {
+                push_binary_metadata(extra, header.name, header.value) catch error {
+                    extra.destroy()
+                    return Err(error)
+                }
+            } else {
+                if !is_ascii_value(header.value) { extra.destroy(); return Err(MetadataError.InvalidHeaderValue) }
+                try push_header(extra, header.name, header.value)
+            }
+        }
+        i += 1
+    }
+    if method != "POST" {
+        extra.destroy()
+        return Err(MetadataError.InvalidMethod)
+    }
+    if scheme != "https" && scheme != "http" {
+        extra.destroy()
+        return Err(MetadataError.InvalidScheme)
+    }
+    if !valid_path(path) {
+        extra.destroy()
+        return Err(MetadataError.InvalidPath)
+    }
+    if authority == "" {
+        extra.destroy()
+        return Err(MetadataError.MissingHeader)
+    }
+    if !valid_content_type(content_type) {
+        extra.destroy()
+        return Err(MetadataError.InvalidContentType)
+    }
+    if te != "trailers" {
+        extra.destroy()
+        return Err(MetadataError.InvalidTe)
+    }
+    return Ok(RequestMetadata {
+        method: method, scheme: scheme, path: path, authority: authority,
+        content_type: content_type, timeout_ms: timeout,
+        grpc_encoding: encoding, grpc_accept_encoding: accept, extra: extra,
+    })
+}
+
+fn parse_http_status(value: String) -> Result[i64, MetadataError] {
+    if value.len != 3 { return Err(MetadataError.InvalidStatus) }
+    let a = metadata_byte(value, 0)
+    let b = metadata_byte(value, 1)
+    let c = metadata_byte(value, 2)
+    if a < 49 || a > 53 || b < 48 || b > 57 || c < 48 || c > 57 {
+        return Err(MetadataError.InvalidStatus)
+    }
+    return Ok((a - 48) * 100 + (b - 48) * 10 + (c - 48))
+}
+
+pub fn parse_response_headers(headers: Vec[Metadata]) -> Result[ResponseMetadata, MetadataError] {
+    let extra = Vec[Metadata].create()
+    let mut status = -1
+    let mut content_type = ""
+    let mut encoding = ""
+    let mut accept = ""
+    let mut regular_seen = false
+    let mut i = 0
+    while i < headers.len() {
+        let header = headers.index_get(i)
+        if starts_with(header.name, ":") {
+            if regular_seen || header.name != ":status" || status >= 0 {
+                extra.destroy()
+                return Err(MetadataError.InvalidPseudoHeader)
+            }
+            status = try parse_http_status(header.value)
+        } else {
+            regular_seen = true
+            if !is_lower_token(header.name) || reserved_name(header.name) ||
+            header.name == "grpc-status" || header.name == "grpc-message" {
+                extra.destroy()
+                return Err(MetadataError.InvalidHeaderName)
+            }
+            if header.name == "content-type" {
+                if content_type != "" { extra.destroy(); return Err(MetadataError.DuplicateHeader) }
+                content_type = header.value
+            } else if header.name == "grpc-encoding" {
+                if encoding != "" { extra.destroy(); return Err(MetadataError.DuplicateHeader) }
+                if !is_lower_token(header.value) { extra.destroy(); return Err(MetadataError.UnsupportedEncoding) }
+                encoding = header.value
+            } else if header.name == "grpc-accept-encoding" {
+                if accept != "" { extra.destroy(); return Err(MetadataError.DuplicateHeader) }
+                if !valid_encoding(header.value) { extra.destroy(); return Err(MetadataError.UnsupportedEncoding) }
+                accept = header.value
+            } else if is_binary_name(header.name) {
+                push_binary_metadata(extra, header.name, header.value) catch error {
+                    extra.destroy()
+                    return Err(error)
+                }
+            } else if header.name == "te" {
+                extra.destroy()
+                return Err(MetadataError.InvalidHeaderName)
+            } else {
+                if !is_ascii_value(header.value) { extra.destroy(); return Err(MetadataError.InvalidHeaderValue) }
+                try push_header(extra, header.name, header.value)
+            }
+        }
+        i += 1
+    }
+    if status < 0 {
+        extra.destroy()
+        return Err(MetadataError.MissingHeader)
+    }
+    if status == 200 && !valid_content_type(content_type) {
+        extra.destroy()
+        return Err(MetadataError.InvalidContentType)
+    }
+    return Ok(ResponseMetadata {
+        http_status: status, content_type: content_type,
+        grpc_encoding: encoding, grpc_accept_encoding: accept, extra: extra,
+    })
+}
+
+pub fn validate_trailers_only(headers: Vec[Metadata]) -> Result[void, MetadataError] {
+    let mut status_seen = false
+    let mut content_type_seen = false
+    let mut regular_seen = false
+    let mut index = 0
+    while index < headers.len() {
+        let header = headers.index_get(index)
+        if starts_with(header.name, ":") {
+            if regular_seen || header.name != ":status" || status_seen {
+                return Err(MetadataError.InvalidPseudoHeader)
+            }
+            let status = try parse_http_status(header.value)
+            if status != 200 { return Err(MetadataError.InvalidStatus) }
+            status_seen = true
+        } else {
+            regular_seen = true
+            if header.name == "content-type" {
+                if content_type_seen { return Err(MetadataError.DuplicateHeader) }
+                if !valid_content_type(header.value) {
+                    return Err(MetadataError.InvalidContentType)
+                }
+                content_type_seen = true
+            }
+        }
+        index += 1
+    }
+    if !status_seen { return Err(MetadataError.MissingHeader) }
+    if !content_type_seen { return Err(MetadataError.InvalidContentType) }
+    return Ok(void)
+}
+
+fn metadata_hex_value(ch: i64) -> i64 {
+    if ch >= 48 && ch <= 57 { return ch - 48 }
+    let lower = ch | 32
+    if lower >= 97 && lower <= 102 { return lower - 87 }
+    return -1
+}
+
+pub fn percent_decode(value: String) -> Result[String, MetadataError] {
+    if find_byte_offset(value, "%", 0) == None { return Ok(value) }
+    let bytes = Bytes.owned_with_capacity(value.len) catch { return Err(MetadataError.OutOfMemory) }
+    defer bytes.destroy()
+    let mut i = 0
+    while i < value.len {
+        let ch = metadata_byte(value, i)
+        if ch == 37 {
+            if i + 2 >= value.len { return Err(MetadataError.InvalidMessage) }
+            let high = metadata_hex_value(metadata_byte(value, i + 1))
+            let low = metadata_hex_value(metadata_byte(value, i + 2))
+            if high < 0 || low < 0 { return Err(MetadataError.InvalidMessage) }
+            bytes.push_byte((high * 16 + low) as u8) catch { return Err(MetadataError.OutOfMemory) }
+            i += 3
+        } else {
+            bytes.push_byte(ch as u8) catch { return Err(MetadataError.OutOfMemory) }
+            i += 1
+        }
+    }
+    let text = bytes.to_str() catch { return Err(MetadataError.InvalidMessage) }
+    return Ok(text)
+}
+
+fn percent_digit(value: i64) -> u8 {
+    if value < 10 { return (48 + value) as u8 }
+    return (65 + value - 10) as u8
+}
+
+pub fn percent_encode(value: String) -> Result[String, MetadataError] {
+    let bytes = Bytes.owned_with_capacity(value.len * 3) catch { return Err(MetadataError.OutOfMemory) }
+    defer bytes.destroy()
+    let mut i = 0
+    while i < value.len {
+        let ch = metadata_byte(value, i)
+        if ch >= 33 && ch <= 126 && ch != 37 {
+            bytes.push_byte(ch as u8) catch { return Err(MetadataError.OutOfMemory) }
+        } else {
+            bytes.push_byte(37) catch { return Err(MetadataError.OutOfMemory) }
+            bytes.push_byte(percent_digit(ch >> 4)) catch { return Err(MetadataError.OutOfMemory) }
+            bytes.push_byte(percent_digit(ch & 15)) catch { return Err(MetadataError.OutOfMemory) }
+        }
+        i += 1
+    }
+    let text = bytes.to_str() catch { return Err(MetadataError.InvalidMessage) }
+    return Ok(text)
+}
+
+pub fn parse_trailers(headers: Vec[Metadata]) -> Result[Trailers, MetadataError] {
+    let extra = Vec[Metadata].create()
+    let mut code: Option[i64] = None
+    let mut message = ""
+    let mut i = 0
+    while i < headers.len() {
+        let header = headers.index_get(i)
+        if header.name == ":status" || header.name == "content-type" {
+            // A trailers-only response may carry the response pseudo-header.
+        } else if starts_with(header.name, ":") {
+            extra.destroy()
+            return Err(MetadataError.InvalidPseudoHeader)
+        } else if !is_lower_token(header.name) || reserved_name(header.name) {
+            extra.destroy()
+            return Err(MetadataError.InvalidHeaderName)
+        } else if header.name == "grpc-status" {
+            if code != None { extra.destroy(); return Err(MetadataError.DuplicateHeader) }
+            let parsed = parse_status_digits(header.value) catch {
+                extra.destroy()
+                return Err(MetadataError.InvalidStatus)
+            }
+            code = Some(parsed)
+        } else if header.name == "grpc-message" {
+            if message != "" { extra.destroy(); return Err(MetadataError.DuplicateHeader) }
+            message = try percent_decode(header.value)
+        } else if is_binary_name(header.name) {
+            push_binary_metadata(extra, header.name, header.value) catch error {
+                extra.destroy()
+                return Err(error)
+            }
+        } else {
+            if header.name == "te" || header.name == "grpc-encoding" ||
+            header.name == "grpc-accept-encoding" || header.name == "grpc-timeout" {
+                extra.destroy()
+                return Err(MetadataError.InvalidHeaderName)
+            }
+            if !is_ascii_value(header.value) { extra.destroy(); return Err(MetadataError.InvalidHeaderValue) }
+            try push_header(extra, header.name, header.value)
+        }
+        i += 1
+    }
+    let wire = code ?? {
+        extra.destroy()
+        return Err(MetadataError.MissingStatus)
+    }
+    return Ok(Trailers { status: status_from_wire(wire), message: message, extra: extra })
+}
+
+fn parse_status_digits(value: String) -> Result[i64, MetadataError] {
+    if value.len == 0 || value.len > 20 { return Err(MetadataError.InvalidStatus) }
+    let mut result: i64 = 0
+    let mut i = 0
+    while i < value.len {
+        let ch = metadata_byte(value, i)
+        if ch < 48 || ch > 57 { return Err(MetadataError.InvalidStatus) }
+        result = result.checked_mul(10) ?? { return Err(MetadataError.InvalidStatus) }
+        result = result.checked_add(ch - 48) ?? { return Err(MetadataError.InvalidStatus) }
+        i += 1
+    }
+    return Ok(result)
+}
+
+pub fn encode_trailers(
+    status: StatusCode,
+    message: String,
+    extra: Vec[Metadata],
+) -> Result[Vec[Metadata], MetadataError] {
+    let headers = Vec[Metadata].create()
+    try push_header(headers, "grpc-status", fmt_i64(wire_code(status)))
+    if message != "" {
+        try push_header(headers, "grpc-message", try percent_encode(message))
+    }
+    let mut i = 0
+    while i < extra.len() {
+        let item = extra.index_get(i)
+        try push_header(headers, item.name, item.value)
+        i += 1
+    }
+    return Ok(headers)
+}
+
+// HTTP fallback is only for a non-200 initial response block. Terminal gRPC
+// trailers still require an explicit grpc-status.
+pub fn status_from_http_response(metadata: ResponseMetadata) -> StatusCode {
+    if metadata.http_status == 200 { return StatusCode.Ok }
+    return grpc_status_for_http(metadata.http_status)
+}

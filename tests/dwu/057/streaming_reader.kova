@@ -1,0 +1,444 @@
+//! Range-streaming reader, bounded memory, and cancellation coverage.
+
+import x.s3.stream_io.{CancelToken, Reader, ReaderConfig, StreamError}
+import x.s3.{S3Client, S3Config}
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.fmt.{fmt_i64}
+import std.http.{header_value}
+import std.net.{TcpStream, NetErr, tcp_listen_loopback}
+import std.sync.{Channel}
+import std.task.{TaskMgr, monotonic_now_ns}
+import std.text.scan.{byte_len, byte_slice, find_byte_offset}
+import std.text.{parse_i64, split_once}
+import std.tls.{TlsClientConfig, TlsServerConfig, TlsStream, backend_available}
+
+const DATA = "abcdefghij"
+// Self-signed localhost certificate and test key for the loopback fixture.
+const TLS_PEM = "tests/dwu/057/localhost_tls.pem"
+
+struct ReaderFixtureSocket {
+    tcp: TcpStream,
+    tls: Option[TlsStream],
+}
+
+impl ReaderFixtureSocket {
+    fn close(mut self) -> void {
+        if let Some(tls) = self.tls {
+            tls.abort()
+        } else {
+            self.tcp.close()
+        }
+    }
+
+    fn recv(self, count: i64) -> Result[ByteBuffer, NetErr] {
+        if let Some(tls) = self.tls {
+            return Ok(tls.recv_owned_bytes(count) catch { return Err(NetErr.IoFailed) })
+        }
+        return self.tcp.recv_owned_bytes(count)
+    }
+
+    fn send(self, text: String) -> Result[i64, NetErr] {
+        if let Some(tls) = self.tls {
+            return Ok(tls.send(text) catch { return Err(NetErr.IoFailed) })
+        }
+        return self.tcp.send(text)
+    }
+}
+
+fn require(ok: bool, label: String) -> void {
+    if !ok { eprintln(label) }
+    assert_eq(if ok { 1 } else { 0 }, 1)
+}
+
+fn own (text: String) -> ByteBuffer {
+    return Bytes.owned_from_str(text) catch {
+        require(false, "fixture allocation")
+        return own ("")
+    }
+}
+
+fn receive(stream: ReaderFixtureSocket, out: ByteBuffer, count: i64) -> Result[void, NetErr] {
+    while out.len() < count {
+        let chunk = try stream.recv(count - out.len())
+        defer chunk.destroy()
+        if chunk.is_empty() { return Err(NetErr.IoFailed) }
+        out.append_bytes(chunk) catch { return Err(NetErr.OutOfMemory) }
+    }
+    return Ok(void)
+}
+
+fn read_head(stream: ReaderFixtureSocket) -> Result[String, NetErr] {
+    let out = own ("")
+    defer out.destroy()
+    while true {
+        let text = out.to_str() catch { return Err(NetErr.IoFailed) }
+        if find_byte_offset(text, "\r\n\r\n", 0) != None {
+            return Ok(text)
+        }
+        if out.len() == 8192 { return Err(NetErr.IoFailed) }
+        try receive(stream, out, out.len() + 1)
+    }
+    return Err(NetErr.IoFailed)
+}
+
+fn send_text(stream: ReaderFixtureSocket, text: String) -> Result[void, NetErr] {
+    let mut offset = 0
+    while offset < byte_len(text) {
+        let count = try stream.send(byte_slice(text, offset, byte_len(text)))
+        if count <= 0 { return Err(NetErr.IoFailed) }
+        offset += count
+    }
+    return Ok(void)
+}
+
+fn respond(
+    stream: ReaderFixtureSocket,
+    status: String,
+    headers: String,
+    body: String,
+) -> Result[void, NetErr] {
+    return send_text(stream, "HTTP/1.1 " + status + "\r\n" + headers + "Content-Length: " +
+        fmt_i64(byte_len(body)) + "\r\nConnection: close\r\n\r\n" + body,
+    )
+}
+
+fn field(headers: String, name: String) -> String {
+    return header_value(headers, name) ?? ""
+}
+
+fn range_bounds(headers: String) -> (i64, i64) {
+    let value = field(headers, "range")
+    let equals = find_byte_offset(value, "=", 0) ?? {
+        require(false, "range equals")
+        return (0, 0)
+    }
+    let (first, last) = split_once(byte_slice(value, equals + 1, byte_len(value)), "-") ?? {
+        require(false, "range separator")
+        return (0, 0)
+    }
+    return (parse_i64(first) ?? - 1, parse_i64(last) ?? - 1)
+}
+
+fn serve(mode: i64, port: Channel) -> Result[void, NetErr] {
+    let mut listener = try tcp_listen_loopback()
+    defer listener.close()
+    port.send(listener.port) catch { return Err(NetErr.IoFailed) }
+    let count = if mode == 0 || mode == 4 { 5 } else if mode == 5 { 3 } else { 2 }
+    let length = if mode == 0 { 10 } else if mode == 1 || mode == 4 { 8 } else { 4 }
+    for index in 0..count {
+        let mut tcp = try listener.accept()
+        let tls: Option[TlsStream] = if mode == 5 {
+            Some(TlsStream.accept(tcp, TlsServerConfig.create(TLS_PEM, TLS_PEM)) catch {
+                tcp.close()
+                return Err(NetErr.IoFailed)
+            })
+        } else { None }
+        let mut stream = ReaderFixtureSocket { tcp: tcp, tls: tls }
+        defer stream.close()
+        let head = try read_head(stream)
+        let first_end = find_byte_offset(head, "\r\n", 0) ?? { return Err(NetErr.IoFailed) }
+        let (method, rest) = split_once(byte_slice(head, 0, first_end), " ") ?? {
+            return Err(NetErr.IoFailed)
+        }
+        let (target, _version) = split_once(rest, " ") ?? { return Err(NetErr.IoFailed) }
+        let headers = byte_slice(head, first_end + 2, byte_len(head))
+        let body = own ("")
+        defer body.destroy()
+        try receive(stream, body, parse_i64(field(headers, "content-length")) ?? 0)
+
+        if index == 0 {
+            require(
+                method == "HEAD" && find_byte_offset(target, "/bucket/dir/object", 0) != None,
+                "reader HEAD",
+            )
+            try send_text(stream, "HTTP/1.1 200 OK\r\nContent-Length: " + fmt_i64(length) +
+                "\r\nETag: \"reader\"\r\nConnection: close\r\n\r\n",
+            )
+            continue
+        }
+
+        require(
+            method == "GET" && find_byte_offset(target, "X-Amz-Signature=", 0) != None,
+            "reader GET",
+        )
+        require(field(headers, "if-match") == "\"reader\"", "reader If-Match")
+        let (start, end) = range_bounds(headers)
+        let content_range = "Content-Range: bytes " + fmt_i64(start) + "-" + fmt_i64(end) + "/" +
+            fmt_i64(length) + "\r\n"
+        let partial_headers = content_range + "ETag: \"reader\"\r\n"
+        if mode == 0 {
+            let starts = [0, 3, 6, 9]
+            let ends = [2, 5, 8, 9]
+            require(start == starts[index - 1] && end == ends[index - 1], "reader range sequence")
+            let part = byte_slice(DATA, start, end + 1)
+            if index == 2 {
+                try send_text(stream,
+                    "HTTP/1.1 206 Partial Content\r\nTransfer-Encoding: chunked\r\n" +
+                    partial_headers + "Connection: close\r\n\r\n",
+                )
+                try send_text(stream, fmt_i64(byte_len(part)) + "\r\n" + part + "\r\n0\r\n\r\n")
+            } else {
+                try respond(stream, "206 Partial Content", partial_headers, part)
+            }
+        } else if mode == 1 {
+            require(start == 0 && end == 3, "cancel range")
+            try respond(stream, "206 Partial Content", partial_headers, "abcd")
+        } else if mode == 2 {
+            require(start == 0 && end == 3, "truncated range")
+            try send_text(stream, "HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n" +
+                partial_headers + "Connection: close\r\n\r\nab",
+            )
+        } else if mode == 3 || mode == 5 {
+            require(start == 0 && end == 3, "small object range")
+            try respond(stream, "206 Partial Content", partial_headers, "abcd")
+        } else {
+            require(start == 0 && end == 3, "retried range bounds")
+            let range = match index {
+                1 => "Content-Range: bytes 4-7/8\r\n",
+                2 => "Content-Range: bytes 0-4/8\r\n",
+                3 => "Content-Range: bytes 0-3/9\r\n",
+                _ => content_range,
+            }
+            try respond(stream, "206 Partial Content", range, if index == 1 { "efgh" } else { "abcd" })
+        }
+    }
+    return Ok(void)
+}
+
+fn keel_vthread_entry(entry: i64, arg: i64) -> void {
+    let port = Channel.from_task_arg(arg) ?? {
+        require(false, "reader channel")
+        return
+    }
+    serve(entry, port) catch { require(false, "reader mock I/O") }
+}
+
+fn reader_client(
+    port: i64,
+    config: ReaderConfig,
+    cancel: Option[CancelToken],
+) -> Result[Reader, StreamError] {
+    let client = S3Client.create(S3Config.create("http://127.0.0.1:" + fmt_i64(port),
+        "us-east-1", "access", "secret",
+    )) catch {
+        return Err(StreamError.Invalid("reader client"))
+    }
+    if cancel == None {
+        return Reader.create(client, "bucket", "dir/object", config)
+    }
+    let token = cancel ?? { return Err(StreamError.Invalid("reader token")) }
+    return Reader.create_with_cancel(client, "bucket", "dir/object", config, token)
+}
+
+fn test_success(port: i64) -> Result[void, StreamError] {
+    let mut config = ReaderConfig.create()
+    config.chunk_size = 3
+    config.high_water_mark = 6
+    let mut reader = try reader_client(port, config, None)
+    defer reader.destroy()
+
+    let first = (try reader.read_chunk()) ?? { return Err(StreamError.Invalid("missing first chunk")) }
+    defer first.destroy()
+    require(first.len() == 3 && first.offset == 0, "first chunk offset")
+    require(
+        (first.data.to_str() catch e { return Err(StreamError.Bytes(e)) }) == "abc",
+        "first chunk bytes",
+    )
+    let second = (try reader.read_chunk()) ?? { return Err(StreamError.Invalid("missing second chunk")) }
+    defer second.destroy()
+    require(second.len() == 3 && second.offset == 3, "second chunk offset")
+    require(
+        (second.data.to_str() catch e { return Err(StreamError.Bytes(e)) }) == "def",
+        "chunked response bytes",
+    )
+
+    let out = Bytes.owned_with_capacity(0) catch e { return Err(StreamError.Bytes(e)) }
+    defer out.destroy()
+    require((try reader.read_into(out, 1)) == 1, "first partial read")
+    let tail = (try reader.read_chunk()) ?? { return Err(StreamError.Invalid("missing range tail")) }
+    defer tail.destroy()
+    require(tail.len() == 2 && tail.offset == 7, "nonfinal tail offset")
+    require((tail.data.to_str() catch e { return Err(StreamError.Bytes(e)) }) == "hi", "nonfinal tail bytes")
+    require((try reader.read_into(out, 4)) == 1, "second partial read")
+    require((try reader.read_into(out, 4)) == 0, "reader EOF read")
+    require(
+        (out.to_str() catch e { return Err(StreamError.Bytes(e)) }) == "gj",
+        "partial read bytes",
+    )
+    require((try reader.read_chunk()) == None, "reader EOF chunk")
+    require(
+        reader.position() == 10 && reader.remaining() == 0 && reader.is_eof(),
+        "reader positions",
+    )
+
+    let stats = reader.stats()
+    require(
+        stats.bytes_read == 10 && stats.chunks_read == 3 && stats.buffered == 0,
+        "reader counters",
+    )
+    require(stats.transfers_started == 4 && stats.transfers_closed == 4 && stats.active_transfers == 0,
+        "reader transfer cleanup",
+    )
+    require(stats.peak_buffered <= config.chunk_size && stats.peak_buffered <= config.high_water_mark,
+        "reader bounded memory",
+    )
+    require(
+        stats.max_inflight == 1 && stats.eof && !stats.canceled && !stats.closed,
+        "reader final state",
+    )
+    return Ok(void)
+}
+
+fn test_cancel(port: i64) -> Result[void, StreamError] {
+    let token = CancelToken.create()
+    defer token.destroy()
+    let mut config = ReaderConfig.create()
+    config.chunk_size = 4
+    config.high_water_mark = 4
+    let mut reader = try reader_client(port, config, Some(token))
+    defer reader.destroy()
+    let out = Bytes.owned_with_capacity(0) catch e { return Err(StreamError.Bytes(e)) }
+    defer out.destroy()
+    require((try reader.read_into(out, 2)) == 2, "cancel first read")
+    require(reader.stats().buffered == 2, "cancel retained buffer")
+    token.cancel()
+    match reader.read_into(out, 2) {
+        Ok(_) => { return Err(StreamError.Invalid("canceled reader advanced")) },
+        Err(StreamError.Canceled) => {},
+        Err(e) => { return Err(e) },
+    }
+    let stats = reader.stats()
+    require(stats.canceled && stats.buffered == 0 && stats.active_transfers == 0 && stats.released_buffers >= 1,
+        "reader cancellation cleanup",
+    )
+    require(
+        stats.transfers_started == 1 && stats.transfers_closed == 1,
+        "reader cancellation transfer",
+    )
+    return Ok(void)
+}
+
+fn test_truncated(port: i64) -> Result[void, StreamError] {
+    let mut config = ReaderConfig.create()
+    config.chunk_size = 4
+    config.high_water_mark = 4
+    let mut reader = try reader_client(port, config, None)
+    defer reader.destroy()
+    match reader.read_chunk() {
+        Ok(_) => { return Err(StreamError.Invalid("truncated body accepted")) },
+        Err(StreamError.Protocol(_)) => {},
+        Err(e) => { return Err(e) },
+    }
+    let stats = reader.stats()
+    require(stats.active_transfers == 0 && stats.transfers_closed == 1 && stats.buffered == 0,
+        "truncated reader cleanup",
+    )
+    return Ok(void)
+}
+
+fn test_final_tail(port: i64) -> Result[void, StreamError] {
+    let mut reader = try reader_client(port, ReaderConfig.create(), None)
+    defer reader.destroy()
+    let out = Bytes.owned_with_capacity(0) catch e { return Err(StreamError.Bytes(e)) }
+    defer out.destroy()
+    require((try reader.read_into(out, 2)) == 2, "small object first read")
+    require(reader.position() == 2 && !reader.is_eof(), "small object buffered position")
+    let tail = (try reader.read_chunk()) ?? { return Err(StreamError.Invalid("missing final range tail")) }
+    defer tail.destroy()
+    require(tail.len() == 2 && tail.offset == 2, "final tail offset")
+    require((tail.data.to_str() catch e { return Err(StreamError.Bytes(e)) }) == "cd", "final tail bytes")
+    require(reader.position() == 4 && reader.is_eof(), "small object final position")
+    require((try reader.read_chunk()) == None && reader.stats().transfers_started == 1, "small object EOF")
+    return Ok(void)
+}
+
+fn test_content_range(port: i64) -> Result[void, StreamError] {
+    let mut config = ReaderConfig.create()
+    config.chunk_size = 4
+    let mut reader = try reader_client(port, config, None)
+    defer reader.destroy()
+    for _ in 0..3 {
+        match reader.read_chunk() {
+            Ok(Some(chunk)) => {
+                chunk.destroy()
+                return Err(StreamError.Invalid("mismatched Content-Range accepted"))
+            },
+            Ok(None) => { return Err(StreamError.Invalid("mismatched Content-Range reached EOF")) },
+            Err(StreamError.Protocol(_)) => {},
+            Err(e) => { return Err(e) },
+        }
+        require(reader.position() == 0 && reader.stats().bytes_read == 0, "invalid range advanced reader")
+    }
+    let chunk = (try reader.read_chunk()) ?? { return Err(StreamError.Invalid("missing retried range")) }
+    defer chunk.destroy()
+    require(chunk.offset == 0 && chunk.len() == 4 && reader.position() == 4, "retried range position")
+    return Ok(void)
+}
+
+fn test_tls(port: i64) -> Result[void, StreamError] {
+    let mut s3_config = S3Config.create("https://127.0.0.1:" + fmt_i64(port),
+        "us-east-1", "access", "secret",
+    )
+    let trust = TlsClientConfig.create("localhost").with_ca(TLS_PEM)
+    s3_config.tls = Some(trust)
+    let client = S3Client.create(s3_config) catch e { return Err(StreamError.S3(e)) }
+    let mut inherited = try Reader.create(client, "bucket", "dir/object", ReaderConfig.create())
+    defer inherited.destroy()
+    let first = (try inherited.read_chunk()) ?? { return Err(StreamError.Invalid("missing TLS range")) }
+    defer first.destroy()
+    require((first.data.to_str() catch e { return Err(StreamError.Bytes(e)) }) == "abcd", "inherited TLS range")
+
+    s3_config.tls = Some(TlsClientConfig.create("wrong-host").with_ca(TLS_PEM))
+    let client = S3Client.create(s3_config) catch e { return Err(StreamError.S3(e)) }
+    let mut reader_config = ReaderConfig.create()
+    reader_config.tls = Some(trust)
+    let mut overridden = try Reader.open_known(client, "bucket", "dir/object", 4, "\"reader\"", reader_config, None)
+    defer overridden.destroy()
+    let second = (try overridden.read_chunk()) ?? { return Err(StreamError.Invalid("missing overridden TLS range")) }
+    defer second.destroy()
+    require((second.data.to_str() catch e { return Err(StreamError.Bytes(e)) }) == "abcd", "overridden TLS range")
+    println("DWU 057 TLS inheritance and override PASS")
+    return Ok(void)
+}
+
+fn run_case(manager: TaskMgr, mode: i64) -> Result[void, StreamError] {
+    let port = Channel.create(1)
+    defer port.destroy()
+    manager.spawn(mode, port.task_arg()) catch {
+        return Err(StreamError.Invalid("spawn reader mock"))
+    }
+    let ready = port.recv() catch { return Err(StreamError.Invalid("reader mock port")) }
+    if mode == 0 {
+        try test_success(ready)
+    } else if mode == 1 {
+        try test_cancel(ready)
+    } else if mode == 2 {
+        try test_truncated(ready)
+    } else if mode == 3 {
+        try test_final_tail(ready)
+    } else if mode == 4 {
+        try test_content_range(ready)
+    } else {
+        try test_tls(ready)
+    }
+    if !manager.join(monotonic_now_ns() + 5000000000) {
+        return Err(StreamError.Invalid("join reader mock"))
+    }
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    let manager = TaskMgr.isolated(1, 2)
+    defer manager.destroy()
+    for mode in 0..5 {
+        run_case(manager, mode) catch { return mode + 1 }
+    }
+    if backend_available() {
+        run_case(manager, 5) catch { return 6 }
+    } else {
+        println("DWU 057 TLS skipped because the TLS backend is unavailable")
+    }
+    println("DWU 057 streaming reader PASS")
+    return 0
+}

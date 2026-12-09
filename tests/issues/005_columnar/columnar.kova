@@ -1,0 +1,267 @@
+import x.columnar.{ArrowArray, ArrowPair, ArrowSchema, Column, ColumnData, ColumnInput, ColumnType,
+    ColumnValue, ColumnarError, Decimal128, DecimalType, FieldSpec, RecordBatch, Schema, View,
+    ViewData, export_batch, import_batch_trusted}
+import std.bytes.{ByteBuffer, Bytes}
+import std.collections.{Vec}
+
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+
+fn vec[T](values: []T) -> Vec[T] {
+    let out = Vec[T].with_capacity(values.len)
+    let mut i = 0
+    while i < values.len {
+        out.push(values[i])
+        i += 1
+    }
+    return out
+}
+
+fn bytes(values: []u8) -> Result[ByteBuffer, ColumnarError] {
+    let out = Bytes.owned_with_capacity(values.len) catch { return Err(ColumnarError.OutOfMemory) }
+    out.set_len(values.len)
+    let mut i = 0
+    while i < values.len {
+        out.set(i, values[i]) catch { assert(false) }
+        i += 1
+    }
+    return Ok(out)
+}
+
+fn field(name: String, data_type: ColumnType, nullable: bool) -> FieldSpec {
+    return FieldSpec { name: name, data_type: data_type, nullable: nullable }
+}
+
+fn input(data: ColumnData) -> ColumnInput { return ColumnInput { data: data, validity: None } }
+
+fn column(batch: RecordBatch, index: i64) -> Result[Column, ColumnarError] {
+    let value = batch.column(index) ?? { return Err(ColumnarError.OutOfBounds) }
+    return Ok(value)
+}
+
+fn round_trip(batch: RecordBatch) -> Result[RecordBatch, ColumnarError] {
+    let pair = try ArrowPair.create()
+    defer pair.destroy()
+    try export_batch(batch, pair.schema(), pair.array())
+    return import_batch_trusted(pair.schema(), pair.array())
+}
+
+fn check_types() -> Result[void, ColumnarError] {
+    let bools = vec[bool]([true, false, true])
+    defer bools.destroy()
+    let ints = vec[i64]([-41, 1, 99])
+    defer ints.destroy()
+    let floats = vec[f64]([1.25, -0.5, 8.0])
+    defer floats.destroy()
+    let decimal = Decimal128 { lo: 18446744073709551615, hi: -2 }
+    let decimals = vec[Decimal128]([decimal, decimal, decimal])
+    defer decimals.destroy()
+
+    let short: []u8 = [195, 169, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108]
+    let long: []u8 = [0, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109]
+    let payload = try bytes(long)
+    defer payload.destroy()
+    let utf8_views = vec[View]([try View.inline([]), try View.inline(short), try View.from_buffer(long, 1, 1, 13)])
+    defer utf8_views.destroy()
+    let utf8_buffers = vec[ByteBuffer]([payload, payload])
+    defer utf8_buffers.destroy()
+
+    let raw: []u8 = [1, 255, 0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    let raw_payload = try bytes(raw)
+    defer raw_payload.destroy()
+    let binary_views = vec[View]([try View.inline(raw[1..4]), try View.inline(raw[0..12]),
+        try View.from_buffer(raw, 0, 2, 13)])
+    defer binary_views.destroy()
+    let binary_buffers = vec[ByteBuffer]([raw_payload])
+    defer binary_buffers.destroy()
+
+    let fields: []FieldSpec = [
+        field("flag", ColumnType.Bool, false),
+        field("int", ColumnType.Int64, false),
+        field("float", ColumnType.Float64, false),
+        field("decimal", ColumnType.Decimal128(DecimalType { precision: 38, scale: -2 }), false),
+        field("stamp", ColumnType.TimestampNs, false),
+        field("utf8", ColumnType.Utf8View, false),
+        field("bin", ColumnType.BinaryView, false),
+    ]
+    let columns: []ColumnInput = [
+        input(ColumnData.Bool(bools)), input(ColumnData.Int64(ints)), input(ColumnData.Float64(floats)),
+        input(ColumnData.Decimal128(decimals)), input(ColumnData.TimestampNs(ints)),
+        input(ColumnData.Utf8View(ViewData { views: utf8_views, buffers: utf8_buffers })),
+        input(ColumnData.BinaryView(ViewData { views: binary_views, buffers: binary_buffers })),
+    ]
+    let batch = try RecordBatch.new(Schema { fields: fields }, columns, 3)
+    let selected = try batch.take([2, 0, 1, 2])
+    batch.destroy()
+    let restored = try round_trip(selected)
+    selected.destroy()
+    defer restored.destroy()
+    assert(restored.num_rows() == 4 && restored.num_columns() == 7)
+    assert(match (try column(restored, 0)).value(2) { Some(ColumnValue.Bool(value)) => !value, _ => false })
+    assert(match (try column(restored, 1)).value(1) { Some(ColumnValue.Int64(value)) => value == -41, _ => false })
+    assert(match (try column(restored, 2)).value(0) { Some(ColumnValue.Float64(value)) => value == 8.0, _ => false })
+    assert(match (try column(restored, 4)).value(3) { Some(ColumnValue.TimestampNs(value)) => value == 99, _ => false })
+    let decimal_column = try column(restored, 3)
+    assert(decimal_column.field().name == "decimal")
+    assert(!decimal_column.field().nullable)
+    match decimal_column.field().data_type {
+        ColumnType.Decimal128(data_type) => { assert(data_type.precision == 38 && data_type.scale == -2) },
+        _ => assert(false),
+    }
+    match decimal_column.value(2) {
+        Some(ColumnValue.Decimal128(value)) => { assert(value.hi == -2 && value.lo == decimal.lo) },
+        _ => assert(false),
+    }
+    let strings = try column(restored, 5)
+    match strings.value(1) {
+        Some(ColumnValue.Utf8View(value)) => { assert(value.len() == 0 && value.at(0) == None) },
+        _ => assert(false),
+    }
+    match strings.value(2) {
+        Some(ColumnValue.Utf8View(value)) => {
+            assert(value.len() == 12 && value.at(0) == Some(195 as u8) && value.at(11) == Some(108 as u8))
+        },
+        _ => assert(false),
+    }
+    match strings.value(3) {
+        Some(ColumnValue.Utf8View(value)) => {
+            assert(value.len() == 13 && value.at(0) == Some(97 as u8) && value.at(12) == Some(109 as u8))
+        },
+        _ => assert(false),
+    }
+    let binaries = try column(restored, 6)
+    match binaries.value(0) {
+        Some(ColumnValue.BinaryView(value)) => {
+            assert(value.len() == 13 && value.at(0) == Some(0 as u8) && value.at(12) == Some(15 as u8))
+        },
+        _ => assert(false),
+    }
+    match binaries.value(1) {
+        Some(ColumnValue.BinaryView(value)) => { assert(value.len() == 3 && value.at(0) == Some(255 as u8)) },
+        _ => assert(false),
+    }
+    return Ok(void)
+}
+
+fn check_bitmap(rows: i64) -> Result[void, ColumnarError] {
+    let ints = Vec[i64].with_capacity(rows)
+    defer ints.destroy()
+    let mask_size = (rows + 7) / 8
+    let mask = Bytes.owned_with_capacity(mask_size) catch { return Err(ColumnarError.OutOfMemory) }
+    defer mask.destroy()
+    let mut i = 0
+    while i < rows { ints.push(i); i += 1 }
+    i = 0
+    while i < mask_size {
+        mask.push_byte(170) catch { return Err(ColumnarError.OutOfMemory) }
+        i += 1
+    }
+    let fields: []FieldSpec = [field("masked", ColumnType.Int64, true)]
+    let cols: []ColumnInput = [ColumnInput { data: ColumnData.Int64(ints), validity: Some(mask) }]
+    let batch = try RecordBatch.new(Schema { fields: fields }, cols, rows)
+    defer batch.destroy()
+    let pair = try ArrowPair.create()
+    defer pair.destroy()
+    try export_batch(batch, pair.schema(), pair.array())
+    let child = unsafe { **(*pair.array()).children }
+    assert(child.null_count == (rows + 1) / 2)
+    assert(child.length == rows)
+    let restored = try import_batch_trusted(pair.schema(), pair.array())
+    defer restored.destroy()
+    let values = try column(restored, 0)
+    assert(values.field().nullable)
+    assert(!values.is_valid(-1) && !values.is_valid(rows))
+    i = 0
+    while i < rows {
+        assert(values.is_valid(i) == (i % 2 == 1))
+        if i % 2 == 1 {
+            assert(match values.value(i) { Some(ColumnValue.Int64(value)) => value == i, _ => false })
+        } else {
+            assert(match values.value(i) { None => true, _ => false })
+        }
+        i += 1
+    }
+    return Ok(void)
+}
+
+fn check_selection_and_errors() -> Result[void, ColumnarError] {
+    let values = vec[i64]([10, 20, 30, 40, 50])
+    defer values.destroy()
+    let mask = try bytes([21])
+    defer mask.destroy()
+    let fields: []FieldSpec = [field("a", ColumnType.Int64, true)]
+    let schema = Schema { fields: fields }
+    let cols: []ColumnInput = [ColumnInput { data: ColumnData.Int64(values), validity: Some(mask) }]
+    let batch = try RecordBatch.new(schema, cols, 5)
+    assert(match RecordBatch.new(schema, cols, 4) { Err(ColumnarError.InvalidShape) => true, _ => false })
+    assert(match RecordBatch.new(schema, [], 5) { Err(ColumnarError.InvalidShape) => true, _ => false })
+    assert(match batch.slice(-1, 1) { Err(ColumnarError.OutOfBounds) => true, _ => false })
+    assert(match batch.slice(4, 2) { Err(ColumnarError.OutOfBounds) => true, _ => false })
+    assert(match batch.take([5]) { Err(ColumnarError.OutOfBounds) => true, _ => false })
+    assert(match batch.filter([true]) { Err(ColumnarError.InvalidShape) => true, _ => false })
+    assert(batch.column(1) == None)
+
+    let slice = try batch.slice(1, 4)
+    batch.destroy()
+    let chosen = try slice.take([3, 1, 0, 3])
+    slice.destroy()
+    let subset = try chosen.slice(1, 3)
+    chosen.destroy()
+    let filtered = try subset.filter([true, false, true])
+    subset.destroy()
+    defer filtered.destroy()
+    let col = try column(filtered, 0)
+    assert(filtered.num_rows() == 2)
+    assert(match col.value(0) { Some(ColumnValue.Int64(value)) => value == 30, _ => false })
+    assert(match col.value(1) { Some(ColumnValue.Int64(value)) => value == 50, _ => false })
+    let empty = try filtered.filter([false, false])
+    defer empty.destroy()
+    assert(empty.num_rows() == 0 && empty.num_columns() == 1)
+
+    let long_mask = try bytes([21, 0])
+    defer long_mask.destroy()
+    let bad_size: []ColumnInput = [ColumnInput { data: ColumnData.Int64(values), validity: Some(long_mask) }]
+    assert(match RecordBatch.new(schema, bad_size, 5) { Err(ColumnarError.InvalidBitmap) => true, _ => false })
+    let required: []FieldSpec = [field("a", ColumnType.Int64, false)]
+    assert(match RecordBatch.new(Schema { fields: required }, cols, 5) {
+        Err(ColumnarError.InvalidBitmap) => true, _ => false,
+    })
+    let wrong: []FieldSpec = [field("a", ColumnType.TimestampNs, true)]
+    assert(match RecordBatch.new(Schema { fields: wrong }, cols, 5) {
+        Err(ColumnarError.InvalidSchema) => true, _ => false,
+    })
+    let no_columns = try RecordBatch.new(Schema { fields: [] }, [], 3)
+    defer no_columns.destroy()
+    let pair = try ArrowPair.create()
+    defer pair.destroy()
+    try export_batch(no_columns, pair.schema(), pair.array())
+    assert(match export_batch(no_columns, pair.schema(), pair.array()) {
+        Err(ColumnarError.InvalidArrow) => true, _ => false,
+    })
+    let raw = pair.array()
+    let original = unsafe { *raw }
+    let mut invalid = original
+    invalid.length = -1
+    unsafe { *raw = invalid }
+    assert(match import_batch_trusted(pair.schema(), raw) { Err(ColumnarError.InvalidArrow) => true, _ => false })
+    unsafe { *raw = original }
+    let restored = try import_batch_trusted(pair.schema(), raw)
+    defer restored.destroy()
+    assert(restored.num_rows() == 3 && restored.num_columns() == 0)
+    return Ok(void)
+}
+
+fn main() {
+    assert(sizeof[View]() == 16)
+    assert(sizeof[ArrowSchema]() == sizeof[i64]() * 2 + sizeof[*mut void]() * 7)
+    assert(sizeof[ArrowArray]() == sizeof[i64]() * 5 + sizeof[*mut void]() * 5)
+    check_types() catch { assert_msg(false, "seven column types and view boundaries") }
+    let sizes: []i64 = [0, 1, 7, 8, 9, 65]
+    let mut i = 0
+    while i < sizes.len {
+        check_bitmap(sizes[i]) catch { assert_msg(false, "validity bitmap round-trip") }
+        i += 1
+    }
+    check_selection_and_errors() catch { assert_msg(false, "row selection and model validation") }
+    assert(unsafe { keel_rt_audit_live_bytes() } == 0)
+    println("columnar Keel PASS")
+}

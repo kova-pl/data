@@ -1,0 +1,293 @@
+//! Keel gRPC server used by the independent Python HTTP/2 interoperability
+//! driver. The peer binds an ephemeral port and publishes it atomically.
+
+import std.bytes.{ByteBuffer, Bytes}
+import std.fmt.{fmt_i64}
+import std.fs.{OsFs}
+import std.io.{Reactor}
+import std.mem.{ArenaMgr}
+import std.os.{args}
+
+import interop.{EchoRequest, EchoResponse}
+import protobuf.{ProtoError, ProtoString}
+import rpc.grpc.{FrameError, GrpcError, Server, ServerCall, StatusCode}
+
+const UNARY: String = "/keel.contracts.data.v1.InteropService/Unary"
+const SERVER_STREAM: String = "/keel.contracts.data.v1.InteropService/ServerStream"
+const CLIENT_STREAM: String = "/keel.contracts.data.v1.InteropService/ClientStream"
+const BIDI_STREAM: String = "/keel.contracts.data.v1.InteropService/BidiStream"
+const BLOCKED_SEND: String = "/keel.contracts.data.v1.InteropService/BlockedSend"
+const SLOW: String = "/keel.contracts.data.v1.InteropService/Slow"
+const CANCELLABLE: String = "/keel.contracts.data.v1.InteropService/Cancellable"
+
+fn require(condition: bool, message: String) -> void {
+    assert_msg(condition, message)
+}
+
+fn response_payload(arena: ArenaMgr, text: String, sequence: u32,
+    delivered: u64,
+) -> Result[ByteBuffer, ProtoError] {
+    let mut response = try EchoResponse.create(arena)
+    response.text = try ProtoString.from_str(text)
+    response.sequence = sequence
+    response.delivered = delivered
+    return response.marshal()
+}
+
+fn server_unary(call: ServerCall) -> void {
+    let mut call = call
+    let metadata = call.remote_metadata()
+    require(metadata.len() == 2, "Python interop metadata count")
+    require(metadata.index_get(0).name == "x-peer" &&
+        metadata.index_get(0).value == "python", "Python interop ASCII metadata",
+    )
+    require(metadata.index_get(1).name == "x-peer-bin", "Python interop binary metadata")
+    metadata.destroy()
+    let payload = call.recv() catch {
+        call.finish(StatusCode.Internal, "request read failed") catch {}
+        return
+    }
+    let bytes = payload ?? {
+        call.finish(StatusCode.InvalidArgument, "missing request") catch {}
+        return
+    }
+    let arena = ArenaMgr.create(65536)
+    defer arena.destroy()
+    let request = EchoRequest.unmarshal(bytes, arena) catch {
+        bytes.destroy()
+        call.finish(StatusCode.InvalidArgument, "bad request") catch {}
+        return
+    }
+    bytes.destroy()
+    let text = request.text.as_str() ?? ""
+    if text == "missing" {
+        call.finish(StatusCode.NotFound, "record not found") catch {}
+        return
+    }
+    let mut response = EchoResponse.create(arena) catch {
+        call.finish(StatusCode.Internal, "response allocation") catch {}
+        return
+    }
+    response.text = request.text
+    response.sequence = request.sequence
+    response.delivered = 1
+    let out = response.marshal() catch {
+        call.finish(StatusCode.Internal, "response marshal") catch {}
+        return
+    }
+    call.send(out) catch {
+        out.destroy()
+        return
+    }
+    out.destroy()
+    call.finish(StatusCode.Ok, "") catch {}
+}
+
+fn server_stream(call: ServerCall) -> void {
+    let mut call = call
+    let metadata = call.remote_metadata()
+    let mut flow_control = false
+    let mut metadata_index = 0
+    while metadata_index < metadata.len() {
+        let item = metadata.index_get(metadata_index)
+        if item.name == "x-flow" && item.value == "1" { flow_control = true }
+        metadata_index += 1
+    }
+    metadata.destroy()
+    let payload = call.recv() catch { return }
+    let bytes = payload ?? { return }
+    bytes.destroy()
+    let arena = ArenaMgr.create(65536)
+    defer arena.destroy()
+    let texts = if flow_control {
+        ["lease-0", "lease-1", "lease-2"]
+    } else {
+        ["part-0", "part-1", "part-2"]
+    }
+    let mut index = 0
+    while index < texts.len {
+        let sequence = (index + 1) as u32
+        let out = response_payload(arena, texts[index], sequence,
+            (index + 1) as u64,
+        ) catch {
+            call.finish(StatusCode.Internal, "stream marshal") catch {}
+            return
+        }
+        call.send(out) catch {
+            out.destroy()
+            return
+        }
+        out.destroy()
+        index += 1
+    }
+    call.finish(StatusCode.Ok, "") catch {}
+}
+
+fn server_blocked_send(mut call: ServerCall) -> void {
+    match call.recv() {
+        Ok(None) => {},
+        Ok(Some(bytes)) => {
+            bytes.destroy()
+            require(false, "blocked-send peer sent unexpected request data")
+            return
+        },
+        Err(_) => {
+            require(false, "blocked-send request half-close")
+            return
+        },
+    }
+    let mut chunk = "x"
+    for _ in 0..12 { chunk = chunk + chunk }
+    let response = Bytes.owned_with_capacity(4194304) catch { return }
+    defer response.destroy()
+    for _ in 0..1024 {
+        response.append_str(chunk) catch { return }
+    }
+    match call.send(response) {
+        Err(GrpcError.DeadlineExceeded) => {},
+        _ => require(false, "socket-backed send must hit its deadline"),
+    }
+    match call.finish(StatusCode.DeadlineExceeded, "deadline exceeded") {
+        Err(GrpcError.Closed) => {},
+        _ => require(false, "finish must reject a partial HTTP/2 frame"),
+    }
+}
+
+fn server_client_stream(call: ServerCall) -> void {
+    let mut call = call
+    let mut count: u64 = 0
+    while true {
+        let payload = call.recv() catch error {
+            match error {
+                GrpcError.Frame(FrameError.Truncated) => {
+                    match call.recv() {
+                        Err(GrpcError.Frame(FrameError.Truncated)) => {},
+                        _ => require(false, "truncated request must stay an error"),
+                    }
+                    call.finish(StatusCode.Internal, "truncated request") catch {}
+                },
+                _ => { call.finish(StatusCode.Internal, "receive failed") catch {} },
+            }
+            return
+        }
+        let bytes = payload ?? { break }
+        bytes.destroy()
+        count += 1
+    }
+    let arena = ArenaMgr.create(65536)
+    defer arena.destroy()
+    let out = response_payload(arena, "accepted", 0, count) catch {
+        call.finish(StatusCode.Internal, "response marshal") catch {}
+        return
+    }
+    call.send(out) catch {
+        out.destroy()
+        return
+    }
+    out.destroy()
+    call.finish(StatusCode.Ok, "") catch {}
+}
+
+fn server_bidi(call: ServerCall) -> void {
+    let mut call = call
+    let arena = ArenaMgr.create(65536)
+    defer arena.destroy()
+    while true {
+        let payload = call.recv() catch { return }
+        let bytes = payload ?? { break }
+        let request = EchoRequest.unmarshal(bytes, arena) catch {
+            bytes.destroy()
+            return
+        }
+        bytes.destroy()
+        let out = response_payload(arena, request.text.as_str() ?? "",
+            request.sequence, request.sequence as u64,
+        ) catch { return }
+        call.send(out) catch {
+            out.destroy()
+            return
+        }
+        out.destroy()
+    }
+    call.finish(StatusCode.Ok, "") catch {}
+}
+
+fn server_slow(call: ServerCall) -> void {
+    let mut call = call
+    let payload = call.recv() catch { return }
+    let bytes = payload ?? { return }
+    bytes.destroy()
+    let reactor = Reactor.create()
+    defer reactor.destroy()
+    reactor.sleep_ns(200000000) catch {}
+    match call.recv() {
+        Err(GrpcError.DeadlineExceeded) => {
+            call.finish(StatusCode.DeadlineExceeded, "deadline exceeded") catch {}
+        },
+        _ => {
+            call.finish(StatusCode.Internal, "expected deadline") catch {}
+        },
+    }
+}
+
+fn server_cancel(call: ServerCall) -> void {
+    let mut call = call
+    let first = call.recv() catch { return }
+    let bytes = first ?? { return }
+    bytes.destroy()
+    let arena = ArenaMgr.create(8192)
+    defer arena.destroy()
+    let out = response_payload(arena, "working", 1, 1) catch { return }
+    call.send(out) catch {
+        out.destroy()
+        return
+    }
+    out.destroy()
+    match call.recv() {
+        Err(GrpcError.Cancelled) => {
+            require(call.is_reset(), "interop peer observed RST_STREAM")
+        },
+        _ => require(false, "interop peer cancellation path"),
+    }
+}
+
+fn publish_ready(path: String, port: i64) -> bool {
+    let fs = OsFs.open(".") catch { return false }
+    defer fs.destroy()
+    fs.write_atomic(path, fmt_i64(port)) catch { return false }
+    return true
+}
+
+fn main() -> i64 {
+    let argv = args()
+    defer argv.destroy()
+    if argv.len() < 2 {
+        println("usage: interop_peer.keel <ready-file>")
+        return 2
+    }
+    let ready_path = argv.get(1) ?? ""
+    let server = Server.bind("127.0.0.1", 0) catch {
+        println("interop peer bind failed")
+        return 3
+    }
+    let port = server.port()
+    let mut server = server
+    server.register(UNARY, server_unary)
+    server.register_server_streaming(SERVER_STREAM, server_stream)
+    server.register_client_streaming(CLIENT_STREAM, server_client_stream)
+    server.register_bidi_streaming(BIDI_STREAM, server_bidi)
+    server.register(BLOCKED_SEND, server_blocked_send)
+    server.register(SLOW, server_slow)
+    server.register(CANCELLABLE, server_cancel)
+    if !publish_ready(ready_path, port) {
+        server.close()
+        println("interop peer readiness publish failed")
+        return 4
+    }
+    server.serve_n(13) catch {
+        println("interop peer serve loop failed")
+        return 5
+    }
+    println("DWU 172 gRPC interop peer PASS")
+    return 0
+}

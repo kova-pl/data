@@ -1,0 +1,82 @@
+//! Unified views over text and prepared-statement MySQL results.
+
+package x.mysql
+
+import types
+
+import std.json.{JsonCursor}
+import std.text.{byte_at, byte_slice, parse_i64}
+import x.sql.{Date, Decimal, ScanErr, SqlRow, SqlRowView, SqlScanner, SqlValue, TemporalErr, Time, Timestamp}
+
+pub struct MysqlResultRow {
+    rows: MysqlRows,
+    index: i64,
+}
+
+impl MysqlRows {
+    // Borrows the result. Both wire protocols store numbers and civil
+    // datetimes in the same form here, and keep binary columns as bytes.
+    pub fn sql_row(self, index: i64) -> Option[SqlRowView[MysqlResultRow]] {
+        if index < 0 || index >= self.row_count() { return None }
+        return Some(SqlRowView[MysqlResultRow].create(MysqlResultRow { rows: self, index: index }))
+    }
+}
+
+impl SqlRow for MysqlResultRow {
+    pub fn column_count(self) -> i64 { return self.rows.col_count() }
+    pub fn column_name(self, index: i64) -> Option[String] { return self.rows.col_name(index) }
+
+    pub fn value_at(self, index: i64) -> Result[SqlValue, ScanErr] {
+        let column = self.rows.columns.get(index) ?? { return Err(ScanErr.IndexOutOfBounds) }
+        let cell = self.rows.cell(self.index, index) ?? { return Ok(SqlValue.Null) }
+        return mysql_scan_cell(column, cell, self.rows.time_zone_offset)
+    }
+}
+
+fn mysql_scan_civil_timestamp(text: String, offset_seconds: i32) -> Result[Timestamp, ScanErr] {
+    if text.len < 19 { return Err(ScanErr.Temporal(TemporalErr.InvalidSyntax)) }
+    let separator = byte_at(text, 10)
+    if separator != 32 && separator != 84 && separator != 116 {
+        return Err(ScanErr.Temporal(TemporalErr.InvalidSyntax))
+    }
+    let date = Date.parse(byte_slice(text, 0, 10)) catch error { return Err(ScanErr.Temporal(error)) }
+    let clock = Time.parse(byte_slice(text, 11, text.len)) catch error { return Err(ScanErr.Temporal(error)) }
+    let stamp = Timestamp.from_date_time(date, clock, Some(offset_seconds)) catch error {
+        return Err(ScanErr.Temporal(error))
+    }
+    return Ok(stamp)
+}
+
+fn mysql_scan_cell(column: MysqlColumn, cell: MysqlValue, time_zone_offset: Option[i32]) -> Result[SqlValue, ScanErr] {
+    let text = cell.text ?? { return Ok(SqlValue.Bytes(cell.bytes)) }
+    let value = SqlValue.Text(text)
+    return match column.field_type {
+        0 | 246 => Ok(SqlValue.Decimal(try Decimal.scan_value(value))),
+        1 | 2 | 3 | 8 | 9 | 13 => {
+            let integer = parse_i64(text) ?? { return Err(ScanErr.InvalidValue) }
+            Ok(SqlValue.Int(integer))
+        },
+        4 | 5 => {
+            let cursor = JsonCursor.create(text)
+            let number = cursor.read_f64() catch { return Err(ScanErr.InvalidValue) }
+            cursor.expect_eof() catch { return Err(ScanErr.InvalidValue) }
+            Ok(SqlValue.Float(number))
+        },
+        7 => {
+            // TIMESTAMP is rendered in the session time zone.
+            let offset = time_zone_offset ?? { return Err(ScanErr.UnknownTimeZone) }
+            Ok(SqlValue.Timestamp(try mysql_scan_civil_timestamp(text, offset)))
+        },
+        12 => {
+            // DATETIME has no zone; preserve its wall clock as UTC.
+            Ok(SqlValue.Timestamp(try mysql_scan_civil_timestamp(text, 0)))
+        },
+        10 | 14 => Ok(SqlValue.Date(try Date.scan_value(value))),
+        11 => Ok(SqlValue.Time(try Time.scan_value(value))),
+        16 | 242 | 255 => Ok(SqlValue.Bytes(cell.bytes)),
+        245 => Ok(value),
+        _ => {
+            if column.charset == 63 { Ok(SqlValue.Bytes(cell.bytes)) } else { Ok(value) }
+        },
+    }
+}

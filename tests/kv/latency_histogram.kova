@@ -1,0 +1,177 @@
+import x.kv.latency_histogram.{LatencyHistogram}
+
+extern "c" fn keel_rt_audit_alloc_total() -> i64
+
+const HOUR_US: i64 = 3_600_000_000
+const U64_MAX: u64 = 0xffffffffffffffff
+
+fn within_one_percent(estimate: i64, sample: i64) -> bool {
+    let error = if estimate > sample { estimate - sample } else { sample - estimate }
+    return 100 * error <= sample
+}
+
+fn doubled_samples(value: i64, doublings: i64) -> LatencyHistogram {
+    let mut histogram = LatencyHistogram.create()
+    histogram.observe_us(value)
+    for _ in 0..doublings {
+        let copy = histogram
+        histogram.merge(copy)
+    }
+    return histogram
+}
+
+@test("KV latency histogram clamps samples and returns exact endpoints")
+fn __test_tests_kv_latency_histogram_0_1() -> void {
+    let mut histogram = LatencyHistogram.create()
+    assert_eq(histogram.count(), 0 as u64)
+    assert_eq(histogram.min(), 0)
+    assert_eq(histogram.max(), 0)
+    assert_eq(histogram.quantile(0.99), 0)
+
+    histogram.observe_us(-7)
+    histogram.observe_us(0)
+    histogram.observe_ns(1_999)
+    histogram.observe_ns(2_999)
+    histogram.observe_us(HOUR_US + 1)
+    assert_eq(histogram.count(), 5 as u64)
+    assert_eq(histogram.quantile(-1.0), 1)
+    assert_eq(histogram.quantile(0.5), 1)
+    assert_eq(histogram.quantile(0.75), 2)
+    assert_eq(histogram.quantile(2.0), HOUR_US)
+
+    let mut same_bucket = LatencyHistogram.create()
+    same_bucket.observe_us(99)
+    same_bucket.observe_us(100)
+    assert_eq(same_bucket.quantile(0.0), 99)
+    assert_eq(same_bucket.quantile(1.0), 100)
+}
+
+@test("KV latency histogram estimates exact ranks in a mixed tail distribution")
+fn __test_tests_kv_latency_histogram_0_2() -> void {
+    let mut histogram = LatencyHistogram.create()
+    let mut low = LatencyHistogram.create()
+    let mut high = LatencyHistogram.create()
+
+    // Rank 1..1000 maps to value 1..1000, followed by sparse tail samples.
+    // Record in reverse order and split the stream across two shards.
+    histogram.observe_us(HOUR_US)
+    high.observe_us(HOUR_US)
+    histogram.observe_us(HOUR_US - 1)
+    high.observe_us(HOUR_US - 1)
+    for _ in 0..2 {
+        histogram.observe_us(900_000_000)
+        low.observe_us(900_000_000)
+    }
+    for _ in 0..20 {
+        histogram.observe_us(21_000_000)
+        high.observe_us(21_000_000)
+    }
+    for index in 0..1000 {
+        let value = 1000 - index
+        histogram.observe_us(value)
+        if index % 2 == 0 { low.observe_us(value) } else { high.observe_us(value) }
+    }
+
+    let mut merged = LatencyHistogram.create()
+    merged.merge(low)
+    merged.merge(high)
+    merged.merge(LatencyHistogram.create())
+    assert_eq(merged.count(), 1_024 as u64)
+    assert_eq(merged.min(), 1)
+    assert_eq(merged.max(), HOUR_US)
+    assert(!merged.saturated())
+
+    // With 1024 samples every rank boundary has an exact binary64 value.
+    for rank in 1..1_025 {
+        let sample = if rank <= 1_000 {
+            rank
+        } else if rank <= 1_020 {
+            21_000_000
+        } else if rank <= 1_022 {
+            900_000_000
+        } else {
+            HOUR_US - (1_024 - rank)
+        }
+        let q = (rank as f64) / 1_024.0
+        let estimate = merged.quantile(q)
+        assert_msg(within_one_percent(estimate, sample), "rank estimate within 1%")
+        assert_eq(estimate, histogram.quantile(q))
+    }
+}
+
+@test("KV latency histogram distinguishes adjacent fractions at a rank boundary")
+fn __test_tests_kv_latency_histogram_0_3() -> void {
+    let mut histogram = LatencyHistogram.create()
+    histogram.observe_us(1)
+    histogram.observe_us(1_000_000)
+    histogram.observe_us(1_000_000)
+    assert_eq(histogram.quantile(1.0 / 3.0), 1)
+    assert(within_one_percent(histogram.quantile(0.33333333333333337), 1_000_000))
+}
+
+@test("KV latency histogram preserves ranks when the public count saturates")
+fn __test_tests_kv_latency_histogram_0_4() -> void {
+    let first = doubled_samples(3, 63)
+    let second = doubled_samples(27, 63)
+    let mut merged = first
+    merged.merge(second)
+    assert(!first.saturated())
+    assert_eq(first.count(), U64_MAX / 2 + 1)
+    assert_eq(merged.count(), U64_MAX)
+    assert(merged.saturated())
+    assert_eq(merged.dropped(), 0 as u64)
+    assert_eq(merged.quantile(0.5), 3)
+    assert_eq(merged.quantile(0.5000000000000001), 27)
+}
+
+@test("KV latency histogram saturates bucket weights and tracks excess across merges")
+fn __test_tests_kv_latency_histogram_0_5() -> void {
+    let mut histogram = LatencyHistogram.create()
+    histogram.observe_us(99)
+    for _ in 0..63 {
+        let copy = histogram
+        histogram.merge(copy)
+        histogram.observe_us(99)
+    }
+    assert_eq(histogram.count(), U64_MAX)
+    assert(!histogram.saturated())
+
+    // 99 and 100 share one bucket. The next sample overflows it, but the
+    // exact extrema still include that sample and the weight stays positive.
+    histogram.observe_us(100)
+    assert(histogram.saturated())
+    assert_eq(histogram.dropped(), 1 as u64)
+    assert_eq(histogram.max(), 100)
+    assert(within_one_percent(histogram.quantile(0.99), 99))
+
+    let small = doubled_samples(99, 32)
+    let mut merged = small
+    merged.merge(histogram)
+    assert_eq(merged.count(), U64_MAX)
+    assert_eq(merged.dropped(), 4_294_967_297 as u64)
+    assert_eq(merged.max(), 100)
+
+    merged.merge(histogram)
+    assert_eq(merged.count(), U64_MAX)
+    assert_eq(merged.dropped(), U64_MAX)
+    assert(within_one_percent(merged.quantile(0.99), 99))
+}
+
+@test("KV latency histogram stays within 8 KiB and allocates nothing")
+fn __test_tests_kv_latency_histogram_0_6() -> void {
+    assert_msg(sizeof[LatencyHistogram]() <= 8_192, "footprint fits in 8 KiB")
+    let before = unsafe { keel_rt_audit_alloc_total() }
+    let mut histogram = LatencyHistogram.create()
+    let mut other = LatencyHistogram.create()
+    for index in 0..10_000 {
+        let value = (index * 79_191_923) % HOUR_US
+        histogram.observe_us(value)
+    }
+    other.observe_us(HOUR_US)
+    histogram.merge(other)
+    let quantile = histogram.quantile(0.999)
+    let after = unsafe { keel_rt_audit_alloc_total() }
+    assert_eq(after - before, 0)
+    assert_eq(histogram.count(), 10_001 as u64)
+    assert(quantile > 0 && quantile <= HOUR_US)
+}

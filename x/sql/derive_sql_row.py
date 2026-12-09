@@ -13,7 +13,7 @@ import tempfile
 # Keep annotations inside comments, quoted strings and chars intact.
 TOKENS = re.compile(
     r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\''
-    r'|@derive\s*\((?P<recipes>[^()]*)\)'
+    r'|(?P<lead>[ \t]*)@derive\s*\((?P<recipes>[^()]*)\)(?P<trail>[ \t]*\r?\n)?'
 )
 IMPORTS = """import std.collections.{Vec}
 import x.sql.{SqlRowModel, SqlRowField, SqlValue, ScanErr, sql_scan_value,
@@ -32,16 +32,24 @@ def replace_derive(source, marker):
             return match[0]
         if recipes.count("SqlRow") != 1:
             raise ValueError("duplicate SqlRow recipe")
+        lead = match["lead"] or ""
+        trail = match["trail"] or ""
         remaining = [item for item in recipes if item and item != "SqlRow"]
         other = "@derive(" + ", ".join(remaining) + ")" if remaining else ""
-        return f"{marker} {other}" if marker else other
+        if marker and other:
+            return f"{lead}{marker}\n{lead}{other}{trail}"
+        if marker:
+            return f"{lead}{marker}{trail}"
+        if other:
+            return f"{lead}{other}{trail}"
+        return "" if trail else ""
 
     return TOKENS.sub(replace, source)
 
 
 def analyze(source, directory, compiler):
     with tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", suffix=".keel", prefix="sql_row_input_", dir=directory
+        mode="w", encoding="utf-8", suffix=".kova", prefix="sql_row_input_", dir=directory
     ) as probe, tempfile.TemporaryDirectory() as scratch:
         probe.write(source)
         probe.flush()
@@ -139,7 +147,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="Keel model declarations with @derive(SqlRow)")
     parser.add_argument("output", type=Path, help="Keel source to compile in place of the declarations")
-    parser.add_argument("--keelc", default=os.environ.get("KEELC", "keelc"))
+    parser.add_argument("--kova", "--keelc", dest="keelc", default=os.environ.get("KOVA_BIN") or os.environ.get("KEELC") or "kova")
     args = parser.parse_args()
     try:
         output = generate(args.source.read_text(encoding="utf-8"), args.source.parent, args.keelc)

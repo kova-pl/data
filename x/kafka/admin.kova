@@ -1,0 +1,756 @@
+//! Controller, coordinator, and partition leader operations for Kafka administration.
+
+package x.kafka
+
+import types
+import wire
+import broker_pool
+import group
+import fetch
+
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
+import std.text.scan.{byte_len}
+
+pub struct KafkaAdmin {
+    pool: KafkaBrokerPool,
+}
+
+pub struct KafkaTopicConfig {
+    pub name: String,
+    pub value: Option[String],
+}
+
+pub struct KafkaNewTopic {
+    pub name: String,
+    pub partitions: i32,
+    pub replication_factor: i16,
+    pub configs: Vec[KafkaTopicConfig],
+}
+
+pub struct KafkaAdminTopicResult {
+    pub name: String,
+    pub error_code: i16,
+    pub message: Option[String],
+}
+
+pub struct KafkaAdminTopicResults {
+    pub items: Vec[KafkaAdminTopicResult],
+}
+
+impl KafkaAdminTopicResults {
+    pub fn destroy(self) -> void { destroy_admin_topic_results(self.items) }
+}
+
+pub enum KafkaConfigOperation { Set, Delete, Append, Subtract }
+
+pub struct KafkaConfigChange {
+    pub name: String,
+    pub value: Option[String],
+    pub operation: KafkaConfigOperation,
+}
+
+pub struct KafkaAdminConfigResource {
+    pub resource_type: i8,
+    pub name: String,
+    pub changes: Vec[KafkaConfigChange],
+}
+
+pub struct KafkaAdminConfigResult {
+    pub resource_type: i8,
+    pub name: String,
+    pub error_code: i16,
+    pub message: Option[String],
+}
+
+pub struct KafkaAdminConfigResults {
+    pub items: Vec[KafkaAdminConfigResult],
+}
+
+impl KafkaAdminConfigResults {
+    pub fn destroy(self) -> void { destroy_config_results(self.items) }
+}
+
+pub struct KafkaDescribedMember {
+    pub member_id: String,
+    pub instance_id: Option[String],
+    pub client_id: String,
+    pub client_host: String,
+    pub metadata: ByteBuffer,
+    pub assignment: ByteBuffer,
+}
+
+pub struct KafkaDescribedGroup {
+    pub group_id: String,
+    pub error_code: i16,
+    pub state: String,
+    pub protocol_type: String,
+    pub protocol: String,
+    pub members: Vec[KafkaDescribedMember],
+    pub authorized_operations: Option[i32],
+}
+
+pub struct KafkaDescribedGroups {
+    pub items: Vec[KafkaDescribedGroup],
+}
+
+impl KafkaDescribedGroups {
+    pub fn destroy(self) -> void { destroy_described_groups(self.items) }
+}
+
+pub struct KafkaListOffsetQuery {
+    pub topic: String,
+    pub partition: i32,
+    pub timestamp: i64,
+}
+
+pub struct KafkaListOffsetResult {
+    pub topic: String,
+    pub partition: i32,
+    pub offset: Option[KafkaOffset],
+    pub error: Option[KafkaError],
+}
+
+pub struct KafkaListOffsetResults {
+    pub items: Vec[KafkaListOffsetResult],
+}
+
+impl KafkaListOffsetResults {
+    pub fn destroy(self) -> void { destroy_list_offset_results(self.items) }
+}
+
+struct KafkaTopicMutation {
+    name: String,
+    create: Option[KafkaNewTopic],
+}
+
+struct KafkaOffsetWork {
+    query: KafkaListOffsetQuery,
+    broker: i32,
+    done: bool,
+    offset: Option[KafkaOffset],
+    error: Option[KafkaError],
+}
+
+impl KafkaAdmin {
+    // The admin client borrows the pool and owns no resources.
+    pub fn create(pool: KafkaBrokerPool) -> KafkaAdmin { return KafkaAdmin { pool: pool } }
+
+    pub fn create_topics(self, topics: Vec[KafkaNewTopic], validate_only: bool) -> Result[KafkaAdminTopicResults, KafkaError] {
+        let input = try OwnedVec[KafkaTopicMutation].create(topics.len())
+        defer input.items.destroy()
+        for index in 0..topics.len() {
+            let topic = topics.iter_get(index)
+            if (topic.partitions < 1 && topic.partitions != -1) ||
+               (topic.replication_factor < 1 && topic.replication_factor != -1) {
+                return Err(protocol("invalid Kafka topic dimensions"))
+            }
+            try add_topic_mutation(input, KafkaTopicMutation { name: topic.name, create: Some(topic) })
+        }
+        return self.mutate_topics(input.items, 19, validate_only)
+    }
+
+    pub fn delete_topics(self, names: Vec[String]) -> Result[KafkaAdminTopicResults, KafkaError] {
+        let input = try OwnedVec[KafkaTopicMutation].create(names.len())
+        defer input.items.destroy()
+        for index in 0..names.len() {
+            try add_topic_mutation(input, KafkaTopicMutation { name: names.iter_get(index), create: None })
+        }
+        return self.mutate_topics(input.items, 20, false)
+    }
+
+    fn mutate_topics(self, input: Vec[KafkaTopicMutation], key: i16, validate_only: bool) -> Result[KafkaAdminTopicResults, KafkaError] {
+        let result = try OwnedVec[KafkaAdminTopicResult].create(input.len())
+        let mut transferred = false
+        defer { if !transferred { destroy_admin_topic_results(result.items) } }
+        if !input.is_empty() {
+            let controller = try self.controller_peer()
+            try self.topic_exchange(controller, input, result, key, validate_only)
+            try self.retry_topic_mutations(input, result, key, validate_only)
+        }
+        transferred = true
+        return Ok(KafkaAdminTopicResults { items: result.items })
+    }
+
+    fn controller_peer(self) -> Result[KafkaPoolPeer, KafkaError] {
+        return Ok(self.pool.controller() catch error {
+            if error.code != 9 { return Err(error) }
+            try self.pool.refresh_metadata()
+            return self.pool.controller()
+        })
+    }
+
+    fn retry_topic_mutations(self, input: Vec[KafkaTopicMutation], output: OwnedVec[KafkaAdminTopicResult],
+                             key: i16, validate_only: bool) -> Result[void, KafkaError] {
+        let retry = try OwnedVec[KafkaTopicMutation].create(0)
+        defer retry.items.destroy()
+        for index in 0..output.items.len() {
+            let result = output.items.iter_get(index)
+            if result.error_code != 41 { continue }
+            for row in 0..input.len() {
+                let entry = input.iter_get(row)
+                if entry.name == result.name { try retry.push(entry); break }
+            }
+        }
+        if retry.items.is_empty() { return Ok(void) }
+        try self.pool.refresh_metadata()
+        let controller = try self.controller_peer()
+        let replacements = try OwnedVec[KafkaAdminTopicResult].create(retry.items.len())
+        defer destroy_admin_topic_results(replacements.items)
+        try self.topic_exchange(controller, retry.items, replacements, key, validate_only)
+        while let Some(replacement) = replacements.items.pop() {
+            for index in 0..output.items.len() {
+                let old = output.items.iter_get(index)
+                if old.name == replacement.name {
+                    destroy_admin_topic_result(old)
+                    let _stored = output.items.set(index, replacement)
+                    break
+                }
+            }
+        }
+        return Ok(void)
+    }
+
+    fn topic_exchange(self, peer: KafkaPoolPeer, input: Vec[KafkaTopicMutation],
+                      output: OwnedVec[KafkaAdminTopicResult], key: i16, validate_only: bool) -> Result[void, KafkaError] {
+        let min_version = if validate_only { 1 as i16 } else { 0 as i16 }
+        let max_version = if key == 19 { 4 as i16 } else { 3 as i16 }
+        let version = try peer.version(self.pool, key, min_version, max_version)
+        let body = try buffer(0)
+        defer body.destroy()
+        try integer(body, input.len(), 4)
+        for index in 0..input.len() {
+            let entry = input.iter_get(index)
+            try string(body, entry.name, false)
+            if let Some(spec) = entry.create { try write_topic_spec(body, spec) }
+        }
+        try integer(body, self.pool.request_timeout_ms, 4)
+        if key == 19 && version >= 1 { try put(body, if validate_only { 1 } else { 0 }) }
+        let reply = try admin_mutation(peer, self.pool, key, version, false, body)
+        defer reply.destroy()
+        let r = try kafka_response_body(reply, false)
+        defer r.destroy()
+        if (key == 19 && version >= 2) || (key == 20 && version >= 1) { try r.skip(4) }
+        let count = try r.count(false, false)
+        if count != input.len() { return Err(protocol("incomplete Kafka topic mutation response")) }
+        for index in 0..count {
+            let name = try r.string(false)
+            let mut owned = true
+            defer { if owned { free_text(name) } }
+            if !mutation_contains(input, name) || topic_result_contains(output.items, name) {
+                return Err(protocol("unexpected Kafka topic mutation response"))
+            }
+            let code = try r.i16()
+            let message: Option[String] = if key == 19 && version >= 1 { try read_admin_message(r, false) } else { None }
+            output.items.push(KafkaAdminTopicResult { name: name, error_code: code, message: message })
+            owned = false
+        }
+        return r.finish()
+    }
+
+    pub fn alter_configs(self, resources: Vec[KafkaAdminConfigResource], incremental: bool,
+                         validate_only: bool) -> Result[KafkaAdminConfigResults, KafkaError] {
+        for index in 0..resources.len() {
+            try validate_config_change(resources.iter_get(index), incremental, byte_len(self.pool.client_id))
+        }
+        let results = try OwnedVec[KafkaAdminConfigResult].create(resources.len())
+        let mut transferred = false
+        defer { if !transferred { destroy_config_results(results.items) } }
+        for index in 0..resources.len() {
+            let input = resources.iter_get(index)
+            let result = try self.alter_resource(input, incremental, validate_only)
+            results.items.push(result)
+        }
+        transferred = true
+        return Ok(KafkaAdminConfigResults { items: results.items })
+    }
+
+    fn alter_resource(self, input: KafkaAdminConfigResource, incremental: bool, validate_only: bool) -> Result[KafkaAdminConfigResult, KafkaError] {
+        let peer = try self.config_peer(input)
+        let result = try self.alter_on(peer, input, incremental, validate_only)
+        if result.error_code != 41 { return Ok(result) }
+        destroy_config_result(result)
+        try self.pool.refresh_metadata()
+        let next = try self.config_peer(input)
+        return self.alter_on(next, input, incremental, validate_only)
+    }
+
+    fn config_peer(self, input: KafkaAdminConfigResource) -> Result[KafkaPoolPeer, KafkaError] {
+        if let Some(id) = try config_broker_id(input) { return self.pool.broker(id) }
+        return self.controller_peer()
+    }
+
+    fn alter_on(self, peer: KafkaPoolPeer, input: KafkaAdminConfigResource, incremental: bool,
+                validate_only: bool) -> Result[KafkaAdminConfigResult, KafkaError] {
+        let key = if incremental { 44 as i16 } else { 33 as i16 }
+        let flexible_version = if incremental { 1 as i16 } else { 2 as i16 }
+        let version = try peer.version(self.pool, key, 0, flexible_version)
+        let compact = version >= flexible_version
+        let body = try buffer(0)
+        defer body.destroy()
+        try write_config_change(body, input, incremental, validate_only, compact)
+        let reply = try admin_mutation(peer, self.pool, key, version, compact, body)
+        defer reply.destroy()
+        return read_config_result(reply, input, compact)
+    }
+
+    pub fn describe_groups(self, names: Vec[String], include_authorized_operations: bool) -> Result[KafkaDescribedGroups, KafkaError] {
+        let results = try OwnedVec[KafkaDescribedGroup].create(names.len())
+        let mut transferred = false
+        defer { if !transferred { destroy_described_groups(results.items) } }
+        for index in 0..names.len() {
+            let name = names.iter_get(index)
+            if name == "" { return Err(protocol("empty Kafka group ID")) }
+            results.items.push(try self.describe_group(name, include_authorized_operations))
+        }
+        transferred = true
+        return Ok(KafkaDescribedGroups { items: results.items })
+    }
+
+    fn describe_group(self, name: String, include_auth: bool) -> Result[KafkaDescribedGroup, KafkaError] {
+        let first = self.describe_once(name, include_auth) catch error {
+            if !retry_transaction(error) { return Err(error) }
+            return self.describe_once(name, include_auth)
+        }
+        if first.error_code == 15 || first.error_code == 16 || first.error_code == 14 {
+            destroy_described_group(first)
+            return self.describe_once(name, include_auth)
+        }
+        return Ok(first)
+    }
+
+    fn describe_once(self, name: String, include_auth: bool) -> Result[KafkaDescribedGroup, KafkaError] {
+        let peer = try find_pool_coordinator(self.pool, name, 0)
+        let minimum = if include_auth { 3 as i16 } else { 0 as i16 }
+        let version = try peer.version(self.pool, 15, minimum, 4)
+        let body = try buffer(0)
+        defer body.destroy()
+        try integer(body, 1, 4)
+        try string(body, name, false)
+        if version >= 3 { try put(body, if include_auth { 1 } else { 0 }) }
+        let reply = try peer.request(self.pool, 15, version, false, body)
+        defer reply.destroy()
+        let reader = try kafka_response_body(reply, false)
+        defer reader.destroy()
+        if version >= 1 { try reader.skip(4) }
+        if try reader.count(false, false) != 1 { return Err(protocol("unexpected Kafka DescribeGroups count")) }
+        return read_described_group(reader, name, version, include_auth)
+    }
+
+    pub fn list_offset(self, topic: String, partition: i32, timestamp: i64,
+                       isolation: KafkaIsolationLevel) -> Result[KafkaOffset, KafkaError] {
+        return self.pool.list_offset(topic, partition, timestamp, isolation)
+    }
+
+    // Preserves input order and reports independent per-partition failures.
+    pub fn list_offsets(self, queries: Vec[KafkaListOffsetQuery], isolation: KafkaIsolationLevel) -> Result[KafkaListOffsetResults, KafkaError] {
+        let work = try OwnedVec[KafkaOffsetWork].create(queries.len())
+        defer work.items.destroy()
+        for index in 0..queries.len() {
+            let query = queries.iter_get(index)
+            if query.topic == "" || query.partition < 0 || offset_work_index(work.items, query.topic, query.partition) != None {
+                return Err(protocol("invalid or duplicate Kafka ListOffsets partition"))
+            }
+            work.items.push(KafkaOffsetWork { query: query, broker: -1, done: false, offset: None, error: None })
+        }
+        self.query_offsets(work.items, isolation)
+        if prepare_offset_retries(work.items) {
+            self.pool.refresh_metadata() catch {}
+            self.query_offsets(work.items, isolation)
+        }
+        return export_list_offsets(work.items)
+    }
+
+    fn query_offsets(self, work: Vec[KafkaOffsetWork], isolation: KafkaIsolationLevel) -> void {
+        for index in 0..work.len() {
+            let mut entry = work.iter_get(index)
+            if entry.done { continue }
+            entry.broker = self.pool.leader_id(entry.query.topic, entry.query.partition) catch error {
+                entry.done = true
+                entry.error = Some(error)
+                -1 as i32
+            }
+            let _stored = work.set(index, entry)
+        }
+        for index in 0..work.len() {
+            let entry = work.iter_get(index)
+            if entry.done { continue }
+            let broker = entry.broker
+            self.list_offsets_on(work, broker, isolation) catch error {
+                for row in 0..work.len() {
+                    let mut candidate = work.iter_get(row)
+                    if candidate.broker == broker {
+                        candidate.done = true
+                        candidate.offset = None
+                        candidate.error = Some(error)
+                        let _saved = work.set(row, candidate)
+                    }
+                }
+            }
+        }
+    }
+
+    fn list_offsets_on(self, work: Vec[KafkaOffsetWork], broker: i32,
+                       isolation: KafkaIsolationLevel) -> Result[void, KafkaError] {
+        let peer = try self.pool.broker(broker)
+        let minimum = if isolation == KafkaIsolationLevel.ReadCommitted { 2 as i16 } else { 1 as i16 }
+        let version = try peer.version(self.pool, 2, minimum, 5)
+        let body = try buffer(0)
+        defer body.destroy()
+        let queries = try write_offset_query(body, work, broker, version, isolation)
+        defer queries.destroy()
+        let reply = try peer.request(self.pool, 2, version, false, body)
+        defer reply.destroy()
+        let r = try kafka_response_body(reply, false)
+        defer r.destroy()
+        return read_offset_query(r, work, queries, version)
+    }
+}
+
+fn write_topic_spec(out: ByteBuffer, spec: KafkaNewTopic) -> Result[void, KafkaError] {
+    try integer(out, spec.partitions as i64, 4)
+    try integer(out, spec.replication_factor as i64, 2)
+    try integer(out, 0, 4)
+    try integer(out, spec.configs.len(), 4)
+    for index in 0..spec.configs.len() {
+        let config = spec.configs.iter_get(index)
+        try string(out, config.name, false)
+        try write_admin_message(out, config.value, false)
+    }
+    return Ok(void)
+}
+
+fn add_topic_mutation(input: OwnedVec[KafkaTopicMutation], item: KafkaTopicMutation) -> Result[void, KafkaError] {
+    if item.name == "" || byte_len(item.name) > 32767 || mutation_contains(input.items, item.name) {
+        return Err(protocol("invalid or duplicate Kafka topic name"))
+    }
+    return input.push(item)
+}
+
+fn mutation_contains(input: Vec[KafkaTopicMutation], name: String) -> bool {
+    for index in 0..input.len() { if input.iter_get(index).name == name { return true } }
+    return false
+}
+
+fn topic_result_contains(output: Vec[KafkaAdminTopicResult], name: String) -> bool {
+    for index in 0..output.len() { if output.iter_get(index).name == name { return true } }
+    return false
+}
+
+fn admin_mutation(peer: KafkaPoolPeer, pool: KafkaBrokerPool, key: i16, version: i16,
+                  compact: bool, body: ByteBuffer) -> Result[ByteBuffer, KafkaError] {
+    return Ok(peer.request(pool, key, version, compact, body) catch error {
+        if retry_transport(error) { return Err(kafka_error(KafkaErrorKind.AmbiguousDelivery, "Kafka admin mutation outcome is unknown")) }
+        return Err(error)
+    })
+}
+
+fn read_admin_message(r: KafkaWireReader, compact: bool) -> Result[Option[String], KafkaError] {
+    let size = try r.size(compact, 2)
+    if size == -1 { return Ok(None) }
+    return Ok(Some(try r.text(size)))
+}
+
+fn write_admin_message(out: ByteBuffer, value: Option[String], compact: bool) -> Result[void, KafkaError] {
+    if let Some(text) = value { return string(out, text, compact) }
+    return null_string(out, compact)
+}
+
+fn free_admin_message(message: Option[String]) -> void {
+    if let Some(text) = message { free_text(text) }
+}
+
+fn destroy_admin_topic_result(result: KafkaAdminTopicResult) -> void {
+    free_text(result.name)
+    free_admin_message(result.message)
+}
+
+fn destroy_admin_topic_results(results: Vec[KafkaAdminTopicResult]) -> void {
+    for index in 0..results.len() { destroy_admin_topic_result(results.iter_get(index)) }
+    results.destroy()
+}
+
+fn config_broker_id(input: KafkaAdminConfigResource) -> Result[Option[i32], KafkaError] {
+    if (input.resource_type == 4 && input.name != "") || input.resource_type == 8 {
+        let id = decimal(input.name, 2147483647) ?? { return Err(protocol("Kafka broker resource needs a numeric ID")) }
+        return Ok(Some(id as i32))
+    }
+    return Ok(None)
+}
+
+fn validate_config_change(input: KafkaAdminConfigResource, incremental: bool, client_id_bytes: i64) -> Result[void, KafkaError] {
+    let _broker = try config_broker_id(input)
+    let name = byte_len(input.name)
+    let count = input.changes.len()
+    if name > 32767 || count > kafka_max_frame() { return Err(limit()) }
+    // Bound the header and body in both encodings before negotiating versions.
+    let mut legacy_size = 28 + client_id_bytes + name
+    let mut compact_size = 22 + client_id_bytes + name + compact_config_prefix(name + 1) + compact_config_prefix(count + 1)
+    let operation_bytes = if incremental { 1 } else { 0 }
+    for index in 0..input.changes.len() {
+        let change = input.changes.iter_get(index)
+        if change.name == "" || (!incremental && change.operation != KafkaConfigOperation.Set) ||
+           (incremental && (change.operation == KafkaConfigOperation.Delete) != (change.value == None)) {
+            return Err(protocol("invalid Kafka config operation"))
+        }
+        let key = byte_len(change.name)
+        let value = match change.value { Some(text) => byte_len(text), None => 0 }
+        if key > 32767 || value > 32767 { return Err(limit()) }
+        legacy_size += 4 + operation_bytes + key + value
+        compact_size += 1 + operation_bytes + key + value + compact_config_prefix(key + 1) + compact_config_prefix(value + 1)
+        if legacy_size > kafka_max_frame() || compact_size > kafka_max_frame() { return Err(limit()) }
+    }
+    return Ok(void)
+}
+
+fn compact_config_prefix(value: i64) -> i64 {
+    if value < 128 { return 1 }
+    if value < 16384 { return 2 }
+    if value < 2097152 { return 3 }
+    return 4
+}
+
+fn write_config_change(out: ByteBuffer, input: KafkaAdminConfigResource, incremental: bool,
+                       validate_only: bool, compact: bool) -> Result[void, KafkaError] {
+    try array_size(out, 1, compact)
+    try integer(out, input.resource_type as i64, 1)
+    try string(out, input.name, compact)
+    try array_size(out, input.changes.len(), compact)
+    for index in 0..input.changes.len() {
+        let change = input.changes.iter_get(index)
+        try string(out, change.name, compact)
+        if incremental {
+            let operation: u8 = match change.operation {
+                KafkaConfigOperation.Set => 0, KafkaConfigOperation.Delete => 1,
+                KafkaConfigOperation.Append => 2, KafkaConfigOperation.Subtract => 3,
+            }
+            try put(out, operation)
+        }
+        try write_admin_message(out, change.value, compact)
+        try empty_tags(out, compact)
+    }
+    try empty_tags(out, compact)
+    try put(out, if validate_only { 1 } else { 0 })
+    return empty_tags(out, compact)
+}
+
+fn read_config_result(reply: ByteBuffer, input: KafkaAdminConfigResource, compact: bool) -> Result[KafkaAdminConfigResult, KafkaError] {
+    let r = try kafka_response_body(reply, compact)
+    defer r.destroy()
+    try r.skip(4)
+    if try r.count(compact, false) != 1 { return Err(protocol("unexpected Kafka AlterConfigs count")) }
+    let code = try r.i16()
+    let message = try read_admin_message(r, compact)
+    let mut transferred = false
+    defer { if !transferred { free_admin_message(message) } }
+    if (try r.byte()) as i8 != input.resource_type || !(try r.matches_string(input.name, compact)) {
+        return Err(protocol("unexpected Kafka AlterConfigs resource"))
+    }
+    try r.tags(compact)
+    try r.tags(compact)
+    try r.finish()
+    let name = try own_text(input.name)
+    transferred = true
+    return Ok(KafkaAdminConfigResult { resource_type: input.resource_type, name: name, error_code: code, message: message })
+}
+
+fn destroy_config_result(result: KafkaAdminConfigResult) -> void {
+    free_text(result.name)
+    free_admin_message(result.message)
+}
+
+fn destroy_config_results(results: Vec[KafkaAdminConfigResult]) -> void {
+    for index in 0..results.len() { destroy_config_result(results.iter_get(index)) }
+    results.destroy()
+}
+
+fn read_described_group(r: KafkaWireReader, expected: String, version: i16,
+                        include_auth: bool) -> Result[KafkaDescribedGroup, KafkaError] {
+    let code = try r.i16()
+    if !(try r.matches_string(expected, false)) { return Err(protocol("unexpected Kafka group ID")) }
+    let mut transferred = false
+    let name = try own_text(expected)
+    defer { if !transferred { free_text(name) } }
+    let state = try r.string(false)
+    defer { if !transferred { free_text(state) } }
+    let protocol_type = try r.string(false)
+    defer { if !transferred { free_text(protocol_type) } }
+    let protocol_name = try r.string(false)
+    defer { if !transferred { free_text(protocol_name) } }
+    let count = try r.count(false, false)
+    if count > r.remaining() / 14 { return Err(protocol("truncated Kafka group member list")) }
+    let members = try OwnedVec[KafkaDescribedMember].create(count)
+    defer { if !transferred { destroy_described_members(members.items) } }
+    for member in 0..count { members.items.push(try read_described_member(r, version)) }
+    let mut operations: Option[i32] = None
+    if version >= 3 {
+        let bits = try r.i32()
+        if include_auth && bits != -2147483648 { operations = Some(bits) }
+    }
+    try r.finish()
+    transferred = true
+    return Ok(KafkaDescribedGroup {
+        group_id: name, error_code: code, state: state, protocol_type: protocol_type, protocol: protocol_name,
+        members: members.items, authorized_operations: operations,
+    })
+}
+
+fn read_described_member(r: KafkaWireReader, version: i16) -> Result[KafkaDescribedMember, KafkaError] {
+    let mut transferred = false
+    let id = try r.string(false)
+    defer { if !transferred { free_text(id) } }
+    let instance: Option[String] = if version >= 4 { try read_admin_message(r, false) } else { None }
+    defer { if !transferred { free_admin_message(instance) } }
+    let client = try r.string(false)
+    defer { if !transferred { free_text(client) } }
+    let host = try r.string(false)
+    defer { if !transferred { free_text(host) } }
+    let metadata = try r.copy((try r.i32()) as i64)
+    defer { if !transferred { metadata.destroy() } }
+    let assignment = try r.copy((try r.i32()) as i64)
+    transferred = true
+    return Ok(KafkaDescribedMember {
+        member_id: id, instance_id: instance, client_id: client, client_host: host, metadata: metadata, assignment: assignment,
+    })
+}
+
+fn destroy_described_members(members: Vec[KafkaDescribedMember]) -> void {
+    for index in 0..members.len() {
+        let member = members.iter_get(index)
+        free_text(member.member_id)
+        free_admin_message(member.instance_id)
+        free_text(member.client_id)
+        free_text(member.client_host)
+        let metadata = member.metadata
+        let assignment = member.assignment
+        metadata.destroy()
+        assignment.destroy()
+    }
+    members.destroy()
+}
+
+fn destroy_described_group(group: KafkaDescribedGroup) -> void {
+    free_text(group.group_id)
+    free_text(group.state)
+    free_text(group.protocol_type)
+    free_text(group.protocol)
+    destroy_described_members(group.members)
+}
+
+fn destroy_described_groups(groups: Vec[KafkaDescribedGroup]) -> void {
+    for index in 0..groups.len() { destroy_described_group(groups.iter_get(index)) }
+    groups.destroy()
+}
+
+fn write_offset_query(out: ByteBuffer, work: Vec[KafkaOffsetWork], broker: i32, version: i16,
+                      isolation: KafkaIsolationLevel) -> Result[Vec[i64], KafkaError] {
+    let names = try OwnedVec[String].create(0)
+    defer names.items.destroy()
+    let queries = try OwnedVec[i64].create(0)
+    let mut transferred = false
+    defer { if !transferred { queries.items.destroy() } }
+    for index in 0..work.len() {
+        let entry = work.iter_get(index)
+        if entry.done || entry.broker != broker { continue }
+        let name = entry.query.topic
+        if !producer_has_topic(names.items, name) { try names.push(name) }
+        try queries.push(index)
+    }
+    try write_list_offsets_header(out, version, isolation)
+    try integer(out, names.items.len(), 4)
+    for index in 0..names.items.len() {
+        let name = names.items.iter_get(index)
+        try string(out, name, false)
+        let count_at = out.len()
+        try integer(out, 0, 4)
+        let mut count = 0
+        for row in 0..queries.items.len() {
+            let query = work.iter_get(queries.items.iter_get(row)).query
+            if query.topic != name { continue }
+            try integer(out, query.partition as i64, 4)
+            try write_list_offset_timestamp(out, version, query.timestamp)
+            count += 1
+        }
+        try patch32(out, count_at, count)
+    }
+    transferred = true
+    return Ok(queries.items)
+}
+
+fn read_offset_query(r: KafkaWireReader, work: Vec[KafkaOffsetWork], queries: Vec[i64], version: i16) -> Result[void, KafkaError] {
+    if version >= 2 { try r.skip(4) }
+    let topics = try r.count(false, false)
+    let mut count = 0
+    for topic_index in 0..topics {
+        let name = try r.string(false)
+        defer free_text(name)
+        let partitions = try r.count(false, false)
+        for partition_index in 0..partitions {
+            let partition = try r.i32()
+            let code = try r.i16()
+            let offset = try read_offset_fields(r, version)
+            let index = requested_offset_index(work, queries, name, partition) ?? {
+                return Err(protocol("unexpected Kafka ListOffsets partition"))
+            }
+            let mut entry = work.iter_get(index)
+            entry.done = true
+            entry.offset = if code == 0 { Some(offset) } else { None }
+            entry.error = if code == 0 { None } else { Some(broker_error(code)) }
+            let _stored = work.set(index, entry)
+            count += 1
+        }
+    }
+    if count != queries.len() { return Err(protocol("incomplete Kafka ListOffsets reply")) }
+    return r.finish()
+}
+
+fn requested_offset_index(work: Vec[KafkaOffsetWork], queries: Vec[i64], topic: String, partition: i32) -> Option[i64] {
+    for i in 0..queries.len() {
+        let index = queries.iter_get(i)
+        let entry = work.iter_get(index)
+        if !entry.done && entry.query.topic == topic && entry.query.partition == partition { return Some(index) }
+    }
+    return None
+}
+
+fn offset_work_index(work: Vec[KafkaOffsetWork], topic: String, partition: i32) -> Option[i64] {
+    for index in 0..work.len() {
+        let query = work.iter_get(index).query
+        if query.topic == topic && query.partition == partition { return Some(index) }
+    }
+    return None
+}
+
+fn prepare_offset_retries(work: Vec[KafkaOffsetWork]) -> bool {
+    let mut retry = false
+    for index in 0..work.len() {
+        let mut entry = work.iter_get(index)
+        // Disconnect completed rows from broker groups before replay.
+        entry.broker = -1
+        if let Some(error) = entry.error {
+            if retry_leader(error.code) || retry_transport(error) {
+                entry.done = false
+                retry = true
+            }
+        }
+        let _stored = work.set(index, entry)
+    }
+    return retry
+}
+
+fn export_list_offsets(work: Vec[KafkaOffsetWork]) -> Result[KafkaListOffsetResults, KafkaError] {
+    let results = try OwnedVec[KafkaListOffsetResult].create(work.len())
+    for index in 0..work.len() {
+        let entry = work.iter_get(index)
+        let name = own_text(entry.query.topic) catch error { destroy_list_offset_results(results.items); return Err(error) }
+        results.items.push(KafkaListOffsetResult {
+            topic: name, partition: entry.query.partition, offset: entry.offset, error: entry.error,
+        })
+    }
+    return Ok(KafkaListOffsetResults { items: results.items })
+}
+
+fn destroy_list_offset_results(results: Vec[KafkaListOffsetResult]) -> void {
+    for index in 0..results.len() { free_text(results.iter_get(index).topic) }
+    results.destroy()
+}

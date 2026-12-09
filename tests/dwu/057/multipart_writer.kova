@@ -1,0 +1,455 @@
+//! Multipart streaming writer, backpressure, and abort-cleanup coverage.
+
+import x.s3.stream_io.{CancelToken, CleanupReason, StreamError, StreamState, Writer, WriterConfig}
+import x.s3.{S3Client, S3Config, S3Error}
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.fmt.{fmt_i64}
+import std.http.{header_value}
+import std.mem.{__alloc_state, __free_state}
+import std.net.{TcpStream, NetErr, tcp_listen_loopback}
+import std.sync.{Channel}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.text.scan.{byte_len, byte_slice, find_byte_offset}
+import std.text.{parse_i64, split_once}
+
+const PART_SIZE = 5242880
+
+struct WriterFixture {
+    port_arg: i64,
+    token: CancelToken,
+}
+
+fn require(ok: bool, label: String) -> void {
+    if !ok { eprintln(label) }
+    assert_eq(if ok { 1 } else { 0 }, 1)
+}
+
+fn own (text: String) -> ByteBuffer {
+    return Bytes.owned_from_str(text) catch {
+        require(false, "fixture allocation")
+        return own ("")
+    }
+}
+
+fn payload(length: i64) -> Result[ByteBuffer, StreamError] {
+    let data = Bytes.owned_with_capacity(length) catch e { return Err(StreamError.Bytes(e)) }
+    data.set_len(length)
+    return Ok(data)
+}
+
+fn receive(stream: TcpStream, out: ByteBuffer, count: i64) -> Result[void, NetErr] {
+    while out.len() < count {
+        let remaining = count - out.len()
+        let chunk = try stream.recv_owned_bytes(if remaining < 65536 { remaining } else { 65536 })
+        defer chunk.destroy()
+        if chunk.is_empty() { return Err(NetErr.IoFailed) }
+        out.append_bytes(chunk) catch { return Err(NetErr.OutOfMemory) }
+    }
+    return Ok(void)
+}
+
+fn read_head(stream: TcpStream) -> Result[String, NetErr] {
+    let out = own ("")
+    defer out.destroy()
+    while true {
+        let text = out.to_str() catch { return Err(NetErr.IoFailed) }
+        if find_byte_offset(text, "\r\n\r\n", 0) != None {
+            return Ok(text)
+        }
+        if out.len() == 8192 { return Err(NetErr.IoFailed) }
+        try receive(stream, out, out.len() + 1)
+    }
+    return Err(NetErr.IoFailed)
+}
+
+fn send_text(stream: TcpStream, text: String) -> Result[void, NetErr] {
+    let mut offset = 0
+    while offset < byte_len(text) {
+        let count = try stream.send(byte_slice(text, offset, byte_len(text)))
+        if count <= 0 { return Err(NetErr.IoFailed) }
+        offset += count
+    }
+    return Ok(void)
+}
+
+fn respond(
+    stream: TcpStream,
+    status: String,
+    headers: String,
+    body: String,
+) -> Result[void, NetErr] {
+    return send_text(stream, "HTTP/1.1 " + status + "\r\n" + headers + "Content-Length: " +
+        fmt_i64(byte_len(body)) + "\r\nConnection: close\r\n\r\n" + body,
+    )
+}
+
+fn field(headers: String, name: String) -> String {
+    return header_value(headers, name) ?? ""
+}
+
+fn serve(mode: i64, port: Channel, token: CancelToken) -> Result[void, NetErr] {
+    let mut listener = try tcp_listen_loopback()
+    defer listener.close()
+    port.send(listener.port) catch { return Err(NetErr.IoFailed) }
+    let count = match mode {
+        0 => 5,
+        1 => 7,
+        3 => 2,
+        4 => 4,
+        _ => 3,
+    }
+    for index in 0..count {
+        let mut stream = try listener.accept()
+        defer stream.close()
+        let head = try read_head(stream)
+        let first_end = find_byte_offset(head, "\r\n", 0) ?? { return Err(NetErr.IoFailed) }
+        let (method, rest) = split_once(byte_slice(head, 0, first_end), " ") ?? {
+            return Err(NetErr.IoFailed)
+        }
+        let (target, _version) = split_once(rest, " ") ?? { return Err(NetErr.IoFailed) }
+        let headers = byte_slice(head, first_end + 2, byte_len(head))
+        let body = own ("")
+        defer body.destroy()
+        try receive(stream, body, parse_i64(field(headers, "content-length")) ?? 0)
+
+        if index == 0 {
+            require(
+                method == "POST" && find_byte_offset(target, "uploads=", 0) != None,
+                "create multipart",
+            )
+            if mode == 3 { token.cancel() }
+            try respond(stream, "200 OK", "",
+                "<InitiateMultipartUploadResult><UploadId>up</UploadId></InitiateMultipartUploadResult>",
+            )
+            continue
+        }
+
+        if method == "DELETE" {
+            require(find_byte_offset(target, "uploadId=up", 0) != None, "abort multipart")
+            if (mode == 1 && index < 6) || (mode == 4 && index == 2) {
+                try respond(stream, "500 Internal Server Error", "",
+                    "<Error><Code>InternalError</Code><Message>abort failed</Message></Error>",
+                )
+            } else if mode == 1 {
+                try respond(stream, "404 Not Found", "", "<Error><Code>NoSuchUpload</Code></Error>")
+            } else {
+                try respond(stream, "204 No Content", "", "")
+            }
+            continue
+        }
+
+        if method == "PUT" {
+            require(find_byte_offset(target, "uploadId=up", 0) != None, "part upload id")
+            if mode == 1 && index == 2 {
+                require(
+                    find_byte_offset(target, "partNumber=2", 0) != None && body.len() == PART_SIZE,
+                    "failing part",
+                )
+                try respond(stream, "500 Internal Server Error", "",
+                    "<Error><Code>InvalidPart</Code><Message>part failed</Message></Error>",
+                )
+                continue
+            }
+            let expected_part = if mode == 0 { index } else { 1 }
+            require(find_byte_offset(target, "partNumber=" + fmt_i64(expected_part), 0) != None,
+                "part sequence",
+            )
+            let expected_size = if mode == 0 && index == 3 { 1 } else { PART_SIZE }
+            require(body.len() == expected_size, "part size")
+            if mode == 4 { token.cancel() }
+            try respond(stream, "200 OK", "ETag: \"p" + fmt_i64(expected_part) + "\"\r\n", "")
+            continue
+        }
+
+        require(
+            method == "POST" && find_byte_offset(target, "uploadId=up", 0) != None,
+            "complete multipart",
+        )
+        let body_text = body.to_str() catch { return Err(NetErr.IoFailed) }
+        require(find_byte_offset(body_text, "<PartNumber>1</PartNumber>", 0) != None &&
+            find_byte_offset(body_text, "<ETag>\"p1\"</ETag>", 0) != None, "first complete part",
+        )
+        if mode == 0 {
+            require(find_byte_offset(body_text, "<PartNumber>3</PartNumber>", 0) != None &&
+                find_byte_offset(body_text, "<ETag>\"p3\"</ETag>", 0) != None, "last complete part",
+            )
+        }
+        try respond(stream, "200 OK", "",
+            "<CompleteMultipartUploadResult><Location>mock://bucket/key</Location><Bucket>bucket</Bucket>" +
+            "<Key>key</Key><ETag>\"complete\"</ETag></CompleteMultipartUploadResult>",
+        )
+    }
+    return Ok(void)
+}
+
+fn keel_vthread_entry(entry: i64, arg: i64) -> void {
+    let fixture = unsafe { ptr_load[WriterFixture](arg, 0) }
+    let port = Channel.from_task_arg(fixture.port_arg) ?? {
+        require(false, "writer channel")
+        return
+    }
+    serve(entry, port, fixture.token) catch { require(false, "writer mock I/O") }
+}
+
+fn writer_client(
+    port: i64,
+    config: WriterConfig,
+    cancel: Option[CancelToken],
+) -> Result[Writer, StreamError] {
+    let client = S3Client.create(S3Config.create("http://127.0.0.1:" + fmt_i64(port),
+        "us-east-1", "access", "secret",
+    )) catch {
+        return Err(StreamError.Invalid("writer client"))
+    }
+    return match cancel {
+        Some(token) => Writer.create_with_cancel(
+            client,
+            "bucket",
+            "key",
+            "application/octet-stream",
+            config,
+            token,
+        ),
+        None => Writer.create(client, "bucket", "key", "application/octet-stream", config),
+    }
+}
+
+fn writer_config() -> WriterConfig {
+    let mut config = WriterConfig.create()
+    config.part_size = PART_SIZE
+    config.high_water_mark = 2 * PART_SIZE
+    config.max_parts = 8
+    return config
+}
+
+fn test_success(port: i64, token: CancelToken) -> Result[void, StreamError] {
+    let config = writer_config()
+    let window = config.high_water_mark
+    let mut writer = try writer_client(port, config, Some(token))
+    defer writer.destroy()
+    let data = try payload(window + 1)
+    defer data.destroy()
+
+    writer.pause()
+    let stalled = try writer.write(data)
+    require(stalled.accepted == 0 && stalled.remaining == window + 1 && stalled.credit == window && stalled.stalled,
+        "writer pause backpressure",
+    )
+    writer.resume()
+    let first = try writer.write(data)
+    require(
+        first.accepted == window && first.remaining == 1 && first.credit == window,
+        "writer credit window",
+    )
+    require(first.yielded_parts == 2 && !first.stalled, "writer yielded parts")
+    let tail = data.slice(window, window + 1) catch e { return Err(StreamError.Bytes(e)) }
+    defer tail.destroy()
+    let second = try writer.write(tail)
+    require(second.accepted == 1 && second.remaining == 0 && second.credit == window - 1, "writer tail")
+
+    let done = try writer.finish()
+    require(
+        done.parts == 3 && done.bytes_uploaded == window + 1 && done.etag == "\"complete\"",
+        "writer summary",
+    )
+    token.cancel()
+    match writer.finish() {
+        Err(StreamError.Closed) => {},
+        _ => { return Err(StreamError.Invalid("completed writer changed after cancellation")) },
+    }
+    let stats = writer.stats()
+    require(
+        stats.completed && !stats.aborted && !stats.canceled && !stats.upload_id_present,
+        "writer completed state",
+    )
+    require(
+        stats.parts_uploaded == 3 && stats.parts_pending == 0 && stats.buffered == 0,
+        "writer part ledger",
+    )
+    require(stats.peak_buffered <= config.part_size && stats.peak_buffered <= config.high_water_mark,
+        "writer bounded buffer",
+    )
+    require(stats.peak_inflight == 1 && stats.peak_inflight <= stats.max_inflight && !stats.upload_active,
+        "writer bounded inflight",
+    )
+    require(
+        stats.window_yields == 1 && stats.uploads_started == 3 && stats.uploads_closed == 3,
+        "writer counters",
+    )
+    require(stats.cleanup_aborts == 0 && stats.cleanup_errors == 0 && stats.released_buffers == 1,
+        "writer completion cleanup",
+    )
+    match stats.cleanup_reason {
+        Some(CleanupReason.Completed) => {},
+        _ => { return Err(StreamError.Invalid("missing completion reason")) },
+    }
+    return Ok(void)
+}
+
+fn test_partial_failure(port: i64) -> Result[void, StreamError] {
+    let mut writer = try writer_client(port, writer_config(), None)
+    defer writer.destroy()
+    let data = try payload(2 * PART_SIZE)
+    defer data.destroy()
+    match writer.write(data) {
+        Ok(_) => { return Err(StreamError.Invalid("partial failure accepted")) },
+        Err(StreamError.S3(S3Error.Service(status, code, message))) => {
+            require(
+                status == 500 && code == "InvalidPart" && message == "part failed",
+                "part failure details",
+            )
+        },
+        Err(e) => { return Err(e) },
+    }
+    let stats = writer.stats()
+    require(stats.state == StreamState.Failed && !stats.completed && !stats.canceled,
+        "failed writer state",
+    )
+    require(
+        stats.parts_uploaded == 1 && stats.parts_pending == 0 && stats.buffered == 0,
+        "failed part ledger",
+    )
+    require(stats.upload_id_present && !stats.upload_active, "failed abort retained upload ID")
+    require(stats.cleanup_aborts == 1 && stats.cleanup_errors == 1 && stats.released_buffers == 1,
+        "failed writer cleanup",
+    )
+    match writer.abort() {
+        Err(StreamError.S3(S3Error.Service(status, code, _))) => {
+            require(status == 500 && code == "InternalError", "abort retry error details")
+        },
+        _ => { return Err(StreamError.Invalid("abort retry lost service error")) },
+    }
+    match writer.close() {
+        Err(StreamError.S3(S3Error.Service(status, code, _))) => {
+            require(status == 500 && code == "InternalError", "close retry error details")
+        },
+        _ => { return Err(StreamError.Invalid("close retry lost service error")) },
+    }
+    require(writer.stats().closed && writer.upload_id() == Some("up"), "close preserved pending cleanup")
+    try writer.close()
+    let retried = writer.stats()
+    require(!retried.upload_id_present && retried.state == StreamState.Failed, "retry confirmed cleanup")
+    require(retried.cleanup_aborts == 4 && retried.cleanup_errors == 3 && retried.released_buffers == 1,
+        "abort retry counters",
+    )
+    match retried.cleanup_reason {
+        Some(CleanupReason.Failed) => {},
+        _ => { return Err(StreamError.Invalid("missing failure reason")) },
+    }
+    return Ok(void)
+}
+
+fn test_cancel(port: i64, token: CancelToken) -> Result[void, StreamError] {
+    let mut writer = try writer_client(port, writer_config(), Some(token))
+    defer writer.destroy()
+    let data = try payload(PART_SIZE)
+    defer data.destroy()
+    let first = try writer.write(data)
+    require(first.accepted == PART_SIZE && first.yielded_parts == 1, "cancel first part")
+    require(writer.stats().parts_pending == 1, "cancel pending part")
+    token.cancel()
+    match writer.write(data) {
+        Ok(_) => { return Err(StreamError.Invalid("canceled writer accepted bytes")) },
+        Err(StreamError.Canceled) => {},
+        Err(e) => { return Err(e) },
+    }
+    let stats = writer.stats()
+    require(stats.canceled && stats.state == StreamState.Canceled, "canceled writer state")
+    require(
+        stats.parts_uploaded == 1 && stats.parts_pending == 0 && stats.buffered == 0,
+        "canceled part ledger",
+    )
+    require(!stats.upload_id_present && !stats.upload_active, "canceled upload aborted")
+    require(stats.cleanup_aborts == 1 && stats.cleanup_errors == 0 && stats.released_buffers == 1,
+        "canceled writer cleanup",
+    )
+    match stats.cleanup_reason {
+        Some(CleanupReason.Canceled) => {},
+        _ => { return Err(StreamError.Invalid("missing cancellation reason")) },
+    }
+    return Ok(void)
+}
+
+fn test_cancel_during_create(port: i64, token: CancelToken) -> Result[void, StreamError] {
+    let writer = writer_client(port, writer_config(), Some(token)) catch e {
+        return match e {
+            StreamError.Canceled => Ok(void),
+            _ => Err(e),
+        }
+    }
+    writer.destroy()
+    return Err(StreamError.Invalid("canceled creation returned a writer"))
+}
+
+fn test_cancel_during_part(port: i64, token: CancelToken) -> Result[void, StreamError] {
+    let mut writer = try writer_client(port, writer_config(), Some(token))
+    defer writer.destroy()
+    let data = try payload(PART_SIZE)
+    defer data.destroy()
+    match writer.write(data) {
+        Ok(_) => { return Err(StreamError.Invalid("write succeeded after cancellation during upload")) },
+        Err(StreamError.Canceled) => {},
+        Err(e) => { return Err(e) },
+    }
+    let stats = writer.stats()
+    require(stats.canceled && stats.buffered == 0 && stats.released_buffers == 1,
+        "cancellation during upload released local buffer",
+    )
+    require(stats.upload_id_present && stats.cleanup_errors == 1 && stats.uploads_closed == 2 &&
+        stats.parts_uploaded == 1 && stats.parts_pending == 0,
+        "cancellation during upload left failed abort for destroy to retry",
+    )
+    return Ok(void)
+}
+
+fn run_case(manager: TaskMgr, mode: i64) -> Result[void, StreamError] {
+    let port = Channel.create(1)
+    defer port.destroy()
+    let token = CancelToken.create()
+    defer token.destroy()
+    let address = __alloc_state(sizeof[WriterFixture]())
+    if address == 0 { return Err(StreamError.Invalid("allocate writer fixture")) }
+    defer __free_state(address)
+    // The worker copies the context before publishing its port.
+    unsafe { ptr_store[WriterFixture](address, 0, WriterFixture { port_arg: port.task_arg(), token: token }) }
+    let deadline_ns = monotonic_now_ns() + 5000000000
+    let scope = TaskScope.create(manager, deadline_ns)
+    defer scope.destroy()
+    scope.spawn(mode, address) catch {
+        return Err(StreamError.Invalid("spawn writer mock"))
+    }
+    let remaining_ms = (deadline_ns - monotonic_now_ns() + 999999) / 1000000
+    let timeout_ms = if remaining_ms > 0 { remaining_ms } else { 0 }
+    let ready = select {
+        received = recv(port) => match received {
+            Ok(value) => value,
+            Err(_) => { return Err(StreamError.Invalid("writer mock port")) },
+        },
+        tick(timeout_ms) => -1,
+    }
+    if ready < 0 { return Err(StreamError.Invalid("writer mock port timeout")) }
+    let result = match mode {
+        0 => test_success(ready, token),
+        1 => test_partial_failure(ready),
+        2 => test_cancel(ready, token),
+        3 => test_cancel_during_create(ready, token),
+        _ => test_cancel_during_part(ready, token),
+    }
+    let joined = scope.join() == 0
+    try result
+    if !joined {
+        return Err(StreamError.Invalid("join writer mock"))
+    }
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    let manager = TaskMgr.isolated(1, 2)
+    defer manager.destroy()
+    for mode in 0..5 {
+        run_case(manager, mode) catch { return mode + 1 }
+    }
+    println("DWU 057 multipart writer PASS")
+    return 0
+}

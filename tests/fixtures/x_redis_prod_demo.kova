@@ -1,0 +1,728 @@
+//! Redis production features against scripted RESP peers.
+
+import x.redis
+import x.sql.{PoolConfig}
+import std.bytes.{Bytes, ByteBuffer}
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.io.{Reactor}
+import std.net.{TcpListener, TcpStream}
+import std.sync.{Channel}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.text.{parse_i64}
+
+extern "c" fn keel_default_reactor() -> i64
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
+extern "c" fn fcntl(fd: i32, op: i32) -> i32
+
+fn fail_fixture[T](label: String) -> T {
+    assert_msg(false, label)
+    return fail_fixture[T](label)
+}
+
+fn checked[T, E](result: Result[T, E], label: String) -> T {
+    return result catch { fail_fixture[T](label) }
+}
+
+fn read_wire(peer: TcpStream, want: String) -> void {
+    let bytes = checked(Bytes.owned_with_capacity(want.len), "allocate wire buffer")
+    defer bytes.destroy()
+    while bytes.len() < want.len {
+        let part = checked(peer.recv_owned_bytes(want.len - bytes.len()), "receive request bytes")
+        defer part.destroy()
+        assert_msg(!part.is_empty(), "complete RESP request")
+        checked(bytes.append_bytes(part), "append request bytes")
+    }
+    assert_eq(checked(bytes.to_str(), "decode RESP request"), want)
+}
+
+fn send_wire(peer: TcpStream, response: String) -> void {
+    let bytes = checked(Bytes.owned_from_str(response), "encode RESP reply")
+    defer bytes.destroy()
+    send_buffer(peer, bytes)
+}
+
+fn send_buffer(peer: TcpStream, bytes: ByteBuffer) -> void {
+    let mut offset = 0
+    while offset < bytes.len() {
+        let tail = checked(bytes.slice_owned(offset, bytes.len()), "copy reply tail")
+        defer tail.destroy()
+        let sent = checked(peer.send_bytes(tail), "send reply bytes")
+        assert_msg(sent > 0, "make progress writing reply")
+        offset += sent
+    }
+}
+
+fn exchange(peer: TcpStream, request: String, response: String) -> void {
+    read_wire(peer, request)
+    send_wire(peer, response)
+}
+
+fn expect_eof(peer: TcpStream) -> void {
+    let bytes = checked(peer.recv_owned_bytes(1), "read connection EOF")
+    defer bytes.destroy()
+    assert_eq(bytes.len(), 0)
+}
+
+fn loopback(port: i64) -> RedisEndpoint { return RedisEndpoint.create("127.0.0.1", port) }
+fn listen() -> TcpListener { return checked(TcpListener.bind("127.0.0.1", 0), "listen on loopback") }
+fn bulk(text: String) -> String { return "$" + fmt_i64(text.len) + "\r\n" + text + "\r\n" }
+fn get_request(key: String) -> String { return "*2\r\n$3\r\nGET\r\n" + bulk(key) }
+fn slots_request() -> String { return "*2\r\n$7\r\nCLUSTER\r\n$5\r\nSLOTS\r\n" }
+
+fn slots_reply(port: i64, host: String) -> String {
+    // Include a replica and an optional node ID. Only the primary is routed.
+    return "*1\r\n*4\r\n:0\r\n:16383\r\n*3\r\n" + host + ":" + fmt_i64(port) +
+        "\r\n$2\r\nid\r\n*2\r\n$9\r\n127.0.0.1\r\n:1\r\n"
+}
+
+fn cluster_seed(listener: TcpListener, primary: i64) -> void {
+    {
+        let mut peer = checked(listener.accept(), "accept Cluster discovery")
+        defer peer.close()
+        exchange(peer, slots_request(), slots_reply(listener.port, bulk("127.0.0.1")))
+        expect_eof(peer)
+    }
+    {
+        let mut peer = checked(listener.accept(), "accept stale Cluster route")
+        defer peer.close()
+        exchange(peer, get_request("foo"), "-MOVED 12182 :" + fmt_i64(primary) + "\r\n")
+        expect_eof(peer)
+    }
+    {
+        let mut peer = checked(listener.accept(), "accept explicit Cluster refresh")
+        defer peer.close()
+        exchange(peer, slots_request(), "*2\r\n*3\r\n:0\r\n:5\r\n*2\r\n" + bulk("127.0.0.1") +
+            ":1\r\n*3\r\n:5\r\n:6\r\n*2\r\n" + bulk("127.0.0.1") + ":1\r\n")
+        expect_eof(peer)
+    }
+}
+
+fn cluster_primary(listener: TcpListener, importing: i64) -> void {
+    let mut peer = checked(listener.accept(), "accept Cluster primary")
+    defer peer.close()
+    let endpoint = "*2\r\n$-1\r\n:" + fmt_i64(listener.port) + "\r\n"
+    let topology = "*2\r\n*3\r\n:0\r\n:8191\r\n" + endpoint + "*3\r\n:8192\r\n:16383\r\n" + endpoint
+    exchange(peer, slots_request(), topology)
+    exchange(peer, get_request("foo"), "+moved\r\n")
+    exchange(peer, get_request("bar"), "+refreshed\r\n")
+    let ask = "-ASK 12182 127.0.0.1:" + fmt_i64(importing) + "\r\n"
+    exchange(peer, get_request("foo"), ask)
+    exchange(peer, get_request("foo"), "+original\r\n")
+    exchange(peer, slots_request(), topology)
+    exchange(peer, get_request("{foo}limit"), ask)
+    expect_eof(peer)
+}
+
+fn cluster_importing(listener: TcpListener, primary: i64) -> void {
+    for session in 0..2 {
+        let mut peer = checked(listener.accept(), "accept Cluster ASK target")
+        defer peer.close()
+        exchange(peer, "*1\r\n$6\r\nASKING\r\n", "+OK\r\n")
+        if session == 0 {
+            exchange(peer, get_request("foo"), "+importing\r\n")
+        } else {
+            exchange(peer, get_request("{foo}limit"), "-ASK 12182 127.0.0.1:" + fmt_i64(primary) + "\r\n")
+        }
+        expect_eof(peer)
+    }
+}
+
+fn cluster_get(cluster: RedisClusterClient, key: String, expected: String) -> void {
+    let args = Vec[RedisArg].with_capacity(2)
+    defer args.destroy()
+    args.push(RedisArg.Text("GET"))
+    args.push(RedisArg.Text(key))
+    let reply = checked(cluster.command(key, args), "route Cluster GET")
+    defer reply.destroy()
+    assert_eq(reply.data(), RedisValue.Simple(expected))
+}
+
+fn exercise_cluster(tasks: TaskMgr) -> void {
+    assert_eq(key_slot(""), 0)
+    assert_eq(key_slot("123456789"), 12739)
+    assert_eq(key_slot("foo"), 12182)
+    assert_eq(key_slot("a{}{foo}"), 700)
+    assert_eq(key_slot("a{{foo}}"), 13308)
+    assert_eq(key_slot("a{foo"), 113)
+    assert_eq(key_slot("foo}{bar}"), 5061)
+    assert_eq(key_slot("前{猫}後"), 16341)
+    assert_eq(key_slot("猫"), 16341)
+
+    let mut seed = listen()
+    defer seed.close()
+    let mut primary = listen()
+    defer primary.close()
+    let mut importing = listen()
+    defer importing.close()
+    let scope = TaskScope.create(tasks, monotonic_now_ns() + 5000000000)
+    defer scope.destroy()
+    let primary_port = primary.port
+    let importing_port = importing.port
+    checked(scope.spawn(move || cluster_seed(seed, primary_port)), "spawn Cluster seed")
+    checked(scope.spawn(move || cluster_primary(primary, importing_port)), "spawn Cluster primary")
+    checked(scope.spawn(move || cluster_importing(importing, primary_port)), "spawn Cluster importing node")
+
+    let seeds = Vec[RedisEndpoint].with_capacity(1)
+    defer seeds.destroy()
+    seeds.push(loopback(seed.port))
+    let mut config = RedisClusterConfig.create(seeds)
+    config.max_redirects = 1
+    let cluster = checked(RedisClusterClient.connect(config), "discover Cluster topology")
+    defer cluster.destroy()
+    cluster_get(cluster, "foo", "moved")
+    cluster_get(cluster, "bar", "refreshed")
+    cluster_get(cluster, "foo", "importing")
+    cluster_get(cluster, "foo", "original")
+    checked(cluster.refresh_topology(), "refresh Cluster from a discovered node after an invalid seed reply")
+    let args = Vec[RedisArg].with_capacity(2)
+    defer args.destroy()
+    args.push(RedisArg.Text("GET"))
+    args.push(RedisArg.Text("{foo}limit"))
+    assert_msg(match cluster.command("{foo}limit", args) {
+        Err(RedisErr.Server(message)) => message == "ASK 12182 127.0.0.1:" + fmt_i64(primary_port),
+        _ => false,
+    }, "Cluster redirect budget returns the last redirect")
+    cluster.close()
+    assert_msg(cluster.refresh_topology() == Err(RedisErr.Closed), "closed Cluster client")
+    assert_eq(scope.join(), 0)
+}
+
+fn serve_sentinel(listener: TcpListener, master_port: i64, sessions: i64, unknown_first: bool) -> void {
+    for session in 0..sessions {
+        let mut peer = checked(listener.accept(), "accept Sentinel discovery")
+        defer peer.close()
+        exchange(peer, "*2\r\n$4\r\nAUTH\r\n" + bulk("sentinel-secret"), "+OK\r\n")
+        let reply = if unknown_first && session == 0 { "*-1\r\n" }
+            else { "*2\r\n" + bulk("127.0.0.1") + bulk(fmt_i64(master_port)) }
+        exchange(peer, "*3\r\n$8\r\nSENTINEL\r\n" + bulk("get-master-addr-by-name") + bulk("demo"), reply)
+        expect_eof(peer)
+    }
+}
+
+fn serve_role(peer: TcpStream, master: bool) -> void {
+    exchange(peer, "*3\r\n$4\r\nAUTH\r\n" + bulk("app") + bulk("master-secret"), "+OK\r\n")
+    let role = if master { "*3\r\n" + bulk("master") + ":42\r\n*0\r\n" }
+        else { "*5\r\n" + bulk("slave") + bulk("127.0.0.1") + ":6379\r\n+connected\r\n:42\r\n" }
+    exchange(peer, "*1\r\n$4\r\nROLE\r\n", role)
+}
+
+fn serve_demoted_master(listener: TcpListener) -> void {
+    for session in 0..2 {
+        let mut peer = checked(listener.accept(), "accept original Redis master")
+        defer peer.close()
+        serve_role(peer, session == 0)
+        if session == 0 {
+            exchange(peer, get_request("initial"), "+original\r\n")
+            exchange(peer, get_request("failover"), "-READONLY This replica is read only\r\n")
+        }
+        expect_eof(peer)
+    }
+}
+
+fn serve_promoted_master(listener: TcpListener) -> void {
+    let write = "*3\r\n$3\r\nSET\r\n" + bulk("stable") + bulk("value")
+    for session in 0..4 {
+        let mut peer = checked(listener.accept(), "accept promoted Redis master")
+        defer peer.close()
+        serve_role(peer, true)
+        if session == 0 {
+            exchange(peer, get_request("failover"), "+promoted\r\n")
+            read_wire(peer, get_request("transport"))
+        } else if session == 1 {
+            exchange(peer, get_request("transport"), "+reconnected\r\n")
+            read_wire(peer, "*2\r\n$4\r\nINCR\r\n" + bulk("counter"))
+        } else if session == 2 {
+            exchange(peer, "*1\r\n$4\r\nPING\r\n", "+PONG\r\n")
+            exchange(peer, write, "-READONLY\r\n")
+            expect_eof(peer)
+        } else {
+            exchange(peer, write, "+OK\r\n")
+            expect_eof(peer)
+        }
+    }
+}
+
+fn sentinel_get(client: RedisSentinelClient, key: String, expected: String) -> void {
+    let args = Vec[RedisArg].with_capacity(2)
+    defer args.destroy()
+    args.push(RedisArg.Text("GET"))
+    args.push(RedisArg.Text(key))
+    let reply = checked(client.command(args), "Sentinel GET")
+    defer reply.destroy()
+    assert_eq(reply.data(), RedisValue.Simple(expected))
+}
+
+fn exercise_sentinel(tasks: TaskMgr) -> void {
+    let mut first = listen()
+    defer first.close()
+    let mut second = listen()
+    defer second.close()
+    let mut original = listen()
+    defer original.close()
+    let mut promoted = listen()
+    defer promoted.close()
+    let original_port = original.port
+    let promoted_port = promoted.port
+    let scope = TaskScope.create(tasks, monotonic_now_ns() + 5000000000)
+    defer scope.destroy()
+    checked(scope.spawn(move || serve_sentinel(first, promoted_port, 5, true)), "spawn first Sentinel")
+    checked(scope.spawn(move || serve_sentinel(second, original_port, 2, false)), "spawn second Sentinel")
+    checked(scope.spawn(move || serve_demoted_master(original)), "spawn original Redis master")
+    checked(scope.spawn(move || serve_promoted_master(promoted)), "spawn promoted Redis master")
+
+    let sentinels = Vec[RedisEndpoint].with_capacity(2)
+    defer sentinels.destroy()
+    sentinels.push(loopback(first.port))
+    sentinels.push(loopback(second.port))
+    let mut config = RedisSentinelConfig.create(sentinels, "demo")
+    config.sentinel_auth = Some(RedisAuth.Password("sentinel-secret"))
+    config.master_auth = Some(RedisAuth.Acl("app", "master-secret"))
+    let client = checked(RedisSentinelClient.connect(config), "discover Sentinel master")
+    defer client.destroy()
+    sentinel_get(client, "initial", "original")
+    sentinel_get(client, "failover", "promoted")
+    sentinel_get(client, "transport", "reconnected")
+    let args = Vec[RedisArg].with_capacity(3)
+    defer args.destroy()
+    args.push(RedisArg.Text("INCR"))
+    args.push(RedisArg.Text("counter"))
+    assert_msg(match client.command(args) {
+        Err(RedisErr.Network(_)) => true,
+        _ => false,
+    }, "Sentinel returns the uncertain INCR result without replaying it")
+    args.clear()
+    args.push(RedisArg.Text("PING"))
+    let ping = checked(client.command(args), "Sentinel command after uncertain write")
+    defer ping.destroy()
+    assert_eq(ping.data(), RedisValue.Simple("PONG"))
+    args.clear()
+    args.push(RedisArg.Text("SET"))
+    args.push(RedisArg.Text("stable"))
+    args.push(RedisArg.Text("value"))
+    let set = checked(client.command_with_retry(args, RedisSentinelRetry.Always), "opt in to Sentinel write replay")
+    defer set.destroy()
+    assert_eq(set.data(), RedisValue.Simple("OK"))
+    client.close()
+    assert_msg(client.refresh_master() == Err(RedisErr.Closed), "closed Sentinel client")
+    assert_eq(scope.join(), 0)
+}
+
+fn scan_request(command: String, cursor: String) -> String {
+    let start = if command == "SCAN" { "*6\r\n" + bulk(command) }
+        else { "*7\r\n" + bulk(command) + bulk("collection") }
+    return start + bulk(cursor) + bulk("MATCH") + bulk("prefix:*") + bulk("COUNT") + bulk("7")
+}
+
+fn scan_response(cursor: String, items: String) -> String { return "*2\r\n" + bulk(cursor) + items }
+
+fn serve_scans(listener: TcpListener) -> void {
+    let mut peer = checked(listener.accept(), "accept SCAN client")
+    defer peer.close()
+    let max_cursor = "18446744073709551615"
+    for command in ["SCAN", "HSCAN", "SSCAN", "ZSCAN"] {
+        let first = if command == "HSCAN" { "*4\r\n" + bulk("prefix:first") + bulk("one") + bulk("prefix:extra") + bulk("extra") }
+            else if command == "ZSCAN" { "*2\r\n" + bulk("prefix:first") + bulk("-1.25e+3") }
+            else { "*1\r\n" + bulk("prefix:first") }
+        exchange(peer, scan_request(command, "0"), scan_response(max_cursor, first))
+        if command == "SCAN" {
+            exchange(peer, scan_request(command, max_cursor), scan_response("18446744073709551616", "*0\r\n"))
+        }
+        exchange(peer, scan_request(command, max_cursor), scan_response("19", "*0\r\n"))
+        if command == "HSCAN" {
+            exchange(peer, scan_request(command, "19"), scan_response("0", "*1\r\n" + bulk("unpaired")))
+            read_wire(peer, scan_request(command, "19"))
+            let binary = checked(Bytes.owned_from_str(scan_response("0", "*2\r\n" + bulk("prefix:last") + "$1\r\n")), "build binary scan reply")
+            defer binary.destroy()
+            checked(binary.push_byte(0), "append binary HSCAN value")
+            checked(binary.append_str("\r\n"), "end binary HSCAN value")
+            send_buffer(peer, binary)
+        } else {
+            let last = if command == "ZSCAN" { "*2\r\n" + bulk("prefix:last") + ",inf\r\n" }
+                else { "*1\r\n" + bulk("prefix:last") }
+            exchange(peer, scan_request(command, "19"), scan_response("0", last))
+        }
+    }
+    exchange(peer, "*2\r\n" + bulk("SCAN") + bulk("0"), scan_response("0", "*0\r\n"))
+    expect_eof(peer)
+}
+
+fn assert_bulk(value: RedisValue, text: String) -> void {
+    if let RedisValue.Bulk(bytes) = value {
+        assert_eq(checked(bytes.to_str(), "decode scanned string"), text)
+    } else {
+        assert_msg(false, "expected a bulk string in scan")
+    }
+}
+
+fn assert_scan_item(batch: RedisScanBatch, kind: RedisScanKind, last: bool) -> void {
+    let expected = if last { "prefix:last" } else { "prefix:first" }
+    assert_eq(batch.len(), if !last && scan_hash(kind) { 2 } else { 1 })
+    match batch.get(0) {
+        Some(RedisScanItem.Key(key)) => {
+            assert_msg(kind == RedisScanKind.Keys, "SCAN yields keys")
+            assert_bulk(key, expected)
+        },
+        Some(RedisScanItem.Member(member)) => {
+            assert_msg(match kind { RedisScanKind.Set(_) => true, _ => false }, "SSCAN yields members")
+            assert_bulk(member, expected)
+        },
+        Some(RedisScanItem.FieldValue(field, value)) => {
+            assert_msg(scan_hash(kind), "HSCAN yields field and value pairs")
+            assert_bulk(field, expected)
+            if last {
+                if let RedisValue.Bulk(bytes) = value {
+                    assert_eq(bytes.len(), 1)
+                    assert_eq(bytes.at(0), Some(0 as u8))
+                } else { assert_msg(false, "HSCAN preserves binary values") }
+            } else {
+                assert_bulk(value, "one")
+                if let Some(RedisScanItem.FieldValue(extra, extra_value)) = batch.get(1) {
+                    assert_bulk(extra, "prefix:extra")
+                    assert_bulk(extra_value, "extra")
+                } else { assert_msg(false, "read second HSCAN pair") }
+            }
+        },
+        Some(RedisScanItem.MemberScore(member, score)) => {
+            assert_msg(match kind { RedisScanKind.SortedSet(_) => true, _ => false }, "ZSCAN yields member and score pairs")
+            assert_bulk(member, expected)
+            if last { assert_eq(score, RedisValue.Double("inf")) }
+            else { assert_bulk(score, "-1.25e+3") }
+        },
+        None => { assert_msg(false, "missing scan item") },
+    }
+    if let Some(_) = batch.get(batch.len()) { assert_msg(false, "scan batch bounds") }
+}
+
+fn scan_hash(kind: RedisScanKind) -> bool {
+    return match kind { RedisScanKind.Hash(_) => true, _ => false }
+}
+
+fn expect_scan_error(iter: RedisScanIter) -> void {
+    match iter.next_batch() {
+        Err(error) => { assert_eq(error, RedisErr.Protocol) },
+        Ok(Some(batch)) => {
+            batch.destroy()
+            assert_msg(false, "reject malformed scan batch")
+        },
+        Ok(None) => { assert_msg(false, "scan ended early") },
+    }
+}
+
+fn scan_page(iter: RedisScanIter) -> RedisScanBatch {
+    let page = checked(iter.next_batch(), "fetch scan page") ?? { return fail_fixture[RedisScanBatch]("missing scan page") }
+    return page
+}
+
+fn expect_scan_done(iter: RedisScanIter) -> void {
+    if let Some(batch) = checked(iter.next_batch(), "fetch exhausted scan") {
+        batch.destroy()
+        assert_msg(false, "return None once the last page was read")
+    }
+}
+
+fn exercise_scans(tasks: TaskMgr) -> void {
+    let mut listener = listen()
+    defer listener.close()
+    let scope = TaskScope.create(tasks, monotonic_now_ns() + 5000000000)
+    defer scope.destroy()
+    checked(scope.spawn(move || serve_scans(listener)), "spawn SCAN peer")
+    let client = checked(RedisClient.connect("127.0.0.1", listener.port), "connect SCAN client")
+    defer client.close()
+    let mut options = RedisScanOptions.create()
+    options.match_pattern = Some(RedisArg.Text("prefix:*"))
+    options.count = Some(0)
+    assert_msg(match RedisScanIter.create(client, RedisScanKind.Keys, options) {
+        Err(RedisErr.Protocol) => true,
+        _ => false,
+    }, "reject nonpositive SCAN COUNT")
+    options.count = Some(7)
+    let key = RedisArg.Text("collection")
+    for kind in [RedisScanKind.Keys, RedisScanKind.Hash(key), RedisScanKind.Set(key), RedisScanKind.SortedSet(key)] {
+        let iter = checked(RedisScanIter.create(client, kind, options), "create scan iterator")
+        defer iter.destroy()
+        {
+            let first = scan_page(iter)
+            defer first.destroy()
+            assert_scan_item(first, kind, false)
+        }
+        if kind == RedisScanKind.Keys { expect_scan_error(iter) }
+        {
+            let empty = scan_page(iter)
+            defer empty.destroy()
+            assert_eq(empty.len(), 0)
+        }
+        if scan_hash(kind) { expect_scan_error(iter) }
+        let last = scan_page(iter)
+        defer last.destroy()
+        assert_scan_item(last, kind, true)
+        expect_scan_done(iter)
+    }
+    // A disposed iterator that never fetched a page sends no requests.
+    let unused = checked(RedisScanIter.create(client, RedisScanKind.SortedSet(key), options), "create unused scan")
+    unused.destroy()
+    let iter = checked(RedisScanIter.create(client, RedisScanKind.Keys, RedisScanOptions.create()), "create empty scan")
+    defer iter.destroy()
+    let last = scan_page(iter)
+    defer last.destroy()
+    assert_eq(last.len(), 0)
+    expect_scan_done(iter)
+    client.close()
+    assert_eq(scope.join(), 0)
+}
+
+fn script_source() -> String { return "return {KEYS[1], KEYS[2], ARGV[1], ARGV[2]}" }
+fn script_hash() -> String { return "c0d2d6f81be75d67523d7c8ac69a932fbe1aa4e2" }
+
+fn serve_scripts(listener: TcpListener) -> void {
+    let mut peer = checked(listener.accept(), "accept Redis scripting client")
+    defer peer.close()
+    let suffix = bulk("2") + bulk("key:a") + bulk("key:b") + bulk("first") + bulk("binary")
+    let evalsha = "*7\r\n" + bulk("EVALSHA") + bulk(script_hash()) + suffix
+    let eval = "*7\r\n" + bulk("EVAL") + bulk(script_source()) + suffix
+    exchange(peer, evalsha, "-NOSCRIPT No matching script\r\n")
+    exchange(peer, eval, ":1\r\n")
+    exchange(peer, evalsha, ":2\r\n")
+    exchange(peer, evalsha, "-NOSCRIPTED unrelated error\r\n")
+    exchange(peer, evalsha, "-NOSCRIPT Cache was flushed\r\n")
+    exchange(peer, eval, "-ERR script rejected\r\n")
+    exchange(peer, evalsha, "-NOSCRIPT\r\n")
+    exchange(peer, eval, ":3\r\n")
+    exchange(peer, "*3\r\n" + bulk("EVALSHA") + bulk("59b6ab2fbe0ee4b25733de0f62e6cda4899ef8e9") + bulk("0"), ":7\r\n")
+    expect_eof(peer)
+}
+
+fn assert_script_digest(source: String, expected: String) -> void {
+    let script = checked(RedisScript.create(source), "prepare SHA-1 vector")
+    assert_eq(script.sha1(), expected)
+}
+
+fn assert_script_result(cache: RedisScriptCache, script: RedisScript, keys: Vec[RedisArg],
+                        args: Vec[RedisArg], expected: i64) -> void {
+    let reply = checked(cache.eval(script, keys, args), "evaluate Lua script")
+    defer reply.destroy()
+    assert_eq(reply.data(), RedisValue.Int(expected))
+}
+
+fn assert_script_error(cache: RedisScriptCache, script: RedisScript, keys: Vec[RedisArg],
+                       args: Vec[RedisArg], expected: String) -> void {
+    match cache.eval(script, keys, args) {
+        Err(error) => { assert_eq(error, RedisErr.Server(expected)) },
+        Ok(reply) => {
+            reply.destroy()
+            assert_msg(false, "expected script error")
+        },
+    }
+}
+
+fn exercise_scripts(tasks: TaskMgr) -> void {
+    assert_script_digest("", "da39a3ee5e6b4b0d3255bfef95601890afd80709")
+    assert_script_digest("abc", "a9993e364706816aba3e25717850c26c9cd0d89d")
+    let padding = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert_script_digest(padding, "c1c8bbdc22796e28c0e15163d20899b65621d65a")
+    assert_script_digest(padding + "a", "c2db330f6083854c99d4b5bfb6e8f29f201be699")
+    assert_script_digest("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmno" +
+        "ijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu", "a49b2446a02c645bf419f995b67091253a04a259")
+    assert_script_digest("return \"猫\"", "94fbaaa6be92e9d287601eac83b89a68a15e5c93")
+    assert_script_digest(script_source(), script_hash())
+
+    let mut listener = listen()
+    defer listener.close()
+    let scope = TaskScope.create(tasks, monotonic_now_ns() + 5000000000)
+    defer scope.destroy()
+    checked(scope.spawn(move || serve_scripts(listener)), "spawn Redis scripting peer")
+    let client = checked(RedisClient.connect("127.0.0.1", listener.port), "connect Redis scripting client")
+    defer client.close()
+    let cache = checked(RedisScriptCache.with_capacity(client, 1), "create Redis script cache")
+    defer cache.destroy()
+    let script = checked(RedisScript.create(script_source()), "prepare Lua script")
+    let keys = Vec[RedisArg].with_capacity(2)
+    defer keys.destroy()
+    keys.push(RedisArg.Text("key:a"))
+    keys.push(RedisArg.Text("key:b"))
+    let args = Vec[RedisArg].with_capacity(2)
+    defer args.destroy()
+    let bytes = checked(Bytes.owned_from_str("binary"), "build binary script argument")
+    defer bytes.destroy()
+    args.push(RedisArg.Text("first"))
+    args.push(RedisArg.Binary(bytes))
+    assert_msg(!cache.is_loaded(script), "script cache starts empty")
+    assert_script_result(cache, script, keys, args, 1)
+    assert_msg(cache.is_loaded(script), "EVAL fallback populates script cache")
+    assert_script_result(cache, script, keys, args, 2)
+    assert_script_error(cache, script, keys, args, "NOSCRIPTED unrelated error")
+    assert_msg(cache.is_loaded(script), "unrelated server error preserves cached status")
+    assert_script_error(cache, script, keys, args, "ERR script rejected")
+    assert_msg(!cache.is_loaded(script), "NOSCRIPT invalidates status when fallback fails")
+    assert_script_result(cache, script, keys, args, 3)
+    assert_msg(cache.is_loaded(script), "script cache reloads after eviction")
+    keys.clear()
+    args.clear()
+    let zero_key = checked(RedisScript.create("return 7"), "prepare zero-key Lua script")
+    assert_script_result(cache, zero_key, keys, args, 7)
+    assert_msg(cache.is_loaded(zero_key) && !cache.is_loaded(script), "script cache stays within its capacity")
+    client.close()
+    assert_msg(!cache.is_loaded(zero_key), "script cache status requires an open connection")
+    assert_eq(scope.join(), 0)
+}
+
+fn serve_pool_connection(stream: TcpStream, id: i64) -> void {
+    let mut peer = stream
+    defer peer.close()
+    let identify = get_request("peer")
+    let drop = get_request("drop")
+    assert_eq(identify.len, drop.len)
+    let response = bulk(fmt_i64(id))
+    let bytes = checked(Bytes.owned_with_capacity(identify.len), "allocate pool request buffer")
+    defer bytes.destroy()
+    while true {
+        bytes.clear()
+        while bytes.len() < identify.len {
+            let part = checked(peer.recv_owned_bytes(identify.len - bytes.len()), "read pooled GET")
+            defer part.destroy()
+            if part.is_empty() {
+                assert_eq(bytes.len(), 0)
+                assert_msg(id != 1, "the first connection should receive the drop request")
+                return
+            }
+            checked(bytes.append_bytes(part), "append pooled GET")
+        }
+        let request = checked(bytes.to_str(), "decode pooled GET")
+        if request == drop {
+            assert_eq(id, 1)
+            return
+        }
+        assert_eq(request, identify)
+        send_wire(peer, response)
+    }
+}
+
+fn serve_pool(listener: TcpListener, scope: TaskScope, count: i64) -> void {
+    for i in 0..count {
+        let peer = checked(listener.accept(), "accept pooled Redis connection")
+        let id = i + 1
+        checked(scope.spawn(move || serve_pool_connection(peer, id)), "spawn pooled RESP peer")
+    }
+}
+
+fn pool_peer_id(pool: RedisPool, lease: RedisLease) -> i64 {
+    let reply = checked(pool.with_conn[Result[Option[String], RedisErr]](lease, |client| client.get("peer")), "borrow pooled Redis connection")
+    let id = checked(move reply, "GET peer ID") ?? { return fail_fixture[i64]("missing connection ID") }
+    return parse_i64(id) ?? { return fail_fixture[i64]("parse connection ID") }
+}
+
+fn pool_worker(pool: RedisPool, max_open: i64, acquired: Channel, proceed: Channel) -> void {
+    for round in 0..24 {
+        let lease = checked(pool.acquire(), "acquire contended Redis lease")
+        defer { checked(pool.release(lease), "release contended Redis lease") }
+        let stats = pool.stats()
+        assert_msg(stats.active + stats.idle <= max_open, "pool obeys its open connection limit")
+        let id = pool_peer_id(pool, lease)
+        assert_msg(id >= 2 && id <= max_open + 1, "only surviving or replacement connections are reused")
+        if round == 0 {
+            checked(acquired.send(id), "announce worker's first lease")
+            assert_eq(checked(proceed.recv(), "wait for worker release"), 1)
+        }
+    }
+}
+
+fn wait_for_pool_waiters(pool: RedisPool, count: i64) -> void {
+    let deadline = monotonic_now_ns() + 3000000000
+    let timer = Reactor.create()
+    defer timer.destroy()
+    while pool.stats().waiting < count && monotonic_now_ns() < deadline {
+        checked(timer.sleep_ns(1000000), "wait for Redis pool queue")
+    }
+    assert_eq(pool.stats().waiting, count)
+}
+
+fn exercise_pool(tasks: TaskMgr) -> void {
+    let max_open = 4
+    let worker_count = 32
+    let mut listener = listen()
+    defer listener.close()
+    let peers = TaskScope.create(tasks, monotonic_now_ns() + 15000000000)
+    defer peers.destroy()
+    checked(peers.spawn(move || serve_pool(listener, peers, max_open + 1)), "spawn Redis pool acceptor")
+    let mut config = PoolConfig.create(max_open)
+    config.acquire_timeout_ms = 10000
+    let pool = checked(RedisPool.open("127.0.0.1", listener.port, config), "open Redis pool")
+    defer { checked(pool.destroy(), "destroy Redis pool") }
+
+    let held = Vec[RedisLease].with_capacity(max_open)
+    defer held.destroy()
+    for i in 0..max_open {
+        let lease = checked(pool.acquire(), "fill Redis pool")
+        assert_eq(pool_peer_id(pool, lease), i + 1)
+        held.push(lease)
+    }
+    let full = pool.stats()
+    assert_eq(full.active, max_open)
+    assert_eq(full.idle, 0)
+    assert_eq(full.max_size, max_open)
+
+    let acquired = Channel.create(worker_count)
+    defer acquired.destroy()
+    let proceed = Channel.create(worker_count)
+    defer proceed.destroy()
+    let workers = TaskScope.create(tasks, monotonic_now_ns() + 12000000000)
+    defer workers.destroy()
+    for _ in 0..worker_count {
+        checked(workers.spawn(move || pool_worker(pool, max_open, acquired, proceed)), "spawn contending Redis worker")
+    }
+    wait_for_pool_waiters(pool, worker_count)
+
+    let broken = held.get(0) ?? { return fail_fixture[void]("missing first pool lease") }
+    let result = checked(pool.with_conn[Result[Option[String], RedisErr]](broken, |client| client.get("drop")), "borrow connection to drop")
+    assert_msg(match result {
+        Err(RedisErr.Network(_)) => true,
+        _ => false,
+    }, "dropped connection fails on the wire")
+    checked(pool.release(broken), "evict broken connection on release")
+    assert_eq(checked(acquired.recv(), "waiter gets replacement connection"), max_open + 1)
+    assert_eq(pool.stats().active, max_open)
+    wait_for_pool_waiters(pool, worker_count - 1)
+
+    for i in 1..max_open {
+        let lease = held.get(i) ?? { return fail_fixture[void]("missing held pool lease") }
+        checked(pool.release(lease), "wake another waiter with a reusable connection")
+    }
+    for _ in 0..worker_count { checked(proceed.send(1), "let contending worker return its first lease") }
+    assert_eq(workers.join(), 0)
+    assert_eq(pool.stats().active, 0)
+    assert_eq(pool.stats().waiting, 0)
+    assert_eq(pool.stats().idle, max_open)
+    checked(pool.close(), "close Redis pool")
+    assert_eq(pool.stats().idle, 0)
+    assert_eq(peers.join(), 0)
+}
+
+fn fd_count() -> i64 {
+    let mut open = 0
+    for fd in 0..1024 { if unsafe { fcntl(fd as i32, 1) } >= 0 { open += 1 } }
+    return open
+}
+
+fn exercise() -> void {
+    let tasks = TaskMgr.isolated(8, 64)
+    defer tasks.destroy()
+    exercise_cluster(tasks)
+    exercise_sentinel(tasks)
+    exercise_scans(tasks)
+    exercise_scripts(tasks)
+    exercise_pool(tasks)
+}
+
+fn main() -> i64 {
+    let _reactor = unsafe { keel_default_reactor() }
+    let bytes = unsafe { keel_rt_audit_live_bytes() }
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    let fds = fd_count()
+    exercise()
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, bytes)
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+    assert_eq(fd_count(), fds)
+    println("x.redis production PASS")
+    return 0
+}

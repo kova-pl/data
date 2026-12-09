@@ -1,0 +1,371 @@
+//! Shared conformance suite for BlobOperator backends.
+
+package main
+
+import std.bytes.{Bytes}
+import std.sync.{Completion, Mutex, WaitGroup}
+import std.task.{TaskMgr, TaskScope, is_canceled, monotonic_now_ns}
+import x.blob.{BlobCapability, BlobErr, BlobOperator, MemBlob, PutOpts}
+
+fn fail[T](label: String) -> T {
+    assert_msg(false, label)
+    return fail[T](label)
+}
+
+fn need[T](value: Result[T, BlobErr], label: String) -> T {
+    return value catch { fail[T](label) }
+}
+
+fn expect_error[T](value: Result[T, BlobErr], expected: BlobErr, label: String) -> void {
+    match value {
+        Ok(_) => assert_msg(false, label),
+        Err(error) => assert_msg(error == expected, label),
+    }
+}
+
+fn owned(text: String) -> Bytes {
+    return Bytes.owned_from_str(text) catch { fail[Bytes]("fixture allocation") }
+}
+
+fn expect_empty(result: Result[Bytes, BlobErr], label: String) -> void {
+    match result {
+        Ok(data) => {
+            defer data.destroy()
+            assert_msg(data.len() == 0, label)
+        },
+        Err(_) => assert_msg(false, label),
+    }
+}
+
+fn check_capabilities(op: dyn BlobOperator, expected: BlobCapability) -> void {
+    let caps: BlobCapability = op.capability()
+    assert_msg(caps.read_range == expected.read_range, "read_range capability")
+    assert_msg(caps.write_multipart == expected.write_multipart, "write_multipart capability")
+    assert_msg(caps.write_if_none_match == expected.write_if_none_match, "write_if_none_match capability")
+    assert_msg(caps.write_if_match == expected.write_if_match, "write_if_match capability")
+    assert_msg(caps.list_prefix == expected.list_prefix, "list_prefix capability")
+    assert_msg(caps.stat == expected.stat, "stat capability")
+    assert_msg(caps.delete == expected.delete, "delete capability")
+    assert_msg(caps.presign == expected.presign, "presign capability")
+    assert_eq(caps.min_part_bytes, expected.min_part_bytes)
+
+    if expected.presign {
+        let data = owned("presign payload")
+        defer data.destroy()
+        let _ = need(op.put("capabilities/presign", data), "presign fixture put")
+        let url = need(op.presign("capabilities/presign", 60), "presign fixture object")
+        assert_msg(url != "", "presign returns a URL")
+        if expected.delete { need(op.delete("capabilities/presign"), "presign fixture delete") }
+    } else {
+        expect_error(op.presign("capabilities/presign", 60), BlobErr.UnsupportedCapability,
+                     "presign must be unsupported")
+    }
+    if !expected.stat {
+        expect_error(op.stat("capabilities/object"), BlobErr.UnsupportedCapability, "stat must be unsupported")
+    }
+    if !expected.list_prefix {
+        expect_error(op.list_prefix("capabilities/"), BlobErr.UnsupportedCapability, "listing must be unsupported")
+    }
+    if !expected.delete {
+        expect_error(op.delete("capabilities/object"), BlobErr.UnsupportedCapability, "delete must be unsupported")
+    }
+}
+
+fn check_range_boundaries(op: dyn BlobOperator, expected: BlobCapability) -> void {
+    let data = owned("abcdef")
+    defer data.destroy()
+    let _ = need(op.put("ranges/object", data), "range fixture put")
+
+    let dst: []mut u8 = [0, 0, 0, 255]
+    assert_eq((need(op.read_range_into("ranges/object", 3, dst), "range into tail")) as i64, 3)
+    assert_eq(dst[0] as i64, 100)
+    assert_eq(dst[1] as i64, 101)
+    assert_eq(dst[2] as i64, 102)
+    assert_eq(dst[3] as i64, 255)
+    assert_eq((need(op.read_range_into("ranges/object", 6, dst), "range into EOF")) as i64, 0)
+    assert_eq(dst[0] as i64, 100)
+    assert_eq((need(op.read_range_into("ranges/object", 99, dst), "range into past EOF")) as i64, 0)
+    let empty: []mut u8 = []
+    assert_eq((need(op.read_range_into("ranges/object", 0, empty), "empty range into")) as i64, 0)
+
+    let range = need(op.read_range("ranges/object", 2, 2), "bounded range")
+    defer range.destroy()
+    assert_eq(range.to_str() catch { "" }, "cd")
+    let clamped = need(op.read_range("ranges/object", 4, 99), "range clamps at EOF")
+    defer clamped.destroy()
+    assert_eq(clamped.to_str() catch { "" }, "ef")
+    expect_empty(op.read_range("ranges/object", 6, 1), "range at EOF is empty")
+    expect_empty(op.read_range("ranges/object", 99, 1), "range past EOF is empty")
+    expect_empty(op.read_range("ranges/object", 0, 0), "zero-length range is empty")
+    expect_error(op.read_range("ranges/object", -1, 1), BlobErr.Corrupt,
+                 "negative range offset")
+    expect_error(op.read_range("ranges/object", 0, -1), BlobErr.Corrupt,
+                 "negative range length")
+    expect_error(op.read_range_into("ranges/object", -1, dst), BlobErr.Corrupt,
+                 "negative range-into offset")
+    expect_error(op.read_range_into("ranges/missing", 0, dst), BlobErr.NotFound,
+                 "missing range object")
+    if expected.delete { need(op.delete("ranges/object"), "range fixture delete") }
+}
+
+struct CasCounts {
+    accepted: i64,
+    rejected: i64,
+    other: i64,
+    winner: i64,
+}
+
+fn cas_attempt(op: dyn BlobOperator, key: String, data: Bytes, opts: PutOpts, writer: i64,
+               ready: WaitGroup, start: Completion, counts: Mutex[CasCounts]) -> void {
+    ready.done()
+    start.wait() catch { return }
+    let outcome = match op.put_with(key, data, opts) {
+        Ok(_) => 0,
+        Err(BlobErr.PreconditionFailed) => 1,
+        Err(_) => 2,
+    }
+    let _ = counts.update(|current| {
+        let mut next = current
+        if outcome == 0 {
+            next.accepted += 1
+            next.winner = writer
+        } else if outcome == 1 { next.rejected += 1 }
+        else { next.other += 1 }
+        return next
+    })
+}
+
+fn check_conditional_race(op: dyn BlobOperator, key: String, opts: PutOpts,
+                          expected: BlobCapability) -> void {
+    let first = owned("alpha")
+    defer first.destroy()
+    let second = owned("beta")
+    defer second.destroy()
+    let counts = Mutex[CasCounts].create(CasCounts { accepted: 0, rejected: 0, other: 0, winner: 0 })
+    defer counts.destroy()
+    let start = Completion.create()
+    defer start.destroy()
+    let ready = WaitGroup.create()
+    defer ready.destroy()
+    ready.add(2)
+    let workers = TaskMgr.isolated(2, 2)
+    defer workers.destroy()
+    let deadline = monotonic_now_ns() + 5000000000
+    let scope = TaskScope.create(workers, deadline)
+    defer scope.destroy()
+    scope.spawn(move || {
+        cas_attempt(op, key, first, opts, 1, ready, start, counts)
+    }) catch {
+        assert_msg(false, "spawn first conditional writer")
+        return
+    }
+    scope.spawn(move || {
+        cas_attempt(op, key, second, opts, 2, ready, start, counts)
+    }) catch {
+        assert_msg(false, "spawn second conditional writer")
+        return
+    }
+    ready.wait() catch { fail[void]("conditional writers did not become ready") }
+    start.complete()
+    assert_eq(scope.join(), 0)
+    let outcome = counts.get()
+    assert_eq(outcome.accepted, 1)
+    assert_eq(outcome.rejected, 1)
+    assert_eq(outcome.other, 0)
+    let winner = need(op.read(key, 5), "conditional race winner")
+    defer winner.destroy()
+    let accepted = if outcome.winner == 1 { first } else { second }
+    assert_msg(winner.eq(accepted), "conditional race published the successful writer's payload")
+    if expected.delete { need(op.delete(key), "conditional race delete") }
+}
+
+fn check_conditional_writes(op: dyn BlobOperator, expected: BlobCapability) -> void {
+    let data = owned("seed")
+    defer data.destroy()
+    let replacement = owned("replacement payload")
+    defer replacement.destroy()
+    let key = "conditional/object"
+    let seed_opts = PutOpts.create("text/plain", expected.write_if_none_match, None)
+    let tag = need(op.put_with(key, data, seed_opts), "conditional fixture put")
+    let create_error = if expected.write_if_none_match { BlobErr.PreconditionFailed }
+                       else { BlobErr.UnsupportedCapability }
+    expect_error(op.put_with(key, replacement, PutOpts.create_only("")), create_error,
+                 "create-only rejects an existing object or unsupported condition")
+    if expected.stat {
+        let unchanged = need(op.stat(key), "conditional unchanged stat")
+        assert_eq(unchanged.etag, tag)
+        assert_eq(unchanged.size, data.len())
+    }
+
+    let match_opts = PutOpts.create("text/html", false, Some(tag))
+    if expected.write_if_match {
+        expect_error(op.put_with("conditional/missing", data, match_opts), BlobErr.PreconditionFailed,
+                     "if-match requires an existing object")
+        let next_tag = need(op.put_with(key, replacement, match_opts), "if-match write")
+        assert_msg(next_tag != tag, "conditional replacement issues a new ETag")
+        expect_error(op.put_with(key, data, match_opts), BlobErr.PreconditionFailed,
+                     "successful replacement invalidates the old ETag")
+        let current = need(op.read(key, replacement.len()), "conditional replacement read")
+        defer current.destroy()
+        assert_msg(current.eq(replacement), "conditional replacement published the new payload")
+        if expected.stat {
+            let info = need(op.stat(key), "conditional replacement stat")
+            assert_eq(info.etag, next_tag)
+            assert_eq(info.content_type, "text/html")
+        }
+
+        let race_key = "conditional/match-race"
+        let race_tag = need(op.put(race_key, data), "seed if-match race")
+        check_conditional_race(op, race_key, PutOpts.create("", false, Some(race_tag)), expected)
+    } else {
+        expect_error(op.put_with(key, replacement, match_opts), BlobErr.UnsupportedCapability,
+                     "if-match must be unsupported")
+    }
+    if expected.write_if_none_match {
+        check_conditional_race(op, "conditional/create-race", PutOpts.create_only(""), expected)
+    }
+    if expected.delete { need(op.delete(key), "conditional fixture delete") }
+}
+
+fn check_writer_lifecycle(op: dyn BlobOperator, expected: BlobCapability) -> void {
+    let data = owned("writer payload")
+    defer data.destroy()
+    let content_type = "application/octet-stream"
+    let opts = PutOpts.create(content_type, expected.write_if_none_match, None)
+    using let mut writer = need(op.open_multipart_writer_with(
+        "writers/complete", content_type, opts), "open completing writer")
+    assert_eq(writer.min_part_bytes(), expected.min_part_bytes)
+    assert_eq(writer.part_count(), 0)
+    assert_eq(writer.bytes_written(), 0)
+    need(writer.write_part(data), "stage completing writer")
+    assert_eq(writer.part_count(), 1)
+    assert_eq(writer.bytes_written(), data.len())
+    expect_error(op.read("writers/complete", data.len()), BlobErr.NotFound,
+                 "uncommitted writer is not visible")
+    let tag = need(writer.complete(), "complete writer")
+    assert_msg(tag != "", "writer completion returns an ETag")
+
+    if expected.write_if_none_match {
+        let replacement = owned("other payload")
+        defer replacement.destroy()
+        using let mut failed = need(op.open_multipart_writer_with(
+            "writers/complete", "text/plain", PutOpts.create_only("text/plain")),
+            "open conditional writer")
+        need(failed.write_part(replacement), "stage conditional writer")
+        expect_error(failed.complete(), BlobErr.PreconditionFailed,
+                     "writer completion enforces create-only")
+    }
+    if expected.stat {
+        let info = need(op.stat("writers/complete"), "completed writer stat")
+        assert_eq(info.size, data.len())
+        assert_eq(info.etag, tag)
+        assert_eq(info.content_type, content_type)
+    }
+    let output = need(op.read("writers/complete", data.len()), "completed writer read")
+    defer output.destroy()
+    assert_msg(output.eq(data), "completed writer publishes staged bytes")
+
+    using let mut aborted = need(op.open_multipart_writer("writers/aborted", "text/plain"),
+                                 "open aborted writer")
+    need(aborted.write_part(data), "stage aborted writer")
+    aborted.abort()
+    expect_error(op.read("writers/aborted", data.len()), BlobErr.NotFound,
+                 "aborted writer is not visible")
+
+    {
+        using let mut abandoned = need(op.open_multipart_writer("writers/abandoned", "text/plain"),
+                                       "open abandoned writer")
+        need(abandoned.write_part(data), "stage abandoned writer")
+    }
+    expect_error(op.read("writers/abandoned", data.len()), BlobErr.NotFound,
+                 "abandoned writer is not visible")
+    if expected.delete { need(op.delete("writers/complete"), "completed writer delete") }
+}
+
+fn canceled_range_reads(op: dyn BlobOperator, ready: Completion, stop: Completion) -> void {
+    ready.complete()
+    stop.wait() catch {}
+    assert_msg(is_canceled(), "range read task was canceled")
+    let dst: []mut u8 = [9, 9, 9]
+    expect_error(op.read_range_into("cancellation/object", 0, dst), BlobErr.Canceled,
+                 "canceled range-into reports cancellation")
+    assert_eq(dst[0] as i64, 9)
+    assert_eq(dst[1] as i64, 9)
+    assert_eq(dst[2] as i64, 9)
+    expect_error(op.read_range("cancellation/object", 0, 3), BlobErr.Canceled,
+                 "canceled owned range reports cancellation")
+}
+
+fn check_canceled_range_reads(op: dyn BlobOperator, expected: BlobCapability) -> void {
+    let data = owned("abcdef")
+    defer data.destroy()
+    let _ = need(op.put("cancellation/object", data), "cancellation fixture put")
+    let workers = TaskMgr.isolated(1, 1)
+    defer workers.destroy()
+    let ready = Completion.create()
+    defer ready.destroy()
+    let stop = Completion.create()
+    defer stop.destroy()
+    let deadline = monotonic_now_ns() + 5000000000
+    let scope = TaskScope.create(workers, deadline)
+    defer scope.destroy()
+    scope.spawn(move || { canceled_range_reads(op, ready, stop) }) catch {
+        assert_msg(false, "spawn canceled range reader")
+        return
+    }
+    ready.wait_until(deadline) catch {
+        assert_msg(false, "canceled range reader did not become ready")
+        return
+    }
+    scope.cancel()
+    assert_eq(scope.join(), -1)
+    if expected.delete { need(op.delete("cancellation/object"), "cancellation fixture delete") }
+}
+
+fn check_blob_operator(op: dyn BlobOperator, expected: BlobCapability) -> void {
+    check_capabilities(op, expected)
+    if expected.read_range {
+        check_range_boundaries(op, expected)
+        check_canceled_range_reads(op, expected)
+    } else {
+        let dst: []mut u8 = [255]
+        expect_error(op.read_range_into("ranges/object", 0, dst), BlobErr.UnsupportedCapability,
+                     "range-into must be unsupported")
+        assert_eq(dst[0] as i64, 255)
+        expect_error(op.read_range("ranges/object", 0, 1), BlobErr.UnsupportedCapability,
+                     "range must be unsupported")
+    }
+    check_conditional_writes(op, expected)
+    if expected.write_multipart {
+        check_writer_lifecycle(op, expected)
+    } else {
+        expect_error(op.open_multipart_writer("writers/complete", "text/plain"),
+                     BlobErr.UnsupportedCapability, "multipart must be unsupported")
+    }
+}
+
+@test("MemBlob conforms to BlobOperator")
+fn __test_tests_blob_conformance_0_12() -> void {
+    let mem = MemBlob.create()
+    defer mem.destroy()
+    check_blob_operator(mem, BlobCapability.full(1))
+}
+
+@test("MemBlob changes the ETag on a metadata-only overwrite")
+fn __test_tests_blob_conformance_0_13() -> void {
+    let mem = MemBlob.create()
+    defer mem.destroy()
+    let op: dyn BlobOperator = mem
+    let data = owned("same payload")
+    defer data.destroy()
+    let key = "metadata/object"
+    let tag = need(op.put_with(key, data, PutOpts.create("text/plain", false, None)), "metadata fixture put")
+    let next_tag = need(op.put_with(key, data, PutOpts.create("text/html", false, Some(tag))),
+                        "metadata-only if-match write")
+    assert_msg(next_tag != tag, "MemBlob changes the ETag after a metadata-only write")
+    expect_error(op.put_with(key, data, PutOpts.create("", false, Some(tag))), BlobErr.PreconditionFailed,
+                 "MemBlob invalidates the previous ETag after a metadata-only write")
+    let info = need(op.stat(key), "metadata-only overwrite stat")
+    assert_eq(info.etag, next_tag)
+    assert_eq(info.content_type, "text/html")
+}

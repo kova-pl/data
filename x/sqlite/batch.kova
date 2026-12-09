@@ -1,0 +1,176 @@
+//! Columnar scans and parameter binding for prepared SQLite statements.
+
+package x.sqlite
+
+import client
+import config
+import ffi
+import operations
+import stmt
+import types
+
+import std.bytes.{Bytes}
+import std.text.{byte_len}
+import x.columnar.{ArrowArray, ArrowPair, ArrowSchema, ByteView, ColumnType, ColumnValue, ColumnarError, Decimal128, DecimalType, RecordBatch, Schema, import_batch_trusted}
+
+extern "c" fn keel_sqlite_batch_create(columns: i64, capacity: i64) -> i64
+extern "c" fn keel_sqlite_batch_destroy(batch: i64) -> void
+extern "c" fn keel_sqlite_batch_field(batch: i64, index: i64, kind: i32, nullable: i32,
+    name: String, len: i64, precision: i32, scale: i32) -> i32
+extern "c" fn keel_sqlite_start_batch_scan(stmt: i64, columns: i64) -> i32
+extern "c" fn keel_sqlite_scan_batch(stmt: i64, batch: i64) -> i32
+extern "c" fn keel_sqlite_batch_publish(batch: i64, schema: *mut ArrowSchema, array: *mut ArrowArray) -> i32
+extern "c" fn keel_sqlite_bind_batch_text(stmt: i64, index: i64, buffer: i64) -> i32
+
+pub type SqliteBatchSink = fn(RecordBatch) -> Result[void, SqliteError]
+
+impl SqliteStmt {
+    // Scan a fresh or reset statement, borrowing each batch through the sink.
+    // Use slice() to retain a batch independently. A failed scan resets its cursor
+    // and aborts any implicit RETURNING write, like the row-wise statement API.
+    // The schema is positional. SQLite INTEGER maps to Bool (0/1), Int64 or
+    // TimestampNs, REAL to Float64, TEXT to Utf8View and BLOB to BinaryView.
+    // Decimal128 uses a 16-byte little-endian signed coefficient stored as BLOB.
+    // Scale and precision come from the schema.
+    pub fn scan_batches(self, schema: Schema, batch_rows: i64, sink: SqliteBatchSink) -> Result[void, SqliteError] {
+        if batch_rows < 1 || batch_rows > 65536 {
+            return Err(sqlite_error(SqliteErrorKind.Misuse, 21, "SQLite batch size must be 1..65536"))
+        }
+        let stmt = try self.require_open()
+        let pair = ArrowPair.create() catch error { return Err(sqlite_columnar_error(error)) }
+        defer pair.destroy()
+        try self.db.check(unsafe { keel_sqlite_start_batch_scan(stmt, schema.fields.len) })
+        self.scan_batch_stream(stmt, schema, batch_rows, pair, sink) catch error {
+            SqliteCursor { db: self.db, stmt: stmt }.abort_rows()
+            self.reset() catch {}
+            return Err(error)
+        }
+        return Ok(void)
+    }
+
+    fn scan_batch_stream(self, stmt: i64, schema: Schema, capacity: i64,
+        pair: ArrowPair, sink: SqliteBatchSink) -> Result[void, SqliteError] {
+        while try self.scan_next_batch(stmt, schema, capacity, pair, sink) {}
+        return self.db.check(unsafe { keel_sqlite_finish_rows(stmt) })
+    }
+
+    fn scan_next_batch(self, stmt: i64, schema: Schema, capacity: i64,
+        pair: ArrowPair, sink: SqliteBatchSink) -> Result[bool, SqliteError] {
+        let native = unsafe { keel_sqlite_batch_create(schema.fields.len, capacity) }
+        if native == 0 { return Err(self.db.memory()) }
+        let mut published = false
+        defer { if !published { unsafe { keel_sqlite_batch_destroy(native) } } }
+        try sqlite_batch_configure(native, schema)
+        let status = unsafe { keel_sqlite_scan_batch(stmt, native) }
+        let more = try SqliteCursor { db: self.db, stmt: stmt }.step_result(status)
+        if unsafe { keel_sqlite_batch_publish(native, pair.schema(), pair.array()) } == 0 {
+            return Ok(false)
+        }
+        published = true
+        let batch = import_batch_trusted(pair.schema(), pair.array()) catch error { return Err(sqlite_columnar_error(error)) }
+        defer batch.destroy()
+        try sink(batch)
+        return Ok(more)
+    }
+
+    // Bind one batch row to all parameters by position. SQLite copies text and
+    // blobs. Partial binding failures clear all parameters before returning.
+    // Use reset() between executions, as with the other bind methods.
+    pub fn bind_batch_row(self, batch: RecordBatch, row: i64) -> Result[void, SqliteError] {
+        let stmt = try self.require_open()
+        let count = unsafe { keel_sqlite_bind_parameter_count(stmt) } as i64
+        if count < 0 { return Err(sqlite_closed()) }
+        if count != batch.num_columns() || row < 0 || row >= batch.num_rows() {
+            return Err(sqlite_error(SqliteErrorKind.Misuse, 25, "SQLite batch row or parameter count is out of range"))
+        }
+        let mut i = 0
+        while i < count {
+            let column = batch.column(i) ?? { return Err(sqlite_error(SqliteErrorKind.Misuse, 25, "SQLite batch column is missing")) }
+            self.bind_batch_value(i + 1, column.value(row)) catch error {
+                self.clear_bindings() catch {}
+                return Err(error)
+            }
+            i += 1
+        }
+        return Ok(void)
+    }
+
+    fn bind_batch_value(self, index: i64, value: Option[ColumnValue]) -> Result[void, SqliteError] {
+        let cell = value ?? { return self.bind_null(index) }
+        return match cell {
+            ColumnValue.Bool(flag) => self.bind_int(index, if flag { 1 } else { 0 }),
+            ColumnValue.Int64(number) => self.bind_int(index, number),
+            ColumnValue.TimestampNs(ns) => self.bind_int(index, ns),
+            ColumnValue.Float64(number) => {
+                if number != number { return Err(sqlite_error(SqliteErrorKind.Mismatch, 20, "SQLite cannot store NaN")) }
+                self.bind_float(index, number)
+            },
+            ColumnValue.Decimal128(value) => self.bind_batch_decimal(index, value),
+            ColumnValue.Utf8View(value) => self.bind_batch_view(index, value, true),
+            ColumnValue.BinaryView(value) => self.bind_batch_view(index, value, false),
+        }
+    }
+
+    fn bind_batch_decimal(self, index: i64, value: Decimal128) -> Result[void, SqliteError] {
+        let bytes = Bytes.owned_with_capacity(16) catch { return Err(self.db.memory()) }
+        defer bytes.destroy()
+        for word in [value.lo, value.hi as u64] {
+            for i in 0..8 {
+                let byte = (word >> (i * 8) as u64) as u8
+                bytes.push_byte(byte) catch { return Err(self.db.memory()) }
+            }
+        }
+        return self.bind_blob(index, bytes)
+    }
+
+    fn bind_batch_view(self, index: i64, value: ByteView, text: bool) -> Result[void, SqliteError] {
+        let bytes = Bytes.owned_with_capacity(value.len()) catch { return Err(self.db.memory()) }
+        defer bytes.destroy()
+        for i in 0..value.len() {
+            let byte = value.at(i) ?? 0
+            bytes.push_byte(byte) catch { return Err(self.db.memory()) }
+        }
+        if text {
+            return self.db.check(unsafe { keel_sqlite_bind_batch_text(self.handle, index, bytes.runtime_handle()) })
+        }
+        return self.bind_blob(index, bytes)
+    }
+}
+
+fn sqlite_batch_configure(batch: i64, schema: Schema) -> Result[void, SqliteError] {
+    for i in 0..schema.fields.len {
+        let field = schema.fields[i]
+        let kind: i32 = match field.data_type {
+            ColumnType.Bool => 0,
+            ColumnType.Int64 => 1,
+            ColumnType.Float64 => 2,
+            ColumnType.Decimal128(_) => 3,
+            ColumnType.TimestampNs => 4,
+            ColumnType.Utf8View => 5,
+            ColumnType.BinaryView => 6,
+        }
+        let decimal = match field.data_type {
+            ColumnType.Decimal128(value) => value,
+            _ => DecimalType { precision: 0, scale: 0 },
+        }
+        let nullable: i32 = if field.nullable { 1 } else { 0 }
+        let status = unsafe { keel_sqlite_batch_field(batch, i, kind, nullable,
+            field.name, byte_len(field.name), decimal.precision, decimal.scale) }
+        if status != 0 { return Err(sqlite_batch_field_error(status)) }
+    }
+    return Ok(void)
+}
+
+fn sqlite_batch_field_error(status: i32) -> SqliteError {
+    if status == 7 {
+        return sqlite_error(SqliteErrorKind.OutOfMemory, 7, "SQLite batch schema allocation failed")
+    }
+    return sqlite_error(SqliteErrorKind.Mismatch, 20, "invalid SQLite batch schema")
+}
+
+fn sqlite_columnar_error(error: ColumnarError) -> SqliteError {
+    if error == ColumnarError.OutOfMemory {
+        return sqlite_error(SqliteErrorKind.OutOfMemory, 7, "SQLite batch allocation failed")
+    }
+    return sqlite_error(SqliteErrorKind.Mismatch, 20, "invalid SQLite batch column")
+}

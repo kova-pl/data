@@ -1,0 +1,232 @@
+//! Observer contracts shared by SQL clients and connection pools.
+
+package x.sql
+
+import redact
+import std.mem.{ArenaMgr}
+import std.task.{monotonic_now_ns}
+import std.time.{unix_now_ms}
+
+pub struct SqlTraceContext {
+    pub trace_id: String,
+    pub span_id: String,
+    pub flags: i64,
+}
+
+pub struct SqlExecStart {
+    pub driver: String,
+    pub operation: String,
+    pub statement: String,
+    pub param_count: i64,
+    pub trace: Option[SqlTraceContext],
+    pub parent: Option[SqlTraceContext],
+    pub started_at_ns: i64,
+    pub unix_start_ns: i64,
+    pub pool_wait_ns: Option[i64],
+}
+
+pub struct SqlHookError {
+    pub kind: String,
+    pub message: String,
+}
+
+pub struct SqlExecEnd {
+    pub start: SqlExecStart,
+    pub duration_ns: i64,
+    pub rows_affected: Option[i64],
+    pub error: Option[SqlHookError],
+}
+
+pub struct SqlPoolDepth {
+    pub id: u64,
+    pub opened_at_ns: i64,
+    pub revision: u64,
+    pub name: String,
+    pub driver: String,
+    pub stats: PoolStats,
+}
+
+pub struct SqlPoolAcquire {
+    pub pool: SqlPoolDepth,
+    pub wait_ns: i64,
+    pub queued: bool,
+    pub reused: bool,
+}
+
+pub struct SqlPoolWait {
+    pub pool: SqlPoolDepth,
+    pub queued_at_ns: i64,
+}
+
+pub enum SqlRecycleReason { Returned, Explicit, Lifetime, Idle, Broken, Reset, Closing, Prewarm, WireTainted, }
+
+// idle_ns is time since the last return when evicting an idle connection.
+pub struct SqlPoolRecycle {
+    pub pool: SqlPoolDepth,
+    pub action: RecycleAction,
+    pub reason: SqlRecycleReason,
+    pub lifetime_ns: i64,
+    pub idle_ns: i64,
+}
+
+pub struct SqlErrorEvent {
+    pub driver: String,
+    pub operation: String,
+    pub statement: String,
+    pub error: SqlHookError,
+    pub duration_ns: i64,
+    pub trace: Option[SqlTraceContext],
+    pub pool: Option[SqlPoolDepth],
+    pub pool_wait_ns: Option[i64],
+}
+
+// Callbacks run synchronously, outside pool and protocol locks, and may run
+// concurrently. Copy event strings owned by a caller arena before retaining
+// them. Observer state must outlive the observed pool and client handles.
+pub trait SqlHook {
+    fn before_exec(self, event: SqlExecStart) -> void
+    fn after_exec(self, event: SqlExecEnd) -> void
+    fn on_pool_acquire(self, event: SqlPoolAcquire) -> void
+    fn on_pool_wait(self, event: SqlPoolWait) -> void
+    fn on_pool_recycle(self, event: SqlPoolRecycle) -> void
+    fn on_error(self, event: SqlErrorEvent) -> void
+}
+
+pub struct SqlHookChain {
+    first: dyn SqlHook,
+    second: dyn SqlHook,
+}
+
+impl SqlHookChain {
+    pub fn create(first: dyn SqlHook, second: dyn SqlHook) -> SqlHookChain {
+        return SqlHookChain { first: first, second: second }
+    }
+}
+
+impl SqlHook for SqlHookChain {
+    pub fn before_exec(self, event: SqlExecStart) -> void {
+        self.first.before_exec(event)
+        self.second.before_exec(event)
+    }
+    pub fn after_exec(self, event: SqlExecEnd) -> void {
+        self.first.after_exec(event)
+        self.second.after_exec(event)
+    }
+    pub fn on_pool_acquire(self, event: SqlPoolAcquire) -> void {
+        self.first.on_pool_acquire(event)
+        self.second.on_pool_acquire(event)
+    }
+    pub fn on_pool_wait(self, event: SqlPoolWait) -> void {
+        self.first.on_pool_wait(event)
+        self.second.on_pool_wait(event)
+    }
+    pub fn on_pool_recycle(self, event: SqlPoolRecycle) -> void {
+        self.first.on_pool_recycle(event)
+        self.second.on_pool_recycle(event)
+    }
+    pub fn on_error(self, event: SqlErrorEvent) -> void {
+        self.first.on_error(event)
+        self.second.on_error(event)
+    }
+}
+
+// A single execution owns scratch strings until finish. Call finish once,
+// including on failure, and copy strings before retaining callback events.
+pub struct SqlExecObservation {
+    event: SqlExecStart,
+    scratch: Option[ArenaMgr],
+}
+
+pub struct SqlObserver {
+    hook: dyn SqlHook,
+    redact_numbers: bool,
+    parent: Option[SqlTraceContext],
+    trace_factory: Option[fn(Option[SqlTraceContext]) -> Option[SqlTraceContext]],
+}
+
+impl SqlObserver {
+    pub fn create(hook: dyn SqlHook) -> SqlObserver {
+        return SqlObserver { hook: hook, redact_numbers: true, parent: None, trace_factory: None }
+    }
+
+    pub fn with_numeric_redaction(self, enabled: bool) -> SqlObserver {
+        let mut observer = self
+        observer.redact_numbers = enabled
+        return observer
+    }
+
+    pub fn with_parent(self, parent: SqlTraceContext) -> SqlObserver {
+        let mut observer = self
+        observer.parent = Some(parent)
+        return observer
+    }
+
+    pub fn with_trace_factory(self, make_trace: fn(Option[SqlTraceContext]) -> Option[SqlTraceContext]) -> SqlObserver {
+        let mut observer = self
+        observer.trace_factory = Some(make_trace)
+        return observer
+    }
+
+    // statement may contain literals. Bind values never enter this API.
+    pub fn start(self, driver: String, operation: String, statement: String, param_count: i64,
+                 pool_wait_ns: Option[i64]) -> SqlExecObservation {
+        let budget = statement.len.saturating_add(4096)
+        let scratch = ArenaMgr.try_create(budget)
+        let prepared: (String, Option[SqlTraceContext]) = match scratch {
+            Some(arena) => with (mem: arena) {
+                let generated = match self.trace_factory {
+                    Some(make_trace) => make_trace(self.parent),
+                    None => self.parent,
+                }
+                (sql_redact_statement(statement, self.redact_numbers), generated)
+            },
+            None => ("?", None),
+        }
+        let (redacted, trace) = prepared
+        let event = SqlExecStart {
+            driver: driver, operation: operation, statement: redacted, param_count: param_count,
+            trace: trace, parent: self.parent, started_at_ns: monotonic_now_ns(),
+            unix_start_ns: match trace { Some(_) => unix_now_ms() * 1000000, None => 0 },
+            pool_wait_ns: pool_wait_ns,
+        }
+        self.hook.before_exec(event)
+        return SqlExecObservation { event: event, scratch: scratch }
+    }
+
+    pub fn finish(self, observation: SqlExecObservation, rows_affected: Option[i64], error: Option[SqlHookError]) -> void {
+        let start = observation.event
+        defer {
+            if let Some(arena) = observation.scratch { arena.destroy() }
+        }
+        let duration = monotonic_now_ns() - start.started_at_ns
+        self.hook.after_exec(SqlExecEnd {
+            start: start, duration_ns: duration, rows_affected: rows_affected, error: error,
+        })
+        if let Some(cause) = error {
+            self.hook.on_error(SqlErrorEvent {
+                driver: start.driver, operation: start.operation, statement: start.statement, error: cause,
+                duration_ns: duration, trace: start.trace, pool: None, pool_wait_ns: None,
+            })
+        }
+    }
+}
+
+// Finish exactly once while preserving the driver's result and ownership.
+pub fn sql_finish_exec[T, E](observer: SqlObserver, start: SqlExecObservation, result: Result[T, E],
+                             affected: fn(T) -> Option[i64], describe: fn(E) -> SqlHookError) -> Result[T, E] {
+    match result {
+        Ok(value) => observer.finish(start, affected(value), None),
+        Err(error) => observer.finish(start, None, Some(describe(error))),
+    }
+    return result
+}
+
+pub fn sql_finish_exec_status[E](observer: SqlObserver, start: SqlExecObservation, result: Result[void, E],
+                                 describe: fn(E) -> SqlHookError) -> Result[void, E] {
+    result catch error {
+        observer.finish(start, None, Some(describe(error)))
+        return Err(error)
+    }
+    observer.finish(start, None, None)
+    return Ok(void)
+}

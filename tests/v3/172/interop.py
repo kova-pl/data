@@ -1255,7 +1255,7 @@ def find_keelc(explicit: str | None) -> Path:
     candidates: list[Path] = []
     if explicit:
         candidates.append(Path(explicit))
-    if os.environ.get("KEELC"):
+    if (os.environ.get("KOVA_BIN") or os.environ.get("KEELC")):
         candidates.append(Path(os.environ["KEELC"]))
     which = shutil.which("keelc")
     if which:
@@ -1275,18 +1275,18 @@ def prepare_scratch(scratch: Path) -> None:
     (scratch / "tmp").mkdir(parents=True, exist_ok=True)
     shutil.copytree(REPO / "rpc/grpc", scratch / "rpc/grpc", dirs_exist_ok=True)
     shutil.copytree(REPO / "protobuf", scratch / "protobuf", dirs_exist_ok=True)
-    for source in SUITE.glob("*.keel"):
+    for source in SUITE.glob("*.kova"):
         shutil.copy2(source, scratch / source.name)
     manifest = (
         ".{\n"
         '    name: "test_grpc",\n'
         '    version: "0.1.0",\n'
         '    keel: "0.2.0",\n'
-        '    paths: ["keel.mod", "wire_test.keel", "loopback_test.keel", '
-        '"interop_peer.keel", "interop.keel", "rpc", "protobuf"],\n'
+        '    paths: ["mod.kova", "wire_test.kova", "loopback_test.kova", '
+        '"interop_peer.kova", "interop.kova", "rpc", "protobuf"],\n'
         "}\n"
     )
-    (scratch / "keel.mod").write_text(manifest, encoding="utf-8")
+    (scratch / "mod.kova").write_text(manifest, encoding="utf-8")
 
 
 def compiler_env(scratch: Path) -> dict[str, str]:
@@ -1301,7 +1301,7 @@ def compiler_env(scratch: Path) -> dict[str, str]:
 
 def check_peer(keelc: Path, scratch: Path, env: dict[str, str]) -> None:
     completed = subprocess.run(
-        [str(keelc), "check", "interop_peer.keel"],
+        [str(keelc), "check", "interop_peer.kova"],
         cwd=scratch,
         env=env,
         capture_output=True,
@@ -1310,7 +1310,7 @@ def check_peer(keelc: Path, scratch: Path, env: dict[str, str]) -> None:
     )
     if completed.returncode != 0:
         detail = (completed.stdout + completed.stderr).strip()
-        raise InteropFailure(f"keelc check interop_peer.keel failed:\n{detail}")
+        raise InteropFailure(f"keelc check interop_peer.kova failed:\n{detail}")
 
 
 def wait_for_ready(
@@ -1378,7 +1378,7 @@ def run_peer(
     command = [str(keelc), "run"]
     if sanitize:
         command.append("--sanitize=mem")
-    command.extend(("interop_peer.keel", "--", ready.name))
+    command.extend(("interop_peer.kova", "--", ready.name))
     failure: BaseException | None = None
     exit_code: int | None = None
     log_handle = log.open("w", encoding="utf-8")
@@ -1424,11 +1424,11 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
 
     fixtures = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
-    keelc = find_keelc(args.keelc)
+    keelc = find_keelc(args.kovac)
     if args.keep_scratch is not None:
         scratch = args.keep_scratch.resolve()
         require(scratch.is_dir(), f"scratch directory does not exist: {scratch}")
-        if not (scratch / "interop_peer.keel").is_file():
+        if not (scratch / "interop_peer.kova").is_file():
             prepare_scratch(scratch)
         run_peer(keelc, scratch, fixtures, args.sanitize)
     else:

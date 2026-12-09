@@ -1,0 +1,772 @@
+//! An asynchronous record accumulator and broker-grouped Produce sender.
+
+package x.kafka
+
+import types
+import wire
+import client
+import broker_pool
+import accumulator
+import record_batch
+import txn
+
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
+import std.sync.{CoMutex, Completion}
+import std.task.{TaskMgr, monotonic_now_ns, with_cancel_shield}
+import std.text.scan.{byte_len}
+import std.time.{unix_now_ms}
+
+pub struct AsyncProducerConfig {
+    pub linger_ms: i64,
+    pub batch_size_bytes: i64,
+    // Bounds admitted record storage, including batches waiting on delivery.
+    pub buffer_memory_bytes: i64,
+    pub max_in_flight: i64,
+    pub compression: KafkaCompression,
+    pub acks: i16,
+    pub retries: i64,
+    pub idempotent: bool,
+    pub transactional_id: String,
+    pub transaction_timeout_ms: i64,
+}
+
+impl AsyncProducerConfig {
+    pub fn create() -> AsyncProducerConfig {
+        return AsyncProducerConfig {
+            linger_ms: 5, batch_size_bytes: 16384, buffer_memory_bytes: 33554432,
+            max_in_flight: 5, compression: KafkaCompression.None, acks: -1, retries: 3, idempotent: true,
+            transactional_id: "", transaction_timeout_ms: 60000,
+        }
+    }
+}
+
+// Owns the sender and accepted records. A fatal sequence failure or unresolved
+// append stops this producer identity. The pool must outlive the producer.
+pub struct AsyncProducer {
+    pool: KafkaBrokerPool,
+    config: AsyncProducerConfig,
+    identity: KafkaProducerId,
+    transaction: Option[KafkaTransaction],
+    queue: OwnedVec[KafkaQueuedBatch],
+    active: OwnedVec[KafkaQueuedBatch],
+    sequences: OwnedVec[PartitionSequence],
+    state: OwnedSlot[KafkaProducerState],
+    gate: CoMutex,
+    admission: CoMutex,
+    workers: TaskMgr,
+}
+
+struct KafkaProducerState {
+    reserved: i64,
+    jobs: i64,
+    stopping: bool,
+    wake: Option[Completion],
+    drain: Option[Completion],
+    fatal: Option[KafkaError],
+}
+
+struct KafkaProduceTarget {
+    topic: String,
+    partition: i32,
+}
+
+enum KafkaProducerSchedule {
+    Stop,
+    Wait(i64),
+    Send(KafkaProduceTarget),
+}
+
+struct KafkaProducerJob {
+    batches: OwnedVec[KafkaQueuedBatch],
+    broker: i32,
+}
+
+struct KafkaProduceAck {
+    offset: i64,
+    code: i16,
+}
+
+struct KafkaPreparedProduce {
+    queued: KafkaQueuedBatch,
+    data: ByteBuffer,
+    sequence: i32,
+    ack: Option[KafkaProduceAck],
+}
+
+struct KafkaInitIdentity {
+    transactional_id: String,
+    timeout_ms: i64,
+}
+
+impl AsyncProducer {
+    pub fn start(pool: KafkaBrokerPool, config: AsyncProducerConfig) -> Result[AsyncProducer, KafkaError] {
+        if config.linger_ms < 0 || config.linger_ms > 2147483647 || config.batch_size_bytes < 61 ||
+           config.batch_size_bytes > kafka_max_frame() || config.buffer_memory_bytes <= 0 ||
+           config.max_in_flight < 1 || config.max_in_flight > 1024 || config.retries < 0 || config.retries > 2147483647 ||
+           (config.transactional_id != "" && (!config.idempotent || byte_len(config.transactional_id) > 32767 ||
+            config.transaction_timeout_ms <= 0 || config.transaction_timeout_ms > 2147483647)) ||
+           (config.acks != -1 && config.acks != 0 && config.acks != 1) ||
+           (config.idempotent && (config.acks != -1 || config.max_in_flight > 5)) {
+            return Err(protocol("invalid Kafka async producer configuration"))
+        }
+        let init = try initialize_async_producer(pool, config)
+        let mut transferred = false
+        defer { if !transferred { if let Some(transaction) = init.transaction { transaction.destroy() } } }
+        let queue = try OwnedVec[KafkaQueuedBatch].create(0)
+        let active = OwnedVec[KafkaQueuedBatch].create(0) catch error { queue.items.destroy(); return Err(error) }
+        let sequences = OwnedVec[PartitionSequence].create(0) catch error {
+            queue.items.destroy()
+            active.items.destroy()
+            return Err(error)
+        }
+        let state = OwnedSlot[KafkaProducerState].create(KafkaProducerState {
+            reserved: 0, jobs: 0, stopping: false, wake: None, drain: None, fatal: None,
+        }) catch error {
+            queue.items.destroy()
+            active.items.destroy()
+            sequences.items.destroy()
+            return Err(error)
+        }
+        let producer = AsyncProducer {
+            pool: pool, config: config, identity: init.identity, transaction: init.transaction,
+            queue: queue, active: active, sequences: sequences,
+            state: state, gate: CoMutex.create(), admission: CoMutex.create(),
+            workers: TaskMgr.isolated(2, 0),
+        }
+        transferred = true
+        producer.workers.spawn(move || { producer.sender() }) catch {
+            producer.destroy()
+            return Err(memory())
+        }
+        return Ok(producer)
+    }
+
+    // Copies the record before returning. Busy means the buffer is full and
+    // the caller may retry admission after awaiting an outstanding delivery.
+    pub fn send(self, record: KafkaProduceRecord) -> Result[ProduceFuture, KafkaError] {
+        if record.topic == "" || byte_len(record.topic) > 32767 || record.partition < 0 {
+            return Err(protocol("invalid Kafka produce destination"))
+        }
+        let size = record_wire_size(record, 0)
+        if self.batch_frame_cost(record.topic, 61 + size) > self.produce_frame_budget() { return Err(limit()) }
+        let reserved = size + 2 * byte_len(record.topic) + 272 + record.headers.len() * 32
+        if reserved > self.config.buffer_memory_bytes {
+            return Err(protocol("Kafka record exceeds the producer buffer capacity"))
+        }
+        self.admission.lock()
+        defer self.admission.unlock()
+        if let Some(transaction) = self.transaction { try transaction.active() }
+        self.gate.lock()
+        defer self.gate.unlock()
+        let mut state = self.state.get()
+        if state.stopping { return Err(closed()) }
+        if let Some(error) = state.fatal { return Err(error) }
+        if reserved > self.config.buffer_memory_bytes - state.reserved {
+            return Err(kafka_error(KafkaErrorKind.Busy, "Kafka producer buffer is full"))
+        }
+
+        let future = try ProduceFuture.create(record.topic, record.partition)
+        let copy = copy_produce_record(record, future.topic) catch error {
+            future.release()
+            future.release()
+            return Err(error)
+        }
+        self.enqueue(KafkaQueuedRecord { value: copy, future: future }, size, reserved) catch error {
+            destroy_queued_record(copy)
+            future.release()
+            future.release()
+            return Err(error)
+        }
+        state.reserved += reserved
+        self.state.set(state)
+        if let Some(wake) = state.wake { wake.complete() }
+        return Ok(future)
+    }
+
+    fn enqueue(self, record: KafkaQueuedRecord, size: i64, reserved: i64) -> Result[void, KafkaError] {
+        let entries = self.queue.items
+        let mut index = entries.len()
+        while index > 0 {
+            index -= 1
+            let mut batch = entries.iter_get(index)
+            if batch.topic != record.value.topic || batch.partition != record.value.partition { continue }
+            let next_size = record_wire_size(record.value, batch.records.items.len())
+            let combined = batch.size + next_size
+            if !batch.ready(monotonic_now_ns(), false) && combined <= self.config.batch_size_bytes &&
+               self.batch_frame_cost(batch.topic, combined) <= self.produce_frame_budget() {
+                try batch.records.push(record)
+                batch.size += next_size
+                batch.reserved += reserved
+                batch.sealed = batch.size >= self.config.batch_size_bytes
+                let _stored = entries.set(index, batch)
+                return Ok(void)
+            }
+            batch.sealed = true
+            let _stored = entries.set(index, batch)
+            break
+        }
+        let mut batch = try KafkaQueuedBatch.create(record.value.topic, record.value.partition, self.config.linger_ms)
+        batch.records.push(record) catch error { batch.destroy(); return Err(error) }
+        batch.size += size
+        batch.reserved = reserved
+        batch.sealed = batch.size >= self.config.batch_size_bytes
+        self.queue.push(batch) catch error { batch.destroy(); return Err(error) }
+        return Ok(void)
+    }
+
+    fn produce_frame_budget(self) -> i64 {
+        let transactional_id_bytes = match self.transaction {
+            Some(transaction) => byte_len(transaction.id),
+            None => 0,
+        }
+        // Request header and length prefix, then the transactional ID, acks,
+        // timeout and topic count in the non-flexible Produce body.
+        return kafka_max_frame() - 16 - byte_len(self.pool.client_id) - 12 - transactional_id_bytes
+    }
+
+    fn batch_frame_cost(self, topic: String, batch_size: i64) -> i64 {
+        let records_size = batch_size - 61
+        let payload_bound = match self.config.compression {
+            KafkaCompression.None => records_size,
+            // Xerial header and up to ten framing bytes per literal block.
+            KafkaCompression.Snappy => records_size + 16 + ((records_size + 32767) / 32768) * 10,
+            // Covers gzip's output buffer and the LZ4 and Zstandard frame bounds.
+            _ => records_size + records_size / 16 + 256,
+        }
+        // Charge each batch for a topic header as well as its partition
+        // header. Batches for the same topic can share the topic header.
+        return 14 + byte_len(topic) + 61 + payload_bound
+    }
+
+    // Admissions resume after all records accepted before this call settle.
+    // Inspect individual futures for delivery results.
+    pub fn flush(self) -> Result[void, KafkaError] {
+        self.admission.lock()
+        defer self.admission.unlock()
+        return self.drain(false)
+    }
+
+    // Exclude new calls before closing. Previously returned futures remain valid.
+    pub fn close(self) -> Result[void, KafkaError] {
+        let admission = self.admission
+        admission.lock()
+        let mut failure: Option[KafkaError] = None
+        self.drain(true) catch error { failure = Some(error) }
+        let _joined = self.workers.join(0)
+        if let Some(transaction) = self.transaction {
+            transaction.end(self, false, true) catch error { if failure == None { failure = Some(error) } }
+        }
+        admission.unlock()
+        self.destroy()
+        if let Some(error) = failure { return Err(error) }
+        return Ok(void)
+    }
+
+    fn destroy(self) -> void {
+        let workers = self.workers
+        let gate = self.gate
+        let admission = self.admission
+        let queue = self.queue.items
+        let active = self.active.items
+        let sequences = self.sequences.items
+        let state = self.state
+        if let Some(transaction) = self.transaction { transaction.destroy() }
+        workers.destroy()
+        destroy_sequences(sequences)
+        queue.destroy()
+        active.destroy()
+        state.destroy()
+        gate.destroy()
+        admission.destroy()
+    }
+
+    fn drain(self, stopping: bool) -> Result[void, KafkaError] {
+        let done = Completion.create()
+        defer done.destroy()
+        self.start_drain(done, stopping)
+        // Drain owns the completion until the dispatcher detaches it.
+        with_cancel_shield(2147483647, || { done.wait() }) catch {}
+        self.gate.lock()
+        defer self.gate.unlock()
+        if let Some(error) = self.state.get().fatal { return Err(error) }
+        return Ok(void)
+    }
+
+    fn start_drain(self, done: Completion, stopping: bool) -> void {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let mut state = self.state.get()
+        state.stopping = stopping
+        if self.queue.items.is_empty() && state.jobs == 0 { done.complete() } else { state.drain = Some(done) }
+        self.state.set(state)
+        if let Some(wake) = state.wake { wake.complete() }
+    }
+
+    fn sender(self) -> void {
+        while true {
+            let wake = Completion.create()
+            match self.select_target(wake) {
+                KafkaProducerSchedule.Stop => { wake.destroy(); return },
+                KafkaProducerSchedule.Send(target) => { wake.destroy(); self.dispatch(target) },
+                KafkaProducerSchedule.Wait(deadline) => {
+                    wake.wait_until(deadline) catch {}
+                    self.clear_wake()
+                    wake.destroy()
+                },
+            }
+        }
+    }
+
+    fn select_target(self, wake: Completion) -> KafkaProducerSchedule {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let mut state = self.state.get()
+        let mut deadline = 0
+        if let Some(error) = state.fatal {
+            while let Some(batch) = self.queue.items.pop() { self.complete_batch(batch, -1, Some(error)) }
+            self.check_drained()
+            state = self.state.get()
+        }
+        if state.stopping && self.queue.items.is_empty() && state.jobs == 0 { return KafkaProducerSchedule.Stop }
+        if state.jobs < self.config.max_in_flight {
+            let now = monotonic_now_ns()
+            for index in 0..self.queue.items.len() {
+                let batch = self.queue.items.iter_get(index)
+                if self.partition_busy(batch) { continue }
+                if batch.ready(now, state.drain != None) {
+                    return KafkaProducerSchedule.Send(KafkaProduceTarget { topic: batch.topic, partition: batch.partition })
+                }
+                if deadline == 0 || batch.deadline < deadline { deadline = batch.deadline }
+            }
+        }
+        state.wake = Some(wake)
+        self.state.set(state)
+        return KafkaProducerSchedule.Wait(deadline)
+    }
+
+    fn clear_wake(self) -> void {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let mut state = self.state.get()
+        state.wake = None
+        self.state.set(state)
+    }
+
+    fn partition_busy(self, batch: KafkaQueuedBatch) -> bool {
+        for index in 0..self.active.items.len() {
+            let other = self.active.items.iter_get(index)
+            if batch.topic == other.topic && batch.partition == other.partition { return true }
+        }
+        return false
+    }
+
+    fn dispatch(self, target: KafkaProduceTarget) -> void {
+        let leader = self.pool.leader_id(target.topic, target.partition) catch error {
+            if !retry_transport(error) { self.reject_target(target, error); return }
+            -1 as i32
+        }
+        let metadata = self.pool.metadata() catch error { self.reject_target(target, error); return }
+        defer metadata.destroy()
+        let job = self.take_job(target, leader, metadata) catch error { self.reject_target(target, error); return }
+        let producer = self
+        self.workers.spawn(move || { producer.run_job(job) }) catch {
+            // If a previous job just released a slot and is still exiting,
+            // complete this job on the dispatcher.
+            self.run_job(job)
+        }
+    }
+
+    fn take_job(self, target: KafkaProduceTarget, leader: i32, metadata: KafkaMetadata) -> Result[KafkaProducerJob, KafkaError] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let entries = self.queue.items
+        let picked = try OwnedVec[KafkaQueuedBatch].create(0)
+        let mut index = 0
+        let mut remaining = self.produce_frame_budget()
+        while index < entries.len() {
+            let batch = entries.iter_get(index)
+            let state = self.state.get()
+            let first = picked.items.is_empty()
+            if self.partition_busy(batch) ||
+               (first && (batch.topic != target.topic || batch.partition != target.partition)) ||
+               (!first && (!batch.ready(monotonic_now_ns(), state.drain != None) ||
+               leader < 0 || leader != leader_in_metadata(metadata, batch.topic, batch.partition))) {
+                index += 1
+                continue
+            }
+            let cost = self.batch_frame_cost(batch.topic, batch.size)
+            if cost > remaining {
+                if first { picked.items.destroy(); return Err(limit()) }
+                index += 1
+                continue
+            }
+            if !self.active.items.try_reserve(self.active.items.len() + 1) ||
+               !picked.items.try_reserve(picked.items.len() + 1) {
+                if picked.items.is_empty() { picked.items.destroy(); return Err(memory()) }
+                break
+            }
+            let _removed = entries.remove(index)
+            self.active.items.push(batch)
+            picked.items.push(batch)
+            remaining -= cost
+        }
+        let mut state = self.state.get()
+        state.jobs += 1
+        self.state.set(state)
+        return Ok(KafkaProducerJob { batches: picked, broker: leader })
+    }
+
+    fn reject_target(self, target: KafkaProduceTarget, error: KafkaError) -> void {
+        if let Some(transaction) = self.transaction { transaction.fail(error) }
+        self.gate.lock()
+        defer self.gate.unlock()
+        for index in 0..self.queue.items.len() {
+            let entry = self.queue.items.iter_get(index)
+            if entry.topic == target.topic && entry.partition == target.partition {
+                let _removed = self.queue.items.remove(index)
+                self.complete_batch(entry, -1, Some(error))
+                self.check_drained()
+                return
+            }
+        }
+    }
+
+    fn run_job(self, job: KafkaProducerJob) -> void {
+        let batches = job.batches.items
+        defer batches.destroy()
+        defer self.finish_job()
+        let prepared = OwnedVec[KafkaPreparedProduce].create(batches.len()) catch error {
+            for index in 0..batches.len() { self.finish_batch(batches.iter_get(index), -1, Some(error), -1) }
+            return
+        }
+        defer prepared.items.destroy()
+        for index in 0..batches.len() {
+            let batch = batches.iter_get(index)
+            let ready = self.prepare_batch(batch) catch error { self.finish_batch(batch, -1, Some(error), -1); continue }
+            prepared.items.push(ready)
+        }
+        if prepared.items.is_empty() { return }
+        let first = send_producer_request(self, prepared.items, job.broker)
+        let failure: Option[KafkaError] = match first { Ok(_) => None, Err(error) => Some(error) }
+        for index in 0..prepared.items.len() {
+            let batch = prepared.items.iter_get(index)
+            defer batch.data.destroy()
+            let ack = self.resolve_ack(batch, failure)
+            match ack {
+                Ok(result) => { self.finish_batch(batch.queued, result.offset, None, batch.sequence) },
+                Err(error) => { self.finish_batch(batch.queued, -1, Some(error), batch.sequence) },
+            }
+        }
+    }
+
+    fn resolve_ack(self, batch: KafkaPreparedProduce, failure: Option[KafkaError]) -> Result[KafkaProduceAck, KafkaError] {
+        if let Some(error) = failure { return self.replay_batch(batch, error) }
+        let ack = batch.ack ?? { return Err(ambiguous_produce()) }
+        if ack.code == 0 || (self.config.idempotent && ack.code == 46) { return Ok(ack) }
+        return self.replay_batch(batch, broker_error(ack.code))
+    }
+
+    fn prepare_batch(self, batch: KafkaQueuedBatch) -> Result[KafkaPreparedProduce, KafkaError] {
+        let sequence = try self.next_sequence(batch)
+        let values = try OwnedVec[KafkaProduceRecord].create(batch.records.items.len())
+        defer values.items.destroy()
+        for index in 0..batch.records.items.len() { values.items.push(batch.records.items.iter_get(index).value) }
+        let attributes = if self.transaction != None { 16 } else { 0 }
+        let data = try encode_batch_with_attributes(values.items, self.config.compression, self.identity, sequence, unix_now_ms(), attributes)
+        if let Some(transaction) = self.transaction {
+            transaction.enlist(self, batch.topic, batch.partition) catch error {
+                data.destroy()
+                return Err(error)
+            }
+        }
+        return Ok(KafkaPreparedProduce { queued: batch, data: data, sequence: sequence, ack: None })
+    }
+
+    fn replay_batch(self, batch: KafkaPreparedProduce, first: KafkaError) -> Result[KafkaProduceAck, KafkaError] {
+        let mut error = first
+        let mut uncertain = uncertain_produce(first)
+        let single = OwnedVec[KafkaPreparedProduce].create(1) catch failure {
+            return Err(if uncertain { ambiguous_produce() } else { failure })
+        }
+        defer single.items.destroy()
+        let mut replay = batch
+        replay.ack = None
+        single.items.push(replay)
+        for attempt in 0..self.config.retries {
+            if !retry_leader(error.code) && !retry_produce(error, self.config.idempotent) { break }
+            if retry_leader(error.code) || retry_transport(error) {
+                self.pool.refresh_metadata() catch {}
+            }
+            kafka_pause_until(monotonic_now_ns() + self.pool.reconnect_backoff_ms * 1000000)
+            let broker = self.pool.leader_id(batch.queued.topic, batch.queued.partition) catch route {
+                error = route
+                continue
+            }
+            let _stored = single.items.set(0, replay)
+            send_producer_request(self, single.items, broker) catch send {
+                error = send
+                uncertain = uncertain || uncertain_produce(send)
+                continue
+            }
+            let ack = single.items.iter_get(0).ack ?? { return Err(ambiguous_produce()) }
+            if ack.code == 0 || (self.config.idempotent && ack.code == 46) { return Ok(ack) }
+            error = broker_error(ack.code)
+            uncertain = uncertain || uncertain_produce(error)
+        }
+        // A later routing rejection cannot resolve an earlier lost reply.
+        return Err(if uncertain { ambiguous_produce() } else { error })
+    }
+
+    fn next_sequence(self, batch: KafkaQueuedBatch) -> Result[i32, KafkaError] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        if let Some(error) = self.state.get().fatal { return Err(error) }
+        if !self.config.idempotent { return Ok(-1) }
+        for index in 0..self.sequences.items.len() {
+            let entry = self.sequences.items.iter_get(index)
+            if entry.topic == batch.topic && entry.partition == batch.partition { return Ok(entry.next) }
+        }
+        let topic = try own_text(batch.topic)
+        self.sequences.push(PartitionSequence { topic: topic, partition: batch.partition, next: 0 }) catch error {
+            free_text(topic)
+            return Err(error)
+        }
+        return Ok(0)
+    }
+
+    fn finish_batch(self, batch: KafkaQueuedBatch, offset: i64, error: Option[KafkaError], sequence: i32) -> void {
+        if let Some(failure) = error {
+            if let Some(transaction) = self.transaction { transaction.fail(failure) }
+        }
+        self.gate.lock()
+        defer self.gate.unlock()
+        for index in 0..self.active.items.len() {
+            let entry = self.active.items.iter_get(index)
+            if entry.topic == batch.topic && entry.partition == batch.partition {
+                let _removed = self.active.items.swap_remove(index)
+                break
+            }
+        }
+        if let Some(failure) = error {
+            if self.config.idempotent && sequence >= 0 && fatal_produce(failure) {
+                let mut state = self.state.get()
+                if state.fatal == None { state.fatal = error }
+                self.state.set(state)
+            }
+        } else if sequence >= 0 {
+            self.advance_batch(batch, sequence)
+        }
+        self.complete_batch(batch, offset, error)
+    }
+
+    fn advance_batch(self, batch: KafkaQueuedBatch, sequence: i32) -> void {
+        for index in 0..self.sequences.items.len() {
+            let mut entry = self.sequences.items.iter_get(index)
+            if entry.topic == batch.topic && entry.partition == batch.partition {
+                entry.next = ((sequence as i64 + batch.records.items.len()) % 2147483648) as i32
+                let _stored = self.sequences.items.set(index, entry)
+                return
+            }
+        }
+    }
+
+    fn complete_batch(self, batch: KafkaQueuedBatch, offset: i64, error: Option[KafkaError]) -> void {
+        let mut state = self.state.get()
+        state.reserved -= batch.reserved
+        self.state.set(state)
+        for index in 0..batch.records.items.len() {
+            let record = batch.records.items.iter_get(index)
+            destroy_queued_record(record.value)
+            record.future.finish(if offset < 0 { -1 } else { offset + index }, error)
+        }
+        batch.destroy()
+        if let Some(wake) = state.wake { wake.complete() }
+    }
+
+    fn finish_job(self) -> void {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let mut state = self.state.get()
+        state.jobs -= 1
+        self.state.set(state)
+        if let Some(wake) = state.wake { wake.complete() }
+        self.check_drained()
+    }
+
+    fn check_drained(self) -> void {
+        let mut state = self.state.get()
+        if self.queue.items.is_empty() && state.jobs == 0 {
+            if let Some(done) = state.drain {
+                state.drain = None
+                self.state.set(state)
+                done.complete()
+            }
+        }
+    }
+}
+
+fn leader_in_metadata(metadata: KafkaMetadata, topic: String, partition: i32) -> i32 {
+    for index in 0..metadata.partitions.len() {
+        let entry = metadata.partitions.iter_get(index)
+        if entry.topic == topic && entry.partition == partition && entry.error_code == 0 { return entry.leader }
+    }
+    return -1
+}
+
+fn init_producer_on(peer: KafkaPoolPeer, pool: KafkaBrokerPool, init: KafkaInitIdentity) -> Result[KafkaProducerId, KafkaError] {
+    let version = try peer.version(pool, 22, 0, 4)
+    let compact = version >= 2
+    let body = try buffer(32)
+    defer body.destroy()
+    if init.transactional_id == "" { try null_string(body, compact) }
+    else { try string(body, init.transactional_id, compact) }
+    try integer(body, init.timeout_ms, 4)
+    if version >= 3 {
+        try integer(body, -1, 8)
+        try integer(body, -1, 2)
+    }
+    try empty_tags(body, compact)
+    let reply = try peer.request(pool, 22, version, compact, body)
+    defer reply.destroy()
+    let r = try kafka_response_body(reply, compact)
+    defer r.destroy()
+    try r.skip(4)
+    let error = try r.i16()
+    let id = try r.i64()
+    let epoch = try r.i16()
+    try r.tags(compact)
+    try r.finish()
+    try check_broker(error)
+    if id < 0 || epoch < 0 { return Err(protocol("invalid Kafka producer identity")) }
+    return Ok(KafkaProducerId { id: id, epoch: epoch })
+}
+
+fn retry_produce(error: KafkaError, idempotent: bool) -> bool {
+    return error.code == 19 || (idempotent && uncertain_produce(error))
+}
+
+fn uncertain_produce(error: KafkaError) -> bool {
+    return error.kind == KafkaErrorKind.AmbiguousDelivery ||
+           retry_transport(error) || error.code == 7 || error.code == 20 || error.code == 56
+}
+
+fn ambiguous_produce() -> KafkaError {
+    return kafka_error(KafkaErrorKind.AmbiguousDelivery, "Kafka Produce delivery could not be confirmed")
+}
+
+fn producer_sequence_failure(code: i16) -> bool {
+    return code == 45 || code == 47 || code == 59 || code == 90
+}
+
+fn fatal_produce(error: KafkaError) -> bool {
+    return error.kind == KafkaErrorKind.AmbiguousDelivery || error.kind == KafkaErrorKind.Protocol ||
+           producer_sequence_failure(error.code)
+}
+
+fn send_producer_request(producer: AsyncProducer, batches: Vec[KafkaPreparedProduce],
+                         broker: i32) -> Result[void, KafkaError] {
+    let first = batches.iter_get(0).queued
+    let id = if broker < 0 { try producer.pool.leader_id(first.topic, first.partition) } else { broker }
+    let peer = try producer.pool.broker(id)
+    let minimum = if producer.config.compression == KafkaCompression.Zstd { 7 as i16 } else { 3 as i16 }
+    let version = try peer.version(producer.pool, 0, minimum, 8)
+    let body = try buffer(0)
+    defer body.destroy()
+    if let Some(transaction) = producer.transaction { try string(body, transaction.id, false) }
+    else { try null_string(body, false) }
+    try integer(body, producer.config.acks as i64, 2)
+    try integer(body, producer.pool.request_timeout_ms, 4)
+    try write_producer_topics(body, batches)
+    if producer.config.acks == 0 {
+        try peer.send_unacknowledged(producer.pool, 0, version, body)
+        return mark_unacknowledged(batches)
+    }
+    let reply = try peer.request(producer.pool, 0, version, false, body)
+    defer reply.destroy()
+    let r = kafka_response_body(reply, false) catch { return Err(ambiguous_produce()) }
+    defer r.destroy()
+    read_producer_reply(r, batches, version) catch { return Err(ambiguous_produce()) }
+    return Ok(void)
+}
+
+fn write_producer_topics(out: ByteBuffer, batches: Vec[KafkaPreparedProduce]) -> Result[void, KafkaError] {
+    let topics = try OwnedVec[String].create(0)
+    defer topics.items.destroy()
+    for index in 0..batches.len() {
+        let name = batches.iter_get(index).queued.topic
+        if !producer_has_topic(topics.items, name) { try topics.push(name) }
+    }
+    try integer(out, topics.items.len(), 4)
+    for index in 0..topics.items.len() {
+        let topic = topics.items.iter_get(index)
+        try string(out, topic, false)
+        let count_at = out.len()
+        try integer(out, 0, 4)
+        let mut count = 0
+        for batch_index in 0..batches.len() {
+            let batch = batches.iter_get(batch_index)
+            if batch.queued.topic == topic {
+                try integer(out, batch.queued.partition as i64, 4)
+                try bytes_field(out, batch.data, false)
+                count += 1
+            }
+        }
+        try patch32(out, count_at, count)
+    }
+    return Ok(void)
+}
+
+fn producer_has_topic(names: Vec[String], topic: String) -> bool {
+    for index in 0..names.len() { if names.iter_get(index) == topic { return true } }
+    return false
+}
+
+fn mark_unacknowledged(batches: Vec[KafkaPreparedProduce]) -> Result[void, KafkaError] {
+    for index in 0..batches.len() {
+        let mut batch = batches.iter_get(index)
+        batch.ack = Some(KafkaProduceAck { offset: -1, code: 0 })
+        let _stored = batches.set(index, batch)
+    }
+    return Ok(void)
+}
+
+fn read_producer_reply(r: KafkaWireReader, batches: Vec[KafkaPreparedProduce], version: i16) -> Result[void, KafkaError] {
+    let topics = try r.count(false, false)
+    let mut seen = 0
+    for index in 0..topics {
+        let topic = try r.string(false)
+        defer free_text(topic)
+        let partitions = try r.count(false, false)
+        for partition_index in 0..partitions {
+            let partition = try r.i32()
+            let code = try r.i16()
+            let offset = try r.i64()
+            try r.skip(8)
+            if version >= 5 { try r.skip(8) }
+            if version >= 8 { try skip_produce_errors(r, false) }
+            try save_producer_ack(batches, topic, partition, KafkaProduceAck { offset: offset, code: code })
+            seen += 1
+        }
+    }
+    try r.skip(4)
+    try r.finish()
+    if seen != batches.len() { return Err(protocol("incomplete Kafka Produce response")) }
+    return Ok(void)
+}
+
+fn save_producer_ack(batches: Vec[KafkaPreparedProduce], topic: String, partition: i32,
+                     ack: KafkaProduceAck) -> Result[void, KafkaError] {
+    for index in 0..batches.len() {
+        let mut entry = batches.iter_get(index)
+        if entry.queued.topic == topic && entry.queued.partition == partition && entry.ack == None {
+            if ack.offset > 9223372036854775807 - entry.queued.records.items.len() {
+                return Err(protocol("invalid Kafka Produce base offset"))
+            }
+            entry.ack = Some(ack)
+            let _stored = batches.set(index, entry)
+            return Ok(void)
+        }
+    }
+    return Err(protocol("unexpected Kafka Produce response partition"))
+}

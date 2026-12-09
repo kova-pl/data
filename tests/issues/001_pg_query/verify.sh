@@ -6,7 +6,7 @@ if [[ $# -gt 1 || (${1:-} != "" && ${1:-} != --golden-only) ]]; then
     exit 2
 fi
 
-compiler=${KEELC:-keelc}
+compiler=${KOVA_BIN:-${KEELC:-kova}}
 keelc_bin=$(command -v -- "$compiler")
 case "$keelc_bin" in
     /*) ;;
@@ -24,7 +24,7 @@ verify() {
 }
 
 for name in arena select dml ddl; do
-    verify "$fixtures/$name.keel"
+    verify "$fixtures/$name.kova"
 done
 if [[ ${1:-} == --golden-only ]]; then exit 0; fi
 
@@ -62,4 +62,4 @@ PY
 "$pg_bin/initdb" -D "$scratch/db" --username=keel_query_fixture --auth=trust --no-locale --encoding=UTF8 >/dev/null
 "$pg_bin/pg_ctl" -D "$scratch/db" -l "$scratch/server.log" -w start \
     -o "-h 127.0.0.1 -p $KEEL_PG_QUERY_TEST_PORT -c unix_socket_directories=" >/dev/null
-verify "$fixtures/postgres.keel"
+verify "$fixtures/postgres.kova"

@@ -1,0 +1,138 @@
+//! Offset pagination shared by stream and consumer listings.
+
+package x.nats.jetstream_admin
+
+import json
+import stream
+import consumer
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.json.{JsonCursor}
+
+pub struct JsPage[T] {
+    pub total: i64,
+    pub offset: i64,
+    pub limit: i64,
+    pub items: Vec[T],
+    pub missing: Vec[String],
+    consumed: i64,
+    release_item: fn(T) -> void,
+}
+
+impl[T] JsPage[T] {
+    pub fn next_offset(self) -> Option[i64] {
+        let next = self.offset + self.consumed
+        return if next < self.total { Some(next) } else { None }
+    }
+
+    // The page owns its vectors and the contents of detailed entries.
+    pub fn destroy(self) -> void {
+        js_release_items(self.items, self.release_item)
+        self.missing.destroy()
+    }
+}
+
+fn js_release_items[T](items: Vec[T], release: fn(T) -> void) -> void {
+    for i in 0..items.len() { release(items.iter_get(i)) }
+    items.destroy()
+}
+
+fn js_release_name(_name: String) -> void {}
+fn js_release_stream(info: StreamInfo) -> void { info.destroy() }
+fn js_release_consumer(info: ConsumerInfo) -> void { info.destroy() }
+fn js_name_string(name: String) -> String { return name }
+fn js_stream_name(info: StreamInfo) -> String { return info.config.name }
+fn js_consumer_name(info: ConsumerInfo) -> String { return info.name }
+
+fn js_read_name(cursor: JsonCursor) -> Result[String, JsError] {
+    let name = try js_string(cursor, "name", 255)
+    if !js_name_valid(name) { return Err(JsError.InvalidResponse("invalid JetStream name in page")) }
+    return Ok(name)
+}
+
+fn js_page_request(offset: i64) -> Result[String, JsError] {
+    if offset < 0 { return Err(JsError.Invalid("JetStream offset must be nonnegative")) }
+    return Ok("{\"offset\":" + fmt_i64(offset) + "}")
+}
+
+fn js_read_page_items[T](cursor: JsonCursor, items: Vec[T],
+    read: fn(JsonCursor) -> Result[T, JsError], release: fn(T) -> void,
+) -> Result[void, JsError] {
+    if cursor.is_null() { return js_skip(cursor) }
+    try js_array_start(cursor)
+    while try js_array_more(cursor) {
+        let item = try read(cursor)
+        js_push(items, item) catch error {
+            release(item)
+            return Err(error)
+        }
+    }
+    return Ok(void)
+}
+
+fn js_read_page[T](source: String, key: String, requested: i64,
+    read: fn(JsonCursor) -> Result[T, JsError], release: fn(T) -> void,
+    name_of: fn(T) -> String, skip: fn(JsonCursor) -> Result[void, JsError],
+) -> Result[JsPage[T], JsError] {
+    let cursor = try js_response(source)
+    let object = try JsObject.read(cursor)
+    defer object.destroy()
+    let items = try js_vec[T]()
+    errdefer js_release_items(items, release)
+    let missing = try js_vec[String]()
+    errdefer missing.destroy()
+    let names = Vec[String].try_owned_with_capacity(JS_ARRAY_LIMIT * 2) ?? {
+        return Err(JsError.OutOfMemory)
+    }
+    defer names.destroy()
+    let mut total = -1
+    let mut offset = -1
+    let mut limit = -1
+    let mut has_items = false
+    while let Some(field) = try object.next(cursor) {
+        if field == "total" {
+            total = try js_int(cursor, field, 0, JS_I64_MAX)
+        } else if field == "offset" {
+            offset = try js_int(cursor, field, 0, JS_I64_MAX)
+        } else if field == "limit" {
+            limit = try js_int(cursor, field, 1, JS_ARRAY_LIMIT)
+        } else if field == key {
+            try js_read_page_items(cursor, items, read, release)
+            has_items = true
+        } else if field == "missing" {
+            try js_read_page_items(cursor, missing, js_read_name, js_release_name)
+        } else { try skip(cursor) }
+    }
+    try js_end(cursor)
+    if total < 0 || offset < 0 || limit < 1 || !has_items {
+        return Err(JsError.InvalidResponse("incomplete JetStream page"))
+    }
+    for i in 0..items.len() {
+        let name = name_of(items.iter_get(i))
+        let mut seen = false
+        for j in 0..names.len() {
+            if names.iter_get(j) == name { seen = true }
+        }
+        if !seen { names.push(name) }
+    }
+    for i in 0..missing.len() {
+        let name = missing.iter_get(i)
+        let mut seen = false
+        for j in 0..names.len() {
+            if names.iter_get(j) == name { seen = true }
+        }
+        if !seen { names.push(name) }
+    }
+    let expected = if requested > total { total } else { requested }
+    let scanned = names.len()
+    let empty_terminal = scanned == 0 && total == 0
+    if !empty_terminal && (offset != expected || items.len() > limit || scanned > total - offset ||
+        (scanned == 0 && offset < total)) {
+        return Err(JsError.InvalidResponse("inconsistent JetStream pagination"))
+    }
+    return Ok(JsPage[T] {
+        total: total, offset: offset, limit: limit, items: items, missing: missing,
+        consumed: scanned, release_item: release,
+    })
+}

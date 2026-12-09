@@ -1,0 +1,238 @@
+//! Reassemble deliveries by channel. Wire buffers own queued metadata until read.
+
+package x.amqp
+
+import std.bytes.{ByteBuffer}
+
+pub struct AmqpDelivery {
+    pub channel_id: u16,
+    pub consumer_tag: String,
+    pub delivery_tag: u64,
+    pub redelivered: bool,
+    pub exchange: String,
+    pub routing_key: String,
+    pub content_type: String,
+    pub body: ByteBuffer,
+}
+
+impl AmqpDelivery {
+    pub fn destroy(self) -> void { self.body.destroy() }
+}
+
+struct AmqpContent {
+    header: ByteBuffer,
+    body: ByteBuffer,
+    size: i64,
+}
+
+impl AmqpContent {
+    fn destroy(self) -> void {
+        let header = self.header
+        let body = self.body
+        header.destroy()
+        body.destroy()
+    }
+}
+
+struct AmqpIncoming {
+    method: ByteBuffer,
+    content: Option[AmqpContent],
+}
+
+impl AmqpIncoming {
+    fn byte_count(self) -> i64 {
+        return self.method.len() + match self.content { Some(content) => { content.header.len() + content.size }, None => { 0 } }
+    }
+
+    fn destroy(self) -> void {
+        let method = self.method
+        if let Some(content) = self.content { content.destroy() }
+        method.destroy()
+    }
+
+    fn take_delivery(self, channel: u16) -> Result[AmqpDelivery, AmqpError] {
+        let content = self.content ?? { self.destroy(); return Err(AmqpError.Protocol("missing AMQP content header")) }
+        let delivery = read_amqp_delivery(channel, self.method, content) catch e { self.destroy(); return Err(e) }
+        let method = self.method
+        let header = content.header
+        method.destroy()
+        header.destroy()
+        return Ok(delivery)
+    }
+}
+
+enum AmqpEvent {
+    Delivery(u16, AmqpIncoming),
+    ChannelError(u16, ByteBuffer),
+    ConsumerCancel(u16, ByteBuffer),
+}
+
+impl AmqpEvent {
+    fn destroy(self) -> void {
+        match self {
+            AmqpEvent.Delivery(_, incoming) => { incoming.destroy() },
+            AmqpEvent.ChannelError(_, data) => { data.destroy() },
+            AmqpEvent.ConsumerCancel(_, data) => { data.destroy() },
+        }
+    }
+}
+
+fn amqp_clone(bytes: ByteBuffer) -> Result[ByteBuffer, AmqpError] {
+    return Ok(bytes.slice_owned(0, bytes.len()) catch e { return Err(AmqpError.Bytes(e)) })
+}
+
+fn read_amqp_content_header(data: ByteBuffer) -> Result[u64, AmqpError] {
+    let mut fields = AmqpFields { data: data, pos: 0 }
+    let class_id = try fields.number(2)
+    let weight = try fields.number(2)
+    let size = try fields.number(8)
+    let flags = try fields.number(2)
+    if class_id != 60 || weight != 0 || (flags & 3) != 0 {
+        return Err(AmqpError.Protocol("invalid Basic content header"))
+    }
+    for i in 0..14 {
+        let bit = 15 - i
+        if (flags & ((1 as u64) << (bit as u64))) != 0 {
+            if bit == 13 { try fields.skip_string(4) }
+            else if bit == 12 || bit == 11 { try fields.skip(1) }
+            else if bit == 6 { try fields.skip(8) }
+            else { try fields.skip_string(1) }
+        }
+    }
+    try fields.done()
+    return Ok(size)
+}
+
+fn validate_amqp_deliver(frame: AmqpFrame) -> Result[void, AmqpError] {
+    let mut fields = frame.fields()
+    try fields.skip_string(1)
+    try fields.skip(8)
+    let flags = try fields.number(1)
+    if flags > 1 { return Err(AmqpError.Protocol("invalid Basic.Deliver flags")) }
+    try fields.skip_string(1)
+    try fields.skip_string(1)
+    return fields.done()
+}
+
+fn read_amqp_delivery(channel: u16, method: ByteBuffer, content: AmqpContent) -> Result[AmqpDelivery, AmqpError] {
+    let mut fields = AmqpFields { data: method, pos: 4 }
+    let tag = try fields.string(1)
+    let delivery = try fields.number(8)
+    let redelivered = (try fields.number(1)) == 1
+    let exchange = try fields.string(1)
+    let route = try fields.string(1)
+    let mut properties = AmqpFields { data: content.header, pos: 14 }
+    let flags = amqp_word(content.header, 12, 2)
+    let content_type = if (flags & 32768) != 0 { try properties.string(1) } else { "" }
+    return Ok(AmqpDelivery {
+        channel_id: channel, consumer_tag: tag, delivery_tag: delivery, redelivered: redelivered,
+        exchange: exchange, routing_key: route, content_type: content_type, body: content.body,
+    })
+}
+
+impl AmqpClient {
+    fn consumer_cancel(mut self, frame: AmqpFrame) -> Result[void, AmqpError] {
+        let mut fields = frame.fields()
+        let tag = try fields.string(1)
+        let nowait = try fields.number(1)
+        if nowait > 1 { return Err(AmqpError.Protocol("invalid Basic.Cancel nowait flag")) }
+        try fields.done()
+        if nowait == 0 {
+            let reply = try amqp_method(60, 31)
+            defer reply.destroy()
+            try amqp_shortstr(reply, tag)
+            try self.wire.send_frame(1, frame.channel, reply)
+        }
+        let size = frame.payload.len()
+        if size > self.max_pending_bytes - self.pending_bytes { return Err(AmqpError.DeliveryLimit) }
+        let data = try amqp_clone(frame.payload)
+        self.push_event(AmqpEvent.ConsumerCancel(frame.channel, data)) catch e {
+            data.destroy()
+            return Err(e)
+        }
+        self.pending_bytes += size
+        return Ok(void)
+    }
+
+    fn delivery_frame(mut self, index: i64, frame: AmqpFrame) -> Result[void, AmqpError] {
+        let mut channel = self.channels.iter_get(index)
+        if frame.is_method(60, 60) {
+            if channel.incoming != None { return Err(AmqpError.Protocol("overlapping AMQP deliveries on one channel")) }
+            try validate_amqp_deliver(frame)
+            let size = frame.payload.len()
+            if size > self.max_pending_bytes - self.pending_bytes { return Err(AmqpError.DeliveryLimit) }
+            channel.incoming = Some(AmqpIncoming { method: try amqp_clone(frame.payload), content: None })
+            self.channels.set(index, channel)
+            self.pending_bytes += size
+            return Ok(void)
+        }
+        if frame.is_method(60, 30) { return self.consumer_cancel(frame) }
+        if frame.kind != 2 && frame.kind != 3 { return Err(AmqpError.Protocol("unexpected AMQP channel method")) }
+        let mut incoming = channel.incoming ?? { return Err(AmqpError.Protocol("AMQP content arrived without Basic.Deliver")) }
+        if frame.kind == 2 {
+            if incoming.content != None { return Err(AmqpError.Protocol("duplicate AMQP content header")) }
+            let size = try read_amqp_content_header(frame.payload)
+            let header_size = frame.payload.len()
+            let remaining = self.max_pending_bytes - self.pending_bytes
+            if size > self.max_message_bytes as u64 || header_size > remaining ||
+                size > (remaining - header_size) as u64 {
+                return Err(AmqpError.DeliveryLimit)
+            }
+            let header = try amqp_clone(frame.payload)
+            let body = amqp_buffer(0) catch e { header.destroy(); return Err(e) }
+            incoming.content = Some(AmqpContent { header: header, body: body, size: size as i64 })
+            channel.incoming = Some(incoming)
+            self.channels.set(index, channel)
+            self.pending_bytes += header_size + size as i64
+        } else {
+            let content = incoming.content ?? { return Err(AmqpError.Protocol("AMQP body arrived without content header")) }
+            if frame.payload.is_empty() || frame.payload.len() > content.size - content.body.len() {
+                return Err(AmqpError.Protocol("AMQP body length disagrees with content header"))
+            }
+            try amqp_append(content.body, frame.payload)
+        }
+        let content = incoming.content ?? { return Err(AmqpError.Protocol("missing AMQP content header")) }
+        if content.body.len() == content.size {
+            try self.push_event(AmqpEvent.Delivery(frame.channel, incoming))
+            channel.incoming = None
+            self.channels.set(index, channel)
+        }
+        return Ok(void)
+    }
+
+    fn pop_delivery(mut self) -> Result[AmqpDelivery, AmqpError] {
+        while self.pending.is_empty() {
+            let frame = try self.wire.next_frame()
+            defer frame.destroy()
+            try self.dispatch(frame, None)
+        }
+        let event = self.pending.remove(0) ?? { return Err(AmqpError.Protocol("missing AMQP event")) }
+        match event {
+            AmqpEvent.Delivery(channel, incoming) => {
+                try self.release_pending(incoming.byte_count())
+                return incoming.take_delivery(channel)
+            },
+            AmqpEvent.ChannelError(channel, data) => {
+                defer data.destroy()
+                try self.release_pending(data.len())
+                return Err(try amqp_broker_error(AmqpFrame { kind: 1, channel: channel, payload: data }))
+            },
+            AmqpEvent.ConsumerCancel(channel, data) => {
+                defer data.destroy()
+                let mut fields = AmqpFields { data: data, pos: 4 }
+                let tag = try fields.string(1)
+                try fields.number(1)
+                try fields.done()
+                try self.release_pending(data.len())
+                return Err(AmqpError.ConsumerCancelled(channel, tag))
+            },
+        }
+    }
+
+    // The caller owns the returned body. Completed deliveries are returned in wire completion order.
+    pub fn next_delivery(mut self) -> Result[AmqpDelivery, AmqpError] {
+        if !self.is_open() { return Err(AmqpError.Closed) }
+        let delivery = self.pop_delivery()
+        return self.wire_result(move delivery)
+    }
+}

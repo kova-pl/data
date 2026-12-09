@@ -1,0 +1,480 @@
+//! Loopback AMQP 0-9-1 broker fixtures for the AMQP pool tests.
+
+import std.bytes.{ByteBuffer, Bytes}
+import std.fmt.{fmt_u64}
+import std.text.scan.{byte_at, byte_len}
+import std.net.{NetErr, TcpListener, TcpStream}
+import std.sync.{Completion}
+import std.task.{monotonic_now_ns}
+import std.tls.{TlsErr, TlsServerConfig, TlsStream}
+
+const CERTS: String = "tests/dwu/059/certs/"
+const OFFERED_CHANNEL_MAX: u16 = 3
+const FRAME_MAX: i64 = 131072
+
+pub const SCENARIO_PLAIN: i64 = 1
+pub const SCENARIO_TLS: i64 = 2
+pub const SCENARIO_CONFIRMS: i64 = 3
+pub const SCENARIO_CONFIRMS_CUMULATIVE: i64 = 4
+pub const SCENARIO_CHANNEL_CLOSE: i64 = 5
+pub const SCENARIO_CONNECTION_CLOSE: i64 = 6
+pub const SCENARIO_TRANSPORT_CLOSE: i64 = 7
+pub const SCENARIO_DRAIN: i64 = 8
+pub const SCENARIO_TLS_STALL: i64 = 9
+pub const SCENARIO_MANDATORY_RETURN: i64 = 10
+pub const SCENARIO_DROP_IDLE: i64 = 11
+pub const SCENARIO_MISSED_HEARTBEAT: i64 = 12
+
+pub const ROLE_ACCEPT: i64 = 1
+pub const ROLE_ACCEPT_REPEATED: i64 = 2
+pub const RECONNECT_ITERATIONS: i64 = 2300
+
+pub fn entry_code(scenario: i64, role: i64) -> i64 {
+    return scenario * 10 + role
+}
+
+pub enum MockError {
+    Closed,
+    Protocol,
+    Io,
+}
+
+enum MockStream {
+    Plain(TcpStream),
+    Secure(TlsStream),
+}
+
+struct MockFrame {
+    kind: i64,
+    channel: u16,
+    payload: ByteBuffer,
+}
+
+impl MockFrame {
+    fn destroy(self) -> void { self.payload.destroy() }
+
+    fn is_method(self, class_id: u16, method_id: u16) -> bool {
+        return self.kind == 1 && self.payload.len() >= 4 &&
+            mock_word(self.payload, 0, 2) == class_id as u64 &&
+            mock_word(self.payload, 2, 2) == method_id as u64
+    }
+}
+
+fn mock_buffer(size: i64) -> Result[ByteBuffer, MockError] {
+    return Ok(Bytes.owned_with_capacity(size) catch { return Err(MockError.Io) })
+}
+
+fn mock_write(out: ByteBuffer, value: u64, width: i64) -> Result[void, MockError] {
+    let mut left = width
+    while left > 0 {
+        left -= 1
+        out.push_byte((value >> ((left * 8) as u64)) as u8) catch {
+            return Err(MockError.Io)
+        }
+    }
+    return Ok(void)
+}
+
+fn mock_word(data: ByteBuffer, start: i64, width: i64) -> u64 {
+    let mut value: u64 = 0
+    for index in start..(start + width) {
+        value = (value << 8) | ((data.at(index) ?? 0) as u64)
+    }
+    return value
+}
+
+fn mock_send_all(stream: MockStream, data: ByteBuffer) -> Result[void, MockError] {
+    let mut offset = 0
+    while offset < data.len() {
+        let chunk = data.slice_owned(offset, data.len()) catch { return Err(MockError.Io) }
+        defer chunk.destroy()
+        let sent = match stream {
+            MockStream.Plain(tcp) => tcp.send_bytes(chunk) catch { return Err(MockError.Io) },
+            MockStream.Secure(tls) => tls.send_bytes(chunk) catch { return Err(MockError.Io) },
+        }
+        if sent <= 0 { return Err(MockError.Closed) }
+        offset += sent
+    }
+    return Ok(void)
+}
+
+fn mock_recv_exact(stream: MockStream, size: i64) -> Result[ByteBuffer, MockError] {
+    let out = try mock_buffer(size)
+    errdefer out.destroy()
+    while out.len() < size {
+        let remaining = size - out.len()
+        let chunk = match stream {
+            MockStream.Plain(tcp) => {
+                tcp.recv_owned_bytes(if remaining > 65536 { 65536 } else { remaining })
+                    catch { return Err(MockError.Io) }
+            },
+            MockStream.Secure(tls) => {
+                tls.recv_owned_bytes(if remaining > 65536 { 65536 } else { remaining })
+                    catch { return Err(MockError.Io) }
+            },
+        }
+        defer chunk.destroy()
+        if chunk.is_empty() { return Err(MockError.Closed) }
+        out.append_bytes(chunk) catch { return Err(MockError.Io) }
+    }
+    return Ok(out)
+}
+
+fn mock_write_frame(stream: MockStream, kind: i64, channel: u16,
+    payload: ByteBuffer,
+) -> Result[void, MockError] {
+    let out = try mock_buffer(payload.len() + 8)
+    defer out.destroy()
+    try mock_write(out, kind as u64, 1)
+    try mock_write(out, channel as u64, 2)
+    try mock_write(out, payload.len() as u64, 4)
+    out.append_bytes(payload) catch { return Err(MockError.Io) }
+    try mock_write(out, 206, 1)
+    return mock_send_all(stream, out)
+}
+
+fn mock_read_frame(stream: MockStream) -> Result[MockFrame, MockError] {
+    let header = try mock_recv_exact(stream, 7)
+    defer header.destroy()
+    let kind = mock_word(header, 0, 1) as i64
+    let channel = mock_word(header, 1, 2) as u16
+    let size = mock_word(header, 3, 4) as i64
+    if size > FRAME_MAX - 8 { return Err(MockError.Protocol) }
+    let data = try mock_recv_exact(stream, size + 1)
+    if data.at(size) != Some(206 as u8) {
+        data.destroy()
+        return Err(MockError.Protocol)
+    }
+    data.set_len(size)
+    return Ok(MockFrame { kind: kind, channel: channel, payload: data })
+}
+
+fn mock_method_payload(class_id: u16, method_id: u16) -> Result[ByteBuffer, MockError] {
+    let out = try mock_buffer(16)
+    try mock_write(out, class_id as u64, 2)
+    try mock_write(out, method_id as u64, 2)
+    return Ok(out)
+}
+
+fn mock_send_method(stream: MockStream, channel: u16, class_id: u16,
+    method_id: u16,
+) -> Result[void, MockError] {
+    let payload = try mock_method_payload(class_id, method_id)
+    defer payload.destroy()
+    return mock_write_frame(stream, 1, channel, payload)
+}
+
+fn mock_send_channel_open_ok(stream: MockStream, channel: u16) -> Result[void, MockError] {
+    let payload = try mock_method_payload(20, 11)
+    defer payload.destroy()
+    try mock_write(payload, 0, 4)
+    return mock_write_frame(stream, 1, channel, payload)
+}
+
+fn mock_send_connection_open_ok(stream: MockStream) -> Result[void, MockError] {
+    let payload = try mock_method_payload(10, 41)
+    defer payload.destroy()
+    try mock_write(payload, 0, 1)
+    return mock_write_frame(stream, 1, 0, payload)
+}
+
+fn mock_send_start(stream: MockStream) -> Result[void, MockError] {
+    let payload = try mock_method_payload(10, 10)
+    defer payload.destroy()
+    try mock_write(payload, 0, 1)
+    try mock_write(payload, 9, 1)
+    try mock_write(payload, 0, 4)
+    try mock_write(payload, 5, 4)
+    payload.append_str("PLAIN") catch { return Err(MockError.Io) }
+    try mock_write(payload, 5, 4)
+    payload.append_str("en_US") catch { return Err(MockError.Io) }
+    return mock_write_frame(stream, 1, 0, payload)
+}
+
+fn mock_send_tune(stream: MockStream, heartbeat: u16) -> Result[void, MockError] {
+    let payload = try mock_method_payload(10, 30)
+    defer payload.destroy()
+    try mock_write(payload, OFFERED_CHANNEL_MAX as u64, 2)
+    try mock_write(payload, FRAME_MAX as u64, 4)
+    try mock_write(payload, heartbeat as u64, 2)
+    return mock_write_frame(stream, 1, 0, payload)
+}
+
+fn mock_await_method(stream: MockStream, class_id: u16, method_id: u16,
+) -> Result[void, MockError] {
+    while true {
+        let frame = try mock_read_frame(stream)
+        if frame.kind == 8 {
+            frame.destroy()
+            continue
+        }
+        let matched = frame.is_method(class_id, method_id)
+        frame.destroy()
+        if matched { return Ok(void) }
+        return Err(MockError.Protocol)
+    }
+    return Err(MockError.Closed)
+}
+
+fn mock_handshake(stream: MockStream, heartbeat: u16) -> Result[void, MockError] {
+    let protocol = try mock_recv_exact(stream, 8)
+    defer protocol.destroy()
+    if protocol.len() != 8 || mock_word(protocol, 0, 4) != 0x414d5150 ||
+        mock_word(protocol, 4, 4) != 0x00000901 {
+        return Err(MockError.Protocol)
+    }
+    try mock_send_start(stream)
+    try mock_await_method(stream, 10, 11)
+    try mock_send_tune(stream, heartbeat)
+    try mock_await_method(stream, 10, 31)
+    try mock_await_method(stream, 10, 40)
+    return mock_send_connection_open_ok(stream)
+}
+
+fn mock_consume_publish(stream: MockStream) -> Result[void, MockError] {
+    let header = try mock_read_frame(stream)
+    defer header.destroy()
+    if header.kind != 2 || header.payload.len() < 12 {
+        return Err(MockError.Protocol)
+    }
+    let size = mock_word(header.payload, 4, 8) as i64
+    let mut consumed = 0
+    while consumed < size {
+        let body = try mock_read_frame(stream)
+        defer body.destroy()
+        if body.kind != 3 || body.payload.is_empty() {
+            return Err(MockError.Protocol)
+        }
+        consumed += body.payload.len()
+    }
+    return Ok(void)
+}
+
+fn mock_return_publish(stream: MockStream, channel: u16, tag: u64) -> Result[void, MockError] {
+    let header = try mock_read_frame(stream)
+    defer header.destroy()
+    let data = header.payload
+    let content_type = "text/plain"
+    let id = fmt_u64(tag)
+    let id_offset = 15 + byte_len(content_type)
+    if header.kind != 2 || header.channel != channel || data.len() != id_offset + 1 + byte_len(id) ||
+        mock_word(data, 0, 2) != 60 || mock_word(data, 2, 2) != 0 ||
+        mock_word(data, 12, 2) != 0x8080 || data.at(14) != Some(byte_len(content_type) as u8) ||
+        data.at(id_offset) != Some(byte_len(id) as u8) {
+        return Err(MockError.Protocol)
+    }
+    for index in 0..byte_len(content_type) {
+        if data.at(15 + index) != Some(byte_at(content_type, index) as u8) { return Err(MockError.Protocol) }
+    }
+    for index in 0..byte_len(id) {
+        if data.at(id_offset + 1 + index) != Some(byte_at(id, index) as u8) { return Err(MockError.Protocol) }
+    }
+
+    let returned = try mock_method_payload(60, 50)
+    defer returned.destroy()
+    try mock_write(returned, 312, 2)
+    try mock_write(returned, 8, 1)
+    returned.append_str("NO_ROUTE") catch { return Err(MockError.Io) }
+    try mock_write(returned, 0, 1)
+    try mock_write(returned, 3, 1)
+    returned.append_str("key") catch { return Err(MockError.Io) }
+    try mock_write_frame(stream, 1, channel, returned)
+    try mock_write_frame(stream, 2, channel, data)
+    let mut remaining = mock_word(data, 4, 8)
+    while remaining > 0 {
+        let body = try mock_read_frame(stream)
+        defer body.destroy()
+        let size = body.payload.len() as u64
+        if body.kind != 3 || body.channel != channel || size == 0 || size > remaining {
+            return Err(MockError.Protocol)
+        }
+        try mock_write_frame(stream, 3, channel, body.payload)
+        remaining -= size
+    }
+    return mock_send_ack(stream, channel, tag, false)
+}
+
+fn mock_send_ack(stream: MockStream, channel: u16, delivery_tag: u64,
+    multiple: bool,
+) -> Result[void, MockError] {
+    let payload = try mock_method_payload(60, 80)
+    defer payload.destroy()
+    try mock_write(payload, delivery_tag, 8)
+    try mock_write(payload, if multiple { 1 } else { 0 }, 1)
+    return mock_write_frame(stream, 1, channel, payload)
+}
+
+fn mock_send_channel_close(stream: MockStream, channel: u16) -> Result[void, MockError] {
+    let payload = try mock_method_payload(20, 40)
+    defer payload.destroy()
+    try mock_write(payload, 404, 2)
+    try mock_write(payload, 6, 1)
+    payload.append_str("CLOSED") catch { return Err(MockError.Io) }
+    try mock_write(payload, 0, 2)
+    try mock_write(payload, 0, 2)
+    return mock_write_frame(stream, 1, channel, payload)
+}
+
+fn mock_send_connection_close(stream: MockStream) -> Result[void, MockError] {
+    let payload = try mock_method_payload(10, 50)
+    defer payload.destroy()
+    try mock_write(payload, 320, 2)
+    try mock_write(payload, 8, 1)
+    payload.append_str("SHUTDOWN") catch { return Err(MockError.Io) }
+    try mock_write(payload, 0, 2)
+    try mock_write(payload, 0, 2)
+    return mock_write_frame(stream, 1, 0, payload)
+}
+
+fn mock_abort(stream: MockStream) -> void {
+    match stream {
+        MockStream.Plain(tcp) => {
+            let mut owned = tcp
+            owned.close()
+        },
+        MockStream.Secure(tls) => { tls.abort() },
+    }
+}
+
+fn mock_pause(ms: i64) -> void {
+    let timer = Completion.create()
+    defer timer.destroy()
+    timer.wait_until(monotonic_now_ns() + ms * 1000000) catch {}
+}
+
+fn mock_close_gracefully(stream: MockStream) -> void {
+    match stream {
+        MockStream.Plain(tcp) => {
+            let mut owned = tcp
+            owned.close()
+        },
+        MockStream.Secure(tls) => { tls.close() catch {} },
+    }
+}
+
+fn mock_scenario_confirms(scenario: i64) -> bool {
+    return scenario == SCENARIO_CONFIRMS || scenario == SCENARIO_CONFIRMS_CUMULATIVE ||
+        scenario == SCENARIO_CHANNEL_CLOSE || scenario == SCENARIO_CONNECTION_CLOSE ||
+        scenario == SCENARIO_TRANSPORT_CLOSE
+}
+
+fn mock_serve(stream: MockStream, scenario: i64) -> Result[void, MockError] {
+    try mock_handshake(stream, if scenario == SCENARIO_MISSED_HEARTBEAT { 1 } else { 0 })
+    let mut tags: [256]i64 = [0; 256]
+    while true {
+        let frame = try mock_read_frame(stream)
+        if frame.kind == 8 {
+            frame.destroy()
+            continue
+        }
+        if frame.channel == 0 && frame.is_method(10, 50) {
+            frame.destroy()
+            try mock_send_method(stream, 0, 10, 51)
+            mock_close_gracefully(stream)
+            return Ok(void)
+        }
+        if frame.is_method(20, 10) {
+            let channel = frame.channel
+            frame.destroy()
+            if scenario == SCENARIO_DRAIN && channel == 2 { mock_pause(200) }
+            try mock_send_channel_open_ok(stream, channel)
+            if scenario == SCENARIO_DROP_IDLE {
+                mock_pause(50)
+                mock_abort(stream)
+                return Ok(void)
+            }
+            continue
+        }
+        if frame.is_method(20, 40) {
+            let channel = frame.channel
+            frame.destroy()
+            try mock_send_method(stream, channel, 20, 41)
+            continue
+        }
+        if frame.is_method(85, 10) {
+            let channel = frame.channel
+            frame.destroy()
+            try mock_send_method(stream, channel, 85, 11)
+            continue
+        }
+        if frame.is_method(60, 40) {
+            let channel = frame.channel
+            let mandatory = frame.payload.at(frame.payload.len() - 1) == Some(1 as u8)
+            frame.destroy()
+            let tag = tags[channel as i64] + 1
+            tags[channel as i64] = tag
+            if scenario == SCENARIO_MANDATORY_RETURN {
+                if mandatory {
+                    try mock_return_publish(stream, channel, tag as u64)
+                } else {
+                    try mock_consume_publish(stream)
+                    try mock_send_ack(stream, channel, tag as u64, false)
+                }
+                continue
+            }
+            try mock_consume_publish(stream)
+            if mock_scenario_confirms(scenario) &&
+                scenario != SCENARIO_CHANNEL_CLOSE &&
+                scenario != SCENARIO_CONNECTION_CLOSE &&
+                scenario != SCENARIO_TRANSPORT_CLOSE {
+                if scenario == SCENARIO_CONFIRMS_CUMULATIVE && tag < 2 {
+                    continue
+                }
+                if scenario == SCENARIO_CONFIRMS_CUMULATIVE && tag == 2 {
+                    try mock_send_ack(stream, channel, tag as u64, true)
+                } else if scenario != SCENARIO_CONFIRMS_CUMULATIVE {
+                    try mock_send_ack(stream, channel, tag as u64, false)
+                }
+            }
+            if scenario == SCENARIO_CHANNEL_CLOSE && tag == 1 {
+                try mock_send_channel_close(stream, channel)
+                try mock_await_method(stream, 20, 41)
+            } else if scenario == SCENARIO_CONNECTION_CLOSE && tag == 1 {
+                try mock_send_connection_close(stream)
+                try mock_await_method(stream, 10, 51)
+                mock_close_gracefully(stream)
+                return Ok(void)
+            } else if scenario == SCENARIO_TRANSPORT_CLOSE && tag == 1 {
+                mock_abort(stream)
+                return Ok(void)
+            }
+            continue
+        }
+        frame.destroy()
+        return Err(MockError.Protocol)
+    }
+    return Err(MockError.Closed)
+}
+
+pub fn broker_entry(mode: i64, arg: i64) -> void {
+    let scenario = mode / 10
+    let role = mode % 10
+    let listener = TcpListener { fd: arg, port: 0 }
+    if role == ROLE_ACCEPT_REPEATED {
+        for _iteration in 0..RECONNECT_ITERATIONS { mock_accept(listener, scenario) }
+    } else if role == ROLE_ACCEPT {
+        mock_accept(listener, scenario)
+    }
+}
+
+fn mock_accept(listener: TcpListener, scenario: i64) -> void {
+    let mut tcp = listener.accept() catch { return }
+    if scenario == SCENARIO_TLS_STALL {
+        mock_pause(600)
+        tcp.close()
+        return
+    }
+    let stream: MockStream = if scenario == SCENARIO_TLS {
+        let tls = TlsStream.accept(tcp, TlsServerConfig.create(CERTS + "server.pem",
+            CERTS + "server.key")) catch {
+            tcp.close()
+            return
+        }
+        MockStream.Secure(tls)
+    } else {
+        MockStream.Plain(tcp)
+    }
+    mock_serve(stream, scenario) catch {
+        mock_close_gracefully(stream)
+    }
+}

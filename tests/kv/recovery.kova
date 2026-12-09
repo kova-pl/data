@@ -1,0 +1,494 @@
+package x.kv
+
+import x.kv.recovery
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
+
+enum PowerCut {
+    None,
+    DataBarrier,
+    TornRoot,
+    RootBarrierBeforeFlush,
+    RootBarrierAfterFlush,
+}
+
+// Writes go to pending images, barriers copy them to durable images, and a
+// power cut drops pending images. Tests can expose pending writes to model a
+// reopened file cache.
+struct CrashStore {
+    pending: Vec[ByteBuffer],
+    durable: Vec[ByteBuffer],
+    events: Vec[i64],
+    fault: PowerCut,
+    unreadable: i64,
+    file_pages: i64,
+    visible_pending: bool,
+}
+
+fn copy_image(image: ByteBuffer) -> Result[ByteBuffer, KvErr] {
+    let data = image.slice_owned(0, image.len()) catch { return Err(KvErr.OutOfMemory) }
+    return Ok(data)
+}
+
+fn replace_image(images: Vec[ByteBuffer], id: i64, replacement: ByteBuffer) -> void {
+    let previous = images[id]
+    let _ = images.set(id, replacement)
+    previous.destroy()
+}
+
+fn destroy_images(images: Vec[ByteBuffer]) -> void {
+    for image in images { image.destroy() }
+    images.destroy()
+}
+
+impl CrashStore {
+    fn create(count: i64, fault: PowerCut, unreadable: i64) -> Result[CrashStore, KvErr] {
+        let pending = Vec[ByteBuffer].with_capacity(count)
+        errdefer destroy_images(pending)
+        let durable = Vec[ByteBuffer].with_capacity(count)
+        errdefer destroy_images(durable)
+        for _ in 0..count {
+            pending.push(try new_page_image())
+            durable.push(try new_page_image())
+        }
+        return Ok(CrashStore {
+            pending: pending, durable: durable, events: Vec[i64].create(), fault: fault, unreadable: unreadable,
+            file_pages: count, visible_pending: false,
+        })
+    }
+
+    fn destroy(self) -> void {
+        let pending = self.pending
+        let durable = self.durable
+        let events = self.events
+        destroy_images(pending)
+        destroy_images(durable)
+        events.destroy()
+    }
+
+    fn flush(self) -> Result[void, KvErr] {
+        for id in 0..self.pending.len() { replace_image(self.durable, id, try copy_image(self.pending[id])) }
+        return Ok(void)
+    }
+
+    fn power_off(self) -> Result[void, KvErr] {
+        for id in 0..self.durable.len() { replace_image(self.pending, id, try copy_image(self.durable[id])) }
+        return Ok(void)
+    }
+}
+
+impl PageStore for CrashStore {
+    fn page_size(self) -> i64 { return 4096 }
+    fn page_count(self) -> Result[i64, KvErr] { return Ok(self.file_pages) }
+
+    fn read_page(self, id: PageId) -> Result[ByteBuffer, KvErr] {
+        if id.value == self.unreadable { return Err(KvErr.Io) }
+        let images = if self.visible_pending { self.pending } else { self.durable }
+        let data = images.get(id.value) ?? { return Err(KvErr.Corrupt) }
+        return copy_image(data)
+    }
+
+    fn write_page(self, id: PageId, data: ByteBuffer) -> Result[void, KvErr] {
+        self.events.push(id.value)
+        if id.value < 2 && self.fault == PowerCut.TornRoot {
+            let torn = data.slice_owned(0, 23) catch { return Err(KvErr.OutOfMemory) }
+            replace_image(self.durable, id.value, torn)
+            return Err(KvErr.Io)
+        }
+        replace_image(self.pending, id.value, try copy_image(data))
+        return Ok(void)
+    }
+
+    fn sync(self) -> Result[void, KvErr] {
+        self.events.push(-1)
+        let first = self.events.len() == 1
+        if (first && self.fault == PowerCut.DataBarrier) ||
+            (!first && self.fault == PowerCut.RootBarrierBeforeFlush) {
+            return Err(KvErr.Io)
+        }
+        try self.flush()
+        if !first && self.fault == PowerCut.RootBarrierAfterFlush { return Err(KvErr.Io) }
+        return Ok(void)
+    }
+}
+
+fn crash_view(store: CrashStore) -> dyn RecoveryPageView {
+    let pages: dyn PageStore = store
+    return PageStoreRecoveryView { store: pages }
+}
+
+fn stage_root(store: CrashStore, tx: i64, root: i64) -> Result[void, KvErr] {
+    let image = try write_superblock(CommitRoot.create(tx, PageId.create(root), store.pending.len()), MAX_PAGE_COUNT)
+    replace_image(store.pending, tx % 2, image)
+    return Ok(void)
+}
+
+fn leaf_image(first: i64, count: i64) -> Result[ByteBuffer, KvErr] {
+    let image = try new_page_image()
+    errdefer image.destroy()
+    try set_page_word(image, 4, 4, count as u64)
+    for index in 0..count {
+        let cell = 16 + 80 * index
+        try set_page_word(image, cell, 4, 1)
+        try set_page_word(image, cell + 16, 1, (first + index) as u64)
+    }
+    try seal_page_image(image)
+    return Ok(image)
+}
+
+fn seed_previous(store: CrashStore) -> Result[void, KvErr] {
+    replace_image(store.pending, 2, try leaf_image(1, 1))
+    try stage_root(store, 1, 2)
+    try store.flush()
+    return Ok(void)
+}
+
+fn expect_generation(pages: dyn RecoveryPageView, tx: i64, page: i64) -> Result[void, KvErr] {
+    let selected = (try validate_root_pair_in_view(pages)) ?? { return Err(KvErr.Corrupt) }
+    assert_eq(selected.slot(), tx % 2)
+    assert_eq(selected.descriptor().tx_id, tx)
+    assert_eq(selected.descriptor().root_page.value, page)
+    return Ok(void)
+}
+
+fn publication_outcome(fault: PowerCut, tx: i64) -> Result[void, KvErr] {
+    let store = try CrashStore.create(6, fault, -1)
+    defer store.destroy()
+    try seed_previous(store)
+    replace_image(store.pending, 3, try leaf_image(2, 1))
+    let result = publish_page_root(store, CommitRoot.create(2, PageId.create(3), 6))
+    if fault == PowerCut.DataBarrier {
+        assert(match result { Err(KvErr.Io) => true, _ => false })
+        assert_eq(store.events.len(), 1)
+    } else {
+        assert_eq(store.events[1], 0)
+        if fault == PowerCut.None {
+            try result
+        } else {
+            assert(match result { Err(KvErr.CommitUncertain) => true, _ => false })
+        }
+        if fault == PowerCut.TornRoot {
+            assert_eq(store.events.len(), 2)
+        } else {
+            assert_eq(store.events.len(), 3)
+            assert_eq(store.events[2], -1)
+        }
+    }
+    assert_eq(store.events[0], -1)
+    try store.power_off()
+    assert_eq(page_byte(store.durable[2], 32) as i64, 1)
+    try expect_generation(crash_view(store), tx, if tx == 1 { 2 } else { 3 })
+    return Ok(void)
+}
+
+fn check_pending_root_adoption() -> Result[void, KvErr] {
+    let mut store = try CrashStore.create(6, PowerCut.RootBarrierBeforeFlush, -1)
+    defer store.destroy()
+    try seed_previous(store)
+    replace_image(store.pending, 3, try leaf_image(2, 1))
+    let result = publish_page_root(store, CommitRoot.create(2, PageId.create(3), 6))
+    assert(match result { Err(KvErr.CommitUncertain) => true, _ => false })
+
+    // The failed root barrier left the new slot readable through the cache.
+    store.visible_pending = true
+    store.fault = PowerCut.None
+    store.events.clear()
+    let recovered = try recover_page_sets(store)
+    defer recovered.destroy()
+    assert_eq(recovered.current.descriptor().tx_id, 2)
+    assert_eq(recovered.current.descriptor().root_page.value, 3)
+    assert_eq(store.events.len(), 1)
+    assert_eq(store.events[0], -1)
+
+    try store.power_off()
+    try expect_generation(crash_view(store), 2, 3)
+    return Ok(void)
+}
+
+fn check_initial_and_errors() -> Result[void, KvErr] {
+    let initial = try CrashStore.create(1, PowerCut.None, -1)
+    defer initial.destroy()
+    let root = CommitRoot.create(0, PageId.create(0), 2)
+    replace_image(initial.durable, 0, try write_superblock(root, 2))
+    try expect_generation(crash_view(initial), 0, 0)
+    let missing = try validate_root_in_view(crash_view(initial), 1)
+    assert(match missing { None => true, _ => false })
+
+    let store = try CrashStore.create(6, PowerCut.None, -1)
+    defer store.destroy()
+    assert(match validate_root_pair_in_view(crash_view(store)) { Err(KvErr.Corrupt) => true, _ => false })
+    try seed_previous(store)
+    try stage_root(store, 2, 0)
+    try store.flush()
+    for slot in 0..2 {
+        let image = store.durable[slot]
+        try set_page_word(image, 8, 4, 2)
+        try seal_page_image(image)
+        assert(match validate_root_pair_in_view(crash_view(store)) {
+            Err(KvErr.UnsupportedVersion) => true,
+            _ => false,
+        })
+        try set_page_word(image, 8, 4, 1)
+        try seal_page_image(image)
+    }
+
+    let unreadable = try CrashStore.create(6, PowerCut.None, 1)
+    defer unreadable.destroy()
+    try stage_root(unreadable, 2, 0)
+    try unreadable.flush()
+    assert(match validate_root_pair_in_view(crash_view(unreadable)) { Err(KvErr.Io) => true, _ => false })
+    return Ok(void)
+}
+
+fn check_branch_graph() -> Result[void, KvErr] {
+    let store = try CrashStore.create(7, PowerCut.None, -1)
+    defer store.destroy()
+    try seed_previous(store)
+    let branch = try new_page_image()
+    defer branch.destroy()
+    try set_page_word(branch, 0, 4, 1)
+    try set_page_word(branch, 4, 4, 2)
+    try set_page_word(branch, 16, 8, 4)
+    try set_page_word(branch, 24, 8, 4)
+    try set_page_word(branch, 32, 8, 5)
+    try set_page_word(branch, 40, 8, 5)
+    try seal_page_image(branch)
+    replace_image(store.pending, 3, try copy_image(branch))
+    replace_image(store.pending, 4, try leaf_image(0, 24))
+    replace_image(store.pending, 5, try leaf_image(24, 24))
+    try stage_root(store, 2, 3)
+    try store.flush()
+    let view = crash_view(store)
+    try expect_generation(view, 2, 3)
+
+    let durable_branch = store.durable[3]
+    // Reseal each mutation so checksum success cannot mask graph errors.
+    for invalid_id in [3, 4, 6, 7] {
+        try set_page_word(durable_branch, 32, 8, invalid_id as u64)
+        try set_page_word(durable_branch, 40, 8, invalid_id as u64)
+        try seal_page_image(durable_branch)
+        try expect_generation(view, 1, 2)
+    }
+    try set_page_word(durable_branch, 32, 8, 5)
+    try set_page_word(durable_branch, 40, 8, 4)
+    try seal_page_image(durable_branch)
+    try expect_generation(view, 1, 2)
+    try set_page_word(durable_branch, 40, 8, 5)
+    try set_page_word(durable_branch, 0, 4, 2)
+    try seal_page_image(durable_branch)
+    try expect_generation(view, 1, 2)
+    try set_page_word(durable_branch, 0, 4, 1)
+    try seal_page_image(durable_branch)
+    replace_image(store.durable, 5, try leaf_image(23, 24))
+    try expect_generation(view, 1, 2)
+    replace_image(store.durable, 5, try leaf_image(24, 24))
+    try set_page_word(store.durable[5], 4091, 1, 255)
+    try expect_generation(view, 1, 2)
+
+    replace_image(store.durable, 5, try leaf_image(24, 24))
+    // A COW generation can share a leaf with its fallback. Retiring the
+    // fallback must never make the shared leaf available for reuse.
+    replace_image(store.pending, 1, try write_superblock(CommitRoot.create(1, PageId.create(4), 7), 7))
+    try store.flush()
+    let recovered = try recover_page_sets(store)
+    defer recovered.destroy()
+    assert_eq(recovered.current.descriptor().tx_id, 2)
+    assert_eq(recovered.retired.len(), 0)
+    assert_eq(recovered.free.len(), 2)
+    assert_eq(recovered.free[0].start, 2)
+    assert_eq(recovered.free[0].end, 3)
+    assert_eq(recovered.free[1].start, 6)
+    assert_eq(recovered.free[1].end, 7)
+    return Ok(void)
+}
+
+fn check_overflow_and_recovered_sets() -> Result[void, KvErr] {
+    let store = try CrashStore.create(7, PowerCut.None, -1)
+    defer store.destroy()
+    try seed_previous(store)
+    let leaf = try new_page_image()
+    defer leaf.destroy()
+    try set_page_word(leaf, 4, 4, 2)
+    try set_page_word(leaf, 16, 4, 65)
+    try set_page_word(leaf, 24, 8, 4)
+    try set_page_word(leaf, 96, 4, 65)
+    try set_page_word(leaf, 104, 8, 5)
+    try seal_page_image(leaf)
+    replace_image(store.pending, 3, try copy_image(leaf))
+    for id in 4..6 {
+        let overflow = try new_page_image()
+        defer overflow.destroy()
+        try set_page_word(overflow, 0, 4, 0xffffffff)
+        try set_page_word(overflow, 4, 4, 1)
+        try set_page_word(overflow, 16, 1, (id + 124) as u64)
+        try seal_page_image(overflow)
+        replace_image(store.pending, id, try copy_image(overflow))
+    }
+    try stage_root(store, 2, 3)
+    try store.flush()
+    try expect_generation(crash_view(store), 2, 3)
+    let recovered = try recover_page_sets(store)
+    defer recovered.destroy()
+    assert_eq(recovered.current.descriptor().tx_id, 2)
+    assert_eq(recovered.free.len(), 1)
+    assert_eq(recovered.free[0].start, 6)
+    assert_eq(recovered.free[0].end, 7)
+    assert_eq(recovered.retired.len(), 1)
+    assert_eq(recovered.retired[0].id, 2)
+    assert_eq(recovered.retired[0].retired_tx, 2)
+
+    // The inline key prefixes match. A duplicate in overflow invalidates
+    // the entire newer generation, including its otherwise valid pages.
+    try set_page_word(store.durable[5], 16, 1, 128)
+    try seal_page_image(store.durable[5])
+    try store.power_off()
+    try expect_generation(crash_view(store), 1, 2)
+    store.events.clear()
+    let fallback = try recover_page_sets(store)
+    defer fallback.destroy()
+    assert_eq(fallback.current.descriptor().tx_id, 1)
+    assert_eq(fallback.retired.len(), 0)
+    assert_eq(fallback.free.len(), 1)
+    assert_eq(fallback.free[0].start, 3)
+    assert_eq(fallback.free[0].end, 7)
+    assert_eq(store.events.len(), 2)
+    assert_eq(store.events[0], 0)
+    assert_eq(store.events[1], -1)
+    for offset in 0..PAGE_SIZE { assert_eq(page_byte(store.durable[0], offset) as i64, 0) }
+
+    let failing = try CrashStore.create(7, PowerCut.RootBarrierBeforeFlush, -1)
+    defer failing.destroy()
+    try seed_previous(failing)
+    try stage_root(failing, 2, 3)
+    try failing.flush()
+    match recover_page_sets(failing) {
+        Ok(unexpected) => { unexpected.destroy(); assert(false) },
+        Err(err) => assert(err == KvErr.Io),
+    }
+    assert_eq(failing.events.len(), 2)
+    assert_eq(page_word(failing.durable[0], 16, 8) as i64, 2)
+    try failing.power_off()
+    try expect_generation(crash_view(failing), 1, 2)
+    return Ok(void)
+}
+
+fn check_sparse_file_recovery() -> Result[void, KvErr] {
+    let mut store = try CrashStore.create(5, PowerCut.TornRoot, -1)
+    defer store.destroy()
+    try seed_previous(store)
+
+    // Model a 1 TiB extension without materializing its page images.
+    store.file_pages += 1099511627776 / PAGE_SIZE
+    replace_image(store.pending, 4, try leaf_image(2, 1))
+    let staged = CommitRoot.create(2, PageId.create(4), store.file_pages)
+    assert(match publish_page_root(store, staged) { Err(KvErr.CommitUncertain) => true, _ => false })
+    try store.power_off()
+
+    store.fault = PowerCut.None
+    store.events.clear()
+    let recovered = try recover_page_sets(store)
+    defer recovered.destroy()
+    assert_eq(recovered.current.descriptor().tx_id, 1)
+    assert_eq(recovered.current.descriptor().page_count, 5)
+    assert_eq(recovered.page_count, store.file_pages)
+    assert_eq(recovered.retired.len(), 0)
+    assert_eq(recovered.free.len(), 1)
+    assert_eq(recovered.free[0].start, 3)
+    assert_eq(recovered.free[0].end, store.file_pages)
+    assert_eq(store.events.len(), 2)
+    assert_eq(store.events[0], 0)
+    assert_eq(store.events[1], -1)
+
+    // A later publication can include the same sparse space in its bound.
+    try publish_page_root(store, staged)
+    store.events.clear()
+    let published = try recover_page_sets(store)
+    defer published.destroy()
+    assert_eq(published.current.descriptor().tx_id, 2)
+    assert_eq(published.current.descriptor().page_count, store.file_pages)
+    assert_eq(published.retired.len(), 1)
+    assert_eq(published.retired[0].id, 2)
+    assert_eq(published.retired[0].retired_tx, 2)
+    assert_eq(published.free.len(), 2)
+    assert_eq(published.free[0].start, 3)
+    assert_eq(published.free[0].end, 4)
+    assert_eq(published.free[1].start, 5)
+    assert_eq(published.free[1].end, store.file_pages)
+    assert_eq(store.events.len(), 1)
+    assert_eq(store.events[0], -1)
+    return Ok(void)
+}
+
+fn check_overflow_chain() -> Result[void, KvErr] {
+    let store = try CrashStore.create(14, PowerCut.None, -1)
+    defer store.destroy()
+    try seed_previous(store)
+    let leaf = try leaf_image(2, 1)
+    defer leaf.destroy()
+    try set_page_word(leaf, 20, 4, (63 + 9 * 4076) as u64)
+    try set_page_word(leaf, 24, 8, 4)
+    try seal_page_image(leaf)
+    replace_image(store.pending, 3, try copy_image(leaf))
+    for id in 4..13 {
+        let overflow = try new_page_image()
+        defer overflow.destroy()
+        try set_page_word(overflow, 0, 4, 0xffffffff)
+        try set_page_word(overflow, 4, 4, 4076)
+        try set_page_word(overflow, 8, 8, (if id < 12 { id + 1 } else { 0 }) as u64)
+        try seal_page_image(overflow)
+        replace_image(store.pending, id, try copy_image(overflow))
+    }
+    try stage_root(store, 2, 3)
+    try store.flush()
+    let view = crash_view(store)
+    try expect_generation(view, 2, 3)
+    let last = store.durable[12]
+    try set_page_word(last, 4, 4, 4075)
+    try seal_page_image(last)
+    try expect_generation(view, 1, 2)
+    try set_page_word(last, 4, 4, 4076)
+    try seal_page_image(last)
+    try set_page_word(store.durable[11], 8, 8, 4)
+    try seal_page_image(store.durable[11])
+    try expect_generation(view, 1, 2)
+    return Ok(void)
+}
+
+@test("publication barriers recover one complete generation at every cut")
+fn __test_tests_kv_recovery_0_16() -> void {
+    publication_outcome(PowerCut.DataBarrier, 1) catch { assert(false) }
+    publication_outcome(PowerCut.TornRoot, 1) catch { assert(false) }
+    publication_outcome(PowerCut.RootBarrierBeforeFlush, 1) catch { assert(false) }
+    publication_outcome(PowerCut.RootBarrierAfterFlush, 2) catch { assert(false) }
+    publication_outcome(PowerCut.None, 2) catch { assert(false) }
+}
+
+@test("recovery makes a cached winning root durable before adoption")
+fn __test_tests_kv_recovery_0_17() -> void {
+    check_pending_root_adoption() catch { assert(false) }
+}
+
+@test("recovery accepts the empty root and propagates incompatible versions and I/O")
+fn __test_tests_kv_recovery_0_18() -> void {
+    check_initial_and_errors() catch { assert(false) }
+}
+
+@test("recovery checks every descendant, child level, distinct reachability, fences and order")
+fn __test_tests_kv_recovery_0_19() -> void {
+    check_branch_graph() catch { assert(false) }
+}
+
+@test("overflow keys participate in ordering and rejected roots are invalidated before reuse")
+fn __test_tests_kv_recovery_0_20() -> void {
+    check_overflow_and_recovered_sets() catch { assert(false) }
+}
+
+@test("recovery represents a sparse file extension as free ranges across a torn root")
+fn __test_tests_kv_recovery_0_21() -> void {
+    check_sparse_file_recovery() catch { assert(false) }
+}
+
+@test("recovery verifies the exact length and distinct pages of multi-page overflow chains")
+fn __test_tests_kv_recovery_0_22() -> void {
+    check_overflow_chain() catch { assert(false) }
+}

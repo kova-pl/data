@@ -1,0 +1,448 @@
+//! Credit-bounded multipart S3 object writer with deterministic abort cleanup.
+
+package x.s3.stream_io
+
+import cancel
+import types
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.task.{with_cancel_shield}
+
+import x.s3.{S3Client, S3Error, CompletedPart}
+
+@unique
+pub struct Writer {
+    client: S3Client,
+    bucket: String,
+    key: String,
+    upload_id: Option[String],
+    buffer: Option[ByteBuffer],
+    config: WriterConfig,
+    cancel: Option[CancelToken],
+    parts: [1000]CompletedPart,
+    parts_len: i64,
+    state: StreamState,
+    canceled: bool,
+    closed: bool,
+    paused: bool,
+    bytes_accepted: i64,
+    bytes_uploaded: i64,
+    parts_uploaded: i64,
+    peak_buffered: i64,
+    peak_inflight: i64,
+    window_yields: i64,
+    uploads_started: i64,
+    uploads_closed: i64,
+    cleanup_aborts: i64,
+    cleanup_errors: i64,
+    released_buffers: i64,
+    cleanup_reason: Option[CleanupReason],
+    upload_active: bool,
+}
+
+impl Writer {
+    pub fn create(client: S3Client, bucket: String, key: String, content_type: String,
+        config: WriterConfig,
+    ) -> Result[Writer, StreamError] {
+        return stream_writer_create(client, bucket, key, content_type, config, None)
+    }
+
+    pub fn create_with_cancel(client: S3Client, bucket: String, key: String, content_type: String,
+        config: WriterConfig, cancel: CancelToken,
+    ) -> Result[Writer, StreamError] {
+        return stream_writer_create(client, bucket, key, content_type, config, Some(cancel))
+    }
+
+    pub fn part_size(self) -> i64 { return self.config.part_size }
+    pub fn high_water_mark(self) -> i64 { return self.config.high_water_mark }
+    pub fn max_parts(self) -> i64 { return self.config.max_parts }
+    pub fn state(self) -> StreamState { return self.state }
+    pub fn canceled(self) -> bool { return self.canceled }
+    pub fn is_paused(self) -> bool { return self.paused }
+    pub fn upload_id(self) -> Option[String] { return self.upload_id }
+
+    pub fn buffered(self) -> i64 {
+        if let Some(data) = self.buffer { return data.len() }
+        return 0
+    }
+
+    pub fn credit(self) -> i64 {
+        return self.config.high_water_mark - self.buffered()
+    }
+
+    pub fn pause(mut self) -> void {
+        self.paused = true
+    }
+
+    pub fn resume(mut self) -> void {
+        self.paused = false
+    }
+
+    pub fn cancel(mut self) -> Result[void, StreamError] {
+        if self.closed || self.state != StreamState.Open { return Ok(void) }
+        self.canceled = true
+        self.state = StreamState.Canceled
+        return self.cleanup(CleanupReason.Canceled)
+    }
+
+    // A cooperative window yield accepts at most the credit available at entry.
+    // Callers resume with the unconsumed tail after consuming the returned credit.
+    pub fn write(mut self, src: ByteBuffer) -> Result[WriteResult, StreamError] {
+        try self.check_open()
+        let available = self.credit()
+        if self.paused || available <= 0 {
+            return Ok(WriteResult {
+                accepted: 0,
+                remaining: src.len(),
+                credit: available,
+                yielded_parts: 0,
+                stalled: self.paused || src.len() > 0,
+            })
+        }
+        let window = available
+        let mut accepted = 0
+        let mut yielded = 0
+        while accepted < src.len() && accepted < window {
+            try self.check_open()
+            if self.parts_len >= self.config.max_parts {
+                let error = StreamError.Invalid("multipart part limit reached")
+                match self.cleanup(CleanupReason.Failed) {
+                    Ok(_) => {},
+                    Err(_) => {},
+                }
+                self.state = StreamState.Failed
+                return Err(error)
+            }
+            let room = self.config.part_size - self.buffered()
+            let window_room = window - accepted
+            let source_room = src.len() - accepted
+            let take = if room < window_room {
+                if room < source_room { room } else { source_room }
+            } else if window_room < source_room {
+                window_room
+            } else {
+                source_room
+            }
+            if take <= 0 { break }
+            let part = src.slice(accepted, accepted + take) catch e {
+                match self.cleanup(CleanupReason.Failed) {
+                    Ok(_) => {},
+                    Err(_) => {},
+                }
+                self.state = StreamState.Failed
+                return Err(StreamError.Bytes(e))
+            }
+            defer part.destroy()
+            let buffer = match self.buffer {
+                Some(data) => data,
+                None => {
+                    self.state = StreamState.Failed
+                    return Err(StreamError.Closed)
+                },
+            }
+            buffer.append_bytes(part) catch e {
+                match self.cleanup(CleanupReason.Failed) {
+                    Ok(_) => {},
+                    Err(_) => {},
+                }
+                self.state = StreamState.Failed
+                return Err(StreamError.Bytes(e))
+            }
+            accepted += take
+            self.bytes_accepted += take
+            let buffered = self.buffered()
+            if buffered > self.peak_buffered { self.peak_buffered = buffered }
+            if buffered == self.config.part_size {
+                match self.upload_part() {
+                    Ok(uploaded) => {
+                        if uploaded { yielded += 1 }
+                    },
+                    Err(e) => { return Err(e) },
+                }
+            }
+        }
+        let remaining = src.len() - accepted
+        if remaining > 0 { self.window_yields += 1 }
+        return Ok(WriteResult {
+            accepted: accepted,
+            remaining: remaining,
+            credit: self.credit(),
+            yielded_parts: yielded,
+            stalled: accepted == 0 && src.len() > 0,
+        })
+    }
+
+    fn check_open(mut self) -> Result[void, StreamError] {
+        if self.state == StreamState.Canceled { return Err(StreamError.Canceled) }
+        if self.closed || self.state != StreamState.Open { return Err(StreamError.Closed) }
+        if stream_cancel_requested(self.cancel) {
+            match self.cancel() {
+                Ok(_) => {},
+                Err(_) => {},
+            }
+            return Err(StreamError.Canceled)
+        }
+        return Ok(void)
+    }
+
+    fn upload_part(mut self) -> Result[bool, StreamError] {
+        let length = self.buffered()
+        if length == 0 { return Ok(false) }
+        try self.check_open()
+        if self.parts_len >= self.config.max_parts {
+            let error = StreamError.Invalid("multipart part limit reached")
+            match self.cleanup(CleanupReason.Failed) {
+                Ok(_) => {},
+                Err(_) => {},
+            }
+            self.state = StreamState.Failed
+            return Err(error)
+        }
+        let upload_id = match self.upload_id {
+            Some(id) => id,
+            None => {
+                let error = StreamError.Closed
+                self.state = StreamState.Failed
+                return Err(error)
+            },
+        }
+        let part_number = self.parts_len + 1
+        self.upload_active = true
+        self.peak_inflight = 1
+        self.uploads_started += 1
+        let buffer = match self.buffer {
+            Some(data) => data,
+            None => { return Err(StreamError.Closed) },
+        }
+        let result = self.client.upload_part(self.bucket, self.key, upload_id, part_number, buffer)
+        self.upload_active = false
+        self.uploads_closed += 1
+        match result {
+            Ok(part) => {
+                self.parts[self.parts_len] = part
+                self.parts_len += 1
+                self.parts_uploaded += 1
+                self.bytes_uploaded += length
+                buffer.clear()
+                try self.check_open()
+                return Ok(true)
+            },
+            Err(e) => {
+                try self.check_open()
+                let error = StreamError.S3(e)
+                match self.cleanup(CleanupReason.Failed) {
+                    Ok(_) => {},
+                    Err(_) => {},
+                }
+                self.state = StreamState.Failed
+                return Err(error)
+            },
+        }
+    }
+
+    pub fn finish(mut self) -> Result[UploadSummary, StreamError] {
+        try self.check_open()
+        if self.buffered() > 0 {
+            match self.upload_part() {
+                Ok(_) => {},
+                Err(e) => { return Err(e) },
+            }
+        }
+        if self.parts_len == 0 {
+            let error = StreamError.Invalid("multipart upload has no parts")
+            match self.cleanup(CleanupReason.Failed) {
+                Ok(_) => {},
+                Err(_) => {},
+            }
+            self.state = StreamState.Failed
+            return Err(error)
+        }
+        try self.check_open()
+        let upload_id = match self.upload_id {
+            Some(id) => id,
+            None => { return Err(StreamError.Closed) },
+        }
+        let result = self.client.complete_multipart_upload(self.bucket, self.key, upload_id,
+            self.parts[0..self.parts_len],
+        )
+        match result {
+            Ok(done) => {
+                let summary = UploadSummary {
+                    location: done.location,
+                    bucket: done.bucket,
+                    key: done.key,
+                    etag: done.etag,
+                    parts: self.parts_uploaded,
+                    bytes_uploaded: self.bytes_uploaded,
+                }
+                self.upload_id = None
+                self.state = StreamState.Completed
+                self.cleanup_reason = Some(CleanupReason.Completed)
+                self.release_buffer()
+                return Ok(summary)
+            },
+            Err(e) => {
+                let error = StreamError.S3(e)
+                match self.cleanup(CleanupReason.Failed) {
+                    Ok(_) => {},
+                    Err(_) => {},
+                }
+                self.state = StreamState.Failed
+                return Err(error)
+            },
+        }
+    }
+
+    pub fn abort(mut self) -> Result[void, StreamError] {
+        if self.state == StreamState.Open {
+            self.state = StreamState.Aborted
+            return self.cleanup(CleanupReason.Aborted)
+        }
+        if self.upload_id == None { return Ok(void) }
+        return self.cleanup(self.cleanup_reason ?? CleanupReason.Aborted)
+    }
+
+    fn cleanup(mut self, reason: CleanupReason) -> Result[void, StreamError] {
+        self.parts_len = 0
+        self.release_buffer()
+        self.cleanup_reason = Some(reason)
+        if let Some(id) = self.upload_id {
+            self.upload_active = true
+            self.peak_inflight = 1
+            self.uploads_started += 1
+            let result = stream_shielded_abort(self.client, self.bucket, self.key, id)
+            self.upload_active = false
+            self.uploads_closed += 1
+            self.cleanup_aborts += 1
+            result catch e {
+                self.cleanup_errors += 1
+                return Err(e)
+            }
+            self.upload_id = None
+        }
+        return Ok(void)
+    }
+
+    fn release_buffer(mut self) -> void {
+        if let Some(buffer) = self.buffer {
+            buffer.destroy()
+            self.buffer = None
+            self.released_buffers += 1
+        }
+    }
+
+    pub fn stats(self) -> WriterStats {
+        let pending = if self.state == StreamState.Open && self.upload_id != None { self.parts_len } else { 0 }
+        return WriterStats {
+            state: self.state,
+            part_size: self.config.part_size,
+            high_water_mark: self.config.high_water_mark,
+            max_inflight: self.config.max_inflight,
+            max_parts: self.config.max_parts,
+            buffered: self.buffered(),
+            credit: self.credit(),
+            bytes_accepted: self.bytes_accepted,
+            bytes_uploaded: self.bytes_uploaded,
+            parts_uploaded: self.parts_uploaded,
+            parts_pending: pending,
+            peak_buffered: self.peak_buffered,
+            peak_inflight: self.peak_inflight,
+            window_yields: self.window_yields,
+            uploads_started: self.uploads_started,
+            uploads_closed: self.uploads_closed,
+            cleanup_aborts: self.cleanup_aborts,
+            cleanup_errors: self.cleanup_errors,
+            released_buffers: self.released_buffers,
+            canceled: self.canceled,
+            completed: self.state == StreamState.Completed,
+            aborted: self.state == StreamState.Aborted,
+            closed: self.closed,
+            upload_active: self.upload_active,
+            upload_id_present: self.upload_id != None,
+            cleanup_reason: self.cleanup_reason,
+        }
+    }
+
+    pub fn close(mut self) -> Result[void, StreamError] {
+        self.closed = true
+        return self.abort()
+    }
+
+    // Best-effort idempotent release for defer/error paths.
+    pub fn destroy(self) -> void {
+        if let Some(buffer) = self.buffer { buffer.destroy() }
+        if let Some(id) = self.upload_id {
+            match stream_shielded_abort(self.client, self.bucket, self.key, id) {
+                Ok(_) => {},
+                Err(_) => {},
+            }
+        }
+    }
+}
+
+fn stream_writer_create(client: S3Client, bucket: String, key: String, content_type: String,
+    config: WriterConfig, cancel: Option[CancelToken],
+) -> Result[Writer, StreamError] {
+    try stream_validate_writer_config(config)
+    if key == "" { return Err(StreamError.Invalid("object key is empty")) }
+    if stream_cancel_requested(cancel) { return Err(StreamError.Canceled) }
+    let buffer = Bytes.owned_with_capacity(config.part_size) catch e { return Err(StreamError.Bytes(e)) }
+    let upload_id = client.create_multipart_upload(bucket, key, content_type) catch e {
+        buffer.destroy()
+        return Err(StreamError.S3(e))
+    }
+    if stream_cancel_requested(cancel) {
+        buffer.destroy()
+        match stream_shielded_abort(client, bucket, key, upload_id) {
+            Ok(_) => {},
+            Err(_) => {},
+        }
+        return Err(StreamError.Canceled)
+    }
+    return Ok(Writer {
+        client: client,
+        bucket: bucket,
+        key: key,
+        upload_id: Some(upload_id),
+        buffer: Some(buffer),
+        config: config,
+        cancel: cancel,
+        parts: [CompletedPart { part_number: 0, etag: "" }; 1000],
+        parts_len: 0,
+        state: StreamState.Open,
+        canceled: false,
+        closed: false,
+        paused: false,
+        bytes_accepted: 0,
+        bytes_uploaded: 0,
+        parts_uploaded: 0,
+        peak_buffered: 0,
+        peak_inflight: 0,
+        window_yields: 0,
+        uploads_started: 0,
+        uploads_closed: 0,
+        cleanup_aborts: 0,
+        cleanup_errors: 0,
+        released_buffers: 0,
+        cleanup_reason: None,
+        upload_active: false,
+    })
+}
+
+fn stream_shielded_abort(client: S3Client, bucket: String, key: String,
+    upload_id: String,
+) -> Result[void, StreamError] {
+    let result = with_cancel_shield[Result[void, S3Error]](5000, || {
+        return client.abort_multipart_upload(bucket, key, upload_id)
+    },
+    )
+    return match result {
+        Ok(_) => { Ok(void) },
+        Err(e) => {
+            if let S3Error.Service(status, code, _) = e {
+                if status == 404 && code == "NoSuchUpload" { return Ok(void) }
+            }
+            Err(StreamError.S3(e))
+        },
+    }
+}

@@ -1,0 +1,189 @@
+//! RFC 9562 UUIDs in canonical network byte order.
+
+package x.sql
+
+import std.bytes.{ByteBuffer, Bytes}
+import std.rand.{Csprng}
+import std.text.{byte_at}
+import std.time.{unix_now_ms}
+
+pub enum UuidErr {
+    InvalidLength,
+    InvalidHex,
+    InvalidFormat,
+    InvalidTimestamp,
+    EntropyFailed,
+    OutOfMemory,
+}
+
+pub struct Uuid {
+    high: u64,
+    low: u64,
+}
+
+// Reserves a process-wide timestamp and sequence for live v7 generation.
+extern "c" fn keel_data_uuid_v7_next(unix_ms: i64, seed: u64) -> i64
+
+const UUID_MAX_MILLIS: i64 = 281474976710655
+const UUID_RFC_VARIANT: u64 = 0x8000000000000000
+const UUID_RANDOM_LOW: u64 = 0x3fffffffffffffff
+
+fn uuid_random() -> Result[u64, UuidErr] {
+    let word = Csprng.next_u64() catch { return Err(UuidErr.EntropyFailed) }
+    return Ok(word)
+}
+
+fn uuid_hex(byte: i64) -> i64 {
+    if byte >= 48 && byte <= 57 { return byte - 48 }
+    if byte >= 65 && byte <= 70 { return byte - 55 }
+    if byte >= 97 && byte <= 102 { return byte - 87 }
+    return -1
+}
+
+fn uuid_hyphen(index: i64) -> bool { return index == 8 || index == 13 || index == 18 || index == 23 }
+
+fn uuid_put(out: ByteBuffer, byte: u8) -> Result[void, UuidErr] {
+    out.push_byte(byte) catch { return Err(UuidErr.OutOfMemory) }
+    return Ok(void)
+}
+
+fn uuid_v7_high(unix_ms: i64, rand_a: u64) -> u64 {
+    return ((unix_ms as u64) << 16) | 0x7000 | (rand_a & 0x0fff)
+}
+
+impl Uuid {
+    pub fn nil() -> Uuid { return Uuid { high: 0, low: 0 } }
+
+    pub fn v4() -> Result[Uuid, UuidErr] {
+        let high = try uuid_random()
+        let low = try uuid_random()
+        return Ok(Uuid { high: (high & 0xffffffffffff0fff) | 0x4000, low: (low & UUID_RANDOM_LOW) | UUID_RFC_VARIANT })
+    }
+
+    // Live UUIDs are ordered by their reserved timestamp and sequence, even
+    // during clock rollback or multiple calls within a millisecond.
+    pub fn v7() -> Result[Uuid, UuidErr] {
+        let millis = unix_now_ms()
+        if millis < 0 || millis > UUID_MAX_MILLIS { return Err(UuidErr.InvalidTimestamp) }
+        let seed = try uuid_random()
+        let random = try uuid_random()
+        let reservation = unsafe { keel_data_uuid_v7_next(millis, seed) }
+        if reservation < 0 { return Err(UuidErr.InvalidTimestamp) }
+        return Ok(Uuid {
+            high: uuid_v7_high(reservation / 4096, reservation as u64),
+            low: (random & UUID_RANDOM_LOW) | UUID_RFC_VARIANT,
+        })
+    }
+
+    // Use the exact supplied timestamp and fresh random bits. Within one
+    // supplied millisecond the random suffix determines the order.
+    pub fn v7_at(unix_ms: i64) -> Result[Uuid, UuidErr] {
+        if unix_ms < 0 || unix_ms > UUID_MAX_MILLIS { return Err(UuidErr.InvalidTimestamp) }
+        let high = uuid_v7_high(unix_ms, try uuid_random())
+        let low = (try uuid_random() & UUID_RANDOM_LOW) | UUID_RFC_VARIANT
+        return Ok(Uuid { high: high, low: low })
+    }
+
+    pub fn parse(text: String) -> Result[Uuid, UuidErr] {
+        let hyphenated = text.len == 36
+        if !hyphenated && text.len != 32 { return Err(UuidErr.InvalidLength) }
+        let mut high: u64 = 0
+        let mut low: u64 = 0
+        let mut digits = 0
+        let mut i = 0
+        while i < text.len {
+            let byte = byte_at(text, i)
+            if hyphenated && uuid_hyphen(i) {
+                if byte != 45 { return Err(UuidErr.InvalidFormat) }
+            } else {
+                let digit = uuid_hex(byte)
+                if digit < 0 { return Err(UuidErr.InvalidHex) }
+                if digits < 16 { high = (high << 4) | digit as u64 }
+                else { low = (low << 4) | digit as u64 }
+                digits += 1
+            }
+            i += 1
+        }
+        return Ok(Uuid { high: high, low: low })
+    }
+
+    pub fn from_bytes(bytes: ByteBuffer) -> Result[Uuid, UuidErr] {
+        if bytes.len() != 16 { return Err(UuidErr.InvalidLength) }
+        let mut high: u64 = 0
+        let mut low: u64 = 0
+        let mut i = 0
+        while i < 8 {
+            high = (high << 8) | (bytes.at(i) ?? 0) as u64
+            low = (low << 8) | (bytes.at(i + 8) ?? 0) as u64
+            i += 1
+        }
+        return Ok(Uuid { high: high, low: low })
+    }
+
+    // The caller owns the returned 16-byte buffer.
+    pub fn to_bytes(self) -> Result[ByteBuffer, UuidErr] {
+        let bytes = Bytes.owned_with_capacity(16) catch { return Err(UuidErr.OutOfMemory) }
+        self.write_bytes(bytes) catch error {
+            bytes.destroy()
+            return Err(error)
+        }
+        return Ok(bytes)
+    }
+
+    fn write_bytes(self, bytes: ByteBuffer) -> Result[void, UuidErr] {
+        let mut i = 0
+        while i < 16 {
+            let shift = ((7 - i % 8) * 8) as u64
+            let word = if i < 8 { self.high } else { self.low }
+            try uuid_put(bytes, (word >> shift) as u8)
+            i += 1
+        }
+        return Ok(void)
+    }
+
+    pub fn to_string(self) -> String {
+        let out = Bytes.owned_with_capacity(36) catch { return "" }
+        defer out.destroy()
+        let hex = "0123456789abcdef"
+        let mut i = 0
+        let mut digit = 0
+        while i < 36 {
+            if uuid_hyphen(i) {
+                out.push_byte(45) catch { return "" }
+            } else {
+                let word = if digit < 16 { self.high } else { self.low }
+                let shift = ((15 - digit % 16) * 4) as u64
+                let glyph = byte_at(hex, ((word >> shift) & 15) as i64)
+                out.push_byte(glyph as u8) catch { return "" }
+                digit += 1
+            }
+            i += 1
+        }
+        return out.to_str() catch { "" }
+    }
+
+    pub fn version(self) -> i64 { return ((self.high >> 12) & 15) as i64 }
+
+    // The significant bits of the variant prefix: NCS (0), RFC (2),
+    // Microsoft (6), or future use (7).
+    pub fn variant(self) -> i64 {
+        let prefix = (self.low >> 61) as i64
+        if prefix < 4 { return 0 }
+        if prefix < 6 { return 2 }
+        return prefix
+    }
+
+    pub fn timestamp_ms(self) -> Option[i64] {
+        if self.version() != 7 || self.variant() != 2 { return None }
+        return Some((self.high >> 16) as i64)
+    }
+
+    pub fn is_nil(self) -> bool { return self.high == 0 && self.low == 0 }
+    pub fn eq(self, rhs: Uuid) -> bool { return self.high == rhs.high && self.low == rhs.low }
+
+    pub fn cmp(self, rhs: Uuid) -> i32 {
+        if self.high != rhs.high { return if self.high < rhs.high { -1 } else { 1 } }
+        if self.low != rhs.low { return if self.low < rhs.low { -1 } else { 1 } }
+        return 0
+    }
+}

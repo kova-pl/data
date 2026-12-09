@@ -1,0 +1,294 @@
+//! Handshake v10 and password authentication.
+
+package x.mysql
+
+import types
+import wire
+import rsa
+import digest
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.encoding.{ByteString}
+
+const MYSQL_FOUND_ROWS: u32 = 0x000002
+const MYSQL_CONNECT_WITH_DB: u32 = 0x000008
+const MYSQL_COMPRESS: u32 = 0x000020
+const MYSQL_PROTOCOL_41: u32 = 0x000200
+const MYSQL_SSL: u32 = 0x000800
+const MYSQL_SECURE_CONNECTION: u32 = 0x008000
+const MYSQL_MULTI_STATEMENTS: u32 = 0x010000
+const MYSQL_MULTI_RESULTS: u32 = 0x020000
+const MYSQL_PS_MULTI_RESULTS: u32 = 0x040000
+const MYSQL_PLUGIN_AUTH: u32 = 0x080000
+const MYSQL_LENENC_AUTH: u32 = 0x200000
+const MYSQL_ZSTD_COMPRESSION: u32 = 0x04000000
+
+const MYSQL_NATIVE: String = "mysql_native_password"
+const MYSQL_CACHING: String = "caching_sha2_password"
+const MYSQL_CLEAR: String = "mysql_clear_password"
+
+struct MysqlGreeting {
+    capabilities: u32,
+    plugin: String,
+    salt: ByteBuffer,
+}
+
+fn mysql_greeting(input: ByteBuffer) -> Result[MysqlGreeting, MysqlError] {
+    let mut cursor = MysqlCursor.start(input)
+    let version = try cursor.uint(1)
+    if version == 255 { return Err(try mysql_server_error(input)) }
+    if version != 10 { return Err(mysql_protocol("expected MySQL handshake v10")) }
+    let version_size = try cursor.nul_length()
+    try cursor.skip(version_size + 1 + 4)
+    let salt_start = cursor.offset
+    try cursor.skip(8)
+    if (try cursor.uint(1)) != 0 { return Err(mysql_protocol("invalid handshake filler")) }
+    let lower = (try cursor.uint(2)) as u32
+    try cursor.skip(3) // Character set and status.
+    let capabilities = lower | (((try cursor.uint(2)) as u32) << 16)
+    let auth_size = (try cursor.uint(1)) as i64
+    try cursor.skip(10)
+    if (capabilities & (MYSQL_PROTOCOL_41 | MYSQL_SECURE_CONNECTION)) != (MYSQL_PROTOCOL_41 | MYSQL_SECURE_CONNECTION) {
+        return Err(mysql_protocol("server lacks MySQL 4.1 secure authentication"))
+    }
+    let tail_size = if auth_size > 21 { auth_size - 8 } else { 13 }
+    let tail_start = cursor.offset
+    try cursor.skip(tail_size)
+    let mut plugin = MYSQL_NATIVE
+    if (capabilities & MYSQL_PLUGIN_AUTH) != 0 {
+        let size = cursor.nul_length() catch { cursor.remaining() }
+        if size == 0 { return Err(mysql_protocol("empty MySQL authentication plugin")) }
+        plugin = try mysql_plugin(input, cursor.offset, size)
+    }
+    let salt = try mysql_slice(input, salt_start, salt_start + 8)
+    let filled = mysql_finish_salt(salt, input, tail_start, tail_size)
+    filled catch error {
+        salt.destroy()
+        return Err(error)
+    }
+    return Ok(MysqlGreeting { capabilities: capabilities, plugin: plugin, salt: salt })
+}
+
+fn mysql_plugin_matches(input: ByteBuffer, offset: i64, size: i64, plugin: String) -> bool {
+    let text = ByteString.from_str(plugin)
+    if size != text.len() { return false }
+    let mut i = 0
+    while i < size {
+        if input.at(offset + i) != text.at(i) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn mysql_plugin(input: ByteBuffer, offset: i64, size: i64) -> Result[String, MysqlError] {
+    if mysql_plugin_matches(input, offset, size, MYSQL_NATIVE) { return Ok(MYSQL_NATIVE) }
+    if mysql_plugin_matches(input, offset, size, MYSQL_CACHING) { return Ok(MYSQL_CACHING) }
+    if mysql_plugin_matches(input, offset, size, MYSQL_CLEAR) { return Ok(MYSQL_CLEAR) }
+    return Err(mysql_auth_error("unsupported MySQL authentication plugin"))
+}
+
+fn mysql_finish_salt(salt: ByteBuffer, input: ByteBuffer, start: i64, size: i64) -> Result[void, MysqlError] {
+    let end = start + size
+    let take = if input.at(end - 1) == Some(0 as u8) { end - 1 } else { end }
+    let tail = try mysql_slice(input, start, take)
+    defer tail.destroy()
+    return mysql_append(salt, tail)
+}
+
+fn mysql_caps(greeting: MysqlGreeting, config: MysqlConfig, tls: bool) -> Result[u32, MysqlError] {
+    let mut desired = (1 as u32) | MYSQL_PROTOCOL_41 | MYSQL_SECURE_CONNECTION | MYSQL_PLUGIN_AUTH |
+        MYSQL_LENENC_AUTH | MYSQL_MULTI_RESULTS | MYSQL_PS_MULTI_RESULTS
+    if config.database != "" {
+        if (greeting.capabilities & MYSQL_CONNECT_WITH_DB) == 0 {
+            return Err(mysql_protocol("server cannot select a database during login"))
+        }
+        desired |= MYSQL_CONNECT_WITH_DB
+    }
+    if config.client_found_rows { desired |= MYSQL_FOUND_ROWS }
+    if config.multi_statements { desired |= MYSQL_MULTI_STATEMENTS }
+    desired |= try mysql_compression_capability(config, greeting.capabilities)
+    if tls {
+        if (greeting.capabilities & MYSQL_SSL) == 0 {
+            return Err(mysql_error(MysqlErrorKind.TlsRefused, "MySQL server does not offer TLS"))
+        }
+        desired |= MYSQL_SSL
+    }
+    return Ok(desired & greeting.capabilities)
+}
+
+fn mysql_compression_capability(config: MysqlConfig, offered: u32) -> Result[u32, MysqlError] {
+    let zstd = (offered & MYSQL_ZSTD_COMPRESSION) != 0
+    let zlib = (offered & MYSQL_COMPRESS) != 0
+    if config.compression == MysqlCompression.Zstd && !zstd {
+        return Err(mysql_protocol("MySQL server does not offer zstd compression"))
+    }
+    if config.compression == MysqlCompression.Zlib && !zlib {
+        return Err(mysql_protocol("MySQL server does not offer zlib compression"))
+    }
+    if config.compression == MysqlCompression.Zstd || (config.compression == MysqlCompression.Auto && zstd) {
+        try mysql_zstd_level(config.zstd_level)
+        return Ok(MYSQL_ZSTD_COMPRESSION)
+    }
+    if config.compression == MysqlCompression.Zlib || (config.compression == MysqlCompression.Auto && zlib) {
+        return Ok(MYSQL_COMPRESS)
+    }
+    return Ok(0)
+}
+
+fn mysql_login_header(out: ByteBuffer, capabilities: u32, limit: i64) -> Result[void, MysqlError] {
+    try mysql_uint(out, capabilities as u64, 4)
+    try mysql_uint(out, limit as u64, 4)
+    try mysql_put(out, 45) // utf8mb4_general_ci.
+    let mut i = 0
+    while i < 23 {
+        try mysql_put(out, 0)
+        i += 1
+    }
+    return Ok(void)
+}
+
+fn mysql_password_bytes(password: String) -> Result[ByteBuffer, MysqlError] {
+    let bytes = Bytes.owned_from_str(password) catch { return Err(mysql_memory()) }
+    return Ok(bytes)
+}
+
+fn mysql_scramble(out: ByteBuffer, plugin: String, password: String, salt: ByteBuffer, tls: bool) -> Result[void, MysqlError] {
+    if plugin == MYSQL_CLEAR {
+        if !tls { return Err(mysql_auth_error("cleartext MySQL authentication requires TLS")) }
+        return mysql_cstring(out, password)
+    }
+    if plugin != MYSQL_NATIVE && plugin != MYSQL_CACHING {
+        return Err(mysql_auth_error("unsupported MySQL authentication plugin"))
+    }
+    if password == "" { return Ok(void) }
+    if salt.len() != 20 { return Err(mysql_protocol("invalid MySQL authentication challenge length")) }
+
+    let input = try mysql_password_bytes(password)
+    defer input.destroy()
+    let sha2 = plugin == MYSQL_CACHING
+    let first = try mysql_digest(input, sha2)
+    defer first.destroy()
+    let second = try mysql_digest(first, sha2)
+    defer second.destroy()
+    let challenge = try mysql_bytes(salt.len() + second.len())
+    defer challenge.destroy()
+    if sha2 {
+        try mysql_append(challenge, second)
+        try mysql_append(challenge, salt)
+    } else {
+        try mysql_append(challenge, salt)
+        try mysql_append(challenge, second)
+    }
+    let third = try mysql_digest(challenge, sha2)
+    defer third.destroy()
+    let mut i = 0
+    while i < first.len() {
+        try mysql_put(out, (first.at(i) ?? 0) ^ (third.at(i) ?? 0))
+        i += 1
+    }
+    return Ok(void)
+}
+
+fn mysql_login_body(out: ByteBuffer, greeting: MysqlGreeting, config: MysqlConfig, capabilities: u32, tls: bool) -> Result[void, MysqlError] {
+    try mysql_login_header(out, capabilities, config.max_packet_bytes)
+    try mysql_cstring(out, config.user)
+    let auth = try mysql_bytes(32)
+    defer auth.destroy()
+    try mysql_scramble(auth, greeting.plugin, config.password, greeting.salt, tls)
+    if (capabilities & MYSQL_LENENC_AUTH) != 0 {
+        try mysql_lenenc(out, auth.len() as u64)
+    } else {
+        if auth.len() > 255 { return Err(mysql_limit()) }
+        try mysql_put(out, auth.len() as u8)
+    }
+    try mysql_append(out, auth)
+    if (capabilities & MYSQL_CONNECT_WITH_DB) != 0 { try mysql_cstring(out, config.database) }
+    if (capabilities & MYSQL_PLUGIN_AUTH) != 0 { try mysql_cstring(out, greeting.plugin) }
+    if (capabilities & MYSQL_ZSTD_COMPRESSION) != 0 { try mysql_put(out, config.zstd_level as u8) }
+    return Ok(void)
+}
+
+fn mysql_auth_switch(reader: MysqlReader, wire: MysqlWire, body: ByteBuffer, password: String, salt: ByteBuffer) -> Result[String, MysqlError] {
+    let mut cursor = MysqlCursor.start(body)
+    try cursor.skip(1)
+    let size = try cursor.nul_length()
+    let plugin = try mysql_plugin(body, cursor.offset, size)
+    try cursor.skip(size + 1)
+    let last = body.len() - 1
+    let end = if cursor.remaining() > 0 && cursor.remaining() != 20 && body.at(last) == Some(0 as u8) { last } else { body.len() }
+    let challenge = try mysql_slice(body, cursor.offset, end)
+    defer challenge.destroy()
+    salt.clear()
+    try mysql_append(salt, challenge)
+    let response = try mysql_bytes(32)
+    defer response.destroy()
+    try mysql_scramble(response, plugin, password, salt, wire.is_tls())
+    try reader.send(wire, response)
+    return Ok(plugin)
+}
+
+fn mysql_full_auth(reader: MysqlReader, wire: MysqlWire, config: MysqlConfig, salt: ByteBuffer) -> Result[void, MysqlError] {
+    if wire.is_tls() {
+        let response = try mysql_bytes(32)
+        defer response.destroy()
+        try mysql_cstring(response, config.password)
+        return reader.send(wire, response)
+    }
+    if config.server_public_key_pem != "" {
+        let encrypted = try mysql_rsa_encrypt(config.server_public_key_pem, config.password, salt)
+        defer encrypted.destroy()
+        return reader.send(wire, encrypted)
+    }
+    if !config.allow_public_key_retrieval {
+        return Err(mysql_auth_error("caching_sha2_password full authentication requires TLS, a pinned RSA public key, or allowPublicKeyRetrieval"))
+    }
+    let request = try mysql_bytes(1)
+    defer request.destroy()
+    try mysql_put(request, 2)
+    try reader.send(wire, request)
+    let response = try reader.message(wire)
+    defer response.destroy()
+    if response.at(0) == Some(255 as u8) { return Err(try mysql_server_error(response)) }
+    if response.at(0) != Some(1 as u8) || response.len() < 2 || response.len() > 4097 {
+        return Err(mysql_auth_error("invalid MySQL RSA public key packet"))
+    }
+    let end = response.len() - (if response.at(response.len() - 1) == Some(0 as u8) { 1 } else { 0 })
+    let pem = try mysql_slice(response, 1, end)
+    defer pem.destroy()
+    let text = (try mysql_text_view(pem)) ?? { return Err(mysql_auth_error("invalid MySQL RSA public key text")) }
+    let encrypted = try mysql_rsa_encrypt(text, config.password, salt)
+    defer encrypted.destroy()
+    return reader.send(wire, encrypted)
+}
+
+fn mysql_auth_finish(reader: MysqlReader, wire: MysqlWire, greeting: MysqlGreeting, config: MysqlConfig) -> Result[u16, MysqlError] {
+    let mut plugin = greeting.plugin
+    let mut final_reply = false
+    let mut exchanges = 0
+    while exchanges < 8 {
+        let body = try reader.message(wire)
+        defer body.destroy()
+        let tag = body.at(0) ?? { return Err(mysql_protocol("empty MySQL authentication packet")) }
+        if tag == 0 {
+            let accepted = try mysql_read_ok(body)
+            return Ok(accepted.status)
+        }
+        if tag == 255 { return Err(try mysql_server_error(body)) }
+        if final_reply { return Err(mysql_protocol("expected final MySQL authentication reply")) }
+        if tag == 254 {
+            plugin = try mysql_auth_switch(reader, wire, body, config.password, greeting.salt)
+        } else if tag == 1 && plugin == MYSQL_CACHING && body.len() == 2 {
+            let step = body.at(1) ?? 0
+            if step == 4 {
+                try mysql_full_auth(reader, wire, config, greeting.salt)
+            } else if step != 3 {
+                return Err(mysql_auth_error("unknown caching_sha2_password authentication step"))
+            }
+            final_reply = true
+        } else {
+            return Err(mysql_protocol("unexpected MySQL authentication packet"))
+        }
+        exchanges += 1
+    }
+    return Err(mysql_auth_error("too many MySQL authentication exchanges"))
+}

@@ -1,0 +1,393 @@
+//! Read navigation and record framing for the paged B+ tree.
+
+package x.kv
+
+import page
+import pager
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.collections.{Vec}
+
+const NODE_HEADER: i64 = 16
+const LEAF_CELL: i64 = 80
+const BRANCH_CELL: i64 = 16
+const INLINE_BYTES: i64 = 64
+const OVERFLOW_BYTES: i64 = 4076
+const OVERFLOW_KIND: u64 = 0xffffffff
+const MAX_CELLS: i64 = 49
+const MIN_CELLS: i64 = 24
+const MAX_LEVEL: i64 = 16
+pub const MAX_RECORD_SIZE: i64 = 67108864
+
+struct Node {
+    level: i64,
+    count: i64,
+}
+
+struct Child {
+    page_id: i64,
+    fence: i64, // Rightmost leaf in this subtree.
+}
+
+struct Record {
+    inline_data: i64,
+    key_len: i64,
+    value_len: i64,
+    overflow: i64,
+}
+
+struct RecordCursor {
+    data: i64,
+    count: i64,
+    next: i64,
+    remaining: i64,
+}
+
+@view
+struct SearchKey {
+    slice: []u8,
+    address: i64,
+    length: i64,
+}
+
+impl SearchKey {
+    @no_suspend
+    @no_alloc
+    fn byte(self, index: i64) -> u8 {
+        if self.address == 0 { return self.slice[index] }
+        return unsafe { ptr_load[u8](self.address, index) }
+    }
+}
+
+struct TreeRead {
+    file: Pager,
+    page_count: i64,
+    scratch: i64,
+}
+
+pub struct KvEntry {
+    pub key: ByteBuffer,
+    pub value: ByteBuffer,
+}
+
+// Entries are borrowed from the scan result. Destroy the result once all
+// entries have been used.
+@unique
+pub struct RangeScan { entries: Vec[KvEntry] }
+
+impl RangeScan {
+    pub fn len(self) -> i64 { return self.entries.len() }
+    pub fn get(self, index: i64) -> Option[KvEntry] { return self.entries.get(index) }
+
+    pub fn destroy(self) -> void {
+        let entries = self.entries
+        for entry in entries {
+            let key = entry.key
+            let value = entry.value
+            key.destroy()
+            value.destroy()
+        }
+        entries.destroy()
+    }
+}
+
+@no_suspend
+@no_alloc
+fn cell_size(level: i64) -> i64 {
+    return if level == 0 { LEAF_CELL } else { BRANCH_CELL }
+}
+
+@no_suspend
+@no_alloc
+fn cell_at(page: i64, level: i64, index: i64) -> i64 {
+    return page + NODE_HEADER + index * cell_size(level)
+}
+
+@no_suspend
+@no_alloc
+fn child_at(page: i64, index: i64) -> Child {
+    let cell = cell_at(page, 1, index)
+    return Child { page_id: load_le(cell, 0, 8) as i64, fence: load_le(cell, 8, 8) as i64 }
+}
+
+@no_suspend
+@no_alloc
+fn set_child(page: i64, index: i64, child: Child) -> void {
+    let cell = cell_at(page, 1, index)
+    store_le(cell, 0, 8, child.page_id as u64)
+    store_le(cell, 8, 8, child.fence as u64)
+}
+
+@no_suspend
+@no_alloc
+fn record_at(page: i64, index: i64) -> Result[Record, KvErr] {
+    let cell = cell_at(page, 0, index)
+    let key_len = load_le(cell, 0, 4) as i64
+    let value_len = load_le(cell, 4, 4) as i64
+    let overflow = load_le(cell, 8, 8) as i64
+    let size = key_len + value_len
+    if size > MAX_RECORD_SIZE || (size > INLINE_BYTES) != (overflow != 0) {
+        return Err(KvErr.Corrupt)
+    }
+    return Ok(Record { inline_data: cell + 16, key_len: key_len, value_len: value_len, overflow: overflow })
+}
+
+@no_suspend
+@no_alloc
+fn min_int(a: i64, b: i64) -> i64 { return if a < b { a } else { b } }
+
+@no_suspend
+@no_alloc
+fn start_record(record: Record) -> RecordCursor {
+    let size = record.key_len + record.value_len
+    let inline_count = min_int(size, INLINE_BYTES)
+    return RecordCursor {
+        data: record.inline_data, count: inline_count, next: record.overflow, remaining: size - inline_count,
+    }
+}
+
+impl RecordCursor {
+    @no_suspend
+    @no_alloc
+    fn advance(mut self, tree: TreeRead, data: i64) -> Result[void, KvErr] {
+        if self.remaining <= 0 { return Err(KvErr.Corrupt) }
+        try tree.load(self.next, data)
+        let count = min_int(self.remaining, OVERFLOW_BYTES)
+        if load_le(data, 0, 4) != OVERFLOW_KIND || load_le(data, 4, 4) as i64 != count {
+            return Err(KvErr.Corrupt)
+        }
+        self.next = load_le(data, 8, 8) as i64
+        self.remaining -= count
+        if (self.remaining > 0) != (self.next != 0) { return Err(KvErr.Corrupt) }
+        self.data = data + NODE_HEADER
+        self.count = count
+        return Ok(void)
+    }
+
+    @no_suspend
+    @no_alloc
+    fn skip(mut self, tree: TreeRead, mut count: i64, data: i64) -> Result[void, KvErr] {
+        while count > self.count {
+            count -= self.count
+            try self.advance(tree, data)
+        }
+        self.data += count
+        self.count -= count
+        return Ok(void)
+    }
+}
+
+impl TreeRead {
+    @no_suspend
+    @no_alloc
+    fn load(self, id: i64, data: i64) -> Result[void, KvErr] {
+        if !in_tree(id, self.page_count) { return Err(KvErr.Corrupt) }
+        try self.file.read_page(id, data)
+        if !valid_page(data) { return Err(KvErr.Corrupt) }
+        return Ok(void)
+    }
+
+    @no_suspend
+    @no_alloc
+    fn load_node(self, id: i64, data: i64) -> Result[Node, KvErr] {
+        try self.load(id, data)
+        let level = load_le(data, 0, 4) as i64
+        let count = load_le(data, 4, 4) as i64
+        if level > MAX_LEVEL || count < 1 || count > MAX_CELLS || load_le(data, 8, 8) != 0 {
+            return Err(KvErr.Corrupt)
+        }
+        return Ok(Node { level: level, count: count })
+    }
+
+    @no_suspend
+    @no_alloc
+    fn compare(self, record: Record, key: SearchKey) -> Result[i64, KvErr] {
+        let count = min_int(record.key_len, key.length)
+        let mut cursor = start_record(record)
+        let mut offset = 0
+        while offset < count {
+            if cursor.count == 0 { try cursor.advance(self, self.scratch + 2 * PAGE_SIZE) }
+            let take = min_int(cursor.count, count - offset)
+            for index in 0..take {
+                let a = unsafe { ptr_load[u8](cursor.data, index) }
+                let b = key.byte(offset + index)
+                if a != b { return Ok(a as i64 - b as i64) }
+            }
+            cursor.count = 0
+            offset += take
+        }
+        return Ok(record.key_len - key.length)
+    }
+
+    @no_suspend
+    @no_alloc
+    fn lower_bound(self, node: Node, data: i64, key: SearchKey) -> Result[i64, KvErr] {
+        let mut low = 0
+        let mut high = node.count
+        while low < high {
+            let middle = low + (high - low) / 2
+            let record = if node.level == 0 {
+                try record_at(data, middle)
+            } else {
+                let fence_data = self.scratch + PAGE_SIZE
+                let fence = try self.load_node(child_at(data, middle).fence, fence_data)
+                if fence.level != 0 { return Err(KvErr.Corrupt) }
+                try record_at(fence_data, fence.count - 1)
+            }
+            if try self.compare(record, key) < 0 {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+        return Ok(low)
+    }
+
+    @no_suspend
+    @no_alloc
+    fn find(self, mut id: i64, key: SearchKey) -> Result[Option[Record], KvErr] {
+        let data = self.scratch
+        let mut ceiling = MAX_LEVEL + 1
+        while id != 0 {
+            let node = try self.load_node(id, data)
+            if node.level >= ceiling { return Err(KvErr.Corrupt) }
+            let index = try self.lower_bound(node, data, key)
+            if index == node.count { return Ok(None) }
+            if node.level == 0 {
+                let record = try record_at(data, index)
+                return Ok(if try self.compare(record, key) == 0 { Some(record) } else { None })
+            }
+            ceiling = node.level
+            id = child_at(data, index).page_id
+            if id == 0 { return Err(KvErr.Corrupt) }
+        }
+        return Ok(None)
+    }
+
+    fn buffer_key_address(self, key: ByteBuffer) -> i64 {
+        // Keel's raw pointers and machine words share the native layout.
+        let storage = self.scratch + 3 * PAGE_SIZE
+        unsafe { ptr_store[*mut u8](storage, 0, key.as_mut_ptr()) }
+        return unsafe { ptr_load[i64](storage, 0) }
+    }
+
+    fn find_buffer(self, id: i64, key: ByteBuffer) -> Result[Option[Record], KvErr] {
+        let search = SearchKey { slice: [], address: self.buffer_key_address(key), length: key.len() }
+        return self.find(id, search)
+    }
+
+    fn bound_buffer(self, node: Node, data: i64, key: ByteBuffer) -> Result[i64, KvErr] {
+        let search = SearchKey { slice: [], address: self.buffer_key_address(key), length: key.len() }
+        return self.lower_bound(node, data, search)
+    }
+
+    @no_suspend
+    @no_alloc
+    fn visit_bytes(self, id: i64, key: []u8, out: []mut u8, visit: @no_suspend @no_alloc fn([]mut u8) -> void) -> Result[bool, KvErr] {
+        let search = SearchKey { slice: key, address: 0, length: key.len }
+        let record = (try self.find(id, search)) ?? { return Ok(false) }
+        if out.len < record.value_len { return Err(KvErr.BufferTooSmall) }
+        let mut cursor = start_record(record)
+        let data = self.scratch + 2 * PAGE_SIZE
+        try cursor.skip(self, record.key_len, data)
+        let mut written = 0
+        while written < record.value_len {
+            if cursor.count == 0 { try cursor.advance(self, data) }
+            let count = min_int(cursor.count, record.value_len - written)
+            for index in 0..count {
+                out[written + index] = unsafe { ptr_load[u8](cursor.data, index) }
+            }
+            written += count
+            cursor.count = 0
+        }
+        visit(out[0..written])
+        return Ok(true)
+    }
+
+    // The scratch page holding the record remains stable during overflow I/O.
+    fn copy_out(self, record: Record, start: i64, length: i64, out: ByteBuffer) -> Result[void, KvErr] {
+        let mut cursor = start_record(record)
+        let data = self.scratch + 2 * PAGE_SIZE
+        try cursor.skip(self, start, data)
+        let mut remaining = length
+        while remaining > 0 {
+            if cursor.count == 0 { try cursor.advance(self, data) }
+            let take = min_int(cursor.count, remaining)
+            for index in 0..take {
+                let byte = unsafe { ptr_load[u8](cursor.data, index) }
+                out.push_byte(byte) catch { return Err(KvErr.OutOfMemory) }
+            }
+            remaining -= take
+            cursor.count = 0
+        }
+        return Ok(void)
+    }
+
+    fn read_bytes(self, record: Record, start: i64, length: i64) -> Result[ByteBuffer, KvErr] {
+        let out = try owned_bytes(length)
+        self.copy_out(record, start, length, out) catch err {
+            out.destroy()
+            return Err(err)
+        }
+        return Ok(out)
+    }
+
+    fn get(self, id: i64, key: ByteBuffer) -> Result[Option[ByteBuffer], KvErr] {
+        if let Some(record) = try self.find_buffer(id, key) {
+            return Ok(Some(try self.read_bytes(record, record.key_len, record.value_len)))
+        }
+        return Ok(None)
+    }
+
+    fn scan_range(self, id: i64, start: Option[ByteBuffer], end: Option[ByteBuffer]) -> Result[RangeScan, KvErr] {
+        let entries = Vec[KvEntry].try_owned_with_capacity(0) ?? { return Err(KvErr.OutOfMemory) }
+        let scan = RangeScan { entries: entries }
+        if id != 0 {
+            self.scan_node(id, MAX_LEVEL + 1, start, end, entries) catch err {
+                scan.destroy()
+                return Err(err)
+            }
+        }
+        return Ok(move scan)
+    }
+
+    fn scan_node(self, id: i64, ceiling: i64, start: Option[ByteBuffer], end: Option[ByteBuffer],
+        entries: Vec[KvEntry]) -> Result[void, KvErr] {
+        let data = self.scratch
+        let node = try self.load_node(id, data)
+        if node.level >= ceiling { return Err(KvErr.Corrupt) }
+        let first = match start { Some(key) => try self.bound_buffer(node, data, key), None => 0 }
+        let last = match end { Some(key) => try self.bound_buffer(node, data, key), None => node.count }
+        if node.level == 0 {
+            for index in first..last {
+                let record = try record_at(data, index)
+                if !entries.try_reserve(entries.len() + 1) { return Err(KvErr.OutOfMemory) }
+                let key = try self.read_bytes(record, 0, record.key_len)
+                let value = self.read_bytes(record, record.key_len, record.value_len) catch err {
+                    key.destroy()
+                    return Err(err)
+                }
+                entries.push(KvEntry { key: key, value: value })
+            }
+            return Ok(void)
+        }
+
+        // The first ceiling fence can still contain keys below the upper bound.
+        let stop = min_int(last + 1, node.count)
+        let mut index = first
+        while index < stop {
+            if index != first { try self.load(id, data) }
+            let child = child_at(data, index)
+            let child_start: Option[ByteBuffer] = if index == first { start } else { None }
+            let child_end: Option[ByteBuffer] = if index == last { end } else { None }
+            try self.scan_node(child.page_id, node.level, child_start, child_end, entries)
+            index += 1
+        }
+        return Ok(void)
+    }
+}
+
+fn owned_bytes(capacity: i64) -> Result[ByteBuffer, KvErr] {
+    let buffer = Bytes.owned_with_capacity(capacity) catch { return Err(KvErr.OutOfMemory) }
+    return Ok(buffer)
+}

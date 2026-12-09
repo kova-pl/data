@@ -1,0 +1,207 @@
+//! Bounded NATS control lines and binary message framing.
+
+package x.nats
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.collections.{Vec}
+import std.net.{TcpStream, NetErr}
+import std.text.scan.{byte_at, byte_len, byte_slice}
+import std.task.{monotonic_now_ns}
+
+extern "c" fn keel_default_reactor() -> i64
+extern "c" fn keel_cancel_current() -> i64
+extern "c" fn keel_reactor_wait_fd(reactor: i64, fd: i64, events: i64, cancel: i64, deadline_ns: u64) -> i32
+
+struct NatsWire {
+    stream: TcpStream,
+    chunk: Option[ByteBuffer],
+    offset: i64,
+    read_deadline_ns: i64,
+}
+
+struct NatsSpan {
+    first: i64,
+    last: i64,
+}
+
+fn nats_fields(text: String, fields: Vec[NatsSpan]) -> Result[void, NatsError] {
+    let size = byte_len(text)
+    let mut i = 0
+    while i < size {
+        let first = i
+        while i < size && byte_at(text, i) != 32 && byte_at(text, i) != 9 { i += 1 }
+        if first != i { fields.push(NatsSpan { first: first, last: i }) }
+        if fields.len() > 6 { return Err(NatsError.Protocol("too many NATS message fields")) }
+        while i < size && (byte_at(text, i) == 32 || byte_at(text, i) == 9) { i += 1 }
+    }
+    return Ok(void)
+}
+
+fn nats_number(text: String, field: NatsSpan) -> Result[i64, NatsError] {
+    let mut value = 0
+    for i in field.first..field.last {
+        let digit = byte_at(text, i) - 48
+        if digit < 0 || digit > 9 || value > (9223372036854775807 - digit) / 10 {
+            return Err(NatsError.Protocol("invalid NATS sid or size"))
+        }
+        value = value * 10 + digit
+    }
+    return Ok(value)
+}
+
+fn nats_buffer(size: i64) -> Result[ByteBuffer, NatsError] {
+    return Ok(Bytes.owned_with_capacity(size) catch e { return Err(NatsError.Bytes(e)) })
+}
+
+fn nats_copy(out: ByteBuffer, source: ByteBuffer, first: i64, last: i64) -> Result[void, NatsError] {
+    if first == last { return Ok(void) }
+    let part = source.slice_owned(first, last) catch e { return Err(NatsError.Bytes(e)) }
+    defer part.destroy()
+    out.append_bytes(part) catch e { return Err(NatsError.Bytes(e)) }
+    return Ok(void)
+}
+
+impl NatsWire {
+    fn close(mut self) -> void {
+        if let Some(chunk) = self.chunk { chunk.destroy(); self.chunk = None }
+        self.stream.close()
+    }
+
+    fn wait_readable(self, deadline_ns: i64) -> Result[void, NatsError] {
+        let reactor = unsafe { keel_default_reactor() }
+        if reactor == 0 { return Err(NatsError.Network(NetErr.IoFailed)) }
+        let ready = unsafe {
+            keel_reactor_wait_fd(reactor, self.stream.fd, 1, keel_cancel_current(), deadline_ns as u64)
+        }
+        if ready == 0 { return Ok(void) }
+        if ready == 9 { return Err(NatsError.RequestTimeout) }
+        return Err(NatsError.Network(NetErr.IoFailed))
+    }
+
+    fn available(mut self) -> Result[ByteBuffer, NatsError] {
+        if let Some(chunk) = self.chunk {
+            if self.offset < chunk.len() { return Ok(chunk) }
+            chunk.destroy()
+            self.chunk = None
+        }
+        if self.read_deadline_ns > 0 {
+            if monotonic_now_ns() >= self.read_deadline_ns { return Err(NatsError.RequestTimeout) }
+            try self.wait_readable(self.read_deadline_ns)
+        }
+        let chunk = self.stream.recv_owned_bytes(32768) catch e { return Err(NatsError.Network(e)) }
+        if chunk.is_empty() { chunk.destroy(); return Err(NatsError.Closed) }
+        self.chunk = Some(chunk)
+        self.offset = 0
+        return Ok(chunk)
+    }
+
+    fn send(self, data: ByteBuffer) -> Result[void, NatsError] {
+        let mut sent = 0
+        while sent < data.len() {
+            let last = if data.len() - sent > 65536 { sent + 65536 } else { data.len() }
+            let part = data.slice_owned(sent, last) catch e { return Err(NatsError.Bytes(e)) }
+            defer part.destroy()
+            let count = self.stream.send_bytes(part) catch e { return Err(NatsError.Network(e)) }
+            if count <= 0 { return Err(NatsError.Closed) }
+            sent += count
+        }
+        return Ok(void)
+    }
+
+    fn command(self, text: String) -> Result[void, NatsError] {
+        let data = Bytes.owned_from_str(text) catch e { return Err(NatsError.Bytes(e)) }
+        defer data.destroy()
+        return self.send(data)
+    }
+
+    fn fill_line(mut self, out: ByteBuffer) -> Result[void, NatsError] {
+        while true {
+            let chunk = try self.available()
+            let newline = chunk.index_of_byte(10, self.offset)
+            let last = newline ?? chunk.len()
+            if last - self.offset > 65536 - out.len() { return Err(NatsError.Protocol("NATS control line exceeds limit")) }
+            try nats_copy(out, chunk, self.offset, last)
+            self.offset = if newline == None { last } else { last + 1 }
+            if newline != None {
+                if out.at(out.len() - 1) != Some(13 as u8) { return Err(NatsError.Protocol("expected NATS control line CRLF")) }
+                out.set_len(out.len() - 1)
+                return Ok(void)
+            }
+        }
+        return Err(NatsError.Protocol("truncated NATS control line"))
+    }
+
+    fn line(mut self) -> Result[ByteBuffer, NatsError] {
+        let out = try nats_buffer(0)
+        self.fill_line(out) catch e { out.destroy(); return Err(e) }
+        return Ok(out)
+    }
+
+    fn line_text(mut self) -> Result[String, NatsError] {
+        let line = try self.line()
+        defer line.destroy()
+        return Ok(line.to_str() catch e { return Err(NatsError.Bytes(e)) })
+    }
+
+    fn fill(mut self, out: ByteBuffer, size: i64) -> Result[void, NatsError] {
+        while out.len() < size {
+            let chunk = try self.available()
+            let remaining = size - out.len()
+            let last = if remaining < chunk.len() - self.offset { self.offset + remaining } else { chunk.len() }
+            try nats_copy(out, chunk, self.offset, last)
+            self.offset = last
+        }
+        return Ok(void)
+    }
+
+    fn bytes(mut self, size: i64) -> Result[ByteBuffer, NatsError] {
+        let out = try nats_buffer(0)
+        self.fill(out, size) catch e { out.destroy(); return Err(e) }
+        return Ok(out)
+    }
+
+    fn terminator(mut self) -> Result[void, NatsError] {
+        let end = try self.bytes(2)
+        defer end.destroy()
+        if end.at(0) != Some(13 as u8) || end.at(1) != Some(10 as u8) {
+            return Err(NatsError.Protocol("invalid NATS payload delimiter"))
+        }
+        return Ok(void)
+    }
+
+    fn message(mut self, line: ByteBuffer, text: String, limit: i64) -> Result[NatsPending, NatsError] {
+        let fields = Vec[NatsSpan].with_capacity(7)
+        defer fields.destroy()
+        try nats_fields(text, fields)
+        let hmsg = byte_at(text, 0) == 72
+        let minimum = if hmsg { 5 } else { 4 }
+        if fields.len() < minimum || fields.len() > minimum + 1 {
+            return Err(NatsError.Protocol("invalid NATS message fields"))
+        }
+        let subject = fields.iter_get(1)
+        let sid = try nats_number(text, fields.iter_get(2))
+        let has_reply = fields.len() > minimum
+        let reply = if has_reply { fields.iter_get(3) } else { NatsSpan { first: 0, last: 0 } }
+        let total = try nats_number(text, fields.iter_get(fields.len() - 1))
+        let head_size = if hmsg { try nats_number(text, fields.iter_get(fields.len() - 2)) } else { 0 }
+        if sid <= 0 || total > limit || head_size > total || (hmsg && head_size == 0) ||
+            !nats_subject(byte_slice(text, subject.first, subject.last), false) ||
+            (has_reply && !nats_subject(byte_slice(text, reply.first, reply.last), false)) {
+            return Err(NatsError.Protocol("invalid NATS message metadata"))
+        }
+        let headers: Option[ByteBuffer] = if hmsg { Some(try self.bytes(head_size)) } else { None }
+        let payload = self.bytes(total - head_size) catch e {
+            if let Some(bytes) = headers { bytes.destroy() }
+            return Err(e)
+        }
+        self.terminator() catch e {
+            if let Some(bytes) = headers { bytes.destroy() }
+            payload.destroy()
+            return Err(e)
+        }
+        return Ok(NatsPending {
+            line: line, sid: sid, subject_first: subject.first, subject_last: subject.last,
+            reply_first: reply.first, reply_last: reply.last, headers: headers, payload: payload,
+        })
+    }
+}

@@ -32,7 +32,7 @@ validated root.
 
 ## 2. Public surface
 
-### 2.1 Storage (`x/kv/storage.keel`)
+### 2.1 Storage (`x/kv/storage.kova`)
 
 | Name | Contract |
 | --- | --- |
@@ -59,7 +59,7 @@ validated root.
 All storage traits are interface declarations only. No concrete pager or
 filesystem backend exists in preflight.
 
-### 2.2 Consumer API (`x/kv/kv.keel`)
+### 2.2 Consumer API (`x/kv/kv.kova`)
 
 | Name | Contract |
 | --- | --- |
@@ -271,11 +271,11 @@ Additional rules:
   `TableDef`, `RangeScan`, `KvEntry`, `KvErr`, and `PAGE_SIZE` remain
   importable from `x.kv`. `KvError` is an additive alias.
 - **Existing tests are evidence, not current acceptance evidence.** The
-  legacy `tests/issues/004_kv/*.keel` callers demonstrate the intended API and
+  legacy `tests/issues/004_kv/*.kova` callers demonstrate the intended API and
   invariants, but they require the deferred implementation. This preflight
   deliberately makes them fail at runtime with `Unimplemented` instead of
   preserving the prior implementation's persistence/durability claims.
-- **No new backend is claimed.** `storage.keel` names traits and records only;
+- **No new backend is claimed.** `storage.kova` names traits and records only;
   it does not wrap the host POSIX ABI, a pager, or a B+ tree. The earlier
   implementation's files remain outside this owned write set and are not
   part of the preflight surface.
@@ -286,7 +286,7 @@ Additional rules:
 - **Format versioning.** `FORMAT_VERSION` is `1`; changing page layout,
   checksum, root framing, or key prefix encoding requires a new format/version
   decision and a contract revision before consumers rely on it.
-- **Read-only compatibility.** `storage.keel` uses names that can coexist with
+- **Read-only compatibility.** `storage.kova` uses names that can coexist with
   future pager/tree implementation files. No legacy private type name is
   exported through public construction.
 - **Database ownership.** `Database` remains copyable for borrowing, but only
@@ -305,8 +305,8 @@ Additional rules:
 Validation performed for this preflight:
 
 ```sh
-keelc check x/kv/kv.keel
-keelc check x/kv/storage.keel
+keelc check x/kv/kv.kova
+keelc check x/kv/storage.kova
 ```
 
 Both owned interface files check cleanly. A temporary consumer fixture importing
@@ -342,7 +342,7 @@ PostgreSQL listen runtime trap. Running the fixture from the unchanged
 baseline reproduced the trap with exit status `101`.
 
 A directory-wide `keelc check x/kv` also visits legacy implementation files
-outside this write set; legacy `table.keel` references `ReadTxn` without a
+outside this write set; legacy `table.kova` references `ReadTxn` without a
 package import and reports an independent error. That failure is not hidden or
 rewritten here. The owned facade and storage files are the checked interface
 surface for this wave.

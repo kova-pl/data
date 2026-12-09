@@ -1,0 +1,132 @@
+import x.arrow.{ArrowArray, ArrowError, ArrowSchema, View}
+import x.arrow.interop.{ArrowInterop}
+
+extern "c" fn arrow_foreign_create() -> *mut void
+extern "c" fn arrow_foreign_schema(source: *mut void) -> *mut ArrowSchema
+extern "c" fn arrow_foreign_array(source: *mut void) -> *mut ArrowArray
+extern "c" fn arrow_foreign_capacities(source: *mut void) -> *mut i64
+extern "c" fn arrow_foreign_capacity_count() -> i64
+extern "c" fn arrow_foreign_num_children() -> i64
+extern "c" fn arrow_foreign_is_borrowed(source: *mut void, schema: *mut ArrowSchema, array: *mut ArrowArray) -> bool
+extern "c" fn arrow_foreign_destroy(source: *mut void) -> void
+
+extern "c" fn arrow_foreign_outputs() -> *mut void
+extern "c" fn arrow_foreign_out_schema(pair: *mut void) -> *mut ArrowSchema
+extern "c" fn arrow_foreign_out_array(pair: *mut void) -> *mut ArrowArray
+extern "c" fn arrow_foreign_destroy_outputs(pair: *mut void) -> void
+extern "c" fn arrow_foreign_check_array_release_schema(pair: *mut void) -> void
+extern "c" fn arrow_foreign_check_schema_release_array(pair: *mut void) -> void
+
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+extern "c" fn keel_rt_audit_oom_arm(after: i64) -> void
+extern "c" fn keel_rt_audit_oom_disarm() -> void
+
+fn check_round_trip() -> Result[void, ArrowError] {
+    let before = unsafe { keel_rt_audit_live_bytes() }
+    let source = unsafe { arrow_foreign_create() }
+    let schema = unsafe { arrow_foreign_schema(source) }
+    let array = unsafe { arrow_foreign_array(source) }
+    let sizes = unsafe { arrow_foreign_capacities(source) }
+    let n_sizes = unsafe { arrow_foreign_capacity_count() }
+    let n = unsafe { arrow_foreign_num_children() }
+
+    let batch = try ArrowInterop.import_batch(schema, array, sizes, n_sizes, n, n)
+    assert(unsafe { arrow_foreign_is_borrowed(source, batch.schema, batch.array) })
+    let raw = unsafe { *batch.array }
+    assert(raw.length == 3 && raw.offset == 2 && raw.null_count == -1 && raw.n_children == n)
+    try ArrowInterop.validate_batch(batch)
+
+    let first = unsafe { arrow_foreign_outputs() }
+    let second = unsafe { arrow_foreign_outputs() }
+    let first_schema = unsafe { arrow_foreign_out_schema(first) }
+    let first_array = unsafe { arrow_foreign_out_array(first) }
+    let second_schema = unsafe { arrow_foreign_out_schema(second) }
+    let second_array = unsafe { arrow_foreign_out_array(second) }
+
+    try ArrowInterop.export_batch(batch, first_schema, first_array)
+    try ArrowInterop.export_batch(batch, second_schema, second_array)
+    assert(match ArrowInterop.export_batch(batch, first_schema, first_array) {
+        Err(ArrowError.InvalidArrow) => true,
+        _ => false,
+    })
+    let exported = try ArrowInterop.import_batch_trusted(first_schema, first_array)
+    let exported_raw = unsafe { *exported.array }
+    assert(exported_raw.offset == 0 && exported_raw.length == 3)
+
+    try ArrowInterop.release_array(array)
+    assert(match ArrowInterop.validate_batch(batch) {
+        Err(ArrowError.Released) => true,
+        _ => false,
+    })
+    try ArrowInterop.release_schema(schema)
+    unsafe { arrow_foreign_destroy(source) }
+
+    unsafe { arrow_foreign_check_array_release_schema(first) }
+    try ArrowInterop.release_array(first_array)
+    assert(match ArrowInterop.release_schema(first_schema) {
+        Err(ArrowError.Released) => true,
+        _ => false,
+    })
+    unsafe { arrow_foreign_destroy_outputs(first) }
+
+    unsafe { arrow_foreign_check_schema_release_array(second) }
+    try ArrowInterop.release_schema(second_schema)
+    assert(match ArrowInterop.release_array(second_array) {
+        Err(ArrowError.Released) => true,
+        _ => false,
+    })
+    unsafe { arrow_foreign_destroy_outputs(second) }
+    assert(unsafe { keel_rt_audit_live_bytes() } == before)
+    return Ok(void)
+}
+
+fn check_import_bounds_and_oom() -> Result[void, ArrowError] {
+    let before = unsafe { keel_rt_audit_live_bytes() }
+    let source = unsafe { arrow_foreign_create() }
+    let schema = unsafe { arrow_foreign_schema(source) }
+    let array = unsafe { arrow_foreign_array(source) }
+    let sizes = unsafe { arrow_foreign_capacities(source) }
+    let n_sizes = unsafe { arrow_foreign_capacity_count() }
+    let n = unsafe { arrow_foreign_num_children() }
+
+    assert(match ArrowInterop.import_batch_checked(schema, array, sizes, n_sizes, n - 1, n) {
+        Err(ArrowError.InvalidArrow) => true,
+        _ => false,
+    })
+    let root_capacity = unsafe { *sizes }
+    unsafe { *sizes = 0 }
+    assert(match ArrowInterop.import_batch_checked(schema, array, sizes, n_sizes, n, n) {
+        Err(ArrowError.InvalidBitmap) => true,
+        _ => false,
+    })
+    unsafe { *sizes = root_capacity }
+    let batch = try ArrowInterop.import_batch_checked(schema, array, sizes, n_sizes, n, n)
+    assert(unsafe { keel_rt_audit_live_bytes() } == before)
+
+    let pair = unsafe { arrow_foreign_outputs() }
+    let out_schema = unsafe { arrow_foreign_out_schema(pair) }
+    let out_array = unsafe { arrow_foreign_out_array(pair) }
+    unsafe { keel_rt_audit_oom_arm(4) }
+    let result = ArrowInterop.export_batch(batch, out_schema, out_array)
+    unsafe { keel_rt_audit_oom_disarm() }
+    assert(match result { Err(ArrowError.OutOfMemory) => true, _ => false })
+    assert(unsafe { keel_rt_audit_live_bytes() } == before)
+    unsafe { arrow_foreign_destroy_outputs(pair) }
+    try ArrowInterop.release_schema(schema)
+    try ArrowInterop.release_array(array)
+    unsafe { arrow_foreign_destroy(source) }
+    return Ok(void)
+}
+
+@test("Arrow C Data ABI, sliced values, and independent release")
+fn __test_tests_arrow_interop_0_3() -> void {
+    assert(sizeof[View]() == 16)
+    assert(sizeof[ArrowSchema]() == sizeof[i64]() * 2 + sizeof[*mut void]() * 7)
+    assert(sizeof[ArrowArray]() == sizeof[i64]() * 5 + sizeof[*mut void]() * 5)
+    check_round_trip() catch { assert(false) }
+}
+
+@test("Arrow C Data checked bounds and allocation failure")
+fn __test_tests_arrow_interop_0_4() -> void {
+    check_import_bounds_and_oom() catch { assert(false) }
+}

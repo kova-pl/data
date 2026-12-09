@@ -1,0 +1,178 @@
+//! Exercises transport state transitions at deterministic I/O deadlines.
+
+package rpc.grpc
+
+import http2.{
+    Http2Config, Http2Error, Http2Event, Http2Transport, http2_data_frame, http2_end_stream,
+    http2_event_destroy, http2_fill, http2_frame_header, http2_put_u32, http2_u24, http2_u32,
+    http2_window_update_frame,
+}
+
+import std.bytes.{Bytes}
+import std.net.{TcpListener, TcpStream}
+import std.task.{monotonic_now_ns}
+
+fn test_connection(config: Http2Config) -> Result[(Http2Transport, TcpStream), Http2Error] {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch { return Err(Http2Error.Network) }
+    defer listener.close()
+    let mut peer = TcpStream.connect("127.0.0.1", listener.port) catch {
+        return Err(Http2Error.Network)
+    }
+    let mut stream = listener.accept() catch {
+        peer.close()
+        return Err(Http2Error.Network)
+    }
+    let mut transport = Http2Transport.fresh(stream, config) catch error {
+        stream.close()
+        peer.close()
+        return Err(error)
+    }
+    transport.stream_id = 1
+    return Ok((transport, peer))
+}
+
+@test("DATA and END_STREAM survive a WINDOW_UPDATE timeout")
+fn __test_tests_v3_172_http2_test_0_22() -> void {
+    let (connection, socket) = test_connection(Http2Config.create()) catch {
+        assert_msg(false, "initialize window update transport")
+        return
+    }
+    let mut transport = connection
+    defer transport.close()
+    let mut peer = socket
+    defer peer.close()
+
+    // A complete buffered frame lets the deadline expire specifically at
+    // the WINDOW_UPDATE write, without depending on socket timing.
+    let header = http2_frame_header(http2_data_frame, http2_end_stream, 1, 1) catch {
+        assert_msg(false, "build test DATA header")
+        return
+    }
+    defer header.destroy()
+    transport.frame_bytes.append_bytes(header) catch { assert_msg(false, "buffer DATA header") }
+    transport.frame_bytes.push_byte(42) catch { assert_msg(false, "buffer DATA payload") }
+    transport.set_io_deadline(monotonic_now_ns() - 1)
+    match transport.recv_event() {
+        Err(Http2Error.Timeout) => {},
+        Ok(event) => {
+            http2_event_destroy(event)
+            assert_msg(false, "WINDOW_UPDATE should time out")
+        },
+        _ => assert_msg(false, "expected a temporary write timeout"),
+    }
+
+    // Reproduce a partial write of the connection update's header as well.
+    let prefix = Bytes.owned_with_capacity(4) catch {
+        assert_msg(false, "allocate partial WINDOW_UPDATE header")
+        return
+    }
+    defer prefix.destroy()
+    http2_put_u32(prefix, 4 * 256 + http2_window_update_frame as i64) catch {
+        assert_msg(false, "build partial WINDOW_UPDATE header")
+    }
+    let deadline = monotonic_now_ns() + 2000000000
+    transport.window_update_writer.write_part(transport.stream, prefix, 0, deadline) catch {
+        assert_msg(false, "write partial WINDOW_UPDATE header")
+    }
+    transport.set_io_deadline(deadline)
+    match transport.recv_event() {
+        Ok(Http2Event.Data(data, end_stream)) => {
+            defer data.destroy()
+            assert_msg(data.len() == 1 && data.at(0) == Some(42), "resumed DATA payload")
+            assert_msg(end_stream, "resumed DATA END_STREAM")
+        },
+        Ok(event) => {
+            http2_event_destroy(event)
+            assert_msg(false, "expected preserved DATA event")
+        },
+        _ => assert_msg(false, "retry should deliver the buffered event"),
+    }
+
+    let updates = Bytes.owned_with_capacity(26) catch {
+        assert_msg(false, "allocate window update buffer")
+        return
+    }
+    defer updates.destroy()
+    http2_fill(peer, updates, 26, deadline) catch { assert_msg(false, "read both updates") }
+    for stream_id in 0..2 {
+        let start = stream_id * 13
+        assert_msg(http2_u24(updates, start) == 4, "WINDOW_UPDATE payload length")
+        assert_msg(updates.at(start + 3) == Some(http2_window_update_frame), "WINDOW_UPDATE kind")
+        assert_msg(http2_u32(updates, start + 5) == stream_id, "WINDOW_UPDATE stream ID")
+        assert_msg(http2_u32(updates, start + 9) == 1, "WINDOW_UPDATE increment")
+    }
+    assert_msg(transport.recv_connection_window == 65535 && transport.recv_stream_window == 65535,
+        "credit applied once to each window",
+    )
+}
+
+@test("queue overflow closes the connection when RST_STREAM times out")
+fn __test_tests_v3_172_http2_test_0_23() -> void {
+    let mut config = Http2Config.create()
+    config.max_pending_events = 1
+    let (connection, socket) = test_connection(config) catch {
+        assert_msg(false, "initialize overflow transport")
+        return
+    }
+    let mut transport = connection
+    defer transport.close()
+    let mut peer = socket
+    defer peer.close()
+
+    let payload = Bytes.owned_from_str("abc") catch {
+        assert_msg(false, "allocate test send payload")
+        return
+    }
+    defer payload.destroy()
+    transport.send_stream_window = payload.len()
+    let deadline = monotonic_now_ns() + 2000000000
+    transport.set_io_deadline(deadline)
+    transport.send_data(payload, false) catch { assert_msg(false, "send the initial DATA") }
+
+    let queued = Bytes.owned_from_str("queued") catch {
+        assert_msg(false, "allocate queued DATA")
+        return
+    }
+    transport.queue_event(Http2Event.Data(queued, false)) catch {
+        assert_msg(false, "fill the pending queue")
+    }
+    let header = http2_frame_header(http2_data_frame, 0, 1, 0) catch {
+        assert_msg(false, "build overflow frame")
+        return
+    }
+    defer header.destroy()
+    transport.frame_bytes.append_bytes(header) catch { assert_msg(false, "buffer overflow frame") }
+    transport.set_io_deadline(monotonic_now_ns() - 1)
+    match transport.send_data(payload, false) {
+        Err(Http2Error.Timeout) => {},
+        _ => assert_msg(false, "overflow must propagate the RST_STREAM timeout"),
+    }
+    assert_msg(transport.pending.len() == 0, "overflow discards pending events")
+    transport.set_io_deadline(deadline)
+    match transport.send_data(payload, false) {
+        Err(Http2Error.Closed) => {},
+        _ => assert_msg(false, "the aborted connection cannot send again"),
+    }
+    match transport.recv_event() {
+        Err(Http2Error.Closed) => {},
+        Ok(event) => {
+            http2_event_destroy(event)
+            assert_msg(false, "the aborted connection cannot receive events")
+        },
+        _ => assert_msg(false, "receive must report the closed connection"),
+    }
+
+    // The peer sees EOF immediately, while transport cleanup is still deferred.
+    let wire = Bytes.owned_with_capacity(13) catch {
+        assert_msg(false, "allocate overflow wire buffer")
+        return
+    }
+    defer wire.destroy()
+    match http2_fill(peer, wire, 13, deadline) {
+        Err(Http2Error.Closed) => {},
+        _ => assert_msg(false, "peer must see EOF when the reset cannot be written"),
+    }
+    assert_msg(wire.len() == 12 && wire.at(3) == Some(http2_data_frame),
+        "peer sees only the initial DATA frame",
+    )
+}

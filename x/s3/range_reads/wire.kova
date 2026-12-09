@@ -1,0 +1,878 @@
+//! Signed HTTP/1.1 byte-range GET with bounded response buffering.
+
+package x.s3.range_reads
+
+import cancel
+import content_range
+import errors
+import types
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.crypto.{sha256_hex}
+import std.fmt.{fmt_i64}
+import std.mem.{__alloc_state, __free_state}
+import std.net.{NetErr, TcpStream}
+import std.sync.{Completion, Mutex, SyncErr}
+import std.task.{SpawnErr, TaskMgr, TaskScope, monotonic_now_ns}
+import std.text.{split_once, to_lower, trim_ascii}
+import std.text.scan.{byte_at, byte_len, byte_slice, find_byte_offset, starts_with}
+import std.time.{UtcDateTime, unix_now_secs}
+import std.tls.{TlsErr, TlsStream, TlsClientConfig}
+import std.url.{Url}
+
+import x.s3.{S3Client, stream_client_tls}
+
+const WIRE_TIMEOUT_NS: i64 = 30000000000
+const WIRE_CANCEL_CHECK_NS: i64 = 10000000
+
+// Native ABI in rt_core.h. The runtime links this storage into the worker's
+// cleanup chain for the duration of the operation.
+const KEEL_SCOPED_SLOT_NET_EGRESS: i32 = 1
+
+@repr(.c)
+struct WireScopedSlot {
+    cleanup_previous: usize,
+    cleanup_callback: usize,
+    cleanup_context: usize,
+    cleanup_kind: u32,
+    cleanup_armed: u32,
+    id: i32,
+    value: usize,
+    dispose: usize,
+}
+
+extern "c" fn keel_scoped_slot_current(id: i32) -> usize
+extern "c" fn keel_scoped_slot_push(slot: i64, id: i32, value: usize, dispose: fn(i64) -> void) -> void
+extern "c" fn keel_scoped_slot_pop(slot: i64) -> void
+// keel_attenuation_cap_t is passed as a single u64 ABI word.
+extern "c" fn keel_cap_current() -> u64
+extern "c" fn keel_cap_push_attenuated(cap: u64) -> u64
+extern "c" fn keel_cap_pop(previous: u64) -> void
+
+fn wire_bind_egress(policy: usize) -> i64 {
+    if policy == 0 { return 0 }
+    let slot = __alloc_state(sizeof[WireScopedSlot]())
+    assert_msg(slot != 0, "cannot allocate range egress binding")
+    unsafe { keel_scoped_slot_push(slot, KEEL_SCOPED_SLOT_NET_EGRESS, policy, __free_state) }
+    return slot
+}
+
+// A stream_io token is a shared flag. Bridge it to the child scope without
+// putting a short deadline on any of the child's socket operations.
+fn wire_watch_cancel(done: Completion, scope: TaskScope, deadline: i64,
+    token: CancelToken,
+) -> bool {
+    while true {
+        if range_cancel_requested(Some(token)) {
+            scope.cancel()
+            return true
+        }
+        let now = monotonic_now_ns()
+        if now >= deadline { return false }
+        let next = if deadline - now < WIRE_CANCEL_CHECK_NS {
+            deadline
+        } else {
+            now + WIRE_CANCEL_CHECK_NS
+        }
+        match done.wait_until(next) {
+            Err(SyncErr.TimedOut) => {
+                // An enclosing scope can expire before this flag check.
+                if monotonic_now_ns() < next { return false }
+            },
+            _ => { return false },
+        }
+    }
+    return false
+}
+
+enum WireOutcome[T] {
+    Pending,
+    Value(T),
+    Failure(RangeError),
+}
+
+fn wire_run[T](https: bool, cancel: Option[CancelToken],
+    operation: fn() -> Result[T, RangeError], discard: fn(T) -> void,
+) -> Result[T, RangeError] {
+    if range_cancel_requested(cancel) { return Err(RangeError.Canceled) }
+    let deadline = monotonic_now_ns().saturating_add(WIRE_TIMEOUT_NS)
+    let timeout = if https { RangeError.Tls(TlsErr.TimedOut) } else { RangeError.Network(NetErr.IoFailed) }
+    let result = Mutex[WireOutcome[T]].create(WireOutcome.Pending)
+    defer result.destroy()
+    let done = Completion.create()
+    defer done.destroy()
+    let manager = TaskMgr.isolated(1, 1)
+    defer manager.destroy()
+    let policy = unsafe { keel_scoped_slot_current(KEEL_SCOPED_SLOT_NET_EGRESS) }
+    let capabilities = unsafe { keel_cap_current() }
+    // TCP connect (including DNS), TCP I/O, and TLS all inherit this deadline.
+    let scope = TaskScope.create(manager, deadline)
+    defer scope.destroy()
+    scope.spawn(move || {
+        let previous = unsafe { keel_cap_push_attenuated(capabilities) }
+        // The policy and its outer scopes are read-only. Joining the worker
+        // keeps the caller's policy live until the borrowed binding is removed.
+        let slot = wire_bind_egress(policy)
+        let outcome = operation()
+        // Pop after the operation's defers have run. A defer here could
+        // remove the cleanup mark it is unwinding to. The native slot
+        // disposers also release storage on trap unwind.
+        if slot != 0 { unsafe { keel_scoped_slot_pop(slot) } }
+        unsafe { keel_cap_pop(previous) }
+        match outcome {
+            Ok(value) => { result.set(WireOutcome.Value(value)) },
+            Err(e) => { result.set(WireOutcome.Failure(e)) },
+        }
+        done.complete()
+    }) catch e {
+        if range_cancel_requested(cancel) { return Err(RangeError.Canceled) }
+        if e == SpawnErr.ShuttingDown { return Err(timeout) }
+        return Err(RangeError.Network(NetErr.IoFailed))
+    }
+    let mut token_fired = false
+    if let Some(token) = cancel {
+        token_fired = wire_watch_cancel(done, scope, deadline, token)
+    }
+    // Joining also propagates cancellation from the calling task.
+    let _joined = scope.join()
+    let canceled = token_fired || range_cancel_requested(cancel)
+    return match result.get() {
+        WireOutcome.Value(value) => {
+            if canceled {
+                discard(value)
+                Err(RangeError.Canceled)
+            } else {
+                Ok(value)
+            }
+        },
+        WireOutcome.Failure(e) => {
+            // A join can cancel the child when the absolute deadline expires.
+            if canceled { Err(RangeError.Canceled) }
+            else if e == RangeError.Canceled { Err(timeout) }
+            else { Err(e) }
+        },
+        WireOutcome.Pending => Err(if canceled { RangeError.Canceled } else { timeout }),
+    }
+}
+
+fn wire_network_error(e: NetErr, cancel: Option[CancelToken]) -> RangeError {
+    if range_cancel_requested(cancel) { return RangeError.Canceled }
+    return RangeError.Network(e)
+}
+
+fn wire_tls_error(e: TlsErr, cancel: Option[CancelToken]) -> RangeError {
+    if range_cancel_requested(cancel) || e == TlsErr.Canceled { return RangeError.Canceled }
+    return RangeError.Tls(e)
+}
+
+pub struct RangeObjectHead {
+    pub content_length: i64,
+    pub etag: String,
+}
+
+struct WireSocket {
+    tcp: TcpStream,
+    tls: Option[TlsStream],
+    cancel: Option[CancelToken],
+}
+
+impl WireSocket {
+    fn close(mut self) -> void {
+        match self.tls {
+            Some(tls) => { tls.abort() },
+            None => { self.tcp.close() },
+        }
+    }
+
+    fn recv(self, max_bytes: i64) -> Result[ByteBuffer, RangeError] {
+        if let Some(tls) = self.tls {
+            return Ok(tls.recv_owned_bytes(max_bytes) catch e {
+                return Err(wire_tls_error(e, self.cancel))
+            })
+        }
+        return Ok(self.tcp.recv_owned_bytes(max_bytes) catch e {
+            return Err(wire_network_error(e, self.cancel))
+        })
+    }
+
+    fn send(self, data: ByteBuffer) -> Result[void, RangeError] {
+        let mut offset = 0
+        while offset < data.len() {
+            if range_cancel_requested(self.cancel) { return Err(RangeError.Canceled) }
+            let end = if data.len() - offset > 65536 { offset + 65536 } else { data.len() }
+            let chunk = data.slice_owned(offset, end) catch e { return Err(RangeError.Bytes(e)) }
+            defer chunk.destroy()
+            let count = match self.tls {
+                Some(tls) => {
+                    tls.send_bytes(chunk) catch e { return Err(wire_tls_error(e, self.cancel)) }
+                },
+                None => {
+                    self.tcp.send_bytes(chunk) catch e { return Err(wire_network_error(e, self.cancel)) }
+                },
+            }
+            if count <= 0 {
+                return Err(RangeError.Protocol("HTTP range write made no progress"))
+            }
+            offset += count
+        }
+        return Ok(void)
+    }
+}
+
+struct WireReply {
+    status: i64,
+    headers: String,
+    body: ByteBuffer,
+}
+
+struct WireReader {
+    socket: WireSocket,
+    chunk: Option[ByteBuffer],
+    offset: i64,
+}
+
+impl WireReader {
+    fn clear(mut self) -> void {
+        if let Some(chunk) = self.chunk {
+            chunk.destroy()
+        }
+        self.chunk = None
+        self.offset = 0
+    }
+
+    fn close(mut self) -> void {
+        self.clear()
+        self.socket.close()
+    }
+
+    fn available(mut self) -> Result[ByteBuffer, RangeError] {
+        if range_cancel_requested(self.socket.cancel) { return Err(RangeError.Canceled) }
+        if let Some(chunk) = self.chunk {
+            if self.offset < chunk.len() {
+                return Ok(chunk)
+            }
+        }
+        self.clear()
+        let chunk = try self.socket.recv(65536)
+        self.chunk = Some(chunk)
+        self.offset = 0
+        return Ok(chunk)
+    }
+
+    fn line(mut self) -> Result[String, RangeError] {
+        let out = try wire_bytes(0)
+        defer out.destroy()
+        while true {
+            let chunk = try self.available()
+            let start = self.offset
+            if start == chunk.len() {
+                return Err(RangeError.Protocol("truncated HTTP line"))
+            }
+            let newline = chunk.index_of_byte(10, start)
+            let end = newline ?? chunk.len()
+            if end - start > 65536 - out.len() {
+                return Err(RangeError.Protocol("HTTP line exceeds limit"))
+            }
+            try wire_append_range(out, chunk, start, end)
+            self.offset = if newline == None { end } else { end + 1 }
+            if newline != None {
+                if out.at(out.len() - 1) != Some(13 as u8) {
+                    return Err(RangeError.Protocol("expected HTTP CRLF"))
+                }
+                out.set_len(out.len() - 1)
+                return Ok(out.to_str() catch e { return Err(RangeError.Bytes(e)) })
+            }
+        }
+        return Err(RangeError.Protocol("truncated HTTP line"))
+    }
+
+    fn read_body(mut self, out: ByteBuffer, mut remaining: i64,
+        limit: i64,
+    ) -> Result[void, RangeError] {
+        if remaining > limit - out.len() {
+            return Err(RangeError.Protocol("HTTP response exceeds configured limit"))
+        }
+        while remaining != 0 {
+            let chunk = try self.available()
+            let start = self.offset
+            let available = chunk.len() - start
+            if available == 0 {
+                if remaining < 0 { return Ok(void) }
+                return Err(RangeError.Protocol("truncated HTTP body"))
+            }
+            let take = if remaining < 0 || available <= remaining { available } else { remaining }
+            if take > limit - out.len() {
+                return Err(RangeError.Protocol("HTTP response exceeds configured limit"))
+            }
+            try wire_append_range(out, chunk, start, start + take)
+            self.offset = start + take
+            if remaining > 0 { remaining -= take }
+        }
+        return Ok(void)
+    }
+
+    fn read_to_eof(mut self, out: ByteBuffer, limit: i64) -> Result[void, RangeError] {
+        while true {
+            let chunk = try self.available()
+            let start = self.offset
+            let available = chunk.len() - start
+            if available == 0 { return Ok(void) }
+            if available > limit - out.len() {
+                return Err(RangeError.Protocol("HTTP response exceeds configured limit"))
+            }
+            try wire_append_range(out, chunk, start, start + available)
+            self.offset = start + available
+        }
+        return Err(RangeError.Protocol("truncated HTTP body"))
+    }
+
+    fn headers(mut self, max_bytes: i64) -> Result[String, RangeError] {
+        let mut headers = ""
+        while true {
+            let line = try self.line()
+            if line == "" { return Ok(headers) }
+            let colon = find_byte_offset(line, ":", 0) ?? {
+                return Err(RangeError.Protocol("invalid HTTP field"))
+            }
+            if colon == 0 || byte_len(line) + byte_len(headers) > max_bytes ||
+            !wire_http_token(byte_slice(line, 0, colon)) {
+                return Err(RangeError.Protocol("invalid or oversized HTTP fields"))
+            }
+            let name = to_lower(byte_slice(line, 0, colon))
+            if (name == "content-length" || name == "transfer-encoding" ||
+                name == "content-range" || name == "etag") &&
+            wire_header_value(headers, name) != None {
+                return Err(RangeError.Protocol("duplicate HTTP range field"))
+            }
+            headers = headers + line + "\r\n"
+        }
+        return Err(RangeError.Protocol("missing HTTP fields"))
+    }
+
+    fn chunked(mut self, out: ByteBuffer, limit: i64) -> Result[void, RangeError] {
+        while true {
+            let line = try self.line()
+            let semicolon = find_byte_offset(line, ";", 0) ?? byte_len(line)
+            let size = try wire_unsigned_number(byte_slice(line, 0, semicolon), 16)
+            if size == 0 {
+                let _trailers = try self.headers(65536)
+                return Ok(void)
+            }
+            try self.read_body(out, size, limit)
+            if (try self.line()) != "" {
+                return Err(RangeError.Protocol("invalid HTTP chunk delimiter"))
+            }
+        }
+        return Err(RangeError.Protocol("truncated HTTP chunks"))
+    }
+
+    fn head_response(mut self) -> Result[(i64, String), RangeError] {
+        while true {
+            let line = try self.line()
+            if ! (starts_with(line, "HTTP/1.1 ") || starts_with(line, "HTTP/1.0 ")) ||
+            byte_len(line) < 12 || (byte_len(line) > 12 && byte_at(line, 12) != 32) {
+                return Err(RangeError.Protocol("invalid HTTP status line"))
+            }
+            let status = try wire_unsigned_number(byte_slice(line, 9, 12), 10)
+            let headers = try self.headers(65536)
+            if status < 100 || status > 599 || status == 101 {
+                return Err(RangeError.Protocol("unsupported HTTP status"))
+            }
+            if status < 200 { continue }
+            return Ok((status, headers))
+        }
+        return Err(RangeError.Protocol("missing HTTP response"))
+    }
+
+    fn response(mut self, success_limit: i64,
+        error_limit: i64,
+    ) -> Result[WireReply, RangeError] {
+        while true {
+            let line = try self.line()
+            if ! (starts_with(line, "HTTP/1.1 ") || starts_with(line, "HTTP/1.0 ")) ||
+            byte_len(line) < 12 || (byte_len(line) > 12 && byte_at(line, 12) != 32) {
+                return Err(RangeError.Protocol("invalid HTTP status line"))
+            }
+            let status = try wire_unsigned_number(byte_slice(line, 9, 12), 10)
+            let headers = try self.headers(65536)
+            if status < 100 || status > 599 || status == 101 {
+                return Err(RangeError.Protocol("unsupported HTTP status"))
+            }
+            if status < 200 { continue }
+            let out = try wire_bytes(0)
+            let limit = if status >= 200 && status < 300 { success_limit } else { error_limit }
+            self.response_body(out, headers, status, limit) catch e {
+                out.destroy()
+                return Err(e)
+            }
+            return Ok(WireReply { status: status, headers: headers, body: out })
+        }
+        return Err(RangeError.Protocol("missing HTTP response"))
+    }
+
+    fn response_body(mut self, out: ByteBuffer, headers: String, status: i64,
+        limit: i64,
+    ) -> Result[void, RangeError] {
+        if status == 204 || status == 304 { return Ok(void) }
+        if let Some(encoding) = wire_header_value(headers, "transfer-encoding") {
+            if to_lower(trim_ascii(encoding)) != "chunked" {
+                return Err(RangeError.Protocol("unsupported HTTP transfer encoding"))
+            }
+            if wire_header_value(headers, "content-length") != None {
+                return Err(RangeError.Protocol("conflicting HTTP framing fields"))
+            }
+            return self.chunked(out, limit)
+        }
+        if let Some(value) = wire_header_value(headers, "content-length") {
+            let length = try wire_unsigned_number(trim_ascii(value), 10)
+            return self.read_body(out, length, limit)
+        }
+        return self.read_to_eof(out, limit)
+    }
+}
+
+fn wire_validate_request(request: RangeRequest) -> Result[void, RangeError] {
+    if request.bucket == "" {
+        return Err(RangeError.Invalid("bucket is empty"))
+    }
+    if request.key == "" {
+        return Err(RangeError.Invalid("object key is empty"))
+    }
+    let _header = try request.spec.header_value()
+    if request.total_length < -1 {
+        return Err(RangeError.Invalid("total length must be -1 or nonnegative"))
+    }
+    if request.presign_expires_secs < 1 || request.presign_expires_secs > 604800 {
+        return Err(RangeError.Invalid("presign expiry must be 1..604800 seconds"))
+    }
+    if request.max_bytes <= 0 || request.max_bytes > MAX_CHUNK_SIZE {
+        return Err(RangeError.Invalid("range max_bytes must be 1..16777216"))
+    }
+    if wire_has_newline(request.etag) {
+        return Err(RangeError.Invalid("invalid object ETag"))
+    }
+    match request.spec {
+        RangeSpec.Bounded(start, end) => {
+            if end - start >= 9223372036854775807 {
+                return Err(RangeError.Invalid("bounded range length overflows i64"))
+            }
+        },
+        _ => {},
+    }
+    let expected = request.spec.expected_len(request.total_length)
+    if expected < -1 {
+        return Err(RangeError.Invalid("range length overflows i64"))
+    }
+    if expected > request.max_bytes {
+        return Err(RangeError.Invalid("requested range exceeds max_bytes"))
+    }
+    return Ok(void)
+}
+
+fn wire_open(url: Url, port: i64, tls_config: Option[TlsClientConfig],
+    cancel: Option[CancelToken],
+) -> Result[WireReader, RangeError] {
+    if range_cancel_requested(cancel) { return Err(RangeError.Canceled) }
+    let mut tcp = TcpStream.connect(url.host, port) catch e {
+        return Err(wire_network_error(e, cancel))
+    }
+    let tls: Option[TlsStream] = if url.scheme == "https" {
+        let mut config = tls_config ?? TlsClientConfig.create(url.host)
+        if config.hostname == "" { config.hostname = url.host }
+        let stream = TlsStream.connect(tcp, config) catch e {
+            tcp.close()
+            return Err(wire_tls_error(e, cancel))
+        }
+        Some(stream)
+    } else {
+        None
+    }
+    let socket = WireSocket { tcp: tcp, tls: tls, cancel: cancel }
+    return Ok(WireReader { socket: socket, chunk: None, offset: 0 })
+}
+
+pub fn fetch_range(client: S3Client, request: RangeRequest,
+    cancel: Option[CancelToken],
+) -> Result[RangeFetch, RangeError] {
+    try wire_validate_request(request)
+    if range_cancel_requested(cancel) {
+        return Err(RangeError.Canceled)
+    }
+    let range_header = try request.spec.header_value()
+    let now = UtcDateTime.from_unix_secs(unix_now_secs())
+    let raw_url = client.presign_get(
+        request.bucket,
+        request.key,
+        request.presign_expires_secs,
+        now,
+    ) catch e {
+        return Err(RangeError.S3(e))
+    }
+    let url = Url.parse(raw_url) catch {
+        return Err(RangeError.Invalid("invalid presigned S3 URL"))
+    }
+    if (url.scheme != "http" && url.scheme != "https") || url.host == "" ||
+    url.username != "" || url.password != None || url.fragment != None {
+        return Err(RangeError.Invalid("unsupported presigned S3 URL"))
+    }
+    let port = url.effective_port() ?? {
+        return Err(RangeError.Invalid("invalid S3 URL port"))
+    }
+    let tls_config = if request.tls == None { stream_client_tls(client) } else { request.tls }
+    let text = "GET " + url.request_target() + " HTTP/1.1\r\nHost: " + url.authority() +
+    "\r\nAccept-Encoding: identity\r\nRange: " + range_header +
+    (if request.etag == "" { "" } else { "\r\nIf-Match: " + request.etag }) +
+    "\r\nConnection: close\r\n\r\n"
+    let expected = request.spec.expected_len(request.total_length)
+    let success_limit = if expected >= 0 { expected } else { request.max_bytes }
+    let reply = try wire_run[WireReply](url.scheme == "https", cancel, move || {
+        let mut reader = try wire_open(url, port, tls_config, cancel)
+        defer reader.close()
+        let wire = Bytes.owned_from_str(text) catch e { return Err(RangeError.Bytes(e)) }
+        defer wire.destroy()
+        try reader.socket.send(wire)
+        return reader.response(success_limit, 65536)
+    }, |reply| { reply.body.destroy() })
+    return wire_validate_reply(request, reply)
+}
+
+fn wire_signed_headers(canonical_request: String) -> String {
+    let mut headers = ""
+    let mut index = 0
+    let mut line_number = 0
+    while index < byte_len(canonical_request) {
+        let end = find_byte_offset(canonical_request, "\n", index) ?? byte_len(canonical_request)
+        let line = byte_slice(canonical_request, index, end)
+        index = if end < byte_len(canonical_request) { end + 1 } else { end }
+        if line_number >= 3 {
+            if line == "" { break }
+            if byte_len(headers) + byte_len(line) + 2 > 65536 { return "" }
+            headers = headers + line + "\r\n"
+        }
+        line_number += 1
+    }
+    return headers
+}
+
+pub fn fetch_head(client: S3Client, bucket: String, key: String, expires_secs: i64,
+    tls_config: Option[TlsClientConfig], cancel: Option[CancelToken],
+) -> Result[RangeObjectHead, RangeError] {
+    if range_cancel_requested(cancel) {
+        return Err(RangeError.Canceled)
+    }
+    let now = UtcDateTime.from_unix_secs(unix_now_secs())
+    let raw_url = client.presign_get(bucket, key, expires_secs, now) catch e {
+        return Err(RangeError.S3(e))
+    }
+    let url = Url.parse(raw_url) catch {
+        return Err(RangeError.Invalid("invalid presigned S3 URL"))
+    }
+    if (url.scheme != "http" && url.scheme != "https") || url.host == "" ||
+    url.path == "" || url.username != "" || url.password != None || url.fragment != None {
+        return Err(RangeError.Invalid("unsupported presigned S3 URL"))
+    }
+    let port = url.effective_port() ?? {
+        return Err(RangeError.Invalid("invalid S3 URL port"))
+    }
+    let signature = client.sign_request(
+        "HEAD",
+        bucket,
+        key,
+        [],
+        [],
+        sha256_hex(""),
+        now,
+    ) catch e {
+        return Err(RangeError.S3(e))
+    }
+    let headers = wire_signed_headers(signature.canonical_request)
+    if headers == "" {
+        return Err(RangeError.Protocol("missing signed HEAD headers"))
+    }
+    let inherited_tls = if tls_config == None { stream_client_tls(client) } else { tls_config }
+    let text = "HEAD " + url.path + " HTTP/1.1\r\n" + headers +
+    "Authorization: " + signature.authorization + "\r\nConnection: close\r\n\r\n"
+    let (status, response_headers) = try wire_run[(i64, String)](url.scheme == "https", cancel, move || {
+        let mut reader = try wire_open(url, port, inherited_tls, cancel)
+        defer reader.close()
+        let wire = Bytes.owned_from_str(text) catch e { return Err(RangeError.Bytes(e)) }
+        defer wire.destroy()
+        try reader.socket.send(wire)
+        return reader.head_response()
+    }, |_| {})
+    if status < 200 || status >= 300 {
+        return Err(RangeError.Service(status))
+    }
+    let length_text = wire_header_value(response_headers, "content-length") ?? {
+        return Err(RangeError.Protocol("missing object Content-Length"))
+    }
+    return Ok(RangeObjectHead {
+        content_length: try wire_unsigned_number(trim_ascii(length_text), 10),
+        etag: wire_header_value(response_headers, "etag") ?? "",
+    })
+}
+
+fn wire_validate_reply(request: RangeRequest,
+    reply: WireReply,
+) -> Result[RangeFetch, RangeError] {
+    if reply.status == 206 {
+        return wire_validate_partial(request, reply)
+    }
+    if reply.status == 200 {
+        return wire_validate_full(request, reply)
+    }
+    if reply.status == 416 {
+        return wire_validate_unsatisfiable(request, reply)
+    }
+    if reply.status == 412 {
+        reply.body.destroy()
+        return Err(RangeError.PreconditionFailed)
+    }
+    let status = reply.status
+    reply.body.destroy()
+    return Err(RangeError.Service(status))
+}
+
+fn wire_validate_partial(request: RangeRequest,
+    reply: WireReply,
+) -> Result[RangeFetch, RangeError] {
+    let headers = reply.headers
+    let body = reply.body
+    let field = wire_header_value(headers, "content-range") ?? {
+        body.destroy()
+        return Err(RangeError.Protocol("missing Content-Range on 206 response"))
+    }
+    let parsed = parse_content_range(field) catch e {
+        body.destroy()
+        return Err(e)
+    }
+    if !parsed.satisfiable {
+        body.destroy()
+        return Err(RangeError.Protocol("206 response has an unsatisfiable Content-Range"))
+    }
+    if request.total_length >= 0 && parsed.total != request.total_length {
+        body.destroy()
+        return Err(RangeError.Mutation("object total length changed during range read"))
+    }
+    let matched = match request.spec {
+        RangeSpec.Bounded(start, end) => {
+            let expected_end = if end < parsed.total - 1 { end } else { parsed.total - 1 }
+            parsed.start == start && parsed.end == expected_end
+        },
+        RangeSpec.OpenEnded(start) => parsed.start == start && parsed.end + 1 == parsed.total,
+        RangeSpec.Suffix(len) => {
+            let expected_start = if parsed.total > len { parsed.total - len } else { 0 }
+            parsed.start == expected_start && parsed.end + 1 == parsed.total
+        },
+    }
+    if !matched {
+        body.destroy()
+        return Err(RangeError.Protocol("Content-Range does not match the requested range"))
+    }
+    let count = parsed.end - parsed.start + 1
+    if let Some(value) = wire_header_value(headers, "content-length") {
+        let length = wire_unsigned_number(trim_ascii(value), 10) catch e {
+            body.destroy()
+            return Err(e)
+        }
+        if length != count {
+            body.destroy()
+            return Err(RangeError.Protocol("Content-Length does not match Content-Range"))
+        }
+    }
+    if body.len() != count {
+        let actual = body.len()
+        body.destroy()
+        return Err(RangeError.Protocol("range body length mismatch for " + fmt_i64(actual) + " bytes"))
+    }
+    let response_etag = wire_header_value(headers, "etag") ?? ""
+    if request.etag != "" {
+        if response_etag == "" {
+            body.destroy()
+            return Err(RangeError.Protocol("missing ETag on 206 response"))
+        }
+        if response_etag != request.etag {
+            body.destroy()
+            return Err(RangeError.Mutation("object ETag changed during range read"))
+        }
+    }
+    return Ok(RangeFetch {
+        status: 206,
+        start: parsed.start,
+        end: parsed.end,
+        total: parsed.total,
+        etag: response_etag,
+        body: body,
+    })
+}
+
+fn wire_validate_full(request: RangeRequest,
+    reply: WireReply,
+) -> Result[RangeFetch, RangeError] {
+    let headers = reply.headers
+    let body = reply.body
+    if wire_header_value(headers, "content-range") != None {
+        body.destroy()
+        return Err(RangeError.Protocol("unexpected Content-Range on 200 response"))
+    }
+    let total = request.total_length
+    let covers_object = match request.spec {
+        RangeSpec.Bounded(start, end) => {
+            start == 0 && (total < 0 || end + 1 == total)
+        },
+        RangeSpec.OpenEnded(start) => start == 0,
+        RangeSpec.Suffix(len) => total >= 0 && len >= total,
+    }
+    if !covers_object {
+        body.destroy()
+        return Err(RangeError.Protocol("server ignored Range for a partial request"))
+    }
+    if total >= 0 && body.len() != total {
+        let actual = body.len()
+        body.destroy()
+        return Err(RangeError.Protocol("full response length mismatch for " + fmt_i64(actual) + " bytes"))
+    }
+    if let Some(value) = wire_header_value(headers, "content-length") {
+        let length = wire_unsigned_number(trim_ascii(value), 10) catch e {
+            body.destroy()
+            return Err(e)
+        }
+        if length != body.len() {
+            body.destroy()
+            return Err(RangeError.Protocol("Content-Length does not match full response body"))
+        }
+    }
+    let response_etag = wire_header_value(headers, "etag") ?? ""
+    if request.etag != "" {
+        if response_etag == "" {
+            body.destroy()
+            return Err(RangeError.Protocol("missing ETag on 200 response"))
+        }
+        if response_etag != request.etag {
+            body.destroy()
+            return Err(RangeError.Mutation("object ETag changed during range read"))
+        }
+    }
+    let length = body.len()
+    return Ok(RangeFetch {
+        status: 200,
+        start: 0,
+        end: length - 1,
+        total: length,
+        etag: response_etag,
+        body: body,
+    })
+}
+
+fn wire_validate_unsatisfiable(request: RangeRequest,
+    reply: WireReply,
+) -> Result[RangeFetch, RangeError] {
+    let headers = reply.headers
+    let body = reply.body
+    let field = wire_header_value(headers, "content-range") ?? {
+        body.destroy()
+        return Err(RangeError.Protocol("missing Content-Range on 416 response"))
+    }
+    let parsed = parse_content_range(field) catch e {
+        body.destroy()
+        return Err(e)
+    }
+    if parsed.satisfiable {
+        body.destroy()
+        return Err(RangeError.Protocol("416 response has a satisfiable Content-Range"))
+    }
+    if wire_request_overlaps(request.spec, parsed.total) {
+        body.destroy()
+        return Err(RangeError.Protocol("416 response contradicts the requested range"))
+    }
+    if request.total_length >= 0 && parsed.total != request.total_length {
+        body.destroy()
+        return Err(RangeError.Mutation("object total length changed before 416 response"))
+    }
+    let response_etag = wire_header_value(headers, "etag") ?? ""
+    if request.etag != "" && response_etag != "" && response_etag != request.etag {
+        body.destroy()
+        return Err(RangeError.Mutation("object ETag changed before 416 response"))
+    }
+    body.destroy()
+    return Err(RangeError.Unsatisfiable(parsed.total))
+}
+
+fn wire_request_overlaps(spec: RangeSpec, total: i64) -> bool {
+    if total <= 0 {
+        return false
+    }
+    return match spec {
+        RangeSpec.Bounded(start, _) => start < total,
+        RangeSpec.OpenEnded(start) => start < total,
+        RangeSpec.Suffix(_) => true,
+    }
+}
+
+fn wire_bytes(capacity: i64) -> Result[ByteBuffer, RangeError] {
+    return Ok(Bytes.owned_with_capacity(capacity) catch e { return Err(RangeError.Bytes(e)) })
+}
+
+fn wire_append_range(out: ByteBuffer, data: ByteBuffer, start: i64,
+    end: i64,
+) -> Result[void, RangeError] {
+    if start == end { return Ok(void) }
+    let part = data.slice_owned(start, end) catch e { return Err(RangeError.Bytes(e)) }
+    defer part.destroy()
+    out.append_bytes(part) catch e { return Err(RangeError.Bytes(e)) }
+    return Ok(void)
+}
+
+fn wire_unsigned_number(text: String, base: i64) -> Result[i64, RangeError] {
+    if text == "" {
+        return Err(RangeError.Protocol("empty size or number"))
+    }
+    let mut value = 0
+    for i in 0..byte_len(text) {
+        let ch = byte_at(text, i)
+        let digit = if ch >= 48 && ch <= 57 { ch - 48 }
+        else if ch >= 65 && ch <= 70 { ch - 55 }
+        else if ch >= 97 && ch <= 102 { ch - 87 }
+        else { -1 }
+        if digit < 0 || digit >= base || value > (9223372036854775807 - digit) / base {
+            return Err(RangeError.Protocol("invalid size or number"))
+        }
+        value = value * base + digit
+    }
+    return Ok(value)
+}
+
+fn wire_http_token(text: String) -> bool {
+    if text == "" { return false }
+    for i in 0..byte_len(text) {
+        let ch = byte_at(text, i)
+        if ! ((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) ||
+            ch == 33 || ch == 35 || ch == 36 || ch == 37 || ch == 38 || ch == 39 ||
+            ch == 42 || ch == 43 || ch == 45 || ch == 46 || ch == 94 || ch == 95 ||
+            ch == 96 || ch == 124 || ch == 126) {
+            return false
+        }
+    }
+    return true
+}
+
+fn wire_header_value(headers: String, name: String) -> Option[String] {
+    let mut start = 0
+    while start < byte_len(headers) {
+        let end = find_byte_offset(headers, "\r\n", start) ?? byte_len(headers)
+        let line = byte_slice(headers, start, end)
+        let colon = find_byte_offset(line, ":", 0) ?? {
+            start = end + 2
+            continue
+        }
+        if to_lower(byte_slice(line, 0, colon)) == name {
+            return Some(trim_ascii(byte_slice(line, colon + 1, byte_len(line))))
+        }
+        start = end + 2
+    }
+    return None
+}
+
+fn wire_has_newline(text: String) -> bool {
+    return find_byte_offset(text, "\r", 0) != None || find_byte_offset(text, "\n", 0) != None
+}

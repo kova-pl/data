@@ -1,0 +1,410 @@
+//! Gregorian dates, civil times, and nanosecond Unix timestamps.
+
+package x.sql
+
+import std.fmt.{fmt_i64}
+import std.text.{byte_at, byte_slice, ends_with}
+import std.time.{DateTime, TimeErr}
+
+pub enum TemporalErr {
+    InvalidSyntax,
+    InvalidDate,
+    InvalidTime,
+    InvalidOffset,
+    Overflow,
+}
+
+const SQL_SECONDS_PER_DAY: i64 = 86400
+const SQL_NANOS_PER_SECOND: i64 = 1000000000
+// Includes the local date at either i64 Unix-second endpoint.
+const SQL_MAX_CIVIL_YEAR: i64 = 300000000000
+
+fn temporal_digits(text: String, start: i64, width: i64) -> i64 {
+    let mut value = 0
+    let mut i = start
+    while i < start + width {
+        let digit = byte_at(text, i) - 48
+        if digit < 0 || digit > 9 { return -1 }
+        value = value * 10 + digit
+        i += 1
+    }
+    return value
+}
+
+fn temporal_pad(value: i64, width: i64) -> String {
+    let mut text = fmt_i64(value)
+    while text.len < width { text = "0" + text }
+    return text
+}
+
+fn temporal_cmp(a: i64, b: i64) -> i32 {
+    if a == b { return 0 }
+    return if a < b { -1 } else { 1 }
+}
+
+fn temporal_div(value: i64, divisor: i64) -> i64 {
+    let quotient = value / divisor
+    return if value % divisor < 0 { quotient - 1 } else { quotient }
+}
+
+fn temporal_mod(value: i64, divisor: i64) -> i64 {
+    let remainder = value % divisor
+    return if remainder < 0 { remainder + divisor } else { remainder }
+}
+
+pub struct Date {
+    year: i64,
+    month: i64,
+    day: i64,
+}
+
+impl Date {
+    pub fn create(year: i64, month: i64, day: i64) -> Result[Date, TemporalErr] {
+        if year < -SQL_MAX_CIVIL_YEAR || year > SQL_MAX_CIVIL_YEAR { return Err(TemporalErr.Overflow) }
+        if month < 1 || month > 12 || day < 1 { return Err(TemporalErr.InvalidDate) }
+        let length = match month {
+            2 => if Date.is_leap_year(year) { 29 } else { 28 },
+            4 | 6 | 9 | 11 => 30,
+            _ => 31,
+        }
+        if day > length { return Err(TemporalErr.InvalidDate) }
+        return Ok(Date { year: year, month: month, day: day })
+    }
+
+    pub fn is_leap_year(year: i64) -> bool {
+        return year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    }
+
+    pub fn year(self) -> i64 { return self.year }
+    pub fn month(self) -> i64 { return self.month }
+    pub fn day(self) -> i64 { return self.day }
+
+    pub fn parse(text: String) -> Result[Date, TemporalErr] {
+        let dash = text.len - 6
+        if dash < 4 || dash > 13 || byte_at(text, dash) != 45 || byte_at(text, dash + 3) != 45 {
+            return Err(TemporalErr.InvalidSyntax)
+        }
+        let sign = byte_at(text, 0)
+        let signed = sign == 43 || sign == 45
+        if (signed && dash < 5) || (!signed && dash != 4) { return Err(TemporalErr.InvalidSyntax) }
+        let start = if signed { 1 } else { 0 }
+        let year = temporal_digits(text, start, dash - start)
+        let month = temporal_digits(text, dash + 1, 2)
+        let day = temporal_digits(text, dash + 4, 2)
+        if year < 0 || month < 0 || day < 0 { return Err(TemporalErr.InvalidSyntax) }
+        return Date.create(if sign == 45 { -year } else { year }, month, day)
+    }
+
+    pub fn to_string(self) -> String {
+        let year = if self.year < 0 { "-" + temporal_pad(-self.year, 4) }
+            else if self.year > 9999 { "+" + fmt_i64(self.year) }
+            else { temporal_pad(self.year, 4) }
+        return year + "-" + temporal_pad(self.month, 2) + "-" + temporal_pad(self.day, 2)
+    }
+
+    // Howard Hinnant's civil calendar algorithms count a 400-year era
+    // from March 1, putting the leap day at the end of the computational year.
+    pub fn to_epoch_days(self) -> i64 {
+        let year = if self.month <= 2 { self.year - 1 } else { self.year }
+        let era = temporal_div(year, 400)
+        let year_of_era = year - era * 400
+        let month = if self.month > 2 { self.month - 3 } else { self.month + 9 }
+        let day_of_year = (153 * month + 2) / 5 + self.day - 1
+        let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year
+        return era * 146097 + day_of_era - 719468
+    }
+
+    pub fn from_epoch_days(days: i64) -> Result[Date, TemporalErr] {
+        // Reject extreme i64 inputs before computing the era or year.
+        if days < -110000000000000 || days > 110000000000000 { return Err(TemporalErr.Overflow) }
+        let civil = date_from_days(days)
+        if civil.year < -SQL_MAX_CIVIL_YEAR || civil.year > SQL_MAX_CIVIL_YEAR {
+            return Err(TemporalErr.Overflow)
+        }
+        return Ok(civil)
+    }
+
+    pub fn cmp(self, rhs: Date) -> i32 { return temporal_cmp(self.to_epoch_days(), rhs.to_epoch_days()) }
+    pub fn eq(self, rhs: Date) -> bool { return self.cmp(rhs) == 0 }
+
+    pub fn add_days(self, delta: i64) -> Result[Date, TemporalErr] {
+        let days = self.to_epoch_days().checked_add(delta) ?? { return Err(TemporalErr.Overflow) }
+        return Date.from_epoch_days(days)
+    }
+
+    pub fn days_since(self, rhs: Date) -> i64 { return self.to_epoch_days() - rhs.to_epoch_days() }
+}
+
+fn date_from_days(days: i64) -> Date {
+    let shifted = days + 719468
+    let era = temporal_div(shifted, 146097)
+    let day_of_era = shifted - era * 146097
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    let march_month = (5 * day_of_year + 2) / 153
+    let month = if march_month < 10 { march_month + 3 } else { march_month - 9 }
+    let day = day_of_year - (153 * march_month + 2) / 5 + 1
+    let year = era * 400 + year_of_era + (if month <= 2 { 1 } else { 0 })
+    return Date { year: year, month: month, day: day }
+}
+
+pub struct Time {
+    hour: i64,
+    minute: i64,
+    second: i64,
+    nanosecond: i64,
+}
+
+impl Time {
+    pub fn create(hour: i64, minute: i64, second: i64, nanosecond: i64) -> Result[Time, TemporalErr] {
+        if hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59 ||
+            nanosecond < 0 || nanosecond >= SQL_NANOS_PER_SECOND {
+            return Err(TemporalErr.InvalidTime)
+        }
+        return Ok(Time { hour: hour, minute: minute, second: second, nanosecond: nanosecond })
+    }
+
+    pub fn hour(self) -> i64 { return self.hour }
+    pub fn minute(self) -> i64 { return self.minute }
+    pub fn second(self) -> i64 { return self.second }
+    pub fn nanosecond(self) -> i64 { return self.nanosecond }
+
+    pub fn parse(text: String) -> Result[Time, TemporalErr] {
+        if text.len < 8 || text.len > 18 || byte_at(text, 2) != 58 || byte_at(text, 5) != 58 {
+            return Err(TemporalErr.InvalidSyntax)
+        }
+        let mut nanos = 0
+        if text.len != 8 {
+            if text.len < 10 || byte_at(text, 8) != 46 { return Err(TemporalErr.InvalidSyntax) }
+            let mut width = text.len - 9
+            nanos = temporal_digits(text, 9, width)
+            if nanos < 0 { return Err(TemporalErr.InvalidSyntax) }
+            while width < 9 { nanos *= 10; width += 1 }
+        }
+        return Time.create(temporal_digits(text, 0, 2), temporal_digits(text, 3, 2),
+                           temporal_digits(text, 6, 2), nanos)
+    }
+
+    pub fn to_string(self) -> String { return self.format_second(self.second) }
+
+    fn format_second(self, second: i64) -> String {
+        let clock = temporal_pad(self.hour, 2) + ":" + temporal_pad(self.minute, 2) + ":" +
+            temporal_pad(second, 2)
+        if self.nanosecond == 0 { return clock }
+        let fraction = temporal_pad(self.nanosecond, 9)
+        let mut end = 9
+        while byte_at(fraction, end - 1) == 48 { end -= 1 }
+        return clock + "." + byte_slice(fraction, 0, end)
+    }
+
+    pub fn to_day_nanos(self) -> i64 {
+        return self.seconds() * SQL_NANOS_PER_SECOND + self.nanosecond
+    }
+
+    pub fn from_day_nanos(nanos: i64) -> Result[Time, TemporalErr] {
+        if nanos < 0 || nanos >= SQL_SECONDS_PER_DAY * SQL_NANOS_PER_SECOND { return Err(TemporalErr.InvalidTime) }
+        return Ok(time_from_day(nanos / SQL_NANOS_PER_SECOND, nanos % SQL_NANOS_PER_SECOND))
+    }
+
+    fn seconds(self) -> i64 { return self.hour * 3600 + self.minute * 60 + self.second }
+    pub fn cmp(self, rhs: Time) -> i32 { return temporal_cmp(self.to_day_nanos(), rhs.to_day_nanos()) }
+    pub fn eq(self, rhs: Time) -> bool { return self.cmp(rhs) == 0 }
+}
+
+fn time_from_day(seconds: i64, nanos: i64) -> Time {
+    return Time { hour: seconds / 3600, minute: seconds / 60 % 60, second: seconds % 60, nanosecond: nanos }
+}
+
+// The fraction is always nonnegative, including before the epoch.
+// None preserves RFC 3339's unknown local offset (-00:00).
+pub struct Timestamp {
+    epoch_seconds: i64,
+    nanosecond: i64,
+    offset_seconds: Option[i32],
+    leap_second: bool,
+}
+
+// UTC transitions following each positive leap second, in Unix seconds.
+// Source: https://data.iana.org/time-zones/data/leap-seconds.list
+fn temporal_leap_second(seconds: i64) -> bool {
+    let transitions: [27]i64 = [
+        78796800, 94694400, 126230400, 157766400, 189302400,
+        220924800, 252460800, 283996800, 315532800, 362793600,
+        394329600, 425865600, 489024000, 567993600, 631152000,
+        662688000, 709948800, 741484800, 773020800, 820454400,
+        867715200, 915148800, 1136073600, 1230768000, 1341100800,
+        1435708800, 1483228800,
+    ]
+    for i in 0..27 {
+        if seconds == transitions[i] - 1 { return true }
+    }
+    return false
+}
+
+fn timestamp_parse_expanded(text: String) -> Result[Timestamp, TemporalErr] {
+    let mut split = 0
+    while split < text.len {
+        let ch = byte_at(text, split)
+        if ch == 84 || ch == 116 { break }
+        split += 1
+    }
+    if split == text.len { return Err(TemporalErr.InvalidSyntax) }
+    let date = Date.parse(byte_slice(text, 0, split)) catch error { return Err(error) }
+    let leap_second = split + 8 < text.len && byte_at(text, split + 7) == 54 && byte_at(text, split + 8) == 48
+    let ordinary = if leap_second {
+        byte_slice(text, 0, split + 7) + "59" + byte_slice(text, split + 9, text.len)
+    } else {
+        text
+    }
+    // Keep strict RFC 3339 validation for the time, fraction, and offset.
+    // The surrogate year has the same leap status so February 29 stays valid.
+    let surrogate = if Date.is_leap_year(date.year()) { 2000 } else { 2001 }
+    let normalized = temporal_pad(surrogate, 4) + "-" + temporal_pad(date.month(), 2) + "-" +
+        temporal_pad(date.day(), 2) + byte_slice(ordinary, split, ordinary.len)
+    let civil = DateTime.parse_rfc3339(normalized) catch error {
+        return Err(match error {
+            TimeErr.InvalidDate => TemporalErr.InvalidDate,
+            TimeErr.InvalidTime => TemporalErr.InvalidTime,
+            TimeErr.InvalidOffset => TemporalErr.InvalidOffset,
+            _ => TemporalErr.InvalidSyntax,
+        })
+    }
+    let offset: Option[i32] = if ends_with(text, "-00:00") { None } else { Some(civil.offset_minutes as i32 * 60) }
+    let clock = try Time.create(civil.hour, civil.minute, civil.second, civil.nanosecond)
+    let stamp = try Timestamp.from_date_time(date, clock, offset)
+    if leap_second && !temporal_leap_second(stamp.epoch_seconds) { return Err(TemporalErr.InvalidTime) }
+    return Ok(Timestamp {
+        epoch_seconds: stamp.epoch_seconds, nanosecond: stamp.nanosecond,
+        offset_seconds: stamp.offset_seconds, leap_second: leap_second,
+    })
+}
+
+fn temporal_offset(offset: i32) -> bool {
+    return offset > -86400 && offset < 86400 && offset % 60 == 0
+}
+
+fn temporal_join(seconds: i64, fraction: i64, units: i64) -> Result[i64, TemporalErr] {
+    // At the lower endpoint, multiplying the containing second can overflow
+    // even when adding its positive fraction would give a representable value.
+    let base = if seconds < 0 { seconds + 1 } else { seconds }
+    let extra = if seconds < 0 { fraction - units } else { fraction }
+    let whole = base.checked_mul(units) ?? { return Err(TemporalErr.Overflow) }
+    let result = whole.checked_add(extra) ?? { return Err(TemporalErr.Overflow) }
+    return Ok(result)
+}
+
+impl Timestamp {
+    pub fn from_parts(seconds: i64, nanos: i64) -> Result[Timestamp, TemporalErr] {
+        if nanos < 0 || nanos >= SQL_NANOS_PER_SECOND { return Err(TemporalErr.InvalidTime) }
+        return Ok(Timestamp { epoch_seconds: seconds, nanosecond: nanos, offset_seconds: Some(0), leap_second: false })
+    }
+
+    pub fn from_date_time(date: Date, time: Time, offset_seconds: Option[i32]) -> Result[Timestamp, TemporalErr] {
+        let offset = offset_seconds ?? 0
+        if !temporal_offset(offset) { return Err(TemporalErr.InvalidOffset) }
+        let clock = time.seconds() - offset as i64
+        let days = date.to_epoch_days() + temporal_div(clock, SQL_SECONDS_PER_DAY)
+        let seconds = try temporal_join(days, temporal_mod(clock, SQL_SECONDS_PER_DAY), SQL_SECONDS_PER_DAY)
+        return Ok(Timestamp { epoch_seconds: seconds, nanosecond: time.nanosecond, offset_seconds: offset_seconds, leap_second: false })
+    }
+
+    pub fn parse(text: String) -> Result[Timestamp, TemporalErr] {
+        if text.len > 0 && (byte_at(text, 0) == 43 || byte_at(text, 0) == 45) {
+            return timestamp_parse_expanded(text)
+        }
+        // Reuse the ordinary RFC 3339 parser and validate :60 at the
+        // resulting UTC instant, after applying the local offset.
+        let leap_second = byte_at(text, 17) == 54 && byte_at(text, 18) == 48
+        let ordinary = if leap_second { byte_slice(text, 0, 17) + "59" + byte_slice(text, 19, text.len) } else { text }
+        let civil = DateTime.parse_rfc3339(ordinary) catch error {
+            return Err(match error {
+                TimeErr.InvalidDate => TemporalErr.InvalidDate,
+                TimeErr.InvalidTime => TemporalErr.InvalidTime,
+                TimeErr.InvalidOffset => TemporalErr.InvalidOffset,
+                _ => TemporalErr.InvalidSyntax,
+            })
+        }
+        let offset: Option[i32] = if ends_with(text, "-00:00") { None } else { Some(civil.offset_minutes as i32 * 60) }
+        let seconds = civil.to_unix_secs()
+        if leap_second && !temporal_leap_second(seconds) { return Err(TemporalErr.InvalidTime) }
+        return Ok(Timestamp {
+            epoch_seconds: seconds, nanosecond: civil.nanosecond, offset_seconds: offset, leap_second: leap_second,
+        })
+    }
+
+    pub fn from_unix_seconds(seconds: i64) -> Timestamp {
+        return Timestamp { epoch_seconds: seconds, nanosecond: 0, offset_seconds: Some(0), leap_second: false }
+    }
+
+    fn from_units(value: i64, units: i64) -> Timestamp {
+        let nanos = temporal_mod(value, units) * (SQL_NANOS_PER_SECOND / units)
+        return Timestamp { epoch_seconds: temporal_div(value, units), nanosecond: nanos, offset_seconds: Some(0), leap_second: false }
+    }
+
+    pub fn from_unix_millis(value: i64) -> Timestamp { return Timestamp.from_units(value, 1000) }
+    pub fn from_unix_micros(value: i64) -> Timestamp { return Timestamp.from_units(value, 1000000) }
+    pub fn from_unix_nanos(value: i64) -> Timestamp { return Timestamp.from_units(value, SQL_NANOS_PER_SECOND) }
+
+    // Unix time repeats the preceding second during a positive leap second.
+    pub fn to_unix_seconds(self) -> i64 { return self.epoch_seconds }
+    pub fn is_leap_second(self) -> bool { return self.leap_second }
+    pub fn nanosecond(self) -> i64 { return self.nanosecond }
+    pub fn offset_seconds(self) -> Option[i32] { return self.offset_seconds }
+
+    // As with Unix seconds, dropping fractional precision rounds toward the past.
+    pub fn to_unix_millis(self) -> Result[i64, TemporalErr] {
+        return temporal_join(self.epoch_seconds, self.nanosecond / 1000000, 1000)
+    }
+
+    pub fn to_unix_micros(self) -> Result[i64, TemporalErr] {
+        return temporal_join(self.epoch_seconds, self.nanosecond / 1000, 1000000)
+    }
+
+    pub fn to_unix_nanos(self) -> Result[i64, TemporalErr] {
+        return temporal_join(self.epoch_seconds, self.nanosecond, SQL_NANOS_PER_SECOND)
+    }
+
+    pub fn to_utc(self) -> Timestamp {
+        return Timestamp { epoch_seconds: self.epoch_seconds, nanosecond: self.nanosecond, offset_seconds: Some(0), leap_second: self.leap_second }
+    }
+
+    pub fn with_offset(self, offset_seconds: i32) -> Result[Timestamp, TemporalErr] {
+        if !temporal_offset(offset_seconds) { return Err(TemporalErr.InvalidOffset) }
+        return Ok(Timestamp { epoch_seconds: self.epoch_seconds, nanosecond: self.nanosecond, offset_seconds: Some(offset_seconds), leap_second: self.leap_second })
+    }
+
+    fn local_clock(self) -> i64 {
+        return temporal_mod(self.epoch_seconds, SQL_SECONDS_PER_DAY) + (self.offset_seconds ?? 0) as i64
+    }
+
+    pub fn date(self) -> Date {
+        let days = temporal_div(self.epoch_seconds, SQL_SECONDS_PER_DAY) + temporal_div(self.local_clock(), SQL_SECONDS_PER_DAY)
+        return date_from_days(days)
+    }
+
+    // Time is a civil clock value. For a leap second it returns the
+    // preceding second with the same fraction, and is_leap_second is true.
+    pub fn time(self) -> Time {
+        return time_from_day(temporal_mod(self.local_clock(), SQL_SECONDS_PER_DAY), self.nanosecond)
+    }
+
+    // Years outside RFC 3339's four-digit range use an expanded ISO year.
+    pub fn to_string(self) -> String {
+        let clock = self.time()
+        let second = if self.leap_second { 60 } else { clock.second }
+        let civil = self.date().to_string() + "T" + clock.format_second(second)
+        let offset = (self.offset_seconds ?? { return civil + "-00:00" }) as i64
+        if offset == 0 { return civil + "Z" }
+        let sign = if offset < 0 { "-" } else { "+" }
+        let minutes = (if offset < 0 { -offset } else { offset }) / 60
+        return civil + sign + temporal_pad(minutes / 60, 2) + ":" + temporal_pad(minutes % 60, 2)
+    }
+
+    pub fn cmp(self, rhs: Timestamp) -> i32 {
+        if self.epoch_seconds != rhs.epoch_seconds { return temporal_cmp(self.epoch_seconds, rhs.epoch_seconds) }
+        if self.leap_second != rhs.leap_second { return if self.leap_second { 1 } else { -1 } }
+        return temporal_cmp(self.nanosecond, rhs.nanosecond)
+    }
+
+    pub fn eq(self, rhs: Timestamp) -> bool { return self.cmp(rhs) == 0 }
+}

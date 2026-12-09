@@ -1,0 +1,289 @@
+//! AMQP channels and synchronous methods.
+
+package x.amqp
+
+import std.bytes.{ByteBuffer}
+
+struct AmqpChannel {
+    id: u16,
+    active: bool,
+    incoming: Option[AmqpIncoming],
+}
+
+pub struct AmqpQueue {
+    pub name: String,
+    pub message_count: u32,
+    pub consumer_count: u32,
+}
+
+impl AmqpClient {
+    fn channel_index(self, id: u16) -> Option[i64] {
+        for i in 0..self.channels.len() {
+            if self.channels.iter_get(i).id == id { return Some(i) }
+        }
+        return None
+    }
+
+    fn require_channel(self, id: u16) -> Result[i64, AmqpError] {
+        if !self.is_open() { return Err(AmqpError.Closed) }
+        return Ok(self.channel_index(id) ?? { return Err(AmqpError.ChannelClosed(id)) })
+    }
+
+    fn release_pending(mut self, count: i64) -> Result[void, AmqpError] {
+        if count < 0 || count > self.pending_bytes {
+            return Err(AmqpError.Protocol("AMQP pending byte accounting underflow"))
+        }
+        self.pending_bytes -= count
+        return Ok(void)
+    }
+
+    fn forget_channel(mut self, id: u16) -> Result[void, AmqpError] {
+        if let Some(index) = self.channel_index(id) {
+            if let Some(channel) = self.channels.remove(index) {
+                if let Some(incoming) = channel.incoming {
+                    try self.release_pending(incoming.byte_count())
+                    incoming.destroy()
+                }
+            }
+        }
+        let mut i = self.pending.len()
+        while i > 0 {
+            i -= 1
+            match self.pending.iter_get(i) {
+                AmqpEvent.Delivery(channel, incoming) => {
+                    if channel == id {
+                        self.pending.remove(i)
+                        try self.release_pending(incoming.byte_count())
+                        incoming.destroy()
+                    }
+                },
+                AmqpEvent.ConsumerCancel(channel, data) => {
+                    if channel == id {
+                        self.pending.remove(i)
+                        try self.release_pending(data.len())
+                        data.destroy()
+                    }
+                },
+                _ => {},
+            }
+        }
+        return Ok(void)
+    }
+
+    fn push_event(self, event: AmqpEvent) -> Result[void, AmqpError] {
+        if self.pending.len() >= self.max_pending_events { return Err(AmqpError.DeliveryLimit) }
+        if self.pending.len() == self.pending.capacity() && !self.pending.try_reserve(self.pending.len() + 1) {
+            return Err(AmqpError.OutOfMemory)
+        }
+        self.pending.push(event)
+        return Ok(void)
+    }
+
+    fn dispatch(mut self, frame: AmqpFrame, awaiting: Option[u16]) -> Result[void, AmqpError] {
+        if frame.channel == 0 {
+            if frame.is_method(10, 50) { return self.remote_connection_close(frame) }
+            return Err(AmqpError.Protocol("unexpected AMQP connection frame"))
+        }
+        if frame.is_method(20, 40) {
+            let error = try amqp_broker_error(frame)
+            let reply = try amqp_method(20, 41)
+            defer reply.destroy()
+            try self.wire.send_frame(1, frame.channel, reply)
+            try self.forget_channel(frame.channel)
+            if awaiting == None || awaiting == Some(frame.channel) { return Err(error) }
+            let size = frame.payload.len()
+            if size > self.max_pending_bytes - self.pending_bytes { return Err(AmqpError.DeliveryLimit) }
+            let fields = try amqp_clone(frame.payload)
+            self.pending_bytes += size
+            self.push_event(AmqpEvent.ChannelError(frame.channel, fields)) catch e {
+                self.pending_bytes -= size
+                fields.destroy()
+                return Err(e)
+            }
+            return Ok(void)
+        }
+        let index = self.channel_index(frame.channel) ?? {
+            return Err(AmqpError.Protocol("AMQP frame arrived on an unopened channel"))
+        }
+        if frame.is_method(20, 20) { return self.channel_flow(index, frame) }
+        return self.delivery_frame(index, frame)
+    }
+
+    fn channel_flow(mut self, index: i64, frame: AmqpFrame) -> Result[void, AmqpError] {
+        let mut fields = frame.fields()
+        let enabled = try fields.number(1)
+        try fields.done()
+        if enabled > 1 { return Err(AmqpError.Protocol("invalid Channel.Flow flag")) }
+        let reply = try amqp_method(20, 21)
+        defer reply.destroy()
+        try amqp_write(reply, enabled, 1)
+        try self.wire.send_frame(1, frame.channel, reply)
+        let mut channel = self.channels.iter_get(index)
+        channel.active = enabled == 1
+        self.channels.set(index, channel)
+        return Ok(void)
+    }
+
+    fn expect_method(mut self, channel: u16, class_id: u16, method: u16) -> Result[AmqpFrame, AmqpError] {
+        while true {
+            let frame = try self.wire.next_frame()
+            if frame.channel == channel && frame.is_method(class_id, method) { return Ok(frame) }
+            defer frame.destroy()
+            try self.dispatch(frame, Some(channel))
+        }
+        return Err(AmqpError.Closed)
+    }
+
+    fn open_channel(mut self, channel: u16, data: ByteBuffer) -> Result[void, AmqpError] {
+        try self.wire.send_frame(1, channel, data)
+        let frame = try self.expect_method(channel, 20, 11)
+        defer frame.destroy()
+        let mut fields = frame.fields()
+        try fields.skip_string(4)
+        try fields.done()
+        self.channels.push(AmqpChannel { id: channel, active: true, incoming: None })
+        return Ok(void)
+    }
+
+    pub fn channel_open(mut self, channel_id: u16) -> Result[void, AmqpError] {
+        if !self.is_open() { return Err(AmqpError.Closed) }
+        if channel_id == 0 || channel_id > self.channel_max || self.channel_index(channel_id) != None {
+            return Err(AmqpError.Invalid("invalid or already open AMQP channel"))
+        }
+        if self.channels.len() == self.channels.capacity() && !self.channels.try_reserve(self.channels.len() + 1) {
+            return Err(AmqpError.OutOfMemory)
+        }
+        let data = try amqp_method(20, 10)
+        defer data.destroy()
+        try amqp_shortstr(data, "")
+        let result = self.open_channel(channel_id, data)
+        return self.wire_result(move result)
+    }
+
+    fn close_channel(mut self, channel: u16, data: ByteBuffer) -> Result[void, AmqpError] {
+        try self.wire.send_frame(1, channel, data)
+        let frame = try self.expect_method(channel, 20, 41)
+        defer frame.destroy()
+        try frame.fields().done()
+        try self.forget_channel(channel)
+        return Ok(void)
+    }
+
+    pub fn channel_close(mut self, channel_id: u16) -> Result[void, AmqpError] {
+        try self.require_channel(channel_id)
+        let data = try amqp_method(20, 40)
+        defer data.destroy()
+        try amqp_write(data, 200, 2)
+        try amqp_shortstr(data, "")
+        try amqp_write(data, 0, 4)
+        let result = self.close_channel(channel_id, data)
+        return self.wire_result(move result)
+    }
+
+    fn declare_queue(mut self, channel: u16, data: ByteBuffer) -> Result[AmqpQueue, AmqpError] {
+        try self.wire.send_frame(1, channel, data)
+        let frame = try self.expect_method(channel, 50, 11)
+        defer frame.destroy()
+        let mut fields = frame.fields()
+        let name = try fields.string(1)
+        let messages = (try fields.number(4)) as u32
+        let consumers = (try fields.number(4)) as u32
+        try fields.done()
+        return Ok(AmqpQueue { name: name, message_count: messages, consumer_count: consumers })
+    }
+
+    pub fn queue_declare(mut self, channel_id: u16, queue: String, durable: bool, exclusive: bool,
+        auto_delete: bool) -> Result[AmqpQueue, AmqpError] {
+        try self.require_channel(channel_id)
+        let data = try amqp_method(50, 10)
+        defer data.destroy()
+        try amqp_write(data, 0, 2)
+        try amqp_shortstr(data, queue)
+        let flags = (if durable { 2 as u64 } else { 0 }) | (if exclusive { 4 as u64 } else { 0 }) |
+            (if auto_delete { 8 as u64 } else { 0 })
+        try amqp_write(data, flags, 1)
+        try amqp_write(data, 0, 4)
+        let result = self.declare_queue(channel_id, data)
+        return self.wire_result(move result)
+    }
+
+    fn consume(mut self, channel: u16, data: ByteBuffer) -> Result[String, AmqpError] {
+        try self.wire.send_frame(1, channel, data)
+        let frame = try self.expect_method(channel, 60, 21)
+        defer frame.destroy()
+        let mut fields = frame.fields()
+        let tag = try fields.string(1)
+        try fields.done()
+        return Ok(tag)
+    }
+
+    pub fn basic_consume(mut self, channel_id: u16, queue: String, consumer_tag: String, no_ack: bool) -> Result[String, AmqpError] {
+        try self.require_channel(channel_id)
+        let data = try amqp_method(60, 20)
+        defer data.destroy()
+        try amqp_write(data, 0, 2)
+        try amqp_shortstr(data, queue)
+        try amqp_shortstr(data, consumer_tag)
+        try amqp_write(data, if no_ack { 2 } else { 0 }, 1)
+        try amqp_write(data, 0, 4)
+        let result = self.consume(channel_id, data)
+        return self.wire_result(move result)
+    }
+
+    fn publish_frames(mut self, channel: u16, method: ByteBuffer, header: ByteBuffer, body: ByteBuffer) -> Result[void, AmqpError] {
+        try self.wire.send_frame(1, channel, method)
+        try self.wire.send_frame(2, channel, header)
+        let limit = self.wire.frame_max - 8
+        let mut offset = 0
+        while offset < body.len() {
+            let end = if body.len() - offset > limit { offset + limit } else { body.len() }
+            let part = body.slice_owned(offset, end) catch e { return Err(AmqpError.Bytes(e)) }
+            defer part.destroy()
+            try self.wire.send_frame(3, channel, part)
+            offset = end
+        }
+        return Ok(void)
+    }
+
+    pub fn basic_publish(mut self, channel_id: u16, exchange: String, routing_key: String,
+        body: ByteBuffer, content_type: String) -> Result[void, AmqpError] {
+        let index = try self.require_channel(channel_id)
+        if !self.channels.iter_get(index).active { return Err(AmqpError.ChannelPaused(channel_id)) }
+        if body.len() > self.max_message_bytes { return Err(AmqpError.Invalid("AMQP body exceeds configured limit")) }
+        let method = try amqp_method(60, 40)
+        defer method.destroy()
+        try amqp_write(method, 0, 2)
+        try amqp_shortstr(method, exchange)
+        try amqp_shortstr(method, routing_key)
+        try amqp_write(method, 0, 1)
+        let header = try amqp_buffer(32)
+        defer header.destroy()
+        try amqp_write(header, 60, 2)
+        try amqp_write(header, 0, 2)
+        try amqp_write(header, body.len() as u64, 8)
+        try amqp_write(header, if content_type == "" { 0 } else { 32768 }, 2)
+        if content_type != "" { try amqp_shortstr(header, content_type) }
+        let result = self.publish_frames(channel_id, method, header, body)
+        return self.wire_result(move result)
+    }
+
+    fn send_acknowledgement(mut self, channel_id: u16, method: u16, delivery_tag: u64, bits: u64) -> Result[void, AmqpError] {
+        try self.require_channel(channel_id)
+        if delivery_tag == 0 && (bits & 1) == 0 { return Err(AmqpError.Invalid("zero delivery tag requires multiple")) }
+        let data = try amqp_method(60, method)
+        defer data.destroy()
+        try amqp_write(data, delivery_tag, 8)
+        try amqp_write(data, bits, 1)
+        let result = self.wire.send_frame(1, channel_id, data)
+        return self.wire_result(move result)
+    }
+
+    pub fn basic_ack(mut self, channel_id: u16, delivery_tag: u64, multiple: bool) -> Result[void, AmqpError] {
+        return self.send_acknowledgement(channel_id, 80, delivery_tag, if multiple { 1 } else { 0 })
+    }
+
+    pub fn basic_nack(mut self, channel_id: u16, delivery_tag: u64, multiple: bool, requeue: bool) -> Result[void, AmqpError] {
+        let bits = (if multiple { 1 as u64 } else { 0 }) | (if requeue { 2 as u64 } else { 0 })
+        return self.send_acknowledgement(channel_id, 120, delivery_tag, bits)
+    }
+}

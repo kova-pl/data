@@ -1,0 +1,461 @@
+//! JetStream push consumer delivery.
+
+package x.nats.consumer_delivery
+
+import delivery
+import errors
+import headers
+import meta
+import transport
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.sync.{Mutex}
+import std.task.{is_canceled, monotonic_now_ns}
+import std.text.scan.{byte_at, byte_len, starts_with}
+
+const PUSH_POLL_NS: i64 = 20000000
+
+pub enum PushMode {
+    Ordered,
+    Ephemeral,
+    Durable,
+}
+
+pub struct PushOptions {
+    pub mode: PushMode,
+    pub durable_name: Option[String],
+    pub queue_group: Option[String],
+    pub flow_control: bool,
+    pub idle_heartbeat_ns: i64,
+    pub max_deliveries: i64,
+    pub start_consumer_seq: i64,
+    pub start_stream_seq: i64,
+}
+
+impl PushOptions {
+    pub fn create() -> PushOptions {
+        return PushOptions {
+            mode: PushMode.Ephemeral,
+            durable_name: None,
+            queue_group: None,
+            flow_control: false,
+            idle_heartbeat_ns: 0,
+            max_deliveries: 0,
+            start_consumer_seq: 0,
+            start_stream_seq: 0,
+        }
+    }
+
+    pub fn ordered(self) -> PushOptions {
+        return PushOptions {
+            mode: PushMode.Ordered, durable_name: None, queue_group: None,
+            flow_control: true, idle_heartbeat_ns: self.idle_heartbeat_ns,
+            max_deliveries: self.max_deliveries,
+            start_consumer_seq: self.start_consumer_seq,
+            start_stream_seq: self.start_stream_seq,
+        }
+    }
+
+    pub fn ephemeral(self) -> PushOptions {
+        return PushOptions {
+            mode: PushMode.Ephemeral, durable_name: None, queue_group: self.queue_group,
+            flow_control: self.flow_control, idle_heartbeat_ns: self.idle_heartbeat_ns,
+            max_deliveries: self.max_deliveries,
+            start_consumer_seq: self.start_consumer_seq,
+            start_stream_seq: self.start_stream_seq,
+        }
+    }
+
+    pub fn durable(self, name: String) -> PushOptions {
+        return PushOptions {
+            mode: PushMode.Durable, durable_name: Some(name), queue_group: self.queue_group,
+            flow_control: self.flow_control, idle_heartbeat_ns: self.idle_heartbeat_ns,
+            max_deliveries: self.max_deliveries,
+            start_consumer_seq: self.start_consumer_seq,
+            start_stream_seq: self.start_stream_seq,
+        }
+    }
+
+    pub fn with_queue_group(self, group: String) -> PushOptions {
+        return PushOptions {
+            mode: self.mode, durable_name: self.durable_name, queue_group: Some(group),
+            flow_control: self.flow_control, idle_heartbeat_ns: self.idle_heartbeat_ns,
+            max_deliveries: self.max_deliveries,
+            start_consumer_seq: self.start_consumer_seq,
+            start_stream_seq: self.start_stream_seq,
+        }
+    }
+
+    pub fn with_flow_control(self, enabled: bool) -> PushOptions {
+        return PushOptions {
+            mode: self.mode, durable_name: self.durable_name, queue_group: self.queue_group,
+            flow_control: enabled, idle_heartbeat_ns: self.idle_heartbeat_ns,
+            max_deliveries: self.max_deliveries,
+            start_consumer_seq: self.start_consumer_seq,
+            start_stream_seq: self.start_stream_seq,
+        }
+    }
+
+    pub fn with_idle_heartbeat_ns(self, heartbeat_ns: i64) -> PushOptions {
+        return PushOptions {
+            mode: self.mode, durable_name: self.durable_name, queue_group: self.queue_group,
+            flow_control: self.flow_control, idle_heartbeat_ns: heartbeat_ns,
+            max_deliveries: self.max_deliveries,
+            start_consumer_seq: self.start_consumer_seq,
+            start_stream_seq: self.start_stream_seq,
+        }
+    }
+
+    pub fn with_max_deliveries(self, max_deliveries: i64) -> PushOptions {
+        return PushOptions {
+            mode: self.mode, durable_name: self.durable_name, queue_group: self.queue_group,
+            flow_control: self.flow_control, idle_heartbeat_ns: self.idle_heartbeat_ns,
+            max_deliveries: max_deliveries,
+            start_consumer_seq: self.start_consumer_seq,
+            start_stream_seq: self.start_stream_seq,
+        }
+    }
+
+    pub fn with_start_consumer_seq(self, sequence: i64) -> PushOptions {
+        return PushOptions {
+            mode: self.mode, durable_name: self.durable_name, queue_group: self.queue_group,
+            flow_control: self.flow_control, idle_heartbeat_ns: self.idle_heartbeat_ns,
+            max_deliveries: self.max_deliveries,
+            start_consumer_seq: sequence,
+            start_stream_seq: self.start_stream_seq,
+        }
+    }
+
+    pub fn with_start_stream_seq(self, sequence: i64) -> PushOptions {
+        return PushOptions {
+            mode: self.mode, durable_name: self.durable_name, queue_group: self.queue_group,
+            flow_control: self.flow_control, idle_heartbeat_ns: self.idle_heartbeat_ns,
+            max_deliveries: self.max_deliveries,
+            start_consumer_seq: self.start_consumer_seq,
+            start_stream_seq: sequence,
+        }
+    }
+
+    pub fn validate(self) -> Result[void, DeliveryError] {
+        if self.idle_heartbeat_ns < 0 || self.max_deliveries < 0 ||
+            self.start_consumer_seq < 0 || self.start_stream_seq < 0 {
+            return Err(DeliveryError.Invalid("invalid push delivery options"))
+        }
+        if self.queue_group != None && !push_token(self.queue_group ?? "") {
+            return Err(DeliveryError.Invalid("invalid push queue group"))
+        }
+        if self.mode == PushMode.Durable {
+            let durable = self.durable_name ?? {
+                return Err(DeliveryError.Invalid("durable push requires a durable name"))
+            }
+            if !push_token(durable) {
+                return Err(DeliveryError.Invalid("invalid durable push name"))
+            }
+        } else if self.durable_name != None {
+            return Err(DeliveryError.Invalid("non-durable push cannot carry a durable name"))
+        }
+        if self.mode == PushMode.Ordered && self.queue_group != None {
+            return Err(DeliveryError.Invalid("ordered push cannot use a queue group"))
+        }
+        return Ok(void)
+    }
+}
+
+struct PushControl {
+    closed: bool,
+    failure: Option[DeliveryError],
+    expected_consumer_seq: i64,
+    last_stream_seq: i64,
+    last_activity_ns: i64,
+}
+
+pub struct PushSubscription {
+    client: DeliveryClient,
+    subject: String,
+    sid: i64,
+    options: PushOptions,
+    control: Mutex[PushControl],
+}
+
+fn push_token(value: String) -> bool {
+    let size = byte_len(value)
+    if size < 1 || size > 255 { return false }
+    for i in 0..size {
+        let ch = byte_at(value, i)
+        if ch <= 32 || ch == 127 || ch == 46 || ch == 42 || ch == 62 ||
+            ch == 47 || ch == 92 {
+            return false
+        }
+    }
+    return true
+}
+
+fn push_subject(value: String) -> bool {
+    let size = byte_len(value)
+    if size < 1 || size > 4096 { return false }
+    let mut first = 0
+    for i in 0..size {
+        let ch = byte_at(value, i)
+        if ch <= 32 || ch == 127 || ch == 42 || ch == 62 {
+            return false
+        }
+        if ch == 46 {
+            if first == i || i == size - 1 { return false }
+            first = i + 1
+        }
+    }
+    return true
+}
+
+fn push_control(subscription: PushSubscription) -> PushControl {
+    return subscription.control.get()
+}
+
+fn push_set_control(subscription: PushSubscription, control: PushControl) -> void {
+    subscription.control.set(control)
+}
+
+fn push_idle_deadline(subscription: PushSubscription) -> i64 {
+    if subscription.options.idle_heartbeat_ns <= 0 { return 0 }
+    let window = subscription.options.idle_heartbeat_ns.saturating_mul(2)
+    return subscription.control.get().last_activity_ns.saturating_add(window)
+}
+
+pub fn subscribe_push(mut client: DeliveryClient, subject: String,
+    options: PushOptions,
+) -> Result[PushSubscription, DeliveryError] {
+    if !push_subject(subject) {
+        return Err(DeliveryError.Invalid("invalid push deliver subject"))
+    }
+    try options.validate()
+    let sid = try client.subscribe(subject, options.queue_group)
+    return Ok(PushSubscription {
+        client: client,
+        subject: subject,
+        sid: sid,
+        options: options,
+        control: Mutex[PushControl].create(PushControl {
+            closed: false,
+            failure: None,
+            expected_consumer_seq: options.start_consumer_seq,
+            last_stream_seq: if options.start_stream_seq > 0 { options.start_stream_seq - 1 } else { 0 },
+            last_activity_ns: monotonic_now_ns(),
+        }),
+    })
+}
+
+impl PushSubscription {
+    pub fn next(mut self) -> Result[Delivery, DeliveryError] {
+        while true {
+            let control = push_control(self)
+            if control.failure != None {
+                return Err(control.failure ?? DeliveryError.Closed)
+            }
+            if control.closed { return Err(DeliveryError.Closed) }
+            if is_canceled() {
+                self.fail(DeliveryError.Canceled)
+                return Err(DeliveryError.Canceled)
+            }
+            let now = monotonic_now_ns()
+            let idle_deadline = push_idle_deadline(self)
+            if idle_deadline > 0 && now >= idle_deadline {
+                self.fail(DeliveryError.IdleHeartbeatMissed)
+                return Err(DeliveryError.IdleHeartbeatMissed)
+            }
+            let mut slice_deadline = now.saturating_add(PUSH_POLL_NS)
+            if idle_deadline > 0 && idle_deadline < slice_deadline {
+                slice_deadline = idle_deadline
+            }
+            let message = self.client.receive_for(self.sid, slice_deadline) catch error {
+                match error {
+                    DeliveryError.TimedOut => { continue },
+                    _ => {
+                        self.fail(error)
+                        return Err(error)
+                    },
+                }
+            }
+            let mut state = push_control(self)
+            state.last_activity_ns = monotonic_now_ns()
+            push_set_control(self, state)
+
+            if let Some(block) = message.headers {
+                let status = delivery_status(block) catch error {
+                    message.destroy()
+                    self.fail(error)
+                    return Err(error)
+                }
+                if let Some(http) = status {
+                    if http.code == 100 {
+                        self.reply_flow_control(message.reply_to, block) catch error {
+                            message.destroy()
+                            self.fail(error)
+                            return Err(error)
+                        }
+                        if self.options.mode == PushMode.Ordered {
+                            let last_consumer = delivery_last_consumer(block) catch error {
+                                message.destroy()
+                                self.fail(error)
+                                return Err(error)
+                            }
+                            let gap = self.heartbeat_gap(last_consumer)
+                            if let Some(sequence_error) = gap {
+                                message.destroy()
+                                self.fail(sequence_error)
+                                return Err(sequence_error)
+                            }
+                        }
+                        message.destroy()
+                        continue
+                    }
+                    if http.code == 409 {
+                        let description = delivery_conflict_description(block, message.payload)
+                        message.destroy()
+                        let conflict = if delivery_conflict_deleted(description) {
+                            DeliveryError.ConsumerDeleted
+                        } else if delivery_conflict_leadership(description) {
+                            DeliveryError.LeadershipChange
+                        } else {
+                            DeliveryError.Server(description)
+                        }
+                        self.fail(conflict)
+                        return Err(conflict)
+                    }
+                    if http.code == 503 {
+                        message.destroy()
+                        self.fail(DeliveryError.NoResponders)
+                        return Err(DeliveryError.NoResponders)
+                    }
+                    let description = http.description
+                    message.destroy()
+                    let failure = DeliveryError.Server(description)
+                    self.fail(failure)
+                    return Err(failure)
+                }
+            }
+
+            if self.options.max_deliveries > 0 {
+                if let Some(reply) = message.reply_to {
+                    if starts_with(reply, "$JS.ACK.") {
+                        let metadata = parse_delivery_meta(reply) catch error {
+                            message.destroy()
+                            self.fail(error)
+                            return Err(error)
+                        }
+                        if metadata.num_delivered > self.options.max_deliveries {
+                            let limit = metadata.num_delivered
+                            message.destroy()
+                            return Err(DeliveryError.DeliveryLimit(limit))
+                        }
+                    }
+                }
+            }
+
+            if self.options.mode == PushMode.Ordered {
+                let gap = self.delivery_gap(message)
+                if let Some(sequence_error) = gap {
+                    message.destroy()
+                    self.fail(sequence_error)
+                    return Err(sequence_error)
+                }
+            }
+            return Delivery.from_message(self.client, message)
+        }
+        return Err(DeliveryError.Closed)
+    }
+
+    pub fn close(mut self) -> void {
+        let mut control = push_control(self)
+        control.closed = true
+        push_set_control(self, control)
+        self.client.retire(self.sid)
+    }
+
+    pub fn destroy(mut self) -> void {
+        self.close()
+        let control = self.control
+        control.destroy()
+    }
+
+    fn reply_flow_control(mut self, reply: Option[String],
+        headers: ByteBuffer,
+    ) -> Result[void, DeliveryError] {
+        let target = if reply == None { try delivery_stalled_subject(headers) } else { reply }
+        let subject = target ?? {
+            return Ok(void)
+        }
+        if !self.options.flow_control || !push_subject(subject) {
+            return Err(DeliveryError.FlowControlInvalid)
+        }
+        let empty = Bytes.owned_with_capacity(0) catch error {
+            return Err(delivery_bytes(error))
+        }
+        defer empty.destroy()
+        let deadline = monotonic_now_ns().saturating_add(self.client.ack_timeout_ns())
+        return self.client.publish(subject, None, empty, deadline)
+    }
+
+    fn fail(mut self, error: DeliveryError) -> void {
+        let mut control = push_control(self)
+        control.failure = Some(error)
+        push_set_control(self, control)
+        self.client.retire(self.sid)
+    }
+
+    fn heartbeat_gap(mut self, last_consumer: Option[i64]) -> Option[DeliveryError] {
+        let mut control = push_control(self)
+        let last = last_consumer ?? { return None }
+        if control.expected_consumer_seq > 0 && last >= control.expected_consumer_seq {
+            return Some(DeliveryError.SequenceGap(control.expected_consumer_seq, last.saturating_add(1)))
+        }
+        if control.expected_consumer_seq == 0 && last > 0 {
+            control.expected_consumer_seq = last.saturating_add(1)
+            push_set_control(self, control)
+        }
+        return None
+    }
+
+    fn delivery_gap(mut self, message: DeliveryMessage) -> Option[DeliveryError] {
+        let mut control = push_control(self)
+        let metadata: Option[DeliveryMeta] = match message.reply_to {
+            Some(reply) => {
+                if starts_with(reply, "$JS.ACK.") {
+                    match parse_delivery_meta(reply) {
+                        Ok(value) => Some(value),
+                        Err(_) => {
+                            push_set_control(self, control)
+                            return Some(DeliveryError.Protocol("invalid ordered delivery metadata"))
+                        },
+                    }
+                } else {
+                    None
+                }
+            },
+            None => None,
+        }
+        if metadata == None {
+            if control.expected_consumer_seq > 0 {
+                control.expected_consumer_seq = control.expected_consumer_seq.saturating_add(1)
+            }
+            push_set_control(self, control)
+            return None
+        }
+        let value = metadata ?? {
+            push_set_control(self, control)
+            return None
+        }
+        if control.expected_consumer_seq > 0 &&
+            value.consumer_seq != control.expected_consumer_seq {
+            let expected = control.expected_consumer_seq
+            push_set_control(self, control)
+            return Some(DeliveryError.SequenceGap(expected, value.consumer_seq))
+        }
+        if value.stream_seq <= control.last_stream_seq {
+            return Some(DeliveryError.SequenceGap(control.last_stream_seq.saturating_add(1), value.stream_seq))
+        }
+        control.expected_consumer_seq = value.consumer_seq.saturating_add(1)
+        control.last_stream_seq = value.stream_seq
+        push_set_control(self, control)
+        return None
+    }
+}
