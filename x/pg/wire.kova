@@ -16,13 +16,13 @@ fn max_frame() -> i64 { return 16777216 }
 fn streamed_copy_frame_max() -> i64 { return 2147483647 }
 
 fn pg_bytes(capacity: i64) -> Result[ByteBuffer, PgError] {
-    let bytes = Bytes.owned_with_capacity(capacity) catch |_| { return Err(pg_memory()) }
+    let bytes = Bytes.owned_with_capacity(capacity) catch { return Err(pg_memory()) }
     return Ok(bytes)
 }
 
 fn pg_put(out: ByteBuffer, byte: u8) -> Result[void, PgError] {
     if out.len() == max_frame() { return Err(pg_limit()) }
-    out.push_byte(byte) catch |_| { return Err(pg_memory()) }
+    out.push_byte(byte) catch { return Err(pg_memory()) }
     return Ok(void)
 }
 
@@ -37,13 +37,13 @@ fn pg_uint(out: ByteBuffer, word: u32, width: i64) -> Result[void, PgError] {
 
 fn pg_append(out: ByteBuffer, text: String) -> Result[void, PgError] {
     if ByteString.from_str(text).len() > max_frame() - out.len() { return Err(pg_limit()) }
-    out.append_str(text) catch |_| { return Err(pg_memory()) }
+    out.append_str(text) catch { return Err(pg_memory()) }
     return Ok(void)
 }
 
 fn pg_append_buffer(out: ByteBuffer, bytes: ByteBuffer) -> Result[void, PgError] {
     if bytes.len() > max_frame() - out.len() { return Err(pg_limit()) }
-    out.append_bytes(bytes) catch |_| { return Err(pg_memory()) }
+    out.append_bytes(bytes) catch { return Err(pg_memory()) }
     return Ok(void)
 }
 
@@ -66,7 +66,7 @@ fn pg_finish(out: ByteBuffer, offset: i64) -> Result[void, PgError] {
 fn pg_set_uint(out: ByteBuffer, offset: i64, word: u32) -> Result[void, PgError] {
     let mut i = 0
     while i < 4 {
-        out.set(offset + i, (word >> ((3 - i) * 8) as u32) as u8) catch |_| {
+        out.set(offset + i, (word >> ((3 - i) * 8) as u32) as u8) catch {
             return Err(pg_protocol("invalid outgoing message length"))
         }
         i += 1
@@ -79,7 +79,7 @@ fn pg_uint_at(input: ByteBuffer, offset: i64, width: i64) -> Result[u32, PgError
     let mut word: u32 = 0
     let mut i = 0
     while i < width {
-        let byte = input.at(offset + i) orelse { return Err(pg_protocol("truncated integer")) }
+        let byte = input.at(offset + i) ?? { return Err(pg_protocol("truncated integer")) }
         word = (word << 8) | (byte as u32)
         i += 1
     }
@@ -88,9 +88,9 @@ fn pg_uint_at(input: ByteBuffer, offset: i64, width: i64) -> Result[u32, PgError
 
 fn pg_text(input: ByteBuffer, start: i64, end: i64) -> Result[String, PgError] {
     if start < 0 || end < start || end > input.len() { return Err(pg_protocol("invalid text field length")) }
-    let bytes = input.slice_owned(start, end) catch |_| { return Err(pg_memory()) }
+    let bytes = input.slice_owned(start, end) catch { return Err(pg_memory()) }
     defer bytes.destroy()
-    let text = bytes.to_str() catch |error| {
+    let text = bytes.to_str() catch error {
         if error == BytesErr.OutOfMemory { return Err(pg_memory()) }
         return Err(pg_protocol("invalid PostgreSQL text"))
     }
@@ -103,7 +103,7 @@ struct PgText {
 }
 
 fn pg_cstring_end(input: ByteBuffer, start: i64) -> Result[i64, PgError] {
-    let end = input.index_of_byte(0, start) orelse { return Err(pg_protocol("unterminated PostgreSQL string")) }
+    let end = input.index_of_byte(0, start) ?? { return Err(pg_protocol("unterminated PostgreSQL string")) }
     return Ok(end)
 }
 
@@ -123,7 +123,7 @@ impl PgWire {
     fn send(self, bytes: ByteBuffer, deadline: i64) -> Result[i64, PgError] {
         return match self {
             PgWire.Tcp(tcp) => {
-                let count = tcp.send_bytes(bytes) catch |error| {
+                let count = tcp.send_bytes(bytes) catch error {
                     return Err(pg_error(PgErrorKind.Network(error), "TCP write failed"))
                 }
                 Ok(count)
@@ -136,7 +136,7 @@ impl PgWire {
                     if status < 0 { return Err(pg_error(PgErrorKind.Tls(TlsErr.IoFailed), "TLS write failed")) }
                     return Ok(status)
                 }
-                let count = tls.send_bytes(bytes) catch |error| {
+                let count = tls.send_bytes(bytes) catch error {
                     if error == TlsErr.OutOfMemory { return Err(pg_memory()) }
                     return Err(pg_error(PgErrorKind.Tls(error), "TLS write failed"))
                 }
@@ -158,7 +158,7 @@ impl PgWire {
             // TLS normally advances one record at a time. Bound each
             // retry copy to one record instead of copying the full tail.
             let end = if bytes.len() - written > 16384 { written + 16384 } else { bytes.len() }
-            let tail = bytes.slice_owned(written, end) catch |_| { return Err(pg_memory()) }
+            let tail = bytes.slice_owned(written, end) catch { return Err(pg_memory()) }
             let outcome = self.send(tail, deadline)
             tail.destroy()
             let count = try outcome
@@ -172,11 +172,11 @@ impl PgWire {
 
     fn recv(self, limit: i64) -> Result[ByteBuffer, PgError] {
         let bytes = match self {
-            PgWire.Tcp(tcp) => tcp.recv_owned_bytes(limit) catch |error| {
+            PgWire.Tcp(tcp) => tcp.recv_owned_bytes(limit) catch error {
                 if error == NetErr.OutOfMemory { return Err(pg_memory()) }
                 return Err(pg_error(PgErrorKind.Network(error), "TCP read failed"))
             },
-            PgWire.Tls(tls) => tls.recv_owned_bytes(limit) catch |error| {
+            PgWire.Tls(tls) => tls.recv_owned_bytes(limit) catch error {
                 if error == TlsErr.OutOfMemory { return Err(pg_memory()) }
                 return Err(pg_error(PgErrorKind.Tls(error), "TLS read failed"))
             },
@@ -196,8 +196,8 @@ impl PgWire {
             },
             PgWire.Tls(tls) => {
                 if graceful {
-                    let deadline = monotonic_now_ns().checked_add(2000000000) orelse 1
-                    tls.close_with_deadline(deadline) catch |_| {}
+                    let deadline = monotonic_now_ns().checked_add(2000000000) ?? 1
+                    tls.close_with_deadline(deadline) catch {}
                 } else {
                     tls.abort()
                 }
@@ -250,7 +250,7 @@ impl PgReader {
     }
 
     fn copy_into(self, wire: PgWire, output: ByteBuffer, size: i64) -> Result[void, PgError] {
-        output.reserve(size) catch |_| { return Err(pg_memory()) }
+        output.reserve(size) catch { return Err(pg_memory()) }
         let mut left = size
         let start_len = output.len()
         while left > 0 {
@@ -279,7 +279,7 @@ impl PgReader {
     fn frame_mode(self, wire: PgWire, header: ByteBuffer, streamed_copy: bool) -> Result[PgFrame, PgError] {
         header.clear()
         try self.copy_into(wire, header, 5)
-        let tag = header.at(0) orelse { return Err(pg_protocol("missing backend message tag")) }
+        let tag = header.at(0) ?? { return Err(pg_protocol("missing backend message tag")) }
         let length = (try pg_uint_at(header, 1, 4)) as i64
         if length < 4 { return Err(pg_protocol("invalid backend message length")) }
         let limit = if streamed_copy && tag == 100 { streamed_copy_frame_max() } else { max_frame() }
@@ -289,7 +289,7 @@ impl PgReader {
 
     fn body(self, wire: PgWire, frame: PgFrame) -> Result[PgMessage, PgError] {
         let body = try pg_bytes(frame.size)
-        self.copy_into(wire, body, frame.size) catch |error| {
+        self.copy_into(wire, body, frame.size) catch error {
             body.destroy()
             return Err(error)
         }
@@ -308,13 +308,13 @@ fn pg_fields(input: ByteBuffer) -> Result[PgError, PgError] {
     let mut message: Option[String] = None
     let mut pos = 0
     while pos < input.len() {
-        let tag = input.at(pos) orelse { return Err(pg_protocol("missing diagnostic field")) }
+        let tag = input.at(pos) ?? { return Err(pg_protocol("missing diagnostic field")) }
         pos += 1
         if tag == 0 {
             if pos != input.len() || ByteString.from_str(sqlstate).len() != 5 {
                 return Err(pg_protocol("malformed PostgreSQL diagnostic"))
             }
-            let detail = message orelse { return Err(pg_protocol("missing diagnostic message")) }
+            let detail = message ?? { return Err(pg_protocol("missing diagnostic message")) }
             return Ok(PgError { kind: PgErrorKind.Server, sqlstate: sqlstate, message: detail })
         }
         let end = try pg_cstring_end(input, pos)
@@ -327,7 +327,7 @@ fn pg_fields(input: ByteBuffer) -> Result[PgError, PgError] {
 
 fn pg_ready(body: ByteBuffer) -> Result[PgTxStatus, PgError] {
     if body.len() != 1 { return Err(pg_protocol("malformed ReadyForQuery")) }
-    let status = body.at(0) orelse { return Err(pg_protocol("missing transaction status")) }
+    let status = body.at(0) ?? { return Err(pg_protocol("missing transaction status")) }
     return match status {
         73 => Ok(PgTxStatus.Idle),
         84 => Ok(PgTxStatus.InTransaction),

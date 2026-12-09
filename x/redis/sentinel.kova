@@ -58,15 +58,15 @@ pub struct RedisSentinelClient {
 impl RedisSentinelClient {
     pub fn connect(config: RedisSentinelConfig) -> Result[RedisSentinelClient, RedisErr] {
         if config.sentinels.is_empty() || config.master_name == "" { return Err(RedisErr.Protocol) }
-        let arena = ArenaMgr.try_create(4096) orelse { return Err(RedisErr.OutOfMemory) }
-        let reference = ArenaRef[usize].try_alloc(arena) orelse {
+        let arena = ArenaMgr.try_create(4096) ?? { return Err(RedisErr.OutOfMemory) }
+        let reference = ArenaRef[usize].try_alloc(arena) ?? {
             arena.destroy()
             return Err(RedisErr.OutOfMemory)
         }
         let initial = RedisSentinelState { master: None, preferred: 0 }
         let state = with (mem: arena) { UnsafeCell[RedisSentinelState].create(initial) }
         let client = RedisSentinelClient { reference: reference, arena: arena, config: config, state: state }
-        client.refresh_master() catch |error| {
+        client.refresh_master() catch error {
             client.close()
             return Err(error)
         }
@@ -74,9 +74,9 @@ impl RedisSentinelClient {
     }
 
     fn discover_at(self, address: RedisEndpoint) -> Result[Option[RedisClient], RedisErr] {
-        let target = (try self.master_address(address)) orelse { return Ok(None) }
+        let target = (try self.master_address(address)) ?? { return Ok(None) }
         let master = try sentinel_connect(target, self.config.master_auth, self.config.master_tls)
-        sentinel_check_role(master) catch |error| {
+        sentinel_check_role(master) catch error {
             master.close()
             return Err(error)
         }
@@ -91,8 +91,8 @@ impl RedisSentinelClient {
         if reply.data() == RedisValue.Null { return Ok(None) }
         let parts = try redis_array(reply)
         if parts.len() != 2 { return Err(RedisErr.Protocol) }
-        let host = try redis_text(parts.get(0) orelse RedisValue.Null)
-        let port = try redis_text(parts.get(1) orelse RedisValue.Null)
+        let host = try redis_text(parts.get(0) ?? RedisValue.Null)
+        let port = try redis_text(parts.get(1) ?? RedisValue.Null)
         let endpoint = RedisEndpoint.create(host, try redis_length(port))
         if !endpoint.valid() { return Err(RedisErr.Protocol) }
         return Ok(Some(endpoint))
@@ -113,8 +113,8 @@ impl RedisSentinelClient {
         let mut last = RedisErr.Server("Sentinels did not resolve the requested master")
         for i in 0..count {
             let index = (state.preferred + i) % count
-            let address = self.config.sentinels.get(index) orelse { continue }
-            let discovered = self.discover_at(address) catch |error| {
+            let address = self.config.sentinels.get(index) ?? { continue }
+            let discovered = self.discover_at(address) catch error {
                 last = error
                 continue
             }
@@ -142,7 +142,7 @@ impl RedisSentinelClient {
     // command uncertain. The caller owns a successful reply.
     pub fn command_with_retry(self, args: Vec[RedisArg], retry: RedisSentinelRetry) -> Result[RedisValue, RedisErr] {
         let master = try self.master()
-        let reply = master.command(args) catch |error| {
+        let reply = master.command(args) catch error {
             if master.is_open() && !redis_has_error_code(error, "READONLY") { return Err(error) }
             self.forget_master()
             let replay = match retry {
@@ -151,11 +151,11 @@ impl RedisSentinelClient {
                 RedisSentinelRetry.Always => true,
             }
             if !replay {
-                let _ = self.master() catch |_| { return Err(error) }
+                let _ = self.master() catch { return Err(error) }
                 return Err(error)
             }
             let new_master = try self.master()
-            let retried = new_master.command(args) catch |retry_error| {
+            let retried = new_master.command(args) catch retry_error {
                 if !new_master.is_open() || redis_has_error_code(retry_error, "READONLY") { self.forget_master() }
                 return Err(retry_error)
             }
@@ -189,7 +189,7 @@ fn sentinel_connect(endpoint: RedisEndpoint, auth: Option[RedisAuth],
             RedisAuth.Password(password) => client.auth(password),
             RedisAuth.Acl(user, password) => client.auth_user(user, password),
         }
-        status catch |error| {
+        status catch error {
             client.close()
             return Err(error)
         }
@@ -201,7 +201,7 @@ fn sentinel_check_role(client: RedisClient) -> Result[void, RedisErr] {
     let reply = try client.request("ROLE", text_args("", "", ""), 0)
     defer reply.destroy()
     let role = try redis_array(reply)
-    if try redis_text(role.get(0) orelse RedisValue.Null) != "master" {
+    if try redis_text(role.get(0) ?? RedisValue.Null) != "master" {
         return Err(RedisErr.Server("Sentinel endpoint is not a Redis master"))
     }
     return Ok(void)

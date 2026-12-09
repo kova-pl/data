@@ -25,22 +25,22 @@ impl S3HttpSocket {
 
     fn recv(self) -> Result[ByteBuffer, S3Error] {
         if let Some(tls) = self.tls {
-            return Ok(tls.recv_owned_bytes(65536) catch |e| { return Err(S3Error.Tls(e)) })
+            return Ok(tls.recv_owned_bytes(65536) catch e { return Err(S3Error.Tls(e)) })
         }
-        return Ok(self.tcp.recv_owned_bytes(65536) catch |e| { return Err(S3Error.Network(e)) })
+        return Ok(self.tcp.recv_owned_bytes(65536) catch e { return Err(S3Error.Network(e)) })
     }
 
     fn send(self, data: ByteBuffer) -> Result[void, S3Error] {
         let mut offset = 0
         while offset < data.len() {
             let end = if data.len() - offset > 65536 { offset + 65536 } else { data.len() }
-            let chunk = data.slice_owned(offset, end) catch |e| { return Err(S3Error.Bytes(e)) }
+            let chunk = data.slice_owned(offset, end) catch e { return Err(S3Error.Bytes(e)) }
             defer chunk.destroy()
             let count = match self.tls {
                 Some(tls) => {
-                tls.send_bytes(chunk) catch |e| { return Err(S3Error.Tls(e)) }
+                tls.send_bytes(chunk) catch e { return Err(S3Error.Tls(e)) }
             },
-                None => { self.tcp.send_bytes(chunk) catch |e| { return Err(S3Error.Network(e)) } },
+                None => { self.tcp.send_bytes(chunk) catch e { return Err(S3Error.Network(e)) } },
             }
             if count <= 0 { return Err(S3Error.Protocol("HTTP write made no progress")) }
             offset += count
@@ -80,7 +80,7 @@ impl S3HttpReader {
             let start = self.offset
             if start == chunk.len() { return Err(S3Error.Protocol("truncated HTTP line")) }
             let newline = chunk.index_of_byte(10, start)
-            let end = newline orelse chunk.len()
+            let end = newline ?? chunk.len()
             if end - start > 65536 - out.len() { return Err(S3Error.Protocol("HTTP line exceeds limit")) }
             try s3_append_range(out, chunk, start, end)
             self.offset = if newline == None { end } else { end + 1 }
@@ -118,7 +118,7 @@ impl S3HttpReader {
         while true {
             let line = try self.line()
             if line == "" { return Ok(headers) }
-            let colon = find_byte_offset(line, ":", 0) orelse { return Err(S3Error.Protocol("invalid HTTP field")) }
+            let colon = find_byte_offset(line, ":", 0) ?? { return Err(S3Error.Protocol("invalid HTTP field")) }
             if byte_len(line) + byte_len(headers) > 65534 || !s3_http_token(byte_slice(line, 0, colon)) {
                 return Err(S3Error.Protocol("invalid or oversized HTTP fields"))
             }
@@ -126,7 +126,7 @@ impl S3HttpReader {
             if (name == "content-length" || name == "transfer-encoding") && header_value(headers, name) != None {
                 return Err(S3Error.Protocol("duplicate HTTP framing field"))
             }
-            headers = headers ++ line ++ "\r\n"
+            headers = headers + line + "\r\n"
         }
         return Err(S3Error.Protocol("missing HTTP fields"))
     }
@@ -134,7 +134,7 @@ impl S3HttpReader {
     fn chunked(mut self, out: ByteBuffer, limit: i64) -> Result[void, S3Error] {
         while true {
             let line = try self.line()
-            let chars = find_byte_offset(line, ";", 0) orelse byte_len(line)
+            let chars = find_byte_offset(line, ";", 0) ?? byte_len(line)
             let size = try s3_unsigned_number(byte_slice(line, 0, chars), 16)
             if size == 0 {
                 try self.headers()
@@ -158,7 +158,7 @@ impl S3HttpReader {
             if status < 100 || status > 599 || status == 101 { return Err(S3Error.Protocol("unsupported HTTP status")) }
             if status >= 200 {
                 let out = try s3_buffer(0)
-                self.response_body(out, headers, status, head_only, limit) catch |e| {
+                self.response_body(out, headers, status, head_only, limit) catch e {
                     out.destroy()
                     return Err(e)
                 }
@@ -207,40 +207,40 @@ fn s3_unsigned_number(text: String, base: i64) -> Result[i64, S3Error] {
 }
 
 fn s3_buffer(size: i64) -> Result[ByteBuffer, S3Error] {
-    return Ok(Bytes.owned_with_capacity(size) catch |e| { return Err(S3Error.Bytes(e)) })
+    return Ok(Bytes.owned_with_capacity(size) catch e { return Err(S3Error.Bytes(e)) })
 }
 
 fn s3_buffer_text(data: ByteBuffer) -> Result[String, S3Error] {
-    return Ok(data.to_str() catch |e| { return Err(S3Error.Bytes(e)) })
+    return Ok(data.to_str() catch e { return Err(S3Error.Bytes(e)) })
 }
 
 fn s3_append_range(out: ByteBuffer, data: ByteBuffer, start: i64, end: i64) -> Result[void, S3Error] {
     if start == end { return Ok(void) }
-    let part = data.slice_owned(start, end) catch |e| { return Err(S3Error.Bytes(e)) }
+    let part = data.slice_owned(start, end) catch e { return Err(S3Error.Bytes(e)) }
     defer part.destroy()
-    out.append_bytes(part) catch |e| { return Err(S3Error.Bytes(e)) }
+    out.append_bytes(part) catch e { return Err(S3Error.Bytes(e)) }
     return Ok(void)
 }
 
 impl S3Client {
     fn open_socket(self, target: S3RequestTarget) -> Result[S3HttpSocket, S3Error] {
-        let port = self.endpoint.effective_port() orelse { return Err(S3Error.Invalid("invalid HTTP port")) }
-        let mut stream = TcpStream.connect(target.host, port) catch |e| { return Err(S3Error.Network(e)) }
+        let port = self.endpoint.effective_port() ?? { return Err(S3Error.Invalid("invalid HTTP port")) }
+        let mut stream = TcpStream.connect(target.host, port) catch e { return Err(S3Error.Network(e)) }
         if self.endpoint.scheme == "http" { return Ok(S3HttpSocket { tcp: stream, tls: None }) }
-        let mut config = self.config.tls orelse TlsClientConfig.create(target.host)
+        let mut config = self.config.tls ?? TlsClientConfig.create(target.host)
         if config.hostname == "" { config.hostname = target.host }
-        let tls = TlsStream.connect(stream, config) catch |e| { stream.close(); return Err(S3Error.Tls(e)) }
+        let tls = TlsStream.connect(stream, config) catch e { stream.close(); return Err(S3Error.Tls(e)) }
         return Ok(S3HttpSocket { tcp: stream, tls: Some(tls) })
     }
 
     fn exchange(self, method: String, target: S3RequestTarget, query: String, headers: String, body: Option[ByteBuffer]) -> Result[S3Response, S3Error] {
         let mut socket = try self.open_socket(target)
         defer socket.close()
-        let path = target.path ++ (if query == "" { "" } else { "?" ++ query })
+        let path = target.path + (if query == "" { "" } else { "?" + query })
         let length = match body { Some(data) => { data.len() }, None => { 0 } }
-        let head = method ++ " " ++ path ++ " HTTP/1.1\r\n" ++ headers ++
-            "Content-Length: " ++ fmt_i64(length) ++ "\r\nConnection: close\r\n\r\n"
-        let wire = Bytes.owned_from_str(head) catch |e| { return Err(S3Error.Bytes(e)) }
+        let head = method + " " + path + " HTTP/1.1\r\n" + headers +
+            "Content-Length: " + fmt_i64(length) + "\r\nConnection: close\r\n\r\n"
+        let wire = Bytes.owned_from_str(head) catch e { return Err(S3Error.Bytes(e)) }
         defer wire.destroy()
         try socket.send(wire)
         if let Some(data) = body { try socket.send(data) }

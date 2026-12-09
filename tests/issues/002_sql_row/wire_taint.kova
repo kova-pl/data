@@ -67,7 +67,7 @@ impl SqlHook for WireHook {
 fn tag(socket: TcpStream) -> Result[u8, NetErr] {
     let bytes = try socket.recv_owned_bytes(1)
     defer bytes.destroy()
-    return Ok(bytes.at(0) orelse { return Err(NetErr.BadFrame) })
+    return Ok(bytes.at(0) ?? { return Err(NetErr.BadFrame) })
 }
 
 fn peer(listener: TcpListener) -> Result[void, NetErr] {
@@ -78,10 +78,10 @@ fn peer(listener: TcpListener) -> Result[void, NetErr] {
         if i == 0 {
             assert_eq(try socket.send("D"), 1)
         } else {
-            let frame = Bytes.owned_with_capacity(6) catch |_| { return Err(NetErr.OutOfMemory) }
+            let frame = Bytes.owned_with_capacity(6) catch { return Err(NetErr.OutOfMemory) }
             defer frame.destroy()
             for byte in [90, 0, 0, 0, 5, 73] {
-                frame.push_byte(byte as u8) catch |_| { return Err(NetErr.OutOfMemory) }
+                frame.push_byte(byte as u8) catch { return Err(NetErr.OutOfMemory) }
             }
             assert_eq(try socket.send_bytes(frame), 6)
         }
@@ -104,17 +104,18 @@ fn read_partial(conn: WireTestConn, started: Completion) -> Result[i64, NetErr] 
 }
 
 fn read_ready(conn: WireTestConn) -> SqlWireResult[Result[i64, NetErr]] {
-    conn.socket.send("Q") catch |error| { return SqlWireResult.Incomplete(Err(error)) }
+    conn.socket.send("Q") catch error { return SqlWireResult.Incomplete(Err(error)) }
     for byte in [90, 0, 0, 0, 5, 73] {
-        let next = tag(conn.socket) catch |error| { return SqlWireResult.Incomplete(Err(error)) }
+        let next = tag(conn.socket) catch error { return SqlWireResult.Incomplete(Err(error)) }
         assert_eq(next as i64, byte)
     }
     cancel_current()
     return SqlWireResult.Synchronized(Ok(conn.serial))
 }
 
-test "pool discards a canceled partial exchange and keeps a synchronized exchange" {
-    let mut listener = tcp_listen_loopback() catch |_| { assert_msg(false, "listen on loopback"); return }
+@test("pool discards a canceled partial exchange and keeps a synchronized exchange")
+fn __test_tests_issues_002_sql_row_wire_taint_0_20() -> void {
+    let mut listener = tcp_listen_loopback() catch { assert_msg(false, "listen on loopback"); return }
     defer listener.close()
     let tasks = TaskMgr.isolated(3, 8)
     defer tasks.destroy()
@@ -140,13 +141,13 @@ test "pool discards a canceled partial exchange and keeps a synchronized exchang
     let config = PoolConfig.create(1).with_hook("wire", "fixture", WireHook { discarded: discarded })
     let pool = SqlConnPool[WireTestConn, NetErr].open(WireTestManager {
         port: listener.port, opened: opened, health_checks: health_checks, resets: resets, closed: closed,
-    }, config) catch |_| { assert_msg(false, "open wire test pool"); return }
-    defer { pool.destroy() catch |_| { assert_msg(false, "destroy wire test pool") } }
+    }, config) catch { assert_msg(false, "open wire test pool"); return }
+    defer { pool.destroy() catch { assert_msg(false, "destroy wire test pool") } }
 
     server.spawn(move || {
-        peer(listener) catch |_| { assert_msg(false, "script the two peer exchanges") }
-    }) catch |_| { assert_msg(false, "spawn wire test peer") }
-    let first = pool.acquire() catch |_| { assert_msg(false, "acquire initial connection"); return }
+        peer(listener) catch { assert_msg(false, "script the two peer exchanges") }
+    }) catch { assert_msg(false, "spawn wire test peer") }
+    let first = pool.acquire() catch { assert_msg(false, "acquire initial connection"); return }
     partial.spawn(move || {
         let outcome = pool.with_conn[Result[i64, NetErr]](first, |conn| read_partial(conn, started))
         assert_msg(is_canceled(), "query task observed cancellation")
@@ -154,15 +155,15 @@ test "pool discards a canceled partial exchange and keeps a synchronized exchang
             Ok(Err(_)) => {},
             _ => assert_msg(false, "expected an I/O error after cancellation"),
         }
-    }) catch |_| { assert_msg(false, "spawn interrupted query") }
-    started.wait_until(deadline) catch |_| { assert_msg(false, "wait for first response byte") }
+    }) catch { assert_msg(false, "spawn interrupted query") }
+    started.wait_until(deadline) catch { assert_msg(false, "wait for first response byte") }
     partial.cancel()
     assert_eq(partial.join(), -1)
     match pool.with_conn[i64](first, |conn| conn.serial) {
         Err(PoolErr.InvalidLease) => {},
         _ => assert_msg(false, "tainted lease accepted another exchange"),
     }
-    pool.release(first) catch |_| { assert_msg(false, "release tainted lease") }
+    pool.release(first) catch { assert_msg(false, "release tainted lease") }
     assert_eq(discarded.get(), 1)
     assert_eq(closed.get(), 1)
     assert_eq(health_checks.get(), 0)
@@ -170,24 +171,24 @@ test "pool discards a canceled partial exchange and keeps a synchronized exchang
     assert_eq(pool.stats().active, 0)
     assert_eq(pool.stats().idle, 0)
 
-    let replacement = pool.acquire() catch |_| { assert_msg(false, "acquire replacement connection"); return }
+    let replacement = pool.acquire() catch { assert_msg(false, "acquire replacement connection"); return }
     ready.spawn(move || {
         match pool.with_wire[Result[i64, NetErr]](replacement, read_ready) {
             Ok(Ok(serial)) => assert_eq(serial, 2),
             _ => assert_msg(false, "replacement exchange did not reach ReadyForQuery"),
         }
-    }) catch |_| { assert_msg(false, "spawn synchronized query") }
+    }) catch { assert_msg(false, "spawn synchronized query") }
     let _joined = ready.join()
     pool.with_conn[void](replacement, |conn| { assert_eq(conn.serial, 2) })
-        catch |_| { assert_msg(false, "use a void lease callback") }
-    pool.release(replacement) catch |_| { assert_msg(false, "release synchronized lease") }
+        catch { assert_msg(false, "use a void lease callback") }
+    pool.release(replacement) catch { assert_msg(false, "release synchronized lease") }
     assert_eq(opened.get(), 2)
     assert_eq(closed.get(), 1)
     assert_eq(discarded.get(), 1)
     assert_eq(health_checks.get(), 1)
     assert_eq(resets.get(), 1)
     assert_eq(pool.stats().idle, 1)
-    pool.close() catch |_| { assert_msg(false, "close wire test pool") }
+    pool.close() catch { assert_msg(false, "close wire test pool") }
     assert_eq(server.join(), 0)
     assert_eq(closed.get(), 2)
 }

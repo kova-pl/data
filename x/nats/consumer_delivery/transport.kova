@@ -49,7 +49,7 @@ impl DeliveryMessage {
             Some(headers) => headers.len(),
             None => 0,
         }
-        return byte_len(self.subject) + byte_len(self.reply_to orelse "") +
+        return byte_len(self.subject) + byte_len(self.reply_to ?? "") +
             header_bytes + self.payload.len()
     }
 
@@ -228,10 +228,10 @@ fn delivery_copy_text(out: ByteBuffer, source: ByteBuffer, first: i64,
 ) -> Result[void, DeliveryError] {
     let mut index = first
     while index < last {
-        let value = source.at(index) orelse {
+        let value = source.at(index) ?? {
             return Err(DeliveryError.Protocol("invalid NATS buffer range"))
         }
-        out.push_byte(value) catch |error| { return Err(delivery_bytes(error)) }
+        out.push_byte(value) catch error { return Err(delivery_bytes(error)) }
         index += 1
     }
     return Ok(void)
@@ -280,7 +280,7 @@ fn wire_recv(reader: TaskMgr, wire: DeliveryWire,
 ) -> Result[ByteBuffer, DeliveryError] {
     if is_canceled() { return Err(DeliveryError.Canceled) }
     if delivery_wait_expired(deadline_ns) { return Err(DeliveryError.TimedOut) }
-    let outcome = Vec[DeliveryReadOutcome].try_owned_with_capacity(1) orelse {
+    let outcome = Vec[DeliveryReadOutcome].try_owned_with_capacity(1) ?? {
         return Err(DeliveryError.OutOfMemory)
     }
     defer outcome.destroy()
@@ -303,13 +303,13 @@ fn wire_recv(reader: TaskMgr, wire: DeliveryWire,
             },
         }
         outcome.push(result)
-    }) catch |_| {
+    }) catch {
         scope.destroy()
         return Err(delivery_io_error(DeliveryError.Closed, deadline_ns))
     }
     scope.join()
     scope.destroy()
-    let result = outcome.first() orelse {
+    let result = outcome.first() ?? {
         if is_canceled() { return Err(DeliveryError.Canceled) }
         if delivery_wait_expired(deadline_ns) { return Err(DeliveryError.TimedOut) }
         return Err(DeliveryError.Closed)
@@ -317,7 +317,7 @@ fn wire_recv(reader: TaskMgr, wire: DeliveryWire,
     if let Some(error) = result.error {
         return Err(delivery_io_error(error, deadline_ns))
     }
-    let data = result.data orelse { return Err(DeliveryError.Closed) }
+    let data = result.data ?? { return Err(DeliveryError.Closed) }
     if data.is_empty() {
         data.destroy()
         return Err(DeliveryError.Closed)
@@ -332,7 +332,7 @@ fn wire_send(reader: TaskMgr, wire: DeliveryWire, data: ByteBuffer,
         return DeliverySendOutcome.pre_write(DeliveryError.TimedOut)
     }
     if is_canceled() { return DeliverySendOutcome.pre_write(DeliveryError.Canceled) }
-    let outcome = Vec[DeliverySendOutcome].try_owned_with_capacity(1) orelse {
+    let outcome = Vec[DeliverySendOutcome].try_owned_with_capacity(1) ?? {
         return DeliverySendOutcome.pre_write(DeliveryError.OutOfMemory)
     }
     defer outcome.destroy()
@@ -341,7 +341,7 @@ fn wire_send(reader: TaskMgr, wire: DeliveryWire, data: ByteBuffer,
         let mut sent = 0
         let total = data.len()
         while sent < total {
-            let part = data.slice_owned(sent, total) catch |error| {
+            let part = data.slice_owned(sent, total) catch error {
                 outcome.push(DeliverySendOutcome {
                     sent: sent, error: Some(delivery_bytes(error)), done: true, before_write: sent == 0,
                 })
@@ -390,13 +390,13 @@ fn wire_send(reader: TaskMgr, wire: DeliveryWire, data: ByteBuffer,
             }
         }
         outcome.push(DeliverySendOutcome { sent: sent, error: None, done: true, before_write: false })
-    }) catch |_| {
+    }) catch {
         scope.destroy()
         return DeliverySendOutcome.pre_write(delivery_io_error(DeliveryError.Closed, deadline_ns))
     }
     scope.join()
     scope.destroy()
-    return outcome.first() orelse {
+    return outcome.first() ?? {
         DeliverySendOutcome {
             sent: 0,
             error: Some(if delivery_wait_expired(deadline_ns) {
@@ -424,7 +424,7 @@ fn read_chunk(reader: TaskMgr, mut state: DeliveryState,
         state.scratch.set(scratch)
     }
     if delivery_wait_expired(deadline_ns) { return Err(DeliveryError.TimedOut) }
-    let wire = state.wire orelse { return Err(DeliveryError.Closed) }
+    let wire = state.wire ?? { return Err(DeliveryError.Closed) }
     let chunk = try wire_recv(reader, wire, deadline_ns)
     scratch = state.scratch.get()
     scratch.chunk = Some(chunk)
@@ -438,7 +438,7 @@ fn read_line(reader: TaskMgr, mut state: DeliveryState,
 ) -> Result[String, DeliveryError] {
     let mut scratch = state.scratch.get()
     if scratch.line == None {
-        scratch.line = Some(Bytes.owned_with_capacity(0) catch |error| {
+        scratch.line = Some(Bytes.owned_with_capacity(0) catch error {
             return Err(delivery_bytes(error))
         })
         state.scratch.set(scratch)
@@ -446,9 +446,9 @@ fn read_line(reader: TaskMgr, mut state: DeliveryState,
     while true {
         let chunk = try read_chunk(reader, state, deadline_ns)
         scratch = state.scratch.get()
-        let line = scratch.line orelse { return Err(DeliveryError.Closed) }
+        let line = scratch.line ?? { return Err(DeliveryError.Closed) }
         let newline = chunk.index_of_byte(10, scratch.offset)
-        let last = newline orelse chunk.len()
+        let last = newline ?? chunk.len()
         if last - scratch.offset > DELIVERY_MAX_LINE - line.len() {
             state.scratch.set(scratch)
             return Err(DeliveryError.Protocol("NATS control line exceeds limit"))
@@ -461,7 +461,7 @@ fn read_line(reader: TaskMgr, mut state: DeliveryState,
                 return Err(DeliveryError.Protocol("expected NATS control line CRLF"))
             }
             line.set_len(line.len() - 1)
-            let text = line.to_str() catch |error| { return Err(delivery_bytes(error)) }
+            let text = line.to_str() catch error { return Err(delivery_bytes(error)) }
             line.clear()
             return Ok(text)
         }
@@ -512,21 +512,21 @@ fn begin_frame(mut state: DeliveryState, text: String) -> Result[void, DeliveryE
     }
     if sid <= 0 || total > state.max_message_bytes || head_size > total ||
         (hmsg && (head_size == 0 || total == 0)) || !delivery_subject(subject, false) ||
-        (reply != None && !delivery_subject(reply orelse "", false)) {
+        (reply != None && !delivery_subject(reply ?? "", false)) {
         return Err(DeliveryError.Protocol("invalid NATS message metadata"))
     }
     let headers: Option[ByteBuffer] = if hmsg {
-        Some(Bytes.owned_with_capacity(head_size) catch |error| {
+        Some(Bytes.owned_with_capacity(head_size) catch error {
             return Err(delivery_bytes(error))
         })
     } else {
         None
     }
-    let payload = Bytes.owned_with_capacity(total - head_size) catch |error| {
+    let payload = Bytes.owned_with_capacity(total - head_size) catch error {
         if let Some(block) = headers { block.destroy() }
         return Err(delivery_bytes(error))
     }
-    let terminator = Bytes.owned_with_capacity(2) catch |error| {
+    let terminator = Bytes.owned_with_capacity(2) catch error {
         if let Some(block) = headers { block.destroy() }
         payload.destroy()
         return Err(delivery_bytes(error))
@@ -566,7 +566,7 @@ impl DeliveryClient {
         let endpoint = NatsEndpoint {
             secure: true, host: host, port: port, username: "", password: None,
         }
-        let resolved = tls_config.resolve(endpoint) catch |error| {
+        let resolved = tls_config.resolve(endpoint) catch error {
             return Err(delivery_nats_tls(error))
         }
         return DeliveryClient.connect_resolved(host, port, config, Some(resolved))
@@ -575,10 +575,10 @@ impl DeliveryClient {
     pub fn connect_url(url: String, config: NatsConfig,
         tls: Option[NatsTlsConfig],
     ) -> Result[DeliveryClient, DeliveryError] {
-        let endpoint = NatsEndpoint.parse(url) catch |error| {
+        let endpoint = NatsEndpoint.parse(url) catch error {
             return Err(delivery_nats_tls(error))
         }
-        let selected = nats_select_tls(endpoint, tls) catch |error| {
+        let selected = nats_select_tls(endpoint, tls) catch error {
             return Err(delivery_nats_tls(error))
         }
         let mut settings = config
@@ -599,7 +599,7 @@ impl DeliveryClient {
             return Err(DeliveryError.Invalid("invalid NATS delivery connection settings"))
         }
         let reader = TaskMgr.isolated(1, 1)
-        let stream = TcpStream.connect(host, port) catch |error| {
+        let stream = TcpStream.connect(host, port) catch error {
             reader.destroy()
             return Err(delivery_net(error))
         }
@@ -612,7 +612,7 @@ impl DeliveryClient {
             reader: reader,
             request_timeout_ns: request_timeout_ns,
         }
-        client.handshake(config, tls_config) catch |error| {
+        client.handshake(config, tls_config) catch error {
             client.destroy()
             return Err(error)
         }
@@ -627,11 +627,11 @@ impl DeliveryClient {
         if !starts_with(line, "INFO ") {
             return Err(DeliveryError.Protocol("expected initial NATS INFO"))
         }
-        let info = parse_nats_tls_info(byte_slice(line, 5, byte_len(line))) catch |error| {
+        let info = parse_nats_tls_info(byte_slice(line, 5, byte_len(line))) catch error {
             return Err(delivery_nats_tls(error))
         }
         let mut state = self.state_value()
-        state.server_max_payload = info.max_payload orelse state.server_max_payload
+        state.server_max_payload = info.max_payload ?? state.server_max_payload
         state.headers = info.headers
         if tls_config == None && info.tls_required {
             self.state_store(state)
@@ -644,10 +644,10 @@ impl DeliveryClient {
             }
             try self.upgrade_tls(settings)
         }
-        let connect = nats_tls_connect_line(config, info.headers) catch |error| {
+        let connect = nats_tls_connect_line(config, info.headers) catch error {
             return Err(delivery_nats_tls(error))
         }
-        try self.send_control_text(connect ++ "PING\r\n", deadline)
+        try self.send_control_text(connect + "PING\r\n", deadline)
         while true {
             let reply = try self.control_line(deadline)
             if reply == "PONG" { return Ok(void) }
@@ -655,11 +655,11 @@ impl DeliveryClient {
                 try self.send_control_text("PONG\r\n", deadline)
             } else if reply == "+OK" {
             } else if starts_with(reply, "INFO ") {
-                let update = parse_nats_tls_info(byte_slice(reply, 5, byte_len(reply))) catch |error| {
+                let update = parse_nats_tls_info(byte_slice(reply, 5, byte_len(reply))) catch error {
                     return Err(delivery_nats_tls(error))
                 }
                 let mut current = self.state_value()
-                if update.max_payload != None { current.server_max_payload = update.max_payload orelse current.server_max_payload }
+                if update.max_payload != None { current.server_max_payload = update.max_payload ?? current.server_max_payload }
                 current.headers = current.headers || update.headers
                 self.state_store(current)
             } else if reply == "-ERR" || starts_with(reply, "-ERR ") {
@@ -676,14 +676,14 @@ impl DeliveryClient {
         defer self.io.release()
         let mut state = self.state.get()
         defer self.state.set(state)
-        let wire = state.wire orelse { return Err(DeliveryError.Closed) }
+        let wire = state.wire ?? { return Err(DeliveryError.Closed) }
         let stream = match wire {
             DeliveryWire.Plain(value) => value,
             DeliveryWire.Tls(_) => {
                 return Err(DeliveryError.Invalid("NATS delivery connection is already encrypted"))
             },
         }
-        let tls = TlsStream.connect(stream, settings) catch |error| {
+        let tls = TlsStream.connect(stream, settings) catch error {
             return Err(delivery_tls(error))
         }
         state.wire = Some(DeliveryWire.Tls(tls))
@@ -727,8 +727,8 @@ impl DeliveryClient {
         queue_group: Option[String],
     ) -> Result[i64, DeliveryError] {
         if !delivery_subject(subject, true) ||
-            (queue_group != None && !delivery_token(queue_group orelse "")) ||
-            byte_len(subject) > 2000 || byte_len(queue_group orelse "") > 2000 {
+            (queue_group != None && !delivery_token(queue_group ?? "")) ||
+            byte_len(subject) > 2000 || byte_len(queue_group ?? "") > 2000 {
             return Err(DeliveryError.Invalid("invalid NATS subscription"))
         }
         self.io.acquire()
@@ -740,8 +740,8 @@ impl DeliveryClient {
             return Err(DeliveryError.Invalid("NATS subscription ID exhausted"))
         }
         let sid = state.next_sid
-        let queue = if queue_group == None { "" } else { " " ++ (queue_group orelse "") }
-        let command = "SUB " ++ subject ++ queue ++ " " ++ fmt_i64(sid) ++ "\r\n"
+        let queue = if queue_group == None { "" } else { " " + (queue_group ?? "") }
+        let command = "SUB " + subject + queue + " " + fmt_i64(sid) + "\r\n"
         try send_locked(self.reader, state, command, delivery_deadline_after_ms(self.request_timeout_ns / 1000000))
         state.next_sid = sid + 1
         return Ok(sid)
@@ -751,8 +751,8 @@ impl DeliveryClient {
         max_msgs: Option[i64], deadline_ns: i64,
     ) -> Result[void, DeliveryError] {
         if sid < 1 { return Err(DeliveryError.Invalid("invalid NATS unsubscribe")) }
-        let max = if max_msgs == None { "" } else { " " ++ fmt_i64(max_msgs orelse 0) }
-        return send_locked(self.reader, state, "UNSUB " ++ fmt_i64(sid) ++ max ++ "\r\n", deadline_ns)
+        let max = if max_msgs == None { "" } else { " " + fmt_i64(max_msgs ?? 0) }
+        return send_locked(self.reader, state, "UNSUB " + fmt_i64(sid) + max + "\r\n", deadline_ns)
     }
 
     pub fn retire(mut self, sid: i64) -> void {
@@ -766,7 +766,7 @@ impl DeliveryClient {
             let timeout_ms = self.request_timeout_ns / 1000000
             with_cancel_shield(timeout_ms, || {
                 self.unsubscribe_locked(state, sid, None, delivery_deadline_after_ms(timeout_ms))
-            }) catch |_| {
+            }) catch {
                 state.close_wire()
             }
         }
@@ -790,8 +790,8 @@ impl DeliveryClient {
     }
 
     pub fn next_inbox(self) -> Result[String, DeliveryError] {
-        let token = random_hex(16) catch |error| { return Err(DeliveryError.Random(error)) }
-        return Ok("_INBOX." ++ token)
+        let token = random_hex(16) catch error { return Err(DeliveryError.Random(error)) }
+        return Ok("_INBOX." + token)
     }
 
     fn send_control_text(mut self, text: String,
@@ -817,23 +817,23 @@ impl DeliveryClient {
         deadline_ns: i64,
     ) -> DeliverySendOutcome {
         if !delivery_subject(subject, false) ||
-            (reply != None && !delivery_subject(reply orelse "", false)) {
+            (reply != None && !delivery_subject(reply ?? "", false)) {
             return DeliverySendOutcome.pre_write(DeliveryError.Invalid("invalid NATS publish subject"))
         }
-        let reply_field = if reply == None { "" } else { " " ++ (reply orelse "") }
-        let command = "PUB " ++ subject ++ reply_field ++ " " ++ fmt_i64(payload.len()) ++ "\r\n"
+        let reply_field = if reply == None { "" } else { " " + (reply ?? "") }
+        let command = "PUB " + subject + reply_field + " " + fmt_i64(payload.len()) + "\r\n"
         let capacity = byte_len(command).saturating_add(payload.len()).saturating_add(2)
-        let data = Bytes.owned_with_capacity(capacity) catch |error| {
+        let data = Bytes.owned_with_capacity(capacity) catch error {
             return DeliverySendOutcome.pre_write(delivery_bytes(error))
         }
         defer data.destroy()
-        data.append_str(command) catch |error| {
+        data.append_str(command) catch error {
             return DeliverySendOutcome.pre_write(delivery_bytes(error))
         }
-        data.append_bytes(payload) catch |error| {
+        data.append_bytes(payload) catch error {
             return DeliverySendOutcome.pre_write(delivery_bytes(error))
         }
-        data.append_str("\r\n") catch |error| {
+        data.append_str("\r\n") catch error {
             return DeliverySendOutcome.pre_write(delivery_bytes(error))
         }
         self.io.acquire()
@@ -843,11 +843,11 @@ impl DeliveryClient {
         if state.closed || state.wire == None {
             return DeliverySendOutcome.pre_write(DeliveryError.Closed)
         }
-        if byte_len(subject) + byte_len(reply orelse "") > 4020 ||
+        if byte_len(subject) + byte_len(reply ?? "") > 4020 ||
             payload.len() > state.server_max_payload || payload.len() > state.max_message_bytes {
             return DeliverySendOutcome.pre_write(DeliveryError.Invalid("NATS publish exceeds limit"))
         }
-        let wire = state.wire orelse {
+        let wire = state.wire ?? {
             return DeliverySendOutcome.pre_write(DeliveryError.Closed)
         }
         let result = wire_send(self.reader, wire, data, deadline_ns)
@@ -888,7 +888,7 @@ impl DeliveryClient {
             pending_index += 1
         }
         try send_pending_pongs(self.reader, state, self.request_timeout_ns, deadline_ns)
-        let wire = state.wire orelse { return Err(DeliveryError.Closed) }
+        let wire = state.wire ?? { return Err(DeliveryError.Closed) }
         while true {
             let mut scratch = state.scratch.get()
             if let Some(frame) = scratch.frame {
@@ -926,7 +926,7 @@ impl DeliveryClient {
                     },
                 }
             }
-            let line = read_line(self.reader, state, deadline_ns) catch |error| {
+            let line = read_line(self.reader, state, deadline_ns) catch error {
                 return Err(error)
             }
             if starts_with(line, "MSG ") || starts_with(line, "MSG\t") ||
@@ -940,10 +940,10 @@ impl DeliveryClient {
                 try send_pending_pongs(self.reader, state, self.request_timeout_ns, deadline_ns)
             } else if line == "PONG" || line == "+OK" {
             } else if starts_with(line, "INFO ") {
-                let update = parse_nats_tls_info(byte_slice(line, 5, byte_len(line))) catch |error| {
+                let update = parse_nats_tls_info(byte_slice(line, 5, byte_len(line))) catch error {
                     return Err(delivery_nats_tls(error))
                 }
-                if update.max_payload != None { state.server_max_payload = update.max_payload orelse state.server_max_payload }
+                if update.max_payload != None { state.server_max_payload = update.max_payload ?? state.server_max_payload }
                 state.headers = state.headers || update.headers
             } else if line == "-ERR" || starts_with(line, "-ERR ") {
                 let message = trim_ascii(byte_slice(line, 4, byte_len(line)))
@@ -965,14 +965,14 @@ impl DeliveryClient {
             let attempt = self.publish_raw(reply, None, payload, deadline_ns)
             return control_status(attempt, deadline_ns)
         }
-        let inbox = self.next_inbox() catch |error| { return ControlStatus.NotSent(error) }
-        let sid = self.subscribe(inbox, None) catch |error| {
+        let inbox = self.next_inbox() catch error { return ControlStatus.NotSent(error) }
+        let sid = self.subscribe(inbox, None) catch error {
             return ControlStatus.NotSent(error)
         }
         let configured = self.unsubscribe_sid(sid, Some(1), deadline_ns)
         if configured != None {
             self.retire(sid)
-            return ControlStatus.NotSent(configured orelse DeliveryError.Closed)
+            return ControlStatus.NotSent(configured ?? DeliveryError.Closed)
         }
         let attempt = control_status(self.publish_raw(reply, Some(inbox), payload, deadline_ns), deadline_ns)
         match attempt {
@@ -996,7 +996,7 @@ impl DeliveryClient {
                     let status = message.headers
                     let no_responders = match status {
                         Some(block) => {
-                            let status_value = delivery_status(block) catch |_| { None }
+                            let status_value = delivery_status(block) catch { None }
                             match status_value {
                                 Some(value) => value.code == 503,
                                 None => false,
@@ -1032,7 +1032,7 @@ impl DeliveryClient {
         let mut state = self.state.get()
         defer self.state.set(state)
         if state.closed || state.wire == None { return Some(DeliveryError.Closed) }
-        self.unsubscribe_locked(state, sid, max_msgs, deadline_ns) catch |error| {
+        self.unsubscribe_locked(state, sid, max_msgs, deadline_ns) catch error {
             return Some(error)
         }
         return None
@@ -1100,8 +1100,8 @@ fn send_pending_pongs(reader: TaskMgr, mut state: DeliveryState,
     if state.pending_pongs == 0 || delivery_wait_expired(deadline_ns) {
         return Ok(void)
     }
-    let wire = state.wire orelse { return Err(DeliveryError.Closed) }
-    let data = Bytes.owned_from_str("PONG\r\n") catch |error| {
+    let wire = state.wire ?? { return Err(DeliveryError.Closed) }
+    let data = Bytes.owned_from_str("PONG\r\n") catch error {
         return Err(delivery_bytes(error))
     }
     defer data.destroy()
@@ -1140,11 +1140,11 @@ fn send_pending_pongs(reader: TaskMgr, mut state: DeliveryState,
 fn send_locked(reader: TaskMgr, state: DeliveryState, text: String,
     deadline_ns: i64,
 ) -> Result[void, DeliveryError] {
-    let data = Bytes.owned_from_str(text) catch |error| {
+    let data = Bytes.owned_from_str(text) catch error {
         return Err(delivery_bytes(error))
     }
     defer data.destroy()
-    let wire = state.wire orelse { return Err(DeliveryError.Closed) }
+    let wire = state.wire ?? { return Err(DeliveryError.Closed) }
     let outcome = wire_send(reader, wire, data, deadline_ns)
     if let Some(error) = outcome.error { return Err(error) }
     if !outcome.done { return Err(DeliveryError.TimedOut) }

@@ -126,7 +126,7 @@ impl Client {
         let timeout_option: Option[i64] = if timeout_ns > 0 { Some(timeout_ns) } else { None }
         let headers = encode_request_headers(self.config.scheme, path, self.config.authority,
             timeout_option, extra,
-        ) catch |error| { return Err(grpc_metadata_error(error)) }
+        ) catch error { return Err(grpc_metadata_error(error)) }
         let mut http_config = Http2Config.create()
         http_config.initial_stream_window = self.config.initial_stream_window
         http_config.auto_stream_window = self.config.auto_stream_window
@@ -136,20 +136,20 @@ impl Client {
             self.port,
             http_config,
             deadline_ns,
-        ) catch |error| {
+        ) catch error {
             headers.destroy()
             return Err(grpc_http2_error(error))
         }
         transport.set_io_deadline(deadline_ns)
         let opened = transport.open_stream(headers, false)
         transport.set_io_deadline(0)
-        opened catch |error| {
+        opened catch error {
             headers.destroy()
             transport.close()
             return Err(grpc_http2_error(error))
         }
         headers.destroy()
-        let decoder = FrameDecoder.create(self.config.max_message_bytes) catch |error| {
+        let decoder = FrameDecoder.create(self.config.max_message_bytes) catch error {
             transport.close()
             return Err(grpc_frame_error(error))
         }
@@ -174,23 +174,23 @@ impl Client {
         extra: Vec[Metadata],
     ) -> Result[ByteBuffer, GrpcError] {
         let mut call = try self.start_call(path, timeout_ns, extra)
-        call.send(request) catch |error| {
+        call.send(request) catch error {
             call.close()
             return Err(error)
         }
-        call.close_send() catch |error| {
+        call.close_send() catch error {
             call.close()
             return Err(error)
         }
         let mut response: Option[ByteBuffer] = None
         while true {
-            let item = call.recv() catch |error| {
+            let item = call.recv() catch error {
                 if let Some(previous) = response { previous.destroy() }
                 call.close()
                 return Err(error)
             }
             if item == None { break }
-            let payload = item orelse { break }
+            let payload = item ?? { break }
             if response != None {
                 payload.destroy()
                 call.close()
@@ -198,7 +198,7 @@ impl Client {
             }
             response = Some(payload)
         }
-        let payload = response orelse {
+        let payload = response ?? {
             call.close()
             return Err(GrpcError.Protocol)
         }
@@ -210,11 +210,11 @@ impl Client {
         extra: Vec[Metadata],
     ) -> Result[Call, GrpcError] {
         let mut call = try self.start_call(path, timeout_ns, extra)
-        call.send(request) catch |error| {
+        call.send(request) catch error {
             call.close()
             return Err(error)
         }
-        call.close_send() catch |error| {
+        call.close_send() catch error {
             call.close()
             return Err(error)
         }
@@ -257,7 +257,7 @@ impl Call {
     pub fn is_finished(self) -> bool { return self.finished }
     pub fn send_window(self) -> i64 { return self.transport.send_window() }
     pub fn grant_stream_window(mut self, increment: i64) -> Result[void, GrpcError] {
-        self.transport.grant_stream_window(increment) catch |error| {
+        self.transport.grant_stream_window(increment) catch error {
             return Err(grpc_http2_error(error))
         }
         return Ok(void)
@@ -272,7 +272,7 @@ impl Call {
 
     fn finish_local(mut self, status: StatusCode, message: String, reset: bool) -> void {
         if reset && !self.transport.is_reset() {
-            self.transport.send_reset(http2_cancel) catch |_| {}
+            self.transport.send_reset(http2_cancel) catch {}
         }
         self.status = status
         self.message = message
@@ -287,7 +287,7 @@ impl Call {
     }
 
     fn apply_trailers(mut self, headers: Vec[Metadata]) -> Result[void, GrpcError] {
-        let trailers = parse_trailers(headers) catch |error| {
+        let trailers = parse_trailers(headers) catch error {
             headers.destroy()
             return Err(self.record_terminal_error(grpc_metadata_error(error)))
         }
@@ -295,7 +295,7 @@ impl Call {
         self.status = trailers.status
         self.message = trailers.message
         trailers.destroy()
-        self.decoder.finish() catch |error| {
+        self.decoder.finish() catch error {
             return Err(self.record_terminal_error(grpc_frame_error(error)))
         }
         self.finished = true
@@ -304,7 +304,7 @@ impl Call {
 
     fn recv_inner(mut self) -> Result[Option[ByteBuffer], GrpcError] {
         while true {
-            let maybe = self.decoder.next() catch |error| { return Err(grpc_frame_error(error)) }
+            let maybe = self.decoder.next() catch error { return Err(grpc_frame_error(error)) }
             if let Some(frame) = maybe {
                 if frame.compressed {
                     frame.destroy()
@@ -319,21 +319,21 @@ impl Call {
             if self.data_ended {
                 return Err(self.record_terminal_error(GrpcError.MissingStatus))
             }
-            let event = self.transport.recv_event() catch |error| {
+            let event = self.transport.recv_event() catch error {
                 return Err(grpc_http2_error(error))
             }
             match event {
                 Http2Event.Headers(headers, end_stream) => {
                     if !self.response_headers_seen {
                         if end_stream && grpc_has_header(headers, "grpc-status") {
-                            validate_trailers_only(headers) catch |error| {
+                            validate_trailers_only(headers) catch error {
                                 headers.destroy()
                                 return Err(self.record_terminal_error(grpc_metadata_error(error)))
                             }
                             try self.apply_trailers(headers)
                             return self.outcome()
                         }
-                        let response = parse_response_headers(headers) catch |error| {
+                        let response = parse_response_headers(headers) catch error {
                             headers.destroy()
                             return Err(self.record_terminal_error(grpc_metadata_error(error)))
                         }
@@ -359,13 +359,13 @@ impl Call {
                     }
                 },
                 Http2Event.Data(data, end_stream) => {
-                    self.decoder.push(data) catch |error| {
+                    self.decoder.push(data) catch error {
                         data.destroy()
                         return Err(grpc_frame_error(error))
                     }
                     data.destroy()
                     if end_stream {
-                        self.decoder.finish() catch |error| {
+                        self.decoder.finish() catch error {
                             return Err(self.record_terminal_error(grpc_frame_error(error)))
                         }
                         self.data_ended = true
@@ -422,14 +422,14 @@ impl Call {
 
     pub fn send(mut self, payload: ByteBuffer) -> Result[void, GrpcError] {
         if self.send_closed || self.finished { return Err(GrpcError.Closed) }
-        let encoded = encode_frame(payload, false, self.max_message_bytes) catch |error| {
+        let encoded = encode_frame(payload, false, self.max_message_bytes) catch error {
             return Err(grpc_frame_error(error))
         }
         defer encoded.destroy()
         self.transport.set_io_deadline(self.deadline_ns)
         defer self.transport.set_io_deadline(0)
         let result = self.transport.send_data(encoded, false)
-        result catch |error| {
+        result catch error {
             let grpc_error = grpc_http2_error(error)
             match error {
                 Http2Error.Timeout => {
@@ -451,12 +451,12 @@ impl Call {
 
     pub fn close_send(mut self) -> Result[void, GrpcError] {
         if self.send_closed { return Ok(void) }
-        let empty = ByteBuffer.create() catch |_| { return Err(GrpcError.OutOfMemory) }
+        let empty = ByteBuffer.create() catch { return Err(GrpcError.OutOfMemory) }
         defer empty.destroy()
         self.transport.set_io_deadline(self.deadline_ns)
         defer self.transport.set_io_deadline(0)
         let result = self.transport.send_data(empty, true)
-        result catch |error| {
+        result catch error {
             if match error { Http2Error.Timeout => true, _ => false } {
                 self.finish_local(StatusCode.DeadlineExceeded, "deadline exceeded", true)
             }
@@ -468,7 +468,7 @@ impl Call {
 
     pub fn cancel(mut self) -> Result[void, GrpcError] {
         if self.finished { return Ok(void) }
-        self.transport.send_reset(http2_cancel) catch |error| {
+        self.transport.send_reset(http2_cancel) catch error {
             return Err(grpc_http2_error(error))
         }
         self.status = StatusCode.Cancelled
@@ -501,7 +501,7 @@ pub struct Server {
 
 impl Server {
     pub fn bind(host: String, port: i64) -> Result[Server, GrpcError] {
-        let listener = TcpListener.bind(host, port) catch |_| { return Err(GrpcError.Network) }
+        let listener = TcpListener.bind(host, port) catch { return Err(GrpcError.Network) }
         return Ok(Server {
             listener: listener,
             routes: Vec[ServerRoute].create(),
@@ -548,7 +548,7 @@ impl Server {
     }
 
     fn serve_connection(mut self, mut transport: Http2Transport) -> Result[void, GrpcError] {
-        let event = transport.recv_event() catch |error| {
+        let event = transport.recv_event() catch error {
             transport.close()
             return Err(grpc_http2_error(error))
         }
@@ -568,13 +568,13 @@ impl Server {
                 return Err(GrpcError.Closed)
             },
         }
-        let request = parse_request_headers(headers) catch |error| {
+        let request = parse_request_headers(headers) catch error {
             headers.destroy()
             transport.close()
             return Err(grpc_metadata_error(error))
         }
         headers.destroy()
-        let decoder = FrameDecoder.create(self.max_message_bytes) catch |error| {
+        let decoder = FrameDecoder.create(self.max_message_bytes) catch error {
             request.destroy()
             transport.close()
             return Err(grpc_frame_error(error))
@@ -585,7 +585,7 @@ impl Server {
             request: request,
             decoder: decoder,
             deadline_ns: if request.timeout_ms != None {
-                grpc_deadline(monotonic_now_ns(), (request.timeout_ms orelse 0) * 1000000)
+                grpc_deadline(monotonic_now_ns(), (request.timeout_ms ?? 0) * 1000000)
             } else { 0 },
             max_message_bytes: self.max_message_bytes,
             response_headers_sent: false,
@@ -603,7 +603,7 @@ impl Server {
         if let Some(route) = handler {
             route(handler_call)
         } else {
-            handler_call.finish(StatusCode.Unimplemented, "method not implemented") catch |_| {}
+            handler_call.finish(StatusCode.Unimplemented, "method not implemented") catch {}
         }
         transport.close()
         decoder_cleanup.destroy()
@@ -617,12 +617,12 @@ impl Server {
             let mut http_config = Http2Config.create()
             http_config.initial_stream_window = self.initial_stream_window
             http_config.max_header_block = self.max_header_block
-            let transport = Http2Transport.accept(self.listener, http_config) catch |error| {
+            let transport = Http2Transport.accept(self.listener, http_config) catch error {
                 self.listener.close()
                 self.routes.destroy()
                 return Err(grpc_http2_error(error))
             }
-            self.serve_connection(transport) catch |_| {}
+            self.serve_connection(transport) catch {}
             served += 1
         }
         self.listener.close()
@@ -668,7 +668,7 @@ impl ServerCall {
 
     fn recv_inner(mut self) -> Result[Option[ByteBuffer], GrpcError] {
         while true {
-            let maybe = self.decoder.next() catch |error| { return Err(grpc_frame_error(error)) }
+            let maybe = self.decoder.next() catch error { return Err(grpc_frame_error(error)) }
             if let Some(frame) = maybe {
                 if frame.compressed {
                     frame.destroy()
@@ -679,18 +679,18 @@ impl ServerCall {
                 return Ok(Some(frame.payload))
             }
             if self.client_closed || self.data_ended {
-                self.decoder.finish() catch |error| {
+                self.decoder.finish() catch error {
                     return Err(grpc_frame_error(error))
                 }
                 self.client_closed = true
                 return Ok(None)
             }
-            let event = self.transport.recv_event() catch |error| {
+            let event = self.transport.recv_event() catch error {
                 return Err(grpc_http2_error(error))
             }
             match event {
                 Http2Event.Data(data, end_stream) => {
-                    self.decoder.push(data) catch |error| {
+                    self.decoder.push(data) catch error {
                         data.destroy()
                         return Err(grpc_frame_error(error))
                     }
@@ -743,7 +743,7 @@ impl ServerCall {
         let headers = Vec[Metadata].create()
         headers.push(Metadata { name: ":status", value: "200" })
         headers.push(Metadata { name: "content-type", value: "application/grpc+proto" })
-        self.transport.send_headers(headers, false) catch |error| {
+        self.transport.send_headers(headers, false) catch error {
             headers.destroy()
             return Err(grpc_http2_error(error))
         }
@@ -755,18 +755,18 @@ impl ServerCall {
     pub fn send(mut self, payload: ByteBuffer) -> Result[void, GrpcError] {
         if self.finished || self.reset_seen { return Err(GrpcError.Cancelled) }
         self.transport.set_io_deadline(self.deadline_ns)
-        self.write_response_headers() catch |error| {
+        self.write_response_headers() catch error {
             self.transport.set_io_deadline(0)
             return Err(error)
         }
-        let encoded = encode_frame(payload, false, self.max_message_bytes) catch |error| {
+        let encoded = encode_frame(payload, false, self.max_message_bytes) catch error {
             self.transport.set_io_deadline(0)
             return Err(grpc_frame_error(error))
         }
         defer encoded.destroy()
         let result = self.transport.send_data(encoded, false)
         self.transport.set_io_deadline(0)
-        result catch |error| {
+        result catch error {
             match error {
                 Http2Error.Timeout => {
                     self.status = StatusCode.DeadlineExceeded
@@ -786,8 +786,8 @@ impl ServerCall {
 
     fn drain_loop(mut self) -> Result[void, GrpcError] {
         while !self.client_closed {
-            let maybe = self.recv_inner() catch |_| { return Ok(void) }
-            let payload = maybe orelse { break }
+            let maybe = self.recv_inner() catch { return Ok(void) }
+            let payload = maybe ?? { break }
             payload.destroy()
         }
         return Ok(void)
@@ -813,7 +813,7 @@ impl ServerCall {
         let deadline = monotonic_now_ns().saturating_add(20000000)
         self.transport.set_io_deadline(deadline)
         while true {
-            let event = self.transport.recv_event() catch |_| { break }
+            let event = self.transport.recv_event() catch { break }
             http2_event_destroy(event)
         }
         self.transport.set_io_deadline(0)
@@ -822,7 +822,7 @@ impl ServerCall {
     pub fn finish(mut self, status: StatusCode, message: String) -> Result[void, GrpcError] {
         if self.finished { return Ok(void) }
         if self.reset_seen { return Err(GrpcError.Cancelled) }
-        let trailers = encode_trailers(status, message, Vec[Metadata].create()) catch |error| {
+        let trailers = encode_trailers(status, message, Vec[Metadata].create()) catch error {
             return Err(grpc_metadata_error(error))
         }
         defer trailers.destroy()
@@ -846,7 +846,7 @@ impl ServerCall {
         let result = self.transport.send_headers(headers, true)
         self.transport.set_io_deadline(0)
         headers.destroy()
-        result catch |error| { return Err(grpc_http2_error(error)) }
+        result catch error { return Err(grpc_http2_error(error)) }
         self.status = status
         self.message = message
         self.response_headers_sent = true

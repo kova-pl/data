@@ -30,7 +30,7 @@ fn no_leaks(bytes: i64, handles: i64) -> void {
 }
 
 fn owned(text: String) -> ByteBuffer {
-    return Bytes.owned_from_str(text) catch |_| {
+    return Bytes.owned_from_str(text) catch {
         require(false, "fixture could not allocate bytes")
         return owned("")
     }
@@ -40,7 +40,7 @@ fn number(out: ByteBuffer, value: i64, width: i64) -> void {
     let mut i = width
     while i > 0 {
         i -= 1
-        out.push_byte(((value as u64) >> ((i * 8) as u64)) as u8) catch |_| {
+        out.push_byte(((value as u64) >> ((i * 8) as u64)) as u8) catch {
             require(false, "fixture could not append integer")
         }
     }
@@ -51,7 +51,7 @@ fn word(input: ByteBuffer, offset: i64, width: i64) -> i64 {
     let mut i = 0
     let mut value: u64 = 0
     while i < width {
-        value = (value << 8) | ((input.at(offset + i) orelse 0) as u64)
+        value = (value << 8) | ((input.at(offset + i) ?? 0) as u64)
         i += 1
     }
     return value as i64
@@ -59,16 +59,16 @@ fn word(input: ByteBuffer, offset: i64, width: i64) -> i64 {
 
 fn text(out: ByteBuffer, value: String) -> void {
     number(out, byte_len(value), 2)
-    out.append_str(value) catch |_| { require(false, "fixture could not append text") }
+    out.append_str(value) catch { require(false, "fixture could not append text") }
 }
 
 fn field(out: ByteBuffer, value: ByteBuffer) -> void {
     number(out, value.len(), 4)
-    out.append_bytes(value) catch |_| { require(false, "fixture could not append bytes") }
+    out.append_bytes(value) catch { require(false, "fixture could not append bytes") }
 }
 
 fn copy(input: ByteBuffer, first: i64, end: i64) -> ByteBuffer {
-    return input.slice_owned(first, end) catch |_| {
+    return input.slice_owned(first, end) catch {
         require(false, "fixture could not copy bytes")
         return owned("")
     }
@@ -77,7 +77,7 @@ fn copy(input: ByteBuffer, first: i64, end: i64) -> ByteBuffer {
 fn recv_exact(stream: TcpStream, count: i64) -> Result[ByteBuffer, NetErr] {
     let result = owned("")
     let status = recv_into(stream, result, count)
-    status catch |error| { result.destroy(); return Err(error) }
+    status catch error { result.destroy(); return Err(error) }
     return Ok(result)
 }
 
@@ -86,7 +86,7 @@ fn recv_into(stream: TcpStream, result: ByteBuffer, count: i64) -> Result[void, 
         let chunk = try stream.recv_owned_bytes(count - result.len())
         defer chunk.destroy()
         if chunk.is_empty() { return Err(NetErr.IoFailed) }
-        result.append_bytes(chunk) catch |_| { return Err(NetErr.OutOfMemory) }
+        result.append_bytes(chunk) catch { return Err(NetErr.OutOfMemory) }
     }
     return Ok(void)
 }
@@ -104,7 +104,7 @@ fn reply(stream: TcpStream, query: ByteBuffer, body: ByteBuffer) -> Result[void,
     defer out.destroy()
     number(out, body.len() + 4, 4)
     number(out, word(query, 4, 4), 4)
-    out.append_bytes(body) catch |_| { return Err(NetErr.OutOfMemory) }
+    out.append_bytes(body) catch { return Err(NetErr.OutOfMemory) }
     let mut sent = 0
     while sent < out.len() {
         let chunk = copy(out, sent, out.len())
@@ -609,7 +609,7 @@ fn serve_oom(listener: TcpListener) -> Result[void, NetErr] {
     let mut stream = try listener.accept()
     defer stream.close()
     // Reserve the peer's final read before the client can arm the global injector.
-    let end = Bytes.owned_with_capacity(1) catch |_| { return Err(NetErr.OutOfMemory) }
+    let end = Bytes.owned_with_capacity(1) catch { return Err(NetErr.OutOfMemory) }
     defer end.destroy()
     try advertise(stream)
     try metadata_reply(stream, listener.port, 1)
@@ -661,8 +661,8 @@ fn serve_failover(channel: Channel) -> Result[void, NetErr] {
     defer leader.close()
     let mut backup = try TcpListener.bind("127.0.0.1", 0)
     defer backup.close()
-    channel.send(seed.port) catch |_| { return Err(NetErr.IoFailed) }
-    channel.send(backup.port) catch |_| { return Err(NetErr.IoFailed) }
+    channel.send(seed.port) catch { return Err(NetErr.IoFailed) }
+    channel.send(backup.port) catch { return Err(NetErr.IoFailed) }
     let mut primary = try seed.accept()
     defer primary.close()
     try advertise_with_offsets(primary, 1)
@@ -695,7 +695,7 @@ fn serve_failover(channel: Channel) -> Result[void, NetErr] {
 fn patch_word(out: ByteBuffer, at: i64, value: i64, width: i64) -> void {
     for index in 0..width {
         let shift = ((width - 1 - index) * 8) as u64
-        out.set(at + index, ((value as u64) >> shift) as u8) catch |_| {
+        out.set(at + index, ((value as u64) >> shift) as u8) catch {
             require(false, "fixture could not patch a batch")
         }
     }
@@ -713,7 +713,7 @@ fn serve_control_batch(listener: TcpListener) -> Result[void, NetErr] {
     let records = Vec[KafkaProduceRecord].create()
     defer records.destroy()
     records.push(KafkaProduceRecord { topic: "tck", partition: 0, key: None, value: Some(value), headers: headers })
-    let batch = encode_kafka_batch(records, KafkaCompression.None, KafkaProducerId { id: 901, epoch: 3 }, 0, 0) catch |_| {
+    let batch = encode_kafka_batch(records, KafkaCompression.None, KafkaProducerId { id: 901, epoch: 3 }, 0, 0) catch {
         return Err(NetErr.IoFailed)
     }
     defer batch.destroy()
@@ -760,7 +760,7 @@ fn serve_stress(listener: TcpListener) -> Result[void, NetErr] {
 fn serve(channel: Channel) -> Result[void, NetErr] {
     let mut listener = try TcpListener.bind("127.0.0.1", 0)
     defer listener.close()
-    channel.send(listener.port) catch |_| { return Err(NetErr.IoFailed) }
+    channel.send(listener.port) catch { return Err(NetErr.IoFailed) }
     try serve_produce(listener, true, false)
     try serve_produce(listener, false, false)
     try serve_produce(listener, true, true)
@@ -772,16 +772,16 @@ fn serve(channel: Channel) -> Result[void, NetErr] {
     try serve_oom(listener)
     try serve_failover(channel)
     try serve_control_batch(listener)
-    channel.send(1) catch |_| { return Err(NetErr.IoFailed) }
+    channel.send(1) catch { return Err(NetErr.IoFailed) }
     try serve_lifecycle(listener)
-    channel.send(1) catch |_| { return Err(NetErr.IoFailed) }
+    channel.send(1) catch { return Err(NetErr.IoFailed) }
     return serve_stress(listener)
 }
 
 fn keel_vthread_entry(entry: i64, arg: i64) -> void {
     require(entry == 1, "Kafka broker task entry")
-    let channel = Channel.from_task_arg(arg) orelse { require(false, "Kafka broker channel"); return }
-    serve(channel) catch |_| { require(false, "Kafka mock socket exchange") }
+    let channel = Channel.from_task_arg(arg) ?? { require(false, "Kafka broker channel"); return }
+    serve(channel) catch { require(false, "Kafka mock socket exchange") }
 }
 
 fn check_records(rows: Vec[KafkaRecord], value: ByteBuffer) -> void {
@@ -789,15 +789,15 @@ fn check_records(rows: Vec[KafkaRecord], value: ByteBuffer) -> void {
     let first = rows.iter_get(0)
     let second = rows.iter_get(1)
     require(first.offset == 0 && second.offset == 1, "Kafka record offsets are ordered")
-    let first_value = first.value orelse { require(false, "non-null Kafka value"); return }
+    let first_value = first.value ?? { require(false, "non-null Kafka value"); return }
     require(first_value.eq(value), "Kafka record value is binary-safe")
     if let Some(_) = second.value { require(false, "tombstone retains a null value") }
     require(first.headers.len() == 3, "duplicate headers were retained")
     for index in 0..first.headers.len() {
         require(first.headers.iter_get(index).key == "repeat", "duplicate header name and order")
     }
-    let present = first.headers.iter_get(0).value orelse { require(false, "non-null header"); return }
-    let empty = first.headers.iter_get(1).value orelse { require(false, "zero-length header is present"); return }
+    let present = first.headers.iter_get(0).value ?? { require(false, "non-null header"); return }
+    let empty = first.headers.iter_get(1).value ?? { require(false, "zero-length header is present"); return }
     require(present.eq(value) && empty.is_empty(), "header bytes and ordering")
     if let Some(_) = first.headers.iter_get(2).value { require(false, "null header stays null") }
 }
@@ -864,7 +864,7 @@ fn codec_fixture() -> Result[void, KafkaError] {
         i += 1
     }
     require(failures > 10, "record decoder exercised multiple audited allocation failures")
-    batch.set(batch.len() - 1, (batch.at(batch.len() - 1) orelse 0) ^ 1) catch |_| { require(false, "corrupt fixture batch") }
+    batch.set(batch.len() - 1, (batch.at(batch.len() - 1) ?? 0) ^ 1) catch { require(false, "corrupt fixture batch") }
     match decode_kafka_batches(batch, "tck", 0, 0) {
         Ok(rows) => { destroy_kafka_records(rows); require(false, "corrupt CRC was accepted") },
         Err(error) => { require(error.kind == KafkaErrorKind.Protocol, "CRC failure is a protocol error") },
@@ -887,7 +887,7 @@ fn scoped_fetch(client: KafkaClient) -> Result[Vec[KafkaRecord], KafkaError] {
     defer arena.destroy()
     let result = UnsafeCell[Option[Result[Vec[KafkaRecord], KafkaError]]].create(None)
     with (mem: arena) { result.set(Some(client.fetch("tck", 0, 0, 8192, 10))) }
-    return result.get() orelse {
+    return result.get() ?? {
         require(false, "fetch completed in scoped arena")
         return scoped_fetch(client)
     }
@@ -1077,17 +1077,17 @@ fn run_case(port: i64, mode: String) -> Result[void, KafkaError] {
 }
 
 fn checked_case(port: i64, mode: String) -> void {
-    run_case(port, mode) catch |error| {
-        println(error.message ++ " (" ++ fmt_i64(error.code as i64) ++ ")")
-        require(false, "Kafka fixture " ++ mode)
+    run_case(port, mode) catch error {
+        println(error.message + " (" + fmt_i64(error.code as i64) + ")")
+        require(false, "Kafka fixture " + mode)
     }
 }
 
 fn failover_fixture(port: i64, backup: i64) -> Result[void, KafkaError] {
     let config = KafkaConfig.create()
     defer config.destroy()
-    config.brokers.push("127.0.0.1:" ++ fmt_i64(port))
-    config.brokers.push("127.0.0.1:" ++ fmt_i64(backup))
+    config.brokers.push("127.0.0.1:" + fmt_i64(port))
+    config.brokers.push("127.0.0.1:" + fmt_i64(backup))
     let client = try KafkaClient.connect("127.0.0.1", port, config)
     defer client.close()
     let rows = try client.fetch("tck", 0, 0, 8192, 10)
@@ -1124,7 +1124,7 @@ fn destroy_group_alias(group: KafkaConsumerGroup) -> void { group.destroy() }
 
 fn lifo_close(port: i64, config: KafkaConfig) -> Result[void, KafkaError] {
     let client = try KafkaClient.connect("127.0.0.1", port, config)
-    let group = client.consumer_group("lifo") catch |error| { client.close(); return Err(error) }
+    let group = client.consumer_group("lifo") catch error { client.close(); return Err(error) }
     defer group.destroy()
     defer client.close()
     return Ok(void)
@@ -1187,9 +1187,9 @@ fn lifecycle_fixture(port: i64) -> Result[void, KafkaError] {
 fn stress_cycles(port: i64, config: KafkaConfig, topics: Vec[String]) -> Result[void, KafkaError] {
     for cycle in 0..520 {
         let client = try KafkaClient.connect("127.0.0.1", port, config)
-        let metadata = client.metadata(topics) catch |error| { client.close(); return Err(error) }
+        let metadata = client.metadata(topics) catch error { client.close(); return Err(error) }
         defer metadata.destroy()
-        let group = client.consumer_group("stress-group") catch |error| { client.close(); return Err(error) }
+        let group = client.consumer_group("stress-group") catch error { client.close(); return Err(error) }
         if cycle % 2 == 0 { destroy_group_alias(group) }
         client.close()
         client.close()
@@ -1234,7 +1234,7 @@ fn command_port(text: String) -> i64 {
     let mut port = 0
     let mut i = 0
     while i < bytes.len() {
-        let digit = (bytes.at(i) orelse 0) as i64 - 48
+        let digit = (bytes.at(i) ?? 0) as i64 - 48
         if digit < 0 || digit > 9 || port > 65535 { return 0 }
         port = port * 10 + digit
         i += 1
@@ -1248,12 +1248,12 @@ fn main() -> i64 {
     let bytes = unsafe { keel_rt_audit_live_bytes() }
     let handles = unsafe { keel_rt_audit_live_handles() }
     if argv.len() > 2 {
-        let port = command_port(argv.get(1) orelse "")
-        let mode = argv.get(2) orelse ""
+        let port = command_port(argv.get(1) ?? "")
+        let mode = argv.get(2) ?? ""
         if mode == "tls-reroute" {
-            let ca = argv.get(3) orelse ""
-            let name = argv.get(4) orelse "localhost"
-            tls_reroute_fixture(port, ca, name) catch |error| { require(false, error.message) }
+            let ca = argv.get(3) ?? ""
+            let name = argv.get(4) ?? "localhost"
+            tls_reroute_fixture(port, ca, name) catch error { require(false, error.message) }
         } else if mode == "truncated" {
             match run_case(port, "metadata") {
                 Ok(_) => { require(false, "truncated reply was accepted") },
@@ -1261,18 +1261,18 @@ fn main() -> i64 {
                     match error.kind {
                         KafkaErrorKind.Network(_) => {},
                         KafkaErrorKind.Protocol => {},
-                        _ => { require(false, "unexpected truncated reply error: " ++ error.message) },
+                        _ => { require(false, "unexpected truncated reply error: " + error.message) },
                     }
                 },
             }
         } else { checked_case(port, mode) }
     } else {
-        codec_fixture() catch |error| { require(false, error.message) }
+        codec_fixture() catch error { require(false, error.message) }
         no_leaks(bytes, handles)
         let channel = Channel.create(1)
         let mgr = TaskMgr.isolated(1, 2)
-        mgr.spawn(1, channel.task_arg()) catch |_| { require(false, "spawn Kafka mock") }
-        let port = channel.recv() catch |_| { require(false, "receive Kafka mock port"); 0 }
+        mgr.spawn(1, channel.task_arg()) catch { require(false, "spawn Kafka mock") }
+        let port = channel.recv() catch { require(false, "receive Kafka mock port"); 0 }
         checked_case(port, "partial")
         checked_case(port, "ack")
         checked_case(port, "reroute-ack")
@@ -1282,20 +1282,20 @@ fn main() -> i64 {
         checked_case(port, "multi-group")
         checked_case(port, "oom")
         checked_case(port, "group-oom")
-        let seed = channel.recv() catch |_| { require(false, "receive failover seed"); 0 }
-        let backup = channel.recv() catch |_| { require(false, "receive failover backup"); 0 }
+        let seed = channel.recv() catch { require(false, "receive failover seed"); 0 }
+        let backup = channel.recv() catch { require(false, "receive failover backup"); 0 }
         let scratch = ArenaMgr.create(65536)
         defer scratch.destroy()
         let failover = with (mem: scratch) { failover_fixture(seed, backup) }
-        failover catch |error| { require(false, error.message) }
+        failover catch error { require(false, error.message) }
         checked_case(port, "control")
-        let _ready = channel.recv() catch |_| { require(false, "lifecycle peer ready"); 0 }
+        let _ready = channel.recv() catch { require(false, "lifecycle peer ready"); 0 }
         let lifecycle_bytes = unsafe { keel_rt_audit_live_bytes() }
         let lifecycle_handles = unsafe { keel_rt_audit_live_handles() }
-        lifecycle_fixture(port) catch |error| { require(false, error.message) }
-        let _done = channel.recv() catch |_| { require(false, "lifecycle peer finished"); 0 }
+        lifecycle_fixture(port) catch error { require(false, error.message) }
+        let _done = channel.recv() catch { require(false, "lifecycle peer finished"); 0 }
         no_leaks(lifecycle_bytes, lifecycle_handles)
-        stress_fixture(port) catch |error| { require(false, error.message) }
+        stress_fixture(port) catch error { require(false, error.message) }
         require(mgr.join(monotonic_now_ns() + 5000000000) && mgr.completed() == 1, "Kafka mock joined")
         mgr.destroy()
         channel.destroy()

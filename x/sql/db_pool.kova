@@ -74,7 +74,7 @@ pub fn db_pool_open(driver: dyn DbDriver, max_connections: i64) -> Result[DbPool
 }
 
 fn open_db_pool[M: ConnManager](driver: dyn DbDriver, manager: M, config: DbPoolConfig) -> Result[DbPool, DbErr] {
-    let inner = sql_pool_open[i64, DbErr, M](manager, config) catch |error| {
+    let inner = sql_pool_open[i64, DbErr, M](manager, config) catch error {
         return Err(db_pool_error(error))
     }
     return Ok(DbPool { inner: inner, driver: driver, observer: config.observer, system: config.driver })
@@ -101,17 +101,17 @@ impl DbPool {
     }
 
     pub fn acquire(self) -> Result[DbConn, DbErr] {
-        let lease = self.inner.acquire() catch |error| { return Err(db_pool_error(error)) }
+        let lease = self.inner.acquire() catch error { return Err(db_pool_error(error)) }
         return Ok(DbConn { lease: lease })
     }
 
     pub fn release(self, conn: DbConn) -> Result[void, DbErr] {
-        self.inner.release(conn.lease) catch |error| { return Err(db_pool_error(error)) }
+        self.inner.release(conn.lease) catch error { return Err(db_pool_error(error)) }
         return Ok(void)
     }
 
     pub fn discard(self, conn: DbConn) -> Result[void, DbErr] {
-        self.inner.discard(conn.lease) catch |error| { return Err(db_pool_error(error)) }
+        self.inner.discard(conn.lease) catch error { return Err(db_pool_error(error)) }
         return Ok(void)
     }
 
@@ -124,7 +124,7 @@ impl DbPool {
     pub fn idle(self) -> i64 { return self.stats().idle }
 
     pub fn evict_idle(self) -> Result[i64, DbErr] {
-        let count = self.inner.evict_idle() catch |error| { return Err(db_pool_error(error)) }
+        let count = self.inner.evict_idle() catch error { return Err(db_pool_error(error)) }
         return Ok(count)
     }
 
@@ -151,9 +151,9 @@ impl DbPool {
     }
 
     fn run_exec(self, lease: Pooled[i64, DbErr], query: SqlQuery, transaction: bool) -> Result[i64, DbErr] {
-        let state = self.inner.enter() catch |error| { return Err(db_lease_error(error, transaction)) }
+        let state = self.inner.enter() catch error { return Err(db_lease_error(error, transaction)) }
         defer state.leave()
-        let slot = state.checkout(lease) catch |error| { return Err(db_lease_error(error, transaction)) }
+        let slot = state.checkout(lease) catch error { return Err(db_lease_error(error, transaction)) }
         let mut broken = false
         defer {
             if broken { state.finish(lease.slot_index, slot, SqlRecycleReason.Broken) } else {
@@ -165,7 +165,7 @@ impl DbPool {
         if is_canceled() { return Err(DbErr.Canceled) }
 
         state.set_wire(lease.slot_index, true)
-        let affected = self.driver.exec(db_slot_handle(slot), query) catch |error| {
+        let affected = self.driver.exec(db_slot_handle(slot), query) catch error {
             broken = error == DbErr.ConnectionLost
             if !broken && error != DbErr.Canceled && !is_canceled() { state.set_wire(lease.slot_index, false) }
             return Err(error)
@@ -197,12 +197,12 @@ impl DbPool {
     }
 
     pub fn close(self) -> Result[void, DbErr] {
-        self.inner.close() catch |error| { return Err(db_pool_error(error)) }
+        self.inner.close() catch error { return Err(db_pool_error(error)) }
         return Ok(void)
     }
 
     pub fn destroy(self) -> Result[void, DbErr] {
-        self.inner.destroy() catch |error| { return Err(db_pool_error(error)) }
+        self.inner.destroy() catch error { return Err(db_pool_error(error)) }
         return Ok(void)
     }
 
@@ -218,7 +218,7 @@ fn db_lease_error(error: PoolErr[DbErr], transaction: bool) -> DbErr {
 }
 
 fn db_slot_handle(slot: PoolSlot[i64]) -> i64 {
-    return slot.conn orelse {
+    return slot.conn ?? {
         assert_msg(false, "reserved database connection missing")
         return 0
     }
@@ -234,10 +234,10 @@ pub struct DbTx {
 
 impl DbTx {
     pub fn begin(pool: DbPool) -> Result[DbTx, DbErr] {
-        let state = pool.inner.enter() catch |error| { return Err(db_pool_error(error)) }
+        let state = pool.inner.enter() catch error { return Err(db_pool_error(error)) }
         defer state.leave()
-        let lease = state.acquire() catch |error| { return Err(db_pool_error(error)) }
-        let slot = state.checkout(lease) catch |error| { return Err(db_pool_error(error)) }
+        let lease = state.acquire() catch error { return Err(db_pool_error(error)) }
+        let slot = state.checkout(lease) catch error { return Err(db_pool_error(error)) }
         let mut opened = false
         let mut reason = SqlRecycleReason.WireTainted
         defer {
@@ -248,7 +248,7 @@ impl DbTx {
             return Err(DbErr.Canceled)
         }
         state.set_wire(lease.slot_index, true)
-        pool.control(lease, db_slot_handle(slot), DbTxAction.Begin) catch |error| {
+        pool.control(lease, db_slot_handle(slot), DbTxAction.Begin) catch error {
             if error != DbErr.Canceled && !is_canceled() { reason = SqlRecycleReason.Explicit }
             return Err(error)
         }
@@ -265,12 +265,12 @@ impl DbTx {
     pub fn rollback(self) -> Result[void, DbErr] { return self.finish(false) }
 
     // Suitable for defer. A failed rollback discards the physical connection.
-    pub fn close(self) -> void { self.rollback() catch |_| {} }
+    pub fn close(self) -> void { self.rollback() catch {} }
 
     fn finish(self, commit: bool) -> Result[void, DbErr] {
-        let state = self.pool.inner.enter() catch |error| { return Err(db_lease_error(error, true)) }
+        let state = self.pool.inner.enter() catch error { return Err(db_lease_error(error, true)) }
         defer state.leave()
-        let slot = state.checkout(self.lease) catch |error| { return Err(db_lease_error(error, true)) }
+        let slot = state.checkout(self.lease) catch error { return Err(db_lease_error(error, true)) }
         let mut reason = SqlRecycleReason.WireTainted
         defer state.finish(self.lease.slot_index, slot, reason)
         if slot.in_flight_wire { return Err(DbErr.ConnectionLost) }
@@ -279,7 +279,7 @@ impl DbTx {
         let canceled_commit = commit && is_canceled()
         let action = if commit && !canceled_commit { DbTxAction.Commit } else { DbTxAction.Rollback }
         state.set_wire(self.lease.slot_index, true)
-        self.finish_control(handle, action) catch |error| {
+        self.finish_control(handle, action) catch error {
             if error != DbErr.Canceled && !is_canceled() { reason = SqlRecycleReason.Explicit }
             return Err(error)
         }
@@ -349,3 +349,5 @@ fn db_hook_error(error: DbErr) -> SqlHookError {
     }
     return SqlHookError { kind: kind, message: "database execution failed" }
 }
+
+fn _sql_query_cgu_anchor() -> SqlQuery { return sql"SELECT 1" }

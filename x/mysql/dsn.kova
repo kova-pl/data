@@ -41,7 +41,7 @@ impl MysqlConfig {
         let raw = ByteString.from_str(dsn)
         let parsed = if mysql_dsn_prefix(raw, 0, raw.len(), "mysql://") { spec.parse_uri(raw) }
             else { spec.parse_go(raw) }
-        parsed catch |error| {
+        parsed catch error {
             spec.destroy()
             return Err(error)
         }
@@ -58,7 +58,7 @@ enum MysqlDsnEscape {
 impl MysqlConnectSpec {
     fn parse_go(mut self, raw: ByteString) -> Result[void, MysqlError] {
         if raw.len() == 0 { return Ok(void) }
-        let slash = mysql_dsn_last(raw, 0, raw.len(), 47) orelse { return Err(mysql_dsn_error()) }
+        let slash = mysql_dsn_last(raw, 0, raw.len(), 47) ?? { return Err(mysql_dsn_error()) }
         let mut network = 0
         if let Some(at) = mysql_dsn_last(raw, 0, slash, 64) {
             try self.parse_credentials(raw, 0, at, MysqlDsnEscape.Raw)
@@ -77,8 +77,8 @@ impl MysqlConnectSpec {
 
     fn parse_uri(mut self, raw: ByteString) -> Result[void, MysqlError] {
         if mysql_dsn_find(raw, 8, raw.len(), 35) != None { return Err(mysql_dsn_error()) }
-        let query = mysql_dsn_find(raw, 8, raw.len(), 63) orelse raw.len()
-        let slash = mysql_dsn_find(raw, 8, query, 47) orelse query
+        let query = mysql_dsn_find(raw, 8, raw.len(), 63) ?? raw.len()
+        let slash = mysql_dsn_find(raw, 8, query, 47) ?? query
         let mut host = 8
         if let Some(at) = mysql_dsn_last(raw, 8, slash, 64) {
             try self.parse_credentials(raw, 8, at, MysqlDsnEscape.Percent)
@@ -90,7 +90,7 @@ impl MysqlConnectSpec {
     }
 
     fn parse_credentials(mut self, raw: ByteString, start: i64, end: i64, escape: MysqlDsnEscape) -> Result[void, MysqlError] {
-        let colon = mysql_dsn_find(raw, start, end, 58) orelse end
+        let colon = mysql_dsn_find(raw, start, end, 58) ?? end
         self.config.user = try self.retain(raw, start, colon, escape)
         if colon < end { self.config.password = try self.retain(raw, colon + 1, end, escape) }
         return Ok(void)
@@ -112,20 +112,20 @@ impl MysqlConnectSpec {
     }
 
     fn parse_database(mut self, raw: ByteString, start: i64) -> Result[void, MysqlError] {
-        let query = mysql_dsn_find(raw, start, raw.len(), 63) orelse raw.len()
+        let query = mysql_dsn_find(raw, start, raw.len(), 63) ?? raw.len()
         self.config.database = try self.retain(raw, start, query, MysqlDsnEscape.Percent)
         return self.parse_options(raw, query + 1)
     }
 
     fn parse_options(mut self, raw: ByteString, mut start: i64) -> Result[void, MysqlError] {
         while start < raw.len() {
-            let end = mysql_dsn_find(raw, start, raw.len(), 38) orelse raw.len()
+            let end = mysql_dsn_find(raw, start, raw.len(), 38) ?? raw.len()
             if start != end {
-                let equals = mysql_dsn_find(raw, start, end, 61) orelse { return Err(mysql_dsn_error()) }
+                let equals = mysql_dsn_find(raw, start, end, 61) ?? { return Err(mysql_dsn_error()) }
                 let decoded = try mysql_dsn_decode(raw, equals + 1, end, MysqlDsnEscape.Query)
                 let bytes = decoded.bytes
                 defer bytes.destroy()
-                let text = decoded.text orelse ""
+                let text = decoded.text ?? ""
                 if mysql_dsn_key(raw, start, equals, "tls") {
                     self.tls = try mysql_dsn_bool(text)
                 } else if mysql_dsn_key(raw, start, equals, "multiStatements") {
@@ -164,11 +164,11 @@ impl MysqlConnectSpec {
     fn retain(self, raw: ByteString, start: i64, end: i64, escape: MysqlDsnEscape) -> Result[String, MysqlError] {
         if start == end { return Ok("") }
         let value = try mysql_dsn_decode(raw, start, end, escape)
-        self.storage.push(value) catch |error| {
+        self.storage.push(value) catch error {
             value.bytes.destroy()
             return Err(error)
         }
-        return Ok(value.text orelse "")
+        return Ok(value.text ?? "")
     }
 }
 
@@ -189,13 +189,13 @@ struct MysqlDsnAddress {
 
 fn mysql_dsn_address(raw: ByteString, start: i64, end: i64, uri: bool) -> Result[MysqlDsnAddress, MysqlError] {
     if raw.at(start) == Some(91 as u8) {
-        let close = mysql_dsn_find(raw, start + 1, end, 93) orelse { return Err(mysql_dsn_error()) }
+        let close = mysql_dsn_find(raw, start + 1, end, 93) ?? { return Err(mysql_dsn_error()) }
         if start + 1 == close { return Err(mysql_dsn_error()) }
         if close + 1 == end { return Ok(MysqlDsnAddress { start: start + 1, end: close, port: end, ipv6: true }) }
         if raw.at(close + 1) != Some(58 as u8) || close + 2 == end { return Err(mysql_dsn_error()) }
         return Ok(MysqlDsnAddress { start: start + 1, end: close, port: close + 2, ipv6: true })
     }
-    let colon = mysql_dsn_find(raw, start, end, 58) orelse {
+    let colon = mysql_dsn_find(raw, start, end, 58) ?? {
         return Ok(MysqlDsnAddress { start: start, end: end, port: end, ipv6: false })
     }
     if mysql_dsn_find(raw, colon + 1, end, 58) != None {
@@ -248,7 +248,7 @@ fn mysql_dsn_hex(byte: u8) -> Result[u8, MysqlError] {
 
 fn mysql_dsn_decode(raw: ByteString, start: i64, end: i64, escape: MysqlDsnEscape) -> Result[MysqlValue, MysqlError] {
     let bytes = try mysql_bytes(end - start + 1)
-    mysql_dsn_write(bytes, raw, start, end, escape) catch |error| {
+    mysql_dsn_write(bytes, raw, start, end, escape) catch error {
         bytes.destroy()
         return Err(error)
     }
@@ -262,12 +262,12 @@ fn mysql_dsn_decode(raw: ByteString, start: i64, end: i64, escape: MysqlDsnEscap
 
 fn mysql_dsn_write(out: ByteBuffer, raw: ByteString, mut start: i64, end: i64, escape: MysqlDsnEscape) -> Result[void, MysqlError] {
     while start < end {
-        let mut byte = raw.at(start) orelse 0
+        let mut byte = raw.at(start) ?? 0
         start += 1
         if byte == 37 && escape != MysqlDsnEscape.Raw {
             if end - start < 2 { return Err(mysql_dsn_error()) }
-            let hi = try mysql_dsn_hex(raw.at(start) orelse 0)
-            let lo = try mysql_dsn_hex(raw.at(start + 1) orelse 0)
+            let hi = try mysql_dsn_hex(raw.at(start) ?? 0)
+            let lo = try mysql_dsn_hex(raw.at(start + 1) ?? 0)
             byte = hi * 16 + lo
             start += 2
         } else if byte == 43 && escape == MysqlDsnEscape.Query {
@@ -283,7 +283,7 @@ fn mysql_dsn_check_host(host: String, ipv6: bool) -> Result[void, MysqlError] {
     let mut i = 0
     let mut has_colon = false
     while i < raw.len() {
-        let byte = raw.at(i) orelse 0
+        let byte = raw.at(i) ?? 0
         if byte <= 32 || byte == 47 || byte == 64 || byte == 91 || byte == 93 ||
             byte == 40 || byte == 41 || byte == 63 || byte == 35 { return Err(mysql_dsn_error()) }
         if byte == 58 { has_colon = true }
@@ -297,7 +297,7 @@ fn mysql_dsn_check_charset(bytes: ByteBuffer) -> Result[void, MysqlError] {
     let mut i = 0
     let mut has_word = false
     while i < bytes.len() {
-        let byte = bytes.at(i) orelse 0
+        let byte = bytes.at(i) ?? 0
         if byte == 44 && has_word { has_word = false }
         else if (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) ||
             (byte >= 97 && byte <= 122) || byte == 95 { has_word = true }
@@ -315,7 +315,7 @@ fn mysql_dsn_bool(raw: String) -> Result[bool, MysqlError] {
 }
 
 fn mysql_dsn_digit(raw: ByteString, index: i64) -> Option[i64] {
-    let byte = raw.at(index) orelse { return None }
+    let byte = raw.at(index) ?? { return None }
     if byte < 48 || byte > 57 { return None }
     return Some((byte - 48) as i64)
 }
@@ -324,7 +324,7 @@ fn mysql_dsn_number(raw: ByteString, mut start: i64, end: i64) -> Result[i64, My
     if start == end { return Err(mysql_dsn_error()) }
     let mut value = 0
     while start < end {
-        let digit = mysql_dsn_digit(raw, start) orelse { return Err(mysql_dsn_error()) }
+        let digit = mysql_dsn_digit(raw, start) ?? { return Err(mysql_dsn_error()) }
         if value > (9223372036854775807 - digit) / 10 { return Err(mysql_dsn_error()) }
         value = value * 10 + digit
         start += 1
@@ -345,7 +345,7 @@ fn mysql_dsn_duration_unit(raw: ByteString, start: i64) -> Result[MysqlDurationU
         return Ok(MysqlDurationUnit { width: 3, nanos: 1000 })
     }
     if mysql_dsn_prefix(raw, start, end, "ms") { return Ok(MysqlDurationUnit { width: 2, nanos: 1000000 }) }
-    let nanos = match raw.at(start) orelse 0 {
+    let nanos = match raw.at(start) ?? 0 {
         115 => 1000000000,
         109 => 60000000000,
         104 => 3600000000000,
@@ -377,7 +377,7 @@ fn mysql_dsn_timeout(raw: ByteString) -> Result[i64, MysqlError] {
         let mut fraction = 0
         while fraction_end > fraction_start {
             fraction_end -= 1
-            let digit = mysql_dsn_digit(raw, fraction_end) orelse 0
+            let digit = mysql_dsn_digit(raw, fraction_end) ?? 0
             fraction = (digit * unit.nanos + fraction) / 10
         }
         let available = 9223372036854775807 - total

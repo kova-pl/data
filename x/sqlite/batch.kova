@@ -37,12 +37,12 @@ impl SqliteStmt {
             return Err(sqlite_error(SqliteErrorKind.Misuse, 21, "SQLite batch size must be 1..65536"))
         }
         let stmt = try self.require_open()
-        let pair = ArrowPair.create() catch |error| { return Err(sqlite_columnar_error(error)) }
+        let pair = ArrowPair.create() catch error { return Err(sqlite_columnar_error(error)) }
         defer pair.destroy()
         try self.db.check(unsafe { keel_sqlite_start_batch_scan(stmt, schema.fields.len) })
-        self.scan_batch_stream(stmt, schema, batch_rows, pair, sink) catch |error| {
+        self.scan_batch_stream(stmt, schema, batch_rows, pair, sink) catch error {
             SqliteCursor { db: self.db, stmt: stmt }.abort_rows()
-            self.reset() catch |_| {}
+            self.reset() catch {}
             return Err(error)
         }
         return Ok(void)
@@ -67,7 +67,7 @@ impl SqliteStmt {
             return Ok(false)
         }
         published = true
-        let batch = import_batch_trusted(pair.schema(), pair.array()) catch |error| { return Err(sqlite_columnar_error(error)) }
+        let batch = import_batch_trusted(pair.schema(), pair.array()) catch error { return Err(sqlite_columnar_error(error)) }
         defer batch.destroy()
         try sink(batch)
         return Ok(more)
@@ -85,9 +85,9 @@ impl SqliteStmt {
         }
         let mut i = 0
         while i < count {
-            let column = batch.column(i) orelse { return Err(sqlite_error(SqliteErrorKind.Misuse, 25, "SQLite batch column is missing")) }
-            self.bind_batch_value(i + 1, column.value(row)) catch |error| {
-                self.clear_bindings() catch |_| {}
+            let column = batch.column(i) ?? { return Err(sqlite_error(SqliteErrorKind.Misuse, 25, "SQLite batch column is missing")) }
+            self.bind_batch_value(i + 1, column.value(row)) catch error {
+                self.clear_bindings() catch {}
                 return Err(error)
             }
             i += 1
@@ -96,7 +96,7 @@ impl SqliteStmt {
     }
 
     fn bind_batch_value(self, index: i64, value: Option[ColumnValue]) -> Result[void, SqliteError] {
-        let cell = value orelse { return self.bind_null(index) }
+        let cell = value ?? { return self.bind_null(index) }
         return match cell {
             ColumnValue.Bool(flag) => self.bind_int(index, if flag { 1 } else { 0 }),
             ColumnValue.Int64(number) => self.bind_int(index, number),
@@ -112,23 +112,23 @@ impl SqliteStmt {
     }
 
     fn bind_batch_decimal(self, index: i64, value: Decimal128) -> Result[void, SqliteError] {
-        let bytes = Bytes.owned_with_capacity(16) catch |_| { return Err(self.db.memory()) }
+        let bytes = Bytes.owned_with_capacity(16) catch { return Err(self.db.memory()) }
         defer bytes.destroy()
         for word in [value.lo, value.hi as u64] {
             for i in 0..8 {
                 let byte = (word >> (i * 8) as u64) as u8
-                bytes.push_byte(byte) catch |_| { return Err(self.db.memory()) }
+                bytes.push_byte(byte) catch { return Err(self.db.memory()) }
             }
         }
         return self.bind_blob(index, bytes)
     }
 
     fn bind_batch_view(self, index: i64, value: ByteView, text: bool) -> Result[void, SqliteError] {
-        let bytes = Bytes.owned_with_capacity(value.len()) catch |_| { return Err(self.db.memory()) }
+        let bytes = Bytes.owned_with_capacity(value.len()) catch { return Err(self.db.memory()) }
         defer bytes.destroy()
         for i in 0..value.len() {
-            let byte = value.at(i) orelse 0
-            bytes.push_byte(byte) catch |_| { return Err(self.db.memory()) }
+            let byte = value.at(i) ?? 0
+            bytes.push_byte(byte) catch { return Err(self.db.memory()) }
         }
         if text {
             return self.db.check(unsafe { keel_sqlite_bind_batch_text(self.handle, index, bytes.runtime_handle()) })

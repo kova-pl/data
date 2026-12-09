@@ -29,7 +29,7 @@ impl JsTransport {
             JsTransport.Tls(tls) => {
                 let mut connection = tls
                 if graceful {
-                    connection.client.close() catch |error| { return Err(js_tls_error(error)) }
+                    connection.client.close() catch error { return Err(js_tls_error(error)) }
                 } else {
                     connection.client.abort()
                 }
@@ -113,7 +113,7 @@ impl JsCoreConnection {
     fn request(mut self, subject: String, inbox: String, payload: ByteBuffer,
         deadline_ns: i64,
     ) -> Result[ByteBuffer, JsError] {
-        let reply = self.client.admin_request(subject, inbox, payload, deadline_ns) catch |error| {
+        let reply = self.client.admin_request(subject, inbox, payload, deadline_ns) catch error {
             return Err(js_core_error(error))
         }
         return js_take_reply(reply.payload, reply.headers)
@@ -129,12 +129,12 @@ impl JsTlsConnection {
         deadline_ns: i64,
     ) -> Result[ByteBuffer, JsError] {
         try js_check_wait(deadline_ns)
-        let sid = self.client.subscribe(inbox, None) catch |error| { return Err(js_tls_error(error)) }
-        self.client.unsubscribe(sid, Some(1)) catch |error| { return Err(js_tls_error(error)) }
-        self.client.publish_with_reply(subject, Some(inbox), payload) catch |error| { return Err(js_tls_error(error)) }
+        let sid = self.client.subscribe(inbox, None) catch error { return Err(js_tls_error(error)) }
+        self.client.unsubscribe(sid, Some(1)) catch error { return Err(js_tls_error(error)) }
+        self.client.publish_with_reply(subject, Some(inbox), payload) catch error { return Err(js_tls_error(error)) }
         while true {
             try js_check_wait(deadline_ns)
-            let reply = self.client.next_message() catch |error| { return Err(js_tls_error(error)) }
+            let reply = self.client.next_message() catch error { return Err(js_tls_error(error)) }
             if reply.sid == sid && reply.subject == inbox { return js_take_reply(reply.payload, reply.headers) }
             reply.destroy()
         }
@@ -171,7 +171,7 @@ impl JetStreamAdmin {
         if settings.max_message_bytes > JS_MAX_RESPONSE_BYTES {
             settings.max_message_bytes = JS_MAX_RESPONSE_BYTES
         }
-        let client = NatsClient.connect(host, port, settings) catch |error| { return Err(js_core_error(error)) }
+        let client = NatsClient.connect(host, port, settings) catch error { return Err(js_core_error(error)) }
         return Ok(JetStreamAdmin.create(JsTransport.Core(JsCoreConnection { client: client }), config.request_timeout_ms))
     }
 
@@ -184,7 +184,7 @@ impl JetStreamAdmin {
         if settings.max_message_bytes > JS_MAX_RESPONSE_BYTES {
             settings.max_message_bytes = JS_MAX_RESPONSE_BYTES
         }
-        let client = NatsTlsClient.connect(host, port, settings, tls) catch |error| { return Err(js_tls_error(error)) }
+        let client = NatsTlsClient.connect(host, port, settings, tls) catch error { return Err(js_tls_error(error)) }
         return Ok(JetStreamAdmin.create(JsTransport.Tls(JsTlsConnection { client: client }), config.request_timeout_ms))
     }
 
@@ -204,18 +204,18 @@ impl JetStreamAdmin {
 
     pub fn close(mut self) -> Result[void, JsError] { return self.release(true) }
 
-    pub fn destroy(mut self) -> void { self.release(false) catch |_| {} }
+    pub fn destroy(mut self) -> void { self.release(false) catch {} }
 
     fn request(mut self, subject: String, body: String) -> Result[String, JsError] {
         if is_canceled() { return Err(JsError.Canceled) }
-        let transport = self.transport orelse { return Err(JsError.Closed) }
-        let manager = self.manager orelse { return Err(JsError.Closed) }
+        let transport = self.transport ?? { return Err(JsError.Closed) }
+        let manager = self.manager ?? { return Err(JsError.Closed) }
         if byte_len(body) > JS_JSON_LIMIT { return Err(JsError.Invalid("JetStream request exceeds JSON limit")) }
-        let payload = Bytes.owned_from_str(body) catch |error| { return Err(JsError.Bytes(error)) }
+        let payload = Bytes.owned_from_str(body) catch error { return Err(JsError.Bytes(error)) }
         defer payload.destroy()
-        let id = random_hex(16) catch |error| { return Err(JsError.Core(NatsError.Random(error))) }
-        let inbox = "_INBOX." ++ id
-        let exchange = Vec[JsExchange].try_owned_with_capacity(1) orelse { return Err(JsError.OutOfMemory) }
+        let id = random_hex(16) catch error { return Err(JsError.Core(NatsError.Random(error))) }
+        let inbox = "_INBOX." + id
+        let exchange = Vec[JsExchange].try_owned_with_capacity(1) ?? { return Err(JsError.OutOfMemory) }
         defer exchange.destroy()
 
         let deadline = monotonic_now_ns() + self.timeout_ms * 1000000
@@ -225,7 +225,7 @@ impl JetStreamAdmin {
         let elapsed = monotonic_now_ns() >= deadline
         if let Some(result) = finished {
             self.transport = Some(result.transport)
-            let buffer = result.response catch |error| {
+            let buffer = result.response catch error {
                 if canceled || elapsed || error != JsError.NoResponders { self.destroy() }
                 if canceled { return Err(JsError.Canceled) }
                 if elapsed { return Err(JsError.Timeout) }
@@ -233,7 +233,7 @@ impl JetStreamAdmin {
             }
             defer buffer.destroy()
             if status == 0 && !canceled && !elapsed {
-                return Ok(buffer.to_str() catch |error| { return Err(JsError.Bytes(error)) })
+                return Ok(buffer.to_str() catch error { return Err(JsError.Bytes(error)) })
             }
         }
         self.destroy()
@@ -252,7 +252,7 @@ fn js_run_exchange(manager: TaskMgr, exchange: Vec[JsExchange], transport: JsTra
     defer scope.destroy()
     scope.spawn(move || {
         exchange.push(transport.exchange(subject, inbox, payload, deadline))
-    }) catch |_| {
+    }) catch {
         try js_check_wait(deadline)
         return Err(JsError.OutOfMemory)
     }

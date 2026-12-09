@@ -19,12 +19,12 @@ import std.text.scan.{byte_len, byte_slice, contains, ends_with, starts_with}
 import std.text.{parse_i64, split_vec}
 
 fn require(condition: bool, label: String) -> void {
-    if !condition { eprintln("FAIL: " ++ label) }
+    if !condition { eprintln("FAIL: " + label) }
     assert_eq(if condition { 1 } else { 0 }, 1)
 }
 
 fn fixture_bytes(text: String) -> ByteBuffer {
-    return Bytes.owned_from_str(text) catch |_| {
+    return Bytes.owned_from_str(text) catch {
         require(false, "fixture allocation")
         return fixture_bytes("")
     }
@@ -39,7 +39,7 @@ fn mock_send(stream: TcpStream, text: String) -> Result[void, NetErr] {
 fn mock_send_bytes(stream: TcpStream, data: ByteBuffer) -> Result[void, NetErr] {
     let mut sent = 0
     while sent < data.len() {
-        let part = data.slice_owned(sent, data.len()) catch |_| { return Err(NetErr.OutOfMemory) }
+        let part = data.slice_owned(sent, data.len()) catch { return Err(NetErr.OutOfMemory) }
         defer part.destroy()
         let count = try stream.send_bytes(part)
         if count <= 0 { return Err(NetErr.IoFailed) }
@@ -51,7 +51,7 @@ fn mock_send_bytes(stream: TcpStream, data: ByteBuffer) -> Result[void, NetErr] 
 fn mock_exact(stream: TcpStream, count: i64) -> Result[ByteBuffer, NetErr] {
     let out = fixture_bytes("")
     while out.len() < count {
-        let part = stream.recv_owned_bytes(count - out.len()) catch |_| {
+        let part = stream.recv_owned_bytes(count - out.len()) catch {
             out.destroy()
             return Err(NetErr.IoFailed)
         }
@@ -60,7 +60,7 @@ fn mock_exact(stream: TcpStream, count: i64) -> Result[ByteBuffer, NetErr] {
             out.destroy()
             return Err(NetErr.IoFailed)
         }
-        out.append_bytes(part) catch |_| {
+        out.append_bytes(part) catch {
             out.destroy()
             return Err(NetErr.OutOfMemory)
         }
@@ -74,13 +74,13 @@ fn mock_line(stream: TcpStream) -> Result[String, NetErr] {
     while out.len() < 4096 {
         let part = try mock_exact(stream, 1)
         defer part.destroy()
-        out.append_bytes(part) catch |_| { return Err(NetErr.OutOfMemory) }
+        out.append_bytes(part) catch { return Err(NetErr.OutOfMemory) }
         if out.at(out.len() - 1) == Some(10 as u8) {
             if out.len() < 2 || out.at(out.len() - 2) != Some(13 as u8) {
                 return Err(NetErr.IoFailed)
             }
             out.set_len(out.len() - 2)
-            return Ok(out.to_str() catch |_| { return Err(NetErr.IoFailed) })
+            return Ok(out.to_str() catch { return Err(NetErr.IoFailed) })
         }
     }
     return Err(NetErr.IoFailed)
@@ -88,7 +88,7 @@ fn mock_line(stream: TcpStream) -> Result[String, NetErr] {
 
 fn mock_expect(stream: TcpStream, expected: String) -> Result[void, NetErr] {
     let actual = try mock_line(stream)
-    require(actual == expected, "mock expected " ++ expected ++ " got " ++ actual)
+    require(actual == expected, "mock expected " + expected + " got " + actual)
     return Ok(void)
 }
 
@@ -125,18 +125,18 @@ fn mock_publish(stream: TcpStream) -> Result[MockPublish, NetErr] {
     let pub = fields.iter_get(0) == "PUB"
     require(hpub || pub, "mock publish command")
     let header_size = if hpub {
-        parse_i64(fields.iter_get(3)) orelse { return Err(NetErr.IoFailed) }
+        parse_i64(fields.iter_get(3)) ?? { return Err(NetErr.IoFailed) }
     } else {
         0
     }
-    let total = parse_i64(fields.iter_get(fields.len() - 1)) orelse {
+    let total = parse_i64(fields.iter_get(fields.len() - 1)) ?? {
         return Err(NetErr.IoFailed)
     }
     require(header_size <= total, "mock publish header size")
     let header_bytes = try mock_exact(stream, header_size)
     defer header_bytes.destroy()
     let payload = try mock_exact(stream, total - header_size)
-    let terminator = mock_exact(stream, 2) catch |error| {
+    let terminator = mock_exact(stream, 2) catch error {
         payload.destroy()
         return Err(error)
     }
@@ -146,7 +146,7 @@ fn mock_publish(stream: TcpStream) -> Result[MockPublish, NetErr] {
         payload.destroy()
         return Err(NetErr.IoFailed)
     }
-    let headers = header_bytes.to_str() catch |_| {
+    let headers = header_bytes.to_str() catch {
         payload.destroy()
         return Err(NetErr.IoFailed)
     }
@@ -157,24 +157,24 @@ fn mock_publish(stream: TcpStream) -> Result[MockPublish, NetErr] {
 }
 
 fn mock_send_ack(stream: TcpStream, inbox: String, json: String) -> Result[void, NetErr] {
-    return mock_send(stream, "MSG " ++ inbox ++ " 1 " ++ fmt_i64(byte_len(json)) ++
-        "\r\n" ++ json ++ "\r\n",
+    return mock_send(stream, "MSG " + inbox + " 1 " + fmt_i64(byte_len(json)) +
+        "\r\n" + json + "\r\n",
     )
 }
 
 fn mock_send_503(stream: TcpStream, inbox: String) -> Result[void, NetErr] {
     let headers = "NATS/1.0 503\r\n\r\n"
-    return mock_send(stream, "HMSG " ++ inbox ++ " 1 " ++ fmt_i64(byte_len(headers)) ++
-        " " ++ fmt_i64(byte_len(headers)) ++ "\r\n" ++ headers ++ "\r\n",
+    return mock_send(stream, "HMSG " + inbox + " 1 " + fmt_i64(byte_len(headers)) +
+        " " + fmt_i64(byte_len(headers)) + "\r\n" + headers + "\r\n",
     )
 }
 
 fn mock_handshake(stream: TcpStream, mode: i64) -> Result[String, NetErr] {
     let headers = mode != 5
     let max_payload = if mode >= 12 { "33554432" } else { "4096" }
-    try mock_send(stream, "INFO {\"server_id\":\"loopback\",\"max_payload\":" ++
-        max_payload ++ ",\"headers\":" ++
-        (if headers { "true" } else { "false" }) ++ "}\r\n",
+    try mock_send(stream, "INFO {\"server_id\":\"loopback\",\"max_payload\":" +
+        max_payload + ",\"headers\":" +
+        (if headers { "true" } else { "false" }) + "}\r\n",
     )
     let connect = try mock_line(stream)
     require(starts_with(connect, "CONNECT {"), "mock CONNECT")
@@ -203,7 +203,7 @@ fn mock_handshake(stream: TcpStream, mode: i64) -> Result[String, NetErr] {
 }
 
 fn expect_inbox(publish: MockPublish, prefix: String, suffix: i64, label: String) -> void {
-    require(publish.inbox == prefix ++ "." ++ fmt_i64(suffix), label)
+    require(publish.inbox == prefix + "." + fmt_i64(suffix), label)
 }
 
 fn mode_happy(stream: TcpStream, prefix: String) -> Result[void, NetErr] {
@@ -288,13 +288,13 @@ fn mode_timeout(stream: TcpStream, prefix: String) -> Result[void, NetErr] {
     expect_inbox(publish, prefix, 1, "timeout inbox")
     let reactor = Reactor.create()
     defer reactor.destroy()
-    reactor.sleep_ns(250000000) catch |_| { return Err(NetErr.IoFailed) }
+    reactor.sleep_ns(250000000) catch { return Err(NetErr.IoFailed) }
     try mock_send_ack(stream, publish.inbox, "{\"stream\":\"EVENTS\",\"seq\":201}")
 
     let flush = try mock_publish(stream)
     defer flush.destroy()
     expect_inbox(flush, prefix, 2, "flush timeout inbox")
-    reactor.sleep_ns(250000000) catch |_| { return Err(NetErr.IoFailed) }
+    reactor.sleep_ns(250000000) catch { return Err(NetErr.IoFailed) }
     try mock_send_ack(stream, flush.inbox, "{\"stream\":\"EVENTS\",\"seq\":202}")
     return mock_eof(stream, "timeout client closed")
 }
@@ -335,8 +335,8 @@ fn mode_bad_ack(stream: TcpStream, prefix: String) -> Result[void, NetErr] {
     defer publish.destroy()
     expect_inbox(publish, prefix, 1, "bad ack inbox")
     let bad = "{\"stream\":"
-    try mock_send(stream, "MSG " ++ publish.inbox ++ " 1 " ++ fmt_i64(byte_len(bad)) ++
-        "\r\n" ++ bad ++ "\r\n",
+    try mock_send(stream, "MSG " + publish.inbox + " 1 " + fmt_i64(byte_len(bad)) +
+        "\r\n" + bad + "\r\n",
     )
     return mock_eof(stream, "bad ack client closed")
 }
@@ -373,29 +373,29 @@ fn mode_partial_frame(stream: TcpStream, prefix: String) -> Result[void, NetErr]
     expect_inbox(publish, prefix, 1, "partial frame inbox")
     let json = "{\"stream\":\"EVENTS\",\"seq\":701}"
     let split = 12
-    try mock_send(stream, "MSG " ++ publish.inbox ++ " 1 " ++ fmt_i64(byte_len(json)) ++
-        "\r\n" ++ byte_slice(json, 0, split),
+    try mock_send(stream, "MSG " + publish.inbox + " 1 " + fmt_i64(byte_len(json)) +
+        "\r\n" + byte_slice(json, 0, split),
     )
     let reactor = Reactor.create()
     defer reactor.destroy()
-    reactor.sleep_ns(250000000) catch |_| { return Err(NetErr.IoFailed) }
-    try mock_send(stream, byte_slice(json, split, byte_len(json)) ++ "\r\n")
+    reactor.sleep_ns(250000000) catch { return Err(NetErr.IoFailed) }
+    try mock_send(stream, byte_slice(json, split, byte_len(json)) + "\r\n")
     return mock_eof(stream, "partial frame client closed")
 }
 
 fn mode_blocked_write(stream: TcpStream, prefix: String, mode: i64,
     events: Channel,
 ) -> Result[void, NetErr] {
-    try mock_expect(stream, "PUB blocked " ++ prefix ++ ".1 33554432")
+    try mock_expect(stream, "PUB blocked " + prefix + ".1 33554432")
     let reactor = Reactor.create()
     defer reactor.destroy()
     if mode == 13 {
         // Leave the payload unread before telling the fixture to cancel.
-        reactor.sleep_ns(50000000) catch |_| { return Err(NetErr.IoFailed) }
-        events.send(1) catch |_| { return Err(NetErr.IoFailed) }
+        reactor.sleep_ns(50000000) catch { return Err(NetErr.IoFailed) }
+        events.send(1) catch { return Err(NetErr.IoFailed) }
     }
     // Closing later releases a broken writer so the timing assertion can fail.
-    reactor.sleep_ns(2000000000) catch |_| { return Err(NetErr.IoFailed) }
+    reactor.sleep_ns(2000000000) catch { return Err(NetErr.IoFailed) }
     return Ok(void)
 }
 
@@ -427,7 +427,7 @@ fn mode_write_fault(stream: TcpStream, prefix: String, socket_error: bool) -> Re
 fn nats_mock(events: Channel) -> Result[void, NetErr] {
     let mut listener = try tcp_listen_loopback()
     defer listener.close()
-    events.send(listener.port) catch |_| { return Err(NetErr.IoFailed) }
+    events.send(listener.port) catch { return Err(NetErr.IoFailed) }
     let mode_count = if write_faults_available() { 19 } else { 16 }
     for mode in 0..mode_count {
         let mut stream = try listener.accept()
@@ -715,7 +715,7 @@ fn bad_ack_client(port: i64) -> Result[void, PubAckError] {
 }
 
 fn url_auth_client(port: i64) -> Result[void, PubAckError] {
-    let url = "nats://guest:secret@127.0.0.1:" ++ fmt_i64(port)
+    let url = "nats://guest:secret@127.0.0.1:" + fmt_i64(port)
     let mut client = try JetStreamPublisher.connect_url(url, NatsConfig.create(), None)
     defer client.destroy()
     let data = payload("u")
@@ -809,13 +809,13 @@ fn cancelled_before_write(port: i64, tasks: TaskMgr) -> Result[void, PubAckError
         require(current.is_open() && current.inflight() == 0 && current.next_publish_seqno() == 1,
             "cancelled caller leaves the connection and sequence intact",
         )
-    }) catch |_| { return Err(PubAckError.Closed) }
+    }) catch { return Err(PubAckError.Closed) }
     scope.join()
     return Ok(void)
 }
 
 fn blocked_payload() -> Result[ByteBuffer, PubAckError] {
-    let data = Bytes.owned_with_capacity(33554432) catch |_| { return Err(PubAckError.OutOfMemory) }
+    let data = Bytes.owned_with_capacity(33554432) catch { return Err(PubAckError.OutOfMemory) }
     data.set_len(33554432)
     return Ok(data)
 }
@@ -825,10 +825,10 @@ fn expect_failed_write(mut client: JetStreamPublisher, data: ByteBuffer, deadlin
 ) -> void {
     defer client.destroy()
     match client.publish_sync("blocked", data, PublishOptions.create(), deadline) {
-        Ok(_) => { require(false, label ++ " unexpectedly published") },
-        Err(error) => { require(error == expected, label ++ " returned " ++ error_label(error)) },
+        Ok(_) => { require(false, label + " unexpectedly published") },
+        Err(error) => { require(error == expected, label + " returned " + error_label(error)) },
     }
-    require(!client.is_open(), label ++ " closes the partially written connection")
+    require(!client.is_open(), label + " closes the partially written connection")
 }
 
 fn native_write_deadline(port: i64) -> Result[void, PubAckError] {
@@ -861,14 +861,14 @@ fn scoped_write(port: i64, tasks: TaskMgr, events: Channel,
         if !cancel_during {
             require(monotonic_now_ns() >= task_deadline, "task deadline elapsed during write")
         }
-    }) catch |_| { return Err(PubAckError.Closed) }
+    }) catch { return Err(PubAckError.Closed) }
     if cancel_during {
-        let started = events.recv() catch |_| { return Err(PubAckError.Closed) }
+        let started = events.recv() catch { return Err(PubAckError.Closed) }
         require(started == 1, "broker saw the PUB before task cancellation")
         scope.cancel()
     }
     // Wait outside the scope so join cannot cancel the child at its deadline.
-    finished.wait_until(deadline_ms(1200)) catch |_| {
+    finished.wait_until(deadline_ms(1200)) catch {
         require(false, "blocked write returned before the broker closed its socket")
     }
     scope.join()
@@ -893,7 +893,7 @@ fn enclosing_deadline(port: i64, tasks: TaskMgr) -> Result[void, PubAckError] {
         defer current.destroy()
         let pause = Reactor.create()
         defer pause.destroy()
-        pause.sleep_ns(800000000) catch |_| {}
+        pause.sleep_ns(800000000) catch {}
         require(monotonic_now_ns() >= task_deadline,
             "enclosing deadline elapsed before publish",
         )
@@ -903,7 +903,7 @@ fn enclosing_deadline(port: i64, tasks: TaskMgr) -> Result[void, PubAckError] {
             Ok(_) => { require(false, "expired enclosing deadline published") },
             Err(error) => {
                 require(error == PubAckError.TimedOut,
-                    "expired enclosing deadline error " ++ error_label(error),
+                    "expired enclosing deadline error " + error_label(error),
                 )
             },
         }
@@ -913,8 +913,8 @@ fn enclosing_deadline(port: i64, tasks: TaskMgr) -> Result[void, PubAckError] {
         )
         let ack = with_cancel_shield(5000, || {
             return current.wait_for(pending, deadline_ms(5000))
-        }) catch |error| {
-            require(false, "pending publish failed: " ++ error_label(error))
+        }) catch error {
+            require(false, "pending publish failed: " + error_label(error))
             return
         }
         require(ack.stream == "EVENTS" && ack.seq == 901,
@@ -922,8 +922,8 @@ fn enclosing_deadline(port: i64, tasks: TaskMgr) -> Result[void, PubAckError] {
         )
         require(current.is_open(), "pending ack preserves the connection")
         current.close()
-    }) catch |_| { return Err(PubAckError.Closed) }
-    finished.wait_until(deadline_ms(2000)) catch |_| {
+    }) catch { return Err(PubAckError.Closed) }
+    finished.wait_until(deadline_ms(2000)) catch {
         require(false, "enclosing deadline flow did not finish")
     }
     scope.join()
@@ -957,7 +957,7 @@ fn tcp_write_fault(port: i64, tasks: TaskMgr, fault: TcpWriteFault) -> Result[vo
         }
         match current.publish_sync("events.interrupted", data, options, deadline) {
             Ok(_) => { require(false, "faulted TCP write returned an ack") },
-            Err(error) => { require(error == expected, "faulted TCP write error " ++ error_label(error)) },
+            Err(error) => { require(error == expected, "faulted TCP write error " + error_label(error)) },
         }
         if socket_error {
             defer current.destroy()
@@ -977,58 +977,58 @@ fn tcp_write_fault(port: i64, tasks: TaskMgr, fault: TcpWriteFault) -> Result[vo
         with_cancel_shield(5000, move || {
             let mut shielded = current
             defer shielded.destroy()
-            let retry = shielded.publish("events.retry", data, options) catch |_| {
+            let retry = shielded.publish("events.retry", data, options) catch {
                 require(false, "retry publish after TCP interruption")
                 return
             }
             require(retry.seq == 2, "retry reuses the released sequence")
-            let ack = shielded.wait_for(pending, deadline_ms(5000)) catch |_| {
+            let ack = shielded.wait_for(pending, deadline_ms(5000)) catch {
                 require(false, "read pending ack after TCP interruption")
                 return
             }
             require(ack.seq == 911, "pending TCP publish gets its ack after interruption")
-            let retry_ack = shielded.wait_for(retry, deadline_ms(5000)) catch |_| {
+            let retry_ack = shielded.wait_for(retry, deadline_ms(5000)) catch {
                 require(false, "read retry ack after TCP interruption")
                 return
             }
             require(retry_ack.seq == 912, "retry succeeds after interruption")
             shielded.close()
         })
-    }) catch |_| { return Err(PubAckError.Closed) }
+    }) catch { return Err(PubAckError.Closed) }
     scope.join()
     return Ok(void)
 }
 
 fn keel_vthread_entry(entry: i64, arg: i64) -> void {
     if entry != 1 { return }
-    let events = Channel.from_task_arg(arg) orelse {
+    let events = Channel.from_task_arg(arg) ?? {
         require(false, "broker event channel")
         return
     }
-    nats_mock(events) catch |_| { require(false, "mock NATS broker I/O") }
+    nats_mock(events) catch { require(false, "mock NATS broker I/O") }
 }
 
 fn error_label(error: PubAckError) -> String {
     return match error {
-        PubAckError.Invalid(message) => "invalid: " ++ message,
-        PubAckError.Protocol(message) => "protocol: " ++ message,
-        PubAckError.Server(message) => "server: " ++ message,
+        PubAckError.Invalid(message) => "invalid: " + message,
+        PubAckError.Protocol(message) => "protocol: " + message,
+        PubAckError.Server(message) => "server: " + message,
         PubAckError.Network(_) => "network",
         PubAckError.Tls(_) => "TLS",
         PubAckError.Url(_) => "URL",
         PubAckError.Bytes(_) => "bytes",
         PubAckError.Random(_) => "random",
         PubAckError.Api(code, err_code, message) => {
-            "api " ++ fmt_i64(code) ++ "/" ++ fmt_i64(err_code) ++ ": " ++ message
+            "api " + fmt_i64(code) + "/" + fmt_i64(err_code) + ": " + message
         },
         PubAckError.StreamMismatch(expected, actual) => {
-            "stream mismatch " ++ expected ++ " != " ++ actual
+            "stream mismatch " + expected + " != " + actual
         },
         PubAckError.SequenceMismatch(expected, actual) => {
-            "sequence mismatch " ++ fmt_i64(expected) ++ " != " ++ fmt_i64(actual)
+            "sequence mismatch " + fmt_i64(expected) + " != " + fmt_i64(actual)
         },
-        PubAckError.UnknownInbox(inbox) => "unknown inbox " ++ inbox,
-        PubAckError.UnknownSequence(seq) => "unknown sequence " ++ fmt_i64(seq),
+        PubAckError.UnknownInbox(inbox) => "unknown inbox " + inbox,
+        PubAckError.UnknownSequence(seq) => "unknown sequence " + fmt_i64(seq),
         PubAckError.WindowFull => "window full",
         PubAckError.ResultsFull => "results full",
         PubAckError.SequenceExhausted => "sequence exhausted",
@@ -1045,57 +1045,57 @@ fn main() -> i64 {
     defer broker_events.destroy()
     let manager = TaskMgr.isolated(1, 2)
     defer manager.destroy()
-    manager.spawn(1, broker_events.task_arg()) catch |_| {
+    manager.spawn(1, broker_events.task_arg()) catch {
         require(false, "start mock NATS broker")
         return 1
     }
-    let port = broker_events.recv() catch |_| {
+    let port = broker_events.recv() catch {
         require(false, "receive mock NATS port")
         return 2
     }
-    happy_client(port) catch |error| {
+    happy_client(port) catch error {
         eprintln(error_label(error))
         require(false, "happy JetStream publish flow")
     }
-    window_client(port) catch |_| { require(false, "window JetStream publish flow") }
-    timeout_client(port) catch |_| { require(false, "timeout JetStream publish flow") }
-    disconnect_client(port) catch |_| { require(false, "disconnect JetStream publish flow") }
-    no_responders_client(port) catch |_| { require(false, "no responders publish flow") }
-    headers_unsupported_client(port) catch |_| {
+    window_client(port) catch { require(false, "window JetStream publish flow") }
+    timeout_client(port) catch { require(false, "timeout JetStream publish flow") }
+    disconnect_client(port) catch { require(false, "disconnect JetStream publish flow") }
+    no_responders_client(port) catch { require(false, "no responders publish flow") }
+    headers_unsupported_client(port) catch {
         require(false, "headers unsupported publish flow")
     }
-    bad_ack_client(port) catch |_| { require(false, "malformed PubAck flow") }
-    url_auth_client(port) catch |_| { require(false, "URL credential publish flow") }
-    cross_publisher_client(port) catch |error| {
+    bad_ack_client(port) catch { require(false, "malformed PubAck flow") }
+    url_auth_client(port) catch { require(false, "URL credential publish flow") }
+    cross_publisher_client(port) catch error {
         eprintln(error_label(error))
         require(false, "cross publisher token flow")
     }
-    partial_frame_client(port) catch |error| {
+    partial_frame_client(port) catch error {
         eprintln(error_label(error))
         require(false, "partial frame deadline flow")
     }
     let writers = TaskMgr.isolated(1, 1)
     defer writers.destroy()
-    cancelled_before_write(port, writers) catch |_| { require(false, "cancel before publish") }
-    native_write_deadline(port) catch |_| { require(false, "native write deadline flow") }
-    scoped_write(port, writers, broker_events, true) catch |_| {
+    cancelled_before_write(port, writers) catch { require(false, "cancel before publish") }
+    native_write_deadline(port) catch { require(false, "native write deadline flow") }
+    scoped_write(port, writers, broker_events, true) catch {
         require(false, "cancel during publish")
     }
-    scoped_write(port, writers, broker_events, false) catch |_| {
+    scoped_write(port, writers, broker_events, false) catch {
         require(false, "inherited write deadline flow")
     }
-    enclosing_deadline(port, writers) catch |error| {
+    enclosing_deadline(port, writers) catch error {
         eprintln(error_label(error))
         require(false, "expired enclosing deadline flow")
     }
     if write_faults_available() {
-        tcp_write_fault(port, writers, TcpWriteFault.SocketError) catch |_| {
+        tcp_write_fault(port, writers, TcpWriteFault.SocketError) catch {
             require(false, "TCP socket error with late cancellation flow")
         }
-        tcp_write_fault(port, writers, TcpWriteFault.TimedOut) catch |_| {
+        tcp_write_fault(port, writers, TcpWriteFault.TimedOut) catch {
             require(false, "zero-byte TCP write timeout flow")
         }
-        tcp_write_fault(port, writers, TcpWriteFault.Canceled) catch |_| {
+        tcp_write_fault(port, writers, TcpWriteFault.Canceled) catch {
             require(false, "zero-byte TCP write cancellation flow")
         }
     }

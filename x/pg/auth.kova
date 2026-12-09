@@ -93,22 +93,22 @@ fn pg_hex(bytes: ByteBuffer) -> Result[String, PgError] {
     let digits = ByteString.from_str("0123456789abcdef")
     let mut i = 0
     while i < bytes.len() {
-        let byte = bytes.at(i) orelse { return Err(pg_scram_error()) }
-        try pg_put(out, digits.at((byte >> 4) as i64) orelse 0)
-        try pg_put(out, digits.at((byte & 15) as i64) orelse 0)
+        let byte = bytes.at(i) ?? { return Err(pg_scram_error()) }
+        try pg_put(out, digits.at((byte >> 4) as i64) ?? 0)
+        try pg_put(out, digits.at((byte & 15) as i64) ?? 0)
         i += 1
     }
-    let text = out.to_str() catch |_| { return Err(pg_memory()) }
+    let text = out.to_str() catch { return Err(pg_memory()) }
     return Ok(text)
 }
 
 fn pg_decode_hex(hex: String) -> Result[ByteString, PgError] {
-    let decoded = hex_decode(hex) catch |_| { return Err(pg_scram_error()) }
+    let decoded = hex_decode(hex) catch { return Err(pg_scram_error()) }
     return Ok(decoded)
 }
 
 fn pg_base64(text: String) -> Result[ByteString, PgError] {
-    let bytes = base64_decode(text) catch |_| { return Err(pg_scram_error()) }
+    let bytes = base64_decode(text) catch { return Err(pg_scram_error()) }
     return Ok(bytes)
 }
 
@@ -117,7 +117,7 @@ fn pg_scram_credential(text: String) -> Result[ByteString, PgError] {
     if bytes.len() > 1024 { return Err(pg_auth_error("SCRAM credential exceeds 1024 bytes")) }
     let mut i = 0
     while i < bytes.len() {
-        let byte = bytes.at(i) orelse 0
+        let byte = bytes.at(i) ?? 0
         // Printable ASCII is unchanged by SASLprep. Applying it to Unicode
         // requires normalization tables absent from the bootstrap stdlib.
         if byte < 32 || byte > 126 {
@@ -137,7 +137,7 @@ fn pg_scram_start(wire: PgWire, body: ByteBuffer, config: PgConfig) -> Result[Pg
     try pg_sasl_supported(body)
     let user = try pg_scram_credential(config.user)
     let _password = try pg_scram_credential(config.password)
-    let source = config.entropy orelse {
+    let source = config.entropy ?? {
         return Err(pg_error(PgErrorKind.Entropy, "SCRAM requires a secure entropy source"))
     }
     let random = try pg_bytes(32)
@@ -150,7 +150,7 @@ fn pg_scram_start(wire: PgWire, body: ByteBuffer, config: PgConfig) -> Result[Pg
     defer escaped.destroy()
     let mut i = 0
     while i < user.len() {
-        let byte = user.at(i) orelse { return Err(pg_scram_error()) }
+        let byte = user.at(i) ?? { return Err(pg_scram_error()) }
         match byte {
             44 => { try pg_append(escaped, "=2C") },
             61 => { try pg_append(escaped, "=3D") },
@@ -158,9 +158,9 @@ fn pg_scram_start(wire: PgWire, body: ByteBuffer, config: PgConfig) -> Result[Pg
         }
         i += 1
     }
-    let name = escaped.to_str() catch |_| { return Err(pg_memory()) }
-    let bare = "n=" ++ name ++ ",r=" ++ nonce
-    try pg_password(wire, "n,," ++ bare, PgPasswordKind.SaslInitial)
+    let name = escaped.to_str() catch { return Err(pg_memory()) }
+    let bare = "n=" + name + ",r=" + nonce
+    try pg_password(wire, "n,," + bare, PgPasswordKind.SaslInitial)
     return Ok(PgScramStart { nonce: nonce, bare: bare })
 }
 
@@ -171,12 +171,12 @@ struct PgScramField {
 }
 
 fn pg_scram_field(input: ByteBuffer, start: i64) -> Result[PgScramField, PgError] {
-    let tag = input.at(start) orelse { return Err(pg_scram_error()) }
+    let tag = input.at(start) ?? { return Err(pg_scram_error()) }
     if (tag < 65 || tag > 90) && (tag < 97 || tag > 122) { return Err(pg_scram_error()) }
     if input.at(start + 1) != Some(61 as u8) { return Err(pg_scram_error()) }
     let mut end = start + 2
     while end < input.len() {
-        let byte = input.at(end) orelse { return Err(pg_scram_error()) }
+        let byte = input.at(end) ?? { return Err(pg_scram_error()) }
         if byte == 44 { break }
         if byte == 0 { return Err(pg_scram_error()) }
         end += 1
@@ -209,7 +209,7 @@ fn pg_matching_nonce(prefix: String, nonce: String) -> bool {
     if combined.len() <= expected.len() || combined.len() > 1024 { return false }
     let mut i = 0
     while i < combined.len() {
-        let byte = combined.at(i) orelse 0
+        let byte = combined.at(i) ?? 0
         if byte < 33 || byte > 126 || byte == 44 { return false }
         if i < expected.len() && Some(byte) != expected.at(i) { return false }
         i += 1
@@ -225,7 +225,7 @@ fn pg_iterations(text: String) -> Result[i64, PgError] {
     let mut iterations = 0
     let mut i = 0
     while i < digits.len() {
-        let digit = (digits.at(i) orelse 0) as i64 - 48
+        let digit = (digits.at(i) ?? 0) as i64 - 48
         if digit < 0 || digit > 9 { return Err(pg_scram_error()) }
         iterations = iterations * 10 + digit
         i += 1
@@ -243,7 +243,7 @@ fn pg_salted_password(password: ByteString, salt: ByteString, iterations: i64) -
     defer input.destroy()
     let mut j = 0
     while j < salt.len() {
-        try pg_put(input, salt.at(j) orelse 0)
+        try pg_put(input, salt.at(j) ?? 0)
         j += 1
     }
     try pg_uint(input, 1, 4)
@@ -251,7 +251,7 @@ fn pg_salted_password(password: ByteString, salt: ByteString, iterations: i64) -
     let current = try pg_bytes(32)
     defer current.destroy()
     let folded = try pg_bytes(32)
-    pg_fold_password(password, current, folded, first, iterations) catch |error| {
+    pg_fold_password(password, current, folded, first, iterations) catch error {
         folded.destroy()
         return Err(error)
     }
@@ -261,7 +261,7 @@ fn pg_salted_password(password: ByteString, salt: ByteString, iterations: i64) -
 fn pg_fold_password(password: ByteString, current: ByteBuffer, folded: ByteBuffer, first: ByteString, iterations: i64) -> Result[void, PgError] {
     let mut j = 0
     while j < 32 {
-        let byte = first.at(j) orelse { return Err(pg_scram_error()) }
+        let byte = first.at(j) ?? { return Err(pg_scram_error()) }
         try pg_put(current, byte)
         try pg_put(folded, byte)
         j += 1
@@ -290,12 +290,12 @@ fn pg_fold_rounds(password: ByteString, current: ByteBuffer, folded: ByteBuffer,
 fn pg_fold_group(password: ByteString, current: ByteBuffer, folded: ByteBuffer, count: i64) -> bool {
     let mut i = 0
     while i < count {
-        let next = pg_decode_hex(hmac_sha256_hex_bytes(password, ByteString.from_bytes(current))) catch |_| { return false }
+        let next = pg_decode_hex(hmac_sha256_hex_bytes(password, ByteString.from_bytes(current))) catch { return false }
         let mut j = 0
         while j < 32 {
-            let byte = next.at(j) orelse { return false }
-            current.set(j, byte) catch |_| { return false }
-            folded.set(j, (folded.at(j) orelse 0) ^ byte) catch |_| { return false }
+            let byte = next.at(j) ?? { return false }
+            current.set(j, byte) catch { return false }
+            folded.set(j, (folded.at(j) ?? 0) ^ byte) catch { return false }
             j += 1
         }
         i += 1
@@ -323,20 +323,20 @@ fn pg_scram_continue(wire: PgWire, body: ByteBuffer, start: PgScramStart, passwo
     let client_key = try pg_decode_hex(hmac_sha256_hex_bytes(salted, ByteString.from_str("Client Key")))
     let stored = try pg_decode_hex(sha256_hex_bytes(client_key))
     let server_key = try pg_decode_hex(hmac_sha256_hex_bytes(salted, ByteString.from_str("Server Key")))
-    let final_bare = "c=biws,r=" ++ nonce.text
+    let final_bare = "c=biws,r=" + nonce.text
     let first = try pg_text(body, 4, body.len())
-    let transcript = ByteString.from_str(start.bare ++ "," ++ first ++ "," ++ final_bare)
+    let transcript = ByteString.from_str(start.bare + "," + first + "," + final_bare)
     let client_sig = try pg_decode_hex(hmac_sha256_hex_bytes(stored, transcript))
     let server_sig = try pg_decode_hex(hmac_sha256_hex_bytes(server_key, transcript))
     let proof = try pg_bytes(32)
     defer proof.destroy()
     let mut i = 0
     while i < 32 {
-        try pg_put(proof, (client_key.at(i) orelse 0) ^ (client_sig.at(i) orelse 0))
+        try pg_put(proof, (client_key.at(i) ?? 0) ^ (client_sig.at(i) ?? 0))
         i += 1
     }
     let encoded = base64_encode_bytes(try pg_decode_hex(try pg_hex(proof)))
-    try pg_password(wire, final_bare ++ ",p=" ++ encoded, PgPasswordKind.SaslResponse)
+    try pg_password(wire, final_bare + ",p=" + encoded, PgPasswordKind.SaslResponse)
     return Ok(base64_encode_bytes(server_sig))
 }
 

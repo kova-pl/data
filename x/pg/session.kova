@@ -65,7 +65,7 @@ fn pg_notification(body: ByteBuffer) -> Result[PgNotification, PgError] {
     let payload_end = try pg_cstring_end(body, channel_end + 1)
     if channel_end == 4 || payload_end + 1 != body.len() { return Err(pg_protocol("invalid NotificationResponse")) }
     let channel = try pg_owned_text(body, 4, channel_end)
-    let payload = pg_owned_text(body, channel_end + 1, payload_end) catch |error| {
+    let payload = pg_owned_text(body, channel_end + 1, payload_end) catch error {
         channel.destroy()
         return Err(error)
     }
@@ -132,8 +132,8 @@ struct PgAuthScratch {
 }
 
 fn pg_auth_scratch(initial: PgAuthStep) -> Result[PgAuthScratch, PgError] {
-    let arena = ArenaMgr.try_create(65536) orelse { return Err(pg_memory()) }
-    let reference = ArenaRef[PgAuthOutcome].try_alloc(arena) orelse {
+    let arena = ArenaMgr.try_create(65536) ?? { return Err(pg_memory()) }
+    let reference = ArenaRef[PgAuthOutcome].try_alloc(arena) ?? {
         arena.destroy()
         return Err(pg_memory())
     }
@@ -168,16 +168,16 @@ impl PgAuthScratch {
 
 fn pg_session(wire: PgWire) -> Result[PgSlot, PgError] {
     let settings = try pg_vec[PgSetting](8)
-    let prepared = pg_vec[PgPrepared](0) catch |error| {
+    let prepared = pg_vec[PgPrepared](0) catch error {
         settings.destroy()
         return Err(error)
     }
-    let arena = ArenaMgr.try_create(4096) orelse {
+    let arena = ArenaMgr.try_create(4096) ?? {
         settings.destroy()
         prepared.destroy()
         return Err(pg_memory())
     }
-    let reference = ArenaRef[PgConn].try_alloc(arena) orelse {
+    let reference = ArenaRef[PgConn].try_alloc(arena) ?? {
         arena.destroy()
         settings.destroy()
         prepared.destroy()
@@ -197,7 +197,7 @@ fn pg_session(wire: PgWire) -> Result[PgSlot, PgError] {
 }
 
 fn pg_dial(host: String, port: i64) -> Result[TcpStream, PgError] {
-    let tcp = TcpStream.connect(host, port) catch |error| {
+    let tcp = TcpStream.connect(host, port) catch error {
         if error == NetErr.OutOfMemory { return Err(pg_memory()) }
         return Err(pg_error(PgErrorKind.Network(error), "PostgreSQL TCP connect failed"))
     }
@@ -212,11 +212,11 @@ impl PgClient {
 
     pub fn connect_tls(host: String, port: i64, config: PgConfig, tls_cfg: TlsClientConfig) -> Result[PgClient, PgError] {
         let mut tcp = try pg_dial(host, port)
-        pg_ssl_request(PgWire.Tcp(tcp)) catch |error| {
+        pg_ssl_request(PgWire.Tcp(tcp)) catch error {
             tcp.close()
             return Err(error)
         }
-        let tls = TlsStream.connect(tcp, tls_cfg) catch |error| {
+        let tls = TlsStream.connect(tcp, tls_cfg) catch error {
             tcp.close()
             if error == TlsErr.OutOfMemory { return Err(pg_memory()) }
             return Err(pg_error(PgErrorKind.Tls(error), "PostgreSQL TLS handshake failed"))
@@ -225,12 +225,12 @@ impl PgClient {
     }
 
     fn open(wire: PgWire, config: PgConfig) -> Result[PgClient, PgError] {
-        let slot = pg_session(wire) catch |error| {
+        let slot = pg_session(wire) catch error {
             wire.close(false)
             return Err(error)
         }
         let conn = slot.load()
-        conn.startup(wire, config) catch |error| {
+        conn.startup(wire, config) catch error {
             conn.disconnect(false)
             return Err(error)
         }
@@ -240,28 +240,28 @@ impl PgClient {
     pub fn is_open(self) -> bool { return self.slot.reference.is_valid() }
 
     pub fn parameter(self, name: String) -> Option[String] {
-        let conn = self.slot.acquire() catch |_| { return None }
+        let conn = self.slot.acquire() catch { return None }
         defer self.slot.release()
-        let index = conn.setting_index(name) orelse { return None }
-        let setting = conn.settings.get(index) orelse { return None }
+        let index = conn.setting_index(name) ?? { return None }
+        let setting = conn.settings.get(index) ?? { return None }
         // Preserve the returned String after a ParameterStatus update or close.
-        return Some(setting.value.copy() catch |_| { return None })
+        return Some(setting.value.copy() catch { return None })
     }
 
     pub fn backend_key(self) -> Option[PgBackendKey] {
-        let conn = self.slot.acquire() catch |_| { return None }
+        let conn = self.slot.acquire() catch { return None }
         defer self.slot.release()
         return conn.state.get().backend_key
     }
 
     pub fn transaction_status(self) -> PgTxStatus {
-        let conn = self.slot.acquire() catch |_| { return PgTxStatus.Idle }
+        let conn = self.slot.acquire() catch { return PgTxStatus.Idle }
         defer self.slot.release()
         return conn.state.get().status
     }
 
     pub fn close(self) -> Result[void, PgError] {
-        let conn = self.slot.acquire() catch |error| {
+        let conn = self.slot.acquire() catch error {
             if error.kind == PgErrorKind.Closed { return Ok(void) }
             return Err(error)
         }
@@ -277,7 +277,7 @@ impl PgConn {
         let out = try pg_bytes(5)
         defer out.destroy()
         try pg_empty_message(out, 88)
-        let deadline = monotonic_now_ns().checked_add(2000000000) orelse 1
+        let deadline = monotonic_now_ns().checked_add(2000000000) ?? 1
         return self.wire.write_until(out, deadline)
     }
 
@@ -291,7 +291,7 @@ impl PgConn {
         self.reader.clear()
         let mut i = 0
         while i < settings.len() {
-            let entry = settings.get(i) orelse { break }
+            let entry = settings.get(i) ?? { break }
             let name = entry.name
             let value = entry.value
             name.destroy()
@@ -358,7 +358,7 @@ impl PgConn {
     fn setting_index(self, name: String) -> Option[i64] {
         let mut i = 0
         while i < self.settings.len() {
-            let setting = self.settings.get(i) orelse { break }
+            let setting = self.settings.get(i) ?? { break }
             if setting.name.text == name { return Some(i) }
             i += 1
         }
@@ -371,12 +371,12 @@ impl PgConn {
         let stop = try pg_cstring_end(body, end + 1)
         if end == 0 || stop + 1 != body.len() { return Err(pg_protocol("invalid ParameterStatus")) }
         let name = try pg_owned_text(body, 0, end)
-        self.store_setting(name, body, end + 1, stop) catch |error| {
+        self.store_setting(name, body, end + 1, stop) catch error {
             name.destroy()
             return Err(error)
         }
-        let index = self.setting_index("DateStyle") orelse { return Ok(void) }
-        let setting = self.settings.get(index) orelse { return Err(pg_protocol("missing DateStyle parameter")) }
+        let index = self.setting_index("DateStyle") ?? { return Ok(void) }
+        let setting = self.settings.get(index) ?? { return Err(pg_protocol("missing DateStyle parameter")) }
         if !starts_with(setting.value.text, "ISO") {
             return Err(pg_protocol("PostgreSQL DateStyle must be ISO"))
         }
@@ -389,14 +389,14 @@ impl PgConn {
         let value = try pg_owned_text(body, start, stop)
         let setting = PgSetting { name: name, value: value }
         if let Some(i) = index {
-            let previous = self.settings.get(i) orelse { return Err(pg_protocol("missing parameter status")) }
+            let previous = self.settings.get(i) ?? { return Err(pg_protocol("missing parameter status")) }
             let _updated = self.settings.set(i, setting)
             let old_name = previous.name
             let old_value = previous.value
             old_name.destroy()
             old_value.destroy()
         } else {
-            pg_push(self.settings, setting) catch |error| {
+            pg_push(self.settings, setting) catch error {
                 value.destroy()
                 return Err(error)
             }
@@ -423,7 +423,7 @@ impl PgConn {
     }
     fn accept_notification(self, body: ByteBuffer) -> Result[void, PgError] {
         let mut state = self.state.get()
-        let queue = state.notifications orelse {
+        let queue = state.notifications ?? {
             let fresh = try pg_vec[PgNotification](8)
             state.notifications = Some(fresh)
             self.state.set(state)
@@ -434,7 +434,7 @@ impl PgConn {
         if queue.len() == PG_NOTIFICATION_LIMIT {
             if let Some(oldest) = queue.remove(0) { oldest.destroy() }
         }
-        pg_push(queue, notice) catch |error| {
+        pg_push(queue, notice) catch error {
             notice.destroy()
             return Err(error)
         }
@@ -442,13 +442,13 @@ impl PgConn {
     }
 
     fn pop_notification(self) -> Option[PgNotification] {
-        let queue = self.state.get().notifications orelse { return None }
+        let queue = self.state.get().notifications ?? { return None }
         return queue.remove(0)
     }
 
     fn clear_notifications(self) -> void {
         let mut state = self.state.get()
-        let queue = state.notifications orelse { return }
+        let queue = state.notifications ?? { return }
         state.notifications = None
         self.state.set(state)
         while let Some(notice) = queue.pop() { notice.destroy() }

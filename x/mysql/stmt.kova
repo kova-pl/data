@@ -20,13 +20,13 @@ impl MysqlStmt {
     pub fn param_count(self) -> i64 { return self.params }
 
     pub fn query(self, params: Vec[MysqlParam]) -> Result[MysqlRows, MysqlError] {
-        let slot = self.slot orelse { return Err(mysql_closed()) }
+        let slot = self.slot ?? { return Err(mysql_closed()) }
         let conn = try slot.acquire()
         defer slot.release()
         let wire = try conn.wire()
         let state = try conn.statement(self)
         if params.len() != self.params { return Err(mysql_protocol("wrong MySQL statement parameter count")) }
-        let rows = self.execute(conn, wire, state, params) catch |error| {
+        let rows = self.execute(conn, wire, state, params) catch error {
             conn.on_error(error.kind)
             return Err(error)
         }
@@ -40,12 +40,12 @@ impl MysqlStmt {
     }
 
     pub fn close(mut self) -> Result[void, MysqlError] {
-        let slot = self.slot orelse { return Err(mysql_closed()) }
+        let slot = self.slot ?? { return Err(mysql_closed()) }
         let conn = try slot.acquire()
         defer slot.release()
         let wire = try conn.wire()
         let state = try conn.statement(self)
-        conn.close_statement(wire, self.index, state) catch |error| {
+        conn.close_statement(wire, self.index, state) catch error {
             conn.on_error(error.kind)
             return Err(error)
         }
@@ -54,12 +54,12 @@ impl MysqlStmt {
     }
 
     pub fn reset(self) -> Result[void, MysqlError] {
-        let slot = self.slot orelse { return Err(mysql_closed()) }
+        let slot = self.slot ?? { return Err(mysql_closed()) }
         let conn = try slot.acquire()
         defer slot.release()
         let wire = try conn.wire()
         let state = try conn.statement(self)
-        mysql_reset_stmt(conn, wire, state.id) catch |error| {
+        mysql_reset_stmt(conn, wire, state.id) catch error {
             conn.on_error(error.kind)
             return Err(error)
         }
@@ -70,7 +70,7 @@ impl MysqlStmt {
     // Multiple calls append to one parameter. Its execute argument is a
     // placeholder until execution or reset consumes the uploaded bytes.
     pub fn send_long_data(self, param_index: u16, chunk: ByteBuffer) -> Result[void, MysqlError] {
-        let slot = self.slot orelse { return Err(mysql_closed()) }
+        let slot = self.slot ?? { return Err(mysql_closed()) }
         let conn = try slot.acquire()
         defer slot.release()
         let wire = try conn.wire()
@@ -81,14 +81,14 @@ impl MysqlStmt {
             state.long_data = Some(try mysql_long_data_bitmap(self.params))
             conn.replace_statement(self.index, Some(state))
         }
-        let bits = state.long_data orelse { return Err(mysql_protocol("missing MySQL parameter bitmap")) }
-        mysql_send_long_data(conn, wire, state.id, param_index, chunk) catch |error| {
+        let bits = state.long_data ?? { return Err(mysql_protocol("missing MySQL parameter bitmap")) }
+        mysql_send_long_data(conn, wire, state.id, param_index, chunk) catch error {
             conn.on_error(error.kind)
             return Err(error)
         }
         let offset = param_index as i64 / 8
-        let mask = (bits.at(offset) orelse 0) | (1 as u8 << (param_index % 8) as u8)
-        bits.set(offset, mask) catch |_| {
+        let mask = (bits.at(offset) ?? 0) | (1 as u8 << (param_index % 8) as u8)
+        bits.set(offset, mask) catch {
             conn.disconnect(false)
             return Err(mysql_protocol("invalid MySQL long data bitmap"))
         }
@@ -118,7 +118,7 @@ impl MysqlStmt {
 
 fn mysql_stmt_packet(opcode: u8, id: u32) -> Result[ByteBuffer, MysqlError] {
     let out = try mysql_bytes(5)
-    mysql_write_stmt_header(out, opcode, id) catch |error| {
+    mysql_write_stmt_header(out, opcode, id) catch error {
         out.destroy()
         return Err(error)
     }
@@ -141,7 +141,7 @@ fn mysql_long_data_bitmap(params: i64) -> Result[ByteBuffer, MysqlError] {
     let bits = try mysql_bytes(count)
     let mut index = 0
     while index < count {
-        mysql_put(bits, 0) catch |error| {
+        mysql_put(bits, 0) catch error {
             bits.destroy()
             return Err(error)
         }
@@ -151,8 +151,8 @@ fn mysql_long_data_bitmap(params: i64) -> Result[ByteBuffer, MysqlError] {
 }
 
 fn mysql_has_long_data(bitmap: Option[ByteBuffer], param: i64) -> bool {
-    let bits = bitmap orelse { return false }
-    return ((bits.at(param / 8) orelse 0) & (1 as u8 << (param % 8) as u8)) != 0
+    let bits = bitmap ?? { return false }
+    return ((bits.at(param / 8) ?? 0) & (1 as u8 << (param % 8) as u8)) != 0
 }
 
 fn mysql_send_long_data(conn: MysqlConn, wire: MysqlWire, id: u32, param: u16,
@@ -208,12 +208,12 @@ fn mysql_bind(out: ByteBuffer, params: Vec[MysqlParam], long_data: Option[ByteBu
     try mysql_put(out, 1) // Send types anew, including a changed NULL type.
     i = 0
     while i < params.len() {
-        let param = params.get(i) orelse { return Err(mysql_protocol("missing MySQL parameter")) }
+        let param = params.get(i) ?? { return Err(mysql_protocol("missing MySQL parameter")) }
         let kind: u64 = if mysql_has_long_data(long_data, i) { 252 } else { match param {
             MysqlParam.Null => {
                 let offset = bitmap + i / 8
-                let bits = (out.at(offset) orelse 0) | (1 as u8 << (i % 8) as u8)
-                out.set(offset, bits) catch |_| { return Err(mysql_protocol("invalid MySQL parameter bitmap")) }
+                let bits = (out.at(offset) ?? 0) | (1 as u8 << (i % 8) as u8)
+                out.set(offset, bits) catch { return Err(mysql_protocol("invalid MySQL parameter bitmap")) }
                 6
             },
             MysqlParam.Int(_) => 8,
@@ -227,7 +227,7 @@ fn mysql_bind(out: ByteBuffer, params: Vec[MysqlParam], long_data: Option[ByteBu
     }
     i = 0
     while i < params.len() {
-        let param = params.get(i) orelse { return Err(mysql_protocol("missing MySQL parameter")) }
+        let param = params.get(i) ?? { return Err(mysql_protocol("missing MySQL parameter")) }
         if !mysql_has_long_data(long_data, i) { try mysql_bind_value(out, param, limit) }
         i += 1
     }

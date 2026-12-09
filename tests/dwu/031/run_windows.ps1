@@ -98,6 +98,7 @@ try {
     $env:KOVA_CACHE_DIR = $env:KEEL_CACHE_DIR = Join-Path $Work 'cache'
     $env:KOVA_LOCAL_CACHE_DIR = $env:KEEL_LOCAL_CACHE_DIR = Join-Path $Work 'local-cache'
     $env:KOVA_GLOBAL_CACHE_DIR = $env:KEEL_GLOBAL_CACHE_DIR = Join-Path $Work 'global-cache'
+    $env:KEEL_CGU_COUNT = '1'
 
     $shim = Join-Path $build 'dlopen_shim.dll'
     $shimLib = Join-Path $build 'dlopen_shim.lib'

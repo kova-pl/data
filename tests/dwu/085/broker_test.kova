@@ -32,22 +32,22 @@ const INVALID_CONFIG: String = "{\"error\":{\"code\":400,\"err_code\":10052,\"de
 const OVERSIZED_RESPONSE: i64 = 8388609
 
 fn require(condition: bool, label: String) -> void {
-    if !condition { println("FAIL: " ++ label) }
+    if !condition { println("FAIL: " + label) }
     assert_eq(if condition { 1 } else { 0 }, 1)
 }
 
 fn raw_i64(source: String, path: String) -> Option[i64] {
-    return json_get_i64(source, path) catch |_| { None }
+    return json_get_i64(source, path) catch { None }
 }
 
 fn error_label(error: JsError) -> String {
     return match error {
-        JsError.Invalid(message) => "invalid: " ++ message,
-        JsError.InvalidResponse(message) => "invalid response: " ++ message,
-        JsError.Api(api) => "API: " ++ api.description,
+        JsError.Invalid(message) => "invalid: " + message,
+        JsError.InvalidResponse(message) => "invalid response: " + message,
+        JsError.Api(api) => "API: " + api.description,
         JsError.Json(_) => "JSON",
         JsError.Tls(_) => "TLS",
-        JsError.Core(NatsError.Protocol(message)) => "core protocol: " ++ message,
+        JsError.Core(NatsError.Protocol(message)) => "core protocol: " + message,
         JsError.Core(_) => "core",
         JsError.Bytes(_) => "bytes",
         JsError.Timeout => "timeout",
@@ -64,20 +64,20 @@ impl BrokerWire {
     fn recv(self, count: i64) -> Result[ByteBuffer, NetErr] {
         return match self {
             BrokerWire.Core(tcp) => tcp.recv_owned_bytes(count),
-            BrokerWire.Tls(tls) => Ok(tls.recv_owned_bytes(count) catch |_| { return Err(NetErr.IoFailed) }),
+            BrokerWire.Tls(tls) => Ok(tls.recv_owned_bytes(count) catch { return Err(NetErr.IoFailed) }),
         }
     }
 
     fn send(self, text: String) -> Result[void, NetErr] {
-        let data = Bytes.owned_from_str(text) catch |_| { return Err(NetErr.OutOfMemory) }
+        let data = Bytes.owned_from_str(text) catch { return Err(NetErr.OutOfMemory) }
         defer data.destroy()
         let mut offset = 0
         while offset < data.len() {
-            let part = data.slice_owned(offset, data.len()) catch |_| { return Err(NetErr.OutOfMemory) }
+            let part = data.slice_owned(offset, data.len()) catch { return Err(NetErr.OutOfMemory) }
             defer part.destroy()
             let count = match self {
                 BrokerWire.Core(tcp) => try tcp.send_bytes(part),
-                BrokerWire.Tls(tls) => tls.send_bytes(part) catch |_| { return Err(NetErr.IoFailed) },
+                BrokerWire.Tls(tls) => tls.send_bytes(part) catch { return Err(NetErr.IoFailed) },
             }
             if count <= 0 { return Err(NetErr.IoFailed) }
             offset += count
@@ -86,30 +86,30 @@ impl BrokerWire {
     }
 
     fn read_text(self, count: i64) -> Result[String, NetErr] {
-        let data = Bytes.owned_with_capacity(count) catch |_| { return Err(NetErr.OutOfMemory) }
+        let data = Bytes.owned_with_capacity(count) catch { return Err(NetErr.OutOfMemory) }
         defer data.destroy()
         while data.len() < count {
             let part = try self.recv(count - data.len())
             defer part.destroy()
             if part.is_empty() { return Err(NetErr.IoFailed) }
-            data.append_bytes(part) catch |_| { return Err(NetErr.OutOfMemory) }
+            data.append_bytes(part) catch { return Err(NetErr.OutOfMemory) }
         }
-        return Ok(data.to_str() catch |_| { return Err(NetErr.IoFailed) })
+        return Ok(data.to_str() catch { return Err(NetErr.IoFailed) })
     }
 
     fn line(self) -> Result[String, NetErr] {
-        let data = Bytes.owned_with_capacity(128) catch |_| { return Err(NetErr.OutOfMemory) }
+        let data = Bytes.owned_with_capacity(128) catch { return Err(NetErr.OutOfMemory) }
         defer data.destroy()
         while data.len() < 4096 {
             let part = try self.recv(1)
             defer part.destroy()
-            let ch = part.at(0) orelse { return Err(NetErr.IoFailed) }
+            let ch = part.at(0) ?? { return Err(NetErr.IoFailed) }
             if ch == 10 as u8 {
                 if data.at(data.len() - 1) != Some(13 as u8) { return Err(NetErr.IoFailed) }
                 data.set_len(data.len() - 1)
-                return Ok(data.to_str() catch |_| { return Err(NetErr.IoFailed) })
+                return Ok(data.to_str() catch { return Err(NetErr.IoFailed) })
             }
-            data.push_byte(ch) catch |_| { return Err(NetErr.OutOfMemory) }
+            data.push_byte(ch) catch { return Err(NetErr.OutOfMemory) }
         }
         return Err(NetErr.IoFailed)
     }
@@ -124,14 +124,14 @@ struct BrokerRequest {
 fn read_request(wire: BrokerWire, expected: String, sid: i64) -> Result[BrokerRequest, NetErr] {
     let sid_text = fmt_i64(sid)
     let sub = try wire.line()
-    require(starts_with(sub, "SUB _INBOX.") && ends_with(sub, " " ++ sid_text), "reply inbox subscription " ++ sid_text ++ ", got " ++ sub)
+    require(starts_with(sub, "SUB _INBOX.") && ends_with(sub, " " + sid_text), "reply inbox subscription " + sid_text + ", got " + sub)
     let inbox = byte_slice(sub, 4, byte_len(sub) - byte_len(sid_text) - 1)
     require(byte_len(inbox) == 39, "unique inbox token length")
-    require(try wire.line() == "UNSUB " ++ sid_text ++ " 1", "one-shot unsubscribe")
+    require(try wire.line() == "UNSUB " + sid_text + " 1", "one-shot unsubscribe")
     let pub_line = try wire.line()
-    let prefix = "PUB " ++ expected ++ " " ++ inbox ++ " "
-    require(starts_with(pub_line, prefix), "expected " ++ expected ++ ", got " ++ pub_line)
-    let size = parse_i64(byte_slice(pub_line, byte_len(prefix), byte_len(pub_line))) orelse {
+    let prefix = "PUB " + expected + " " + inbox + " "
+    require(starts_with(pub_line, prefix), "expected " + expected + ", got " + pub_line)
+    let size = parse_i64(byte_slice(pub_line, byte_len(prefix), byte_len(pub_line))) ?? {
         return Err(NetErr.IoFailed)
     }
     if size < 0 || size > 16384 { return Err(NetErr.IoFailed) }
@@ -141,7 +141,7 @@ fn read_request(wire: BrokerWire, expected: String, sid: i64) -> Result[BrokerRe
 }
 
 fn frame(inbox: String, sid: String, body: String) -> String {
-    return "MSG " ++ inbox ++ " " ++ sid ++ " " ++ fmt_i64(byte_len(body)) ++ "\r\n" ++ body ++ "\r\n"
+    return "MSG " + inbox + " " + sid + " " + fmt_i64(byte_len(body)) + "\r\n" + body + "\r\n"
 }
 
 fn reply(wire: BrokerWire, request: BrokerRequest, body: String) -> Result[void, NetErr] {
@@ -150,7 +150,7 @@ fn reply(wire: BrokerWire, request: BrokerRequest, body: String) -> Result[void,
 
 fn reply_to(wire: BrokerWire, subject: String, sid: i64, expected_body: String, body: String) -> Result[void, NetErr] {
     let request = try read_request(wire, subject, sid)
-    require(request.body == expected_body, "request body for " ++ subject)
+    require(request.body == expected_body, "request body for " + subject)
     return reply(wire, request, body)
 }
 
@@ -159,12 +159,12 @@ fn account_reply(wire: BrokerWire) -> Result[BrokerRequest, NetErr] {
     require(request.body == "", "empty account INFO request")
     try wire.send("PING\r\n")
     require(try wire.line() == "PONG", "NATS server heartbeat")
-    try wire.send(frame(request.inbox, "999", INVALID_CONFIG) ++
-        frame("_INBOX.stale", "998", STREAM_NOT_FOUND) ++
+    try wire.send(frame(request.inbox, "999", INVALID_CONFIG) +
+        frame("_INBOX.stale", "998", STREAM_NOT_FOUND) +
         frame("_INBOX.wrong", request.sid, INVALID_CONFIG))
     let header = "NATS/1.0 503\r\n\r\n"
     let size = fmt_i64(byte_len(header))
-    try wire.send("HMSG _INBOX.wrong " ++ request.sid ++ " " ++ size ++ " " ++ size ++ "\r\n" ++ header ++ "\r\n")
+    try wire.send("HMSG _INBOX.wrong " + request.sid + " " + size + " " + size + "\r\n" + header + "\r\n")
     try reply(wire, request, ACCOUNT)
     return Ok(request)
 }
@@ -172,17 +172,17 @@ fn account_reply(wire: BrokerWire) -> Result[BrokerRequest, NetErr] {
 fn stream_broker(wire: BrokerWire, info: BrokerRequest) -> Result[void, NetErr] {
     let create = try read_request(wire, "$JS.API.STREAM.CREATE.ORDERS", 2)
     require(create.inbox != info.inbox, "requests use independent inboxes")
-    let config = StreamConfig.from_json(create.body) catch |_| { return Err(NetErr.IoFailed) }
+    let config = StreamConfig.from_json(create.body) catch { return Err(NetErr.IoFailed) }
     defer config.destroy()
     require(config.name == "ORDERS" && config.subjects.get(0) == Some("orders.*") &&
         config.storage == StorageType.Memory && config.max_msgs == 100, "stream create JSON")
-    try reply(wire, create, "{\"config\":" ++ create.body ++ STREAM_STATE)
+    try reply(wire, create, "{\"config\":" + create.body + STREAM_STATE)
     let update = try read_request(wire, "$JS.API.STREAM.UPDATE.ORDERS", 3)
-    let updated = StreamConfig.from_json(update.body) catch |_| { return Err(NetErr.IoFailed) }
+    let updated = StreamConfig.from_json(update.body) catch { return Err(NetErr.IoFailed) }
     defer updated.destroy()
     require(updated.name == "ORDERS" && updated.max_msgs == 200 &&
         raw_i64(update.body, "$.max_msgs_per_subject") == Some(7), "stream update JSON")
-    try reply(wire, update, "{\"config\":" ++ update.body ++ STREAM_STATE)
+    try reply(wire, update, "{\"config\":" + update.body + STREAM_STATE)
     try reply_to(wire, "$JS.API.STREAM.INFO.ORDERS", 4, "", STREAM)
     try reply_to(wire, "$JS.API.STREAM.INFO.MISSING", 5, "", STREAM_NOT_FOUND)
     try reply_to(wire, "$JS.API.STREAM.PURGE.ORDERS", 6, "{\"filter\":\"orders.*\",\"seq\":5}",
@@ -194,12 +194,12 @@ fn stream_broker(wire: BrokerWire, info: BrokerRequest) -> Result[void, NetErr] 
     try reply_to(wire, "$JS.API.STREAM.NAMES", 9, "{\"offset\":8}",
         "{\"total\":3,\"offset\":3,\"limit\":2,\"streams\":null}")
     try reply_to(wire, "$JS.API.STREAM.LIST", 10, "{\"offset\":0}",
-        "{\"total\":4,\"offset\":0,\"limit\":2,\"streams\":[" ++ STREAM ++ "," ++ ARCHIVE ++
+        "{\"total\":4,\"offset\":0,\"limit\":2,\"streams\":[" + STREAM + "," + ARCHIVE +
         "],\"missing\":[\"OFFLINE\"]}")
     try reply_to(wire, "$JS.API.STREAM.LIST", 11, "{\"offset\":3}",
-        "{\"total\":4,\"offset\":3,\"limit\":1,\"streams\":[{\"config\":{\"name\":\"WORK\"}" ++ STREAM_STATE ++ "]}")
+        "{\"total\":4,\"offset\":3,\"limit\":1,\"streams\":[{\"config\":{\"name\":\"WORK\"}" + STREAM_STATE + "]}")
     try reply_to(wire, "$JS.API.STREAM.LIST", 12, "{\"offset\":0}",
-        "{\"total\":2,\"offset\":1,\"limit\":1,\"streams\":[" ++ STREAM ++ "]}")
+        "{\"total\":2,\"offset\":1,\"limit\":1,\"streams\":[" + STREAM + "]}")
     return Ok(void)
 }
 
@@ -207,18 +207,18 @@ fn consumer_create(wire: BrokerWire, subject: String, sid: i64, durable: Option[
     name: String, response: String,
 ) -> Result[void, NetErr] {
     let request = try read_request(wire, subject, sid)
-    let stream = json_get_string(request.body, "$.stream_name") catch |_| { return Err(NetErr.IoFailed) }
-    let raw = json_get_raw(request.body, "$.config") catch |_| { return Err(NetErr.IoFailed) }
-    let config = ConsumerConfig.from_json(raw orelse "") catch |_| { return Err(NetErr.IoFailed) }
+    let stream = json_get_string(request.body, "$.stream_name") catch { return Err(NetErr.IoFailed) }
+    let raw = json_get_raw(request.body, "$.config") catch { return Err(NetErr.IoFailed) }
+    let config = ConsumerConfig.from_json(raw ?? "") catch { return Err(NetErr.IoFailed) }
     defer config.destroy()
     require(stream == Some("ORDERS") && config.durable_name == durable, "consumer create JSON")
     if response != "" { return reply(wire, request, response) }
-    return reply(wire, request, "{\"stream_name\":\"ORDERS\",\"name\":\"" ++ name ++ "\",\"config\":" ++
-        (raw orelse "") ++ CONSUMER_STATE)
+    return reply(wire, request, "{\"stream_name\":\"ORDERS\",\"name\":\"" + name + "\",\"config\":" +
+        (raw ?? "") + CONSUMER_STATE)
 }
 
 fn ephemeral_consumer() -> String {
-    return "{\"stream_name\":\"ORDERS\",\"name\":\"ephemeral\",\"config\":{}" ++ CONSUMER_STATE
+    return "{\"stream_name\":\"ORDERS\",\"name\":\"ephemeral\",\"config\":{}" + CONSUMER_STATE
 }
 
 fn consumer_broker(wire: BrokerWire) -> Result[void, NetErr] {
@@ -233,10 +233,10 @@ fn consumer_broker(wire: BrokerWire) -> Result[void, NetErr] {
     try reply_to(wire, "$JS.API.CONSUMER.NAMES.ORDERS", 20, "{\"offset\":1}",
         "{\"total\":2,\"offset\":1,\"limit\":1,\"consumers\":[\"ephemeral\"]}")
     try reply_to(wire, "$JS.API.CONSUMER.LIST.ORDERS", 21, "{\"offset\":0}",
-        "{\"total\":2,\"offset\":0,\"limit\":1,\"consumers\":[" ++ CONSUMER ++ "]}")
+        "{\"total\":2,\"offset\":0,\"limit\":1,\"consumers\":[" + CONSUMER + "]}")
     let ephemeral = ephemeral_consumer()
     try reply_to(wire, "$JS.API.CONSUMER.LIST.ORDERS", 22, "{\"offset\":1}",
-        "{\"total\":2,\"offset\":1,\"limit\":1,\"consumers\":[" ++ ephemeral ++ "]}")
+        "{\"total\":2,\"offset\":1,\"limit\":1,\"consumers\":[" + ephemeral + "]}")
     try reply_to(wire, "$JS.API.CONSUMER.LIST.ORDERS", 23, "{\"offset\":0}",
         "{\"total\":2,\"offset\":0,\"limit\":1,\"consumers\":[]}")
     try reply_to(wire, "$JS.API.CONSUMER.INFO.ORDERS.ephemeral", 24, "", CONSUMER)
@@ -251,22 +251,22 @@ fn full_broker(wire: BrokerWire) -> Result[void, NetErr] {
     let request = try read_request(wire, "$JS.API.INFO", 26)
     let header = "NATS/1.0 503\r\n\r\n"
     let size = fmt_i64(byte_len(header))
-    try wire.send("HMSG " ++ request.inbox ++ " " ++ request.sid ++ " " ++ size ++ " " ++ size ++ "\r\n" ++
-        header ++ "\r\n")
+    try wire.send("HMSG " + request.inbox + " " + request.sid + " " + size + " " + size + "\r\n" +
+        header + "\r\n")
     try reply_to(wire, "$JS.API.STREAM.DELETE.ORDERS", 27, "", "{\"success\":true}")
     try reply_to(wire, "$JS.API.STREAM.LIST", 28, "{\"offset\":0}",
-        "{\"total\":2,\"offset\":0,\"limit\":2,\"streams\":[" ++ STREAM ++ "],\"missing\":[\"ORDERS\"]}")
+        "{\"total\":2,\"offset\":0,\"limit\":2,\"streams\":[" + STREAM + "],\"missing\":[\"ORDERS\"]}")
     try reply_to(wire, "$JS.API.STREAM.LIST", 29, "{\"offset\":1}",
-        "{\"total\":2,\"offset\":1,\"limit\":2,\"streams\":[" ++ ARCHIVE ++ "],\"missing\":[\"ARCHIVE\"]}")
+        "{\"total\":2,\"offset\":1,\"limit\":2,\"streams\":[" + ARCHIVE + "],\"missing\":[\"ARCHIVE\"]}")
     try reply_to(wire, "$JS.API.STREAM.LIST", 30, "{\"offset\":0}",
-        "{\"total\":1,\"offset\":0,\"limit\":1,\"streams\":[" ++ STREAM ++ "],\"missing\":[\"ORDERS\"]}")
+        "{\"total\":1,\"offset\":0,\"limit\":1,\"streams\":[" + STREAM + "],\"missing\":[\"ORDERS\"]}")
     try reply_to(wire, "$JS.API.CONSUMER.LIST.ORDERS", 31, "{\"offset\":0}",
-        "{\"total\":2,\"offset\":0,\"limit\":2,\"consumers\":[" ++ CONSUMER ++ "],\"missing\":[\"worker\"]}")
+        "{\"total\":2,\"offset\":0,\"limit\":2,\"consumers\":[" + CONSUMER + "],\"missing\":[\"worker\"]}")
     try reply_to(wire, "$JS.API.CONSUMER.LIST.ORDERS", 32, "{\"offset\":1}",
-        "{\"total\":2,\"offset\":1,\"limit\":1,\"consumers\":[" ++ ephemeral_consumer() ++
+        "{\"total\":2,\"offset\":1,\"limit\":1,\"consumers\":[" + ephemeral_consumer() +
         "],\"missing\":[\"ephemeral\"]}")
     try reply_to(wire, "$JS.API.CONSUMER.LIST.ORDERS", 33, "{\"offset\":0}",
-        "{\"total\":1,\"offset\":0,\"limit\":1,\"consumers\":[" ++ CONSUMER ++ "],\"missing\":[\"worker\"]}")
+        "{\"total\":1,\"offset\":0,\"limit\":1,\"consumers\":[" + CONSUMER + "],\"missing\":[\"worker\"]}")
     try reply_to(wire, "$JS.API.STREAM.LIST", 34, "{\"offset\":5}",
         "{\"total\":0,\"offset\":5,\"limit\":2,\"streams\":[],\"missing\":[]}")
     try reply_to(wire, "$JS.API.CONSUMER.LIST.ORDERS", 35, "{\"offset\":5}",
@@ -288,10 +288,10 @@ enum BrokerMode {
 fn control_flood(wire: BrokerWire) -> Result[void, NetErr] {
     let start = monotonic_now_ns()
     let mut buffered = "+OK\r\n"
-    for _ in 0..10 { buffered = buffered ++ buffered }
-    let burst = "PING\r\n" ++ buffered
+    for _ in 0..10 { buffered = buffered + buffered }
+    let burst = "PING\r\n" + buffered
     while monotonic_now_ns() - start < 3000000000 {
-        wire.send(burst) catch |_| { return Ok(void) }
+        wire.send(burst) catch { return Ok(void) }
     }
     return Ok(void)
 }
@@ -325,13 +325,13 @@ fn broker_session(wire: BrokerWire, mode: BrokerMode, waiting: Completion) -> Re
     if mode == BrokerMode.Disconnect { return Ok(void) }
     if mode == BrokerMode.ControlFlood { return control_flood(wire) }
     if mode == BrokerMode.OversizedFrame {
-        try wire.send("MSG " ++ request.inbox ++ " " ++ request.sid ++ " " ++
-            fmt_i64(OVERSIZED_RESPONSE) ++ "\r\n")
+        try wire.send("MSG " + request.inbox + " " + request.sid + " " +
+            fmt_i64(OVERSIZED_RESPONSE) + "\r\n")
     }
     if mode == BrokerMode.PartialTimeout {
-        try wire.send("MSG " ++ request.inbox ++ " " ++ request.sid ++ " 100\r\n{")
+        try wire.send("MSG " + request.inbox + " " + request.sid + " 100\r\n{")
     }
-    let eof = wire.recv(1) catch |_| {
+    let eof = wire.recv(1) catch {
         match wire {
             BrokerWire.Tls(_) => { return Ok(void) },
             BrokerWire.Core(_) => { return Err(NetErr.IoFailed) },
@@ -346,14 +346,14 @@ fn broker(mut listener: TcpListener, secure: bool, mode: BrokerMode, waiting: Co
     let mut tcp = try listener.accept()
     let mut owns_tcp = true
     defer { if owns_tcp { tcp.close() } }
-    let info = "INFO {\"server_id\":\"fixture\",\"max_payload\":1048576,\"headers\":true,\"tls_required\":" ++
-        (if secure { "true" } else { "false" }) ++ "}\r\n"
+    let info = "INFO {\"server_id\":\"fixture\",\"max_payload\":1048576,\"headers\":true,\"tls_required\":" +
+        (if secure { "true" } else { "false" }) + "}\r\n"
     try BrokerWire.Core(tcp).send(info)
     if !secure { return broker_session(BrokerWire.Core(tcp), mode, waiting) }
     let tls = TlsStream.accept(tcp, TlsServerConfig {
-        cert_file: CERTS ++ "server.pem", key_file: CERTS ++ "server.key",
+        cert_file: CERTS + "server.pem", key_file: CERTS + "server.key",
         deadline_ns: (monotonic_now_ns() + 5000000000) as u64,
-    }) catch |_| { return Err(NetErr.IoFailed) }
+    }) catch { return Err(NetErr.IoFailed) }
     owns_tcp = false
     defer tls.abort()
     return broker_session(BrokerWire.Tls(tls), mode, waiting)
@@ -377,7 +377,7 @@ impl ManagementFixture {
         let created = try self.admin.create_stream(stream)
         defer created.destroy()
         require(created.config.max_msgs == 100 && created.state.messages == 7, "created stream")
-        let mut decoded = try StreamConfig.from_json("{\"name\":\"ORDERS\",\"max_msgs\":200," ++
+        let mut decoded = try StreamConfig.from_json("{\"name\":\"ORDERS\",\"max_msgs\":200," +
             "\"max_msgs_per_subject\":7}")
         defer decoded.destroy()
         let updated = try self.admin.update_stream(decoded)
@@ -401,7 +401,7 @@ impl ManagementFixture {
         defer names.destroy()
         require(names.total == 3 && names.offset == 0 && names.limit == 2 && names.items.get(0) == Some("ORDERS") &&
             names.next_offset() == Some(1), "short names page advances by consumed entries")
-        let more = try self.admin.stream_names(names.next_offset() orelse -1)
+        let more = try self.admin.stream_names(names.next_offset() ?? -1)
         defer more.destroy()
         require(more.items.get(1) == Some("WORK") && more.next_offset() == None, "final names page")
         let past_end = try self.admin.stream_names(8)
@@ -417,7 +417,7 @@ impl ManagementFixture {
         require(orders.name == "ORDERS" && raw_i64(try orders.to_json(), "$.max_msgs_per_subject") == Some(7) &&
             archive.name == "ARCHIVE" && raw_i64(try archive.to_json(), "$.max_msgs_per_subject") == Some(13),
             "each detailed stream keeps its own unmodeled fields")
-        let last = try self.admin.stream_list(page.next_offset() orelse -1)
+        let last = try self.admin.stream_list(page.next_offset() ?? -1)
         defer last.destroy()
         require(last.items.iter_get(0).config.name == "WORK" && last.next_offset() == None, "final detailed page")
         require(match self.admin.stream_list(0) { Err(JsError.InvalidResponse(_)) => true, _ => false }, "bad page offset")
@@ -449,13 +449,13 @@ impl ManagementFixture {
         let names = try self.admin.consumer_names("ORDERS", 0)
         defer names.destroy()
         require(names.items.get(0) == Some("worker") && names.next_offset() == Some(1), "consumer names")
-        let more = try self.admin.consumer_names("ORDERS", names.next_offset() orelse -1)
+        let more = try self.admin.consumer_names("ORDERS", names.next_offset() ?? -1)
         defer more.destroy()
         require(more.items.get(0) == Some("ephemeral") && more.next_offset() == None, "final consumer names")
         let page = try self.admin.consumer_list("ORDERS", 0)
         defer page.destroy()
         require(page.items.iter_get(0).name == "worker" && page.next_offset() == Some(1), "consumer detail list")
-        let last = try self.admin.consumer_list("ORDERS", page.next_offset() orelse -1)
+        let last = try self.admin.consumer_list("ORDERS", page.next_offset() ?? -1)
         defer last.destroy()
         require(last.items.iter_get(0).name == "ephemeral" && last.next_offset() == None, "final consumer detail page")
         require(match self.admin.consumer_list("ORDERS", 0) {
@@ -473,7 +473,7 @@ impl ManagementFixture {
         defer page.destroy()
         require(page.items.len() == 1 && page.missing.len() == 1 &&
             page.next_offset() == Some(1), "stream duplicate missing entry advances once")
-        let next = try self.admin.stream_list(page.next_offset() orelse -1)
+        let next = try self.admin.stream_list(page.next_offset() ?? -1)
         defer next.destroy()
         require(next.next_offset() == None, "stream duplicate missing entry terminates")
         let terminal = try self.admin.stream_list(0)
@@ -484,7 +484,7 @@ impl ManagementFixture {
         defer consumers.destroy()
         require(consumers.items.len() == 1 && consumers.missing.len() == 1 &&
             consumers.next_offset() == Some(1), "consumer duplicate missing entry advances once")
-        let more = try self.admin.consumer_list("ORDERS", consumers.next_offset() orelse -1)
+        let more = try self.admin.consumer_list("ORDERS", consumers.next_offset() ?? -1)
         defer more.destroy()
         require(more.next_offset() == None, "consumer duplicate missing entry terminates")
         let last = try self.admin.consumer_list("ORDERS", 0)
@@ -508,7 +508,7 @@ fn connect(port: i64, secure: bool, timeout: i64) -> Result[JetStreamAdmin, JsEr
     let mut config = NatsConfig.create()
     config.request_timeout_ms = timeout
     if !secure { return JetStreamAdmin.connect("127.0.0.1", port, config) }
-    let tls = NatsTlsConfig.create(CERTS ++ "ca.pem").with_server_name("localhost")
+    let tls = NatsTlsConfig.create(CERTS + "ca.pem").with_server_name("localhost")
         .with_deadline_ns((monotonic_now_ns() + 5000000000) as u64)
     return JetStreamAdmin.connect_tls("127.0.0.1", port, config, tls)
 }
@@ -521,21 +521,21 @@ fn cancel_flow(port: i64, secure: bool, waiting: Completion) -> Result[void, JsE
     let scope = TaskScope.create(manager, monotonic_now_ns() + 8000000000)
     defer scope.destroy()
     scope.spawn(move || {
-        let mut admin = connect(port, secure, 5000) catch |error| {
-            require(false, "cancel client connect: " ++ error_label(error))
+        let mut admin = connect(port, secure, 5000) catch error {
+            require(false, "cancel client connect: " + error_label(error))
             return
         }
         defer admin.destroy()
         require(match admin.account_info() { Err(JsError.Canceled) => true, _ => false }, "in-flight cancellation")
         require(!admin.is_open(), "canceled client is closed")
         observed.complete()
-    }) catch |_| { return Err(JsError.OutOfMemory) }
-    waiting.wait_until(monotonic_now_ns() + 4000000000) catch |_| {
+    }) catch { return Err(JsError.OutOfMemory) }
+    waiting.wait_until(monotonic_now_ns() + 4000000000) catch {
         return Err(JsError.InvalidResponse("cancellation request never reached broker"))
     }
     scope.cancel()
     let _status = scope.join()
-    observed.wait_until(monotonic_now_ns() + 1000000000) catch |_| {
+    observed.wait_until(monotonic_now_ns() + 1000000000) catch {
         return Err(JsError.InvalidResponse("cancellation result was not observed"))
     }
     return Ok(void)
@@ -544,10 +544,10 @@ fn cancel_flow(port: i64, secure: bool, waiting: Completion) -> Result[void, JsE
 fn direct_admin_request(port: i64) -> Result[void, NatsError] {
     let mut client = try NatsClient.connect("127.0.0.1", port, NatsConfig.create())
     defer client.destroy()
-    let payload = Bytes.owned_with_capacity(262144) catch |_| { return Err(NatsError.OutOfMemory) }
+    let payload = Bytes.owned_with_capacity(262144) catch { return Err(NatsError.OutOfMemory) }
     defer payload.destroy()
     for _ in 0..262144 {
-        payload.push_byte(120 as u8) catch |_| { return Err(NatsError.OutOfMemory) }
+        payload.push_byte(120 as u8) catch { return Err(NatsError.OutOfMemory) }
     }
     let inbox = "_INBOX.0123456789abcdef0123456789abcdef"
     let result = client.admin_request("$JS.API.INFO", inbox, payload, monotonic_now_ns() + 3000000000)
@@ -565,7 +565,7 @@ fn direct_admin_request(port: i64) -> Result[void, NatsError] {
 fn run_client(port: i64, secure: bool, mode: BrokerMode, waiting: Completion) -> Result[void, JsError] {
     if mode == BrokerMode.Cancel { return cancel_flow(port, secure, waiting) }
     if mode == BrokerMode.AdminPartialPublish {
-        direct_admin_request(port) catch |error| { return Err(JsError.Core(error)) }
+        direct_admin_request(port) catch error { return Err(JsError.Core(error)) }
         return Ok(void)
     }
     let timeout = if mode == BrokerMode.Timeout || mode == BrokerMode.PartialTimeout ||
@@ -616,7 +616,7 @@ fn run_client(port: i64, secure: bool, mode: BrokerMode, waiting: Completion) ->
 }
 
 fn run_fixture(secure: bool, mode: BrokerMode) -> Result[void, JsError] {
-    let mut listener = tcp_listen_loopback() catch |_| { return Err(JsError.Core(NatsError.Network(NetErr.BindFailed))) }
+    let mut listener = tcp_listen_loopback() catch { return Err(JsError.Core(NatsError.Network(NetErr.BindFailed))) }
     defer listener.close()
     let manager = TaskMgr.isolated(1, 0)
     defer manager.destroy()
@@ -625,15 +625,15 @@ fn run_fixture(secure: bool, mode: BrokerMode) -> Result[void, JsError] {
     let scope = TaskScope.create(manager, monotonic_now_ns() + 10000000000)
     defer scope.destroy()
     scope.spawn(move || {
-        broker(listener, secure, mode, waiting) catch |_| { require(false, "loopback broker I/O") }
-    }) catch |_| { return Err(JsError.OutOfMemory) }
+        broker(listener, secure, mode, waiting) catch { require(false, "loopback broker I/O") }
+    }) catch { return Err(JsError.OutOfMemory) }
     try run_client(listener.port, secure, mode, waiting)
     require(scope.join() == 0, "broker finished")
     return Ok(void)
 }
 
 fn check_buffered_control(canceled: bool) -> void {
-    let chunk = Bytes.owned_from_str("PONG\r\n+OK\r\n") catch |_| {
+    let chunk = Bytes.owned_from_str("PONG\r\n+OK\r\n") catch {
         require(false, "buffered control fixture allocation")
         return
     }
@@ -641,7 +641,7 @@ fn check_buffered_control(canceled: bool) -> void {
     // Both frames are already in the wire reader. A socket read would fail.
     let mut wire = NatsWire { stream: TcpStream { fd: -1 }, chunk: Some(chunk), offset: 0, read_deadline_ns: 0 }
     let future = monotonic_now_ns() + 5000000000
-    let first = wire.admin_line(future) catch |_| {
+    let first = wire.admin_line(future) catch {
         require(false, "first buffered control frame")
         return
     }
@@ -655,7 +655,7 @@ fn check_buffered_control(canceled: bool) -> void {
         expected = NatsError.Network(NetErr.IoFailed)
         cancel_current()
     }
-    let result = wire.admin_line(deadline) catch |error| {
+    let result = wire.admin_line(deadline) catch error {
         require(error == expected && wire.offset == 6, "stop before consuming a buffered control frame")
         return
     }
@@ -669,7 +669,7 @@ fn buffered_controls() -> void {
     defer manager.destroy()
     let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
     defer scope.destroy()
-    scope.spawn(move || { check_buffered_control(true) }) catch |_| {
+    scope.spawn(move || { check_buffered_control(true) }) catch {
         require(false, "buffered control cancellation task")
         return
     }
@@ -681,21 +681,21 @@ fn main() -> i32 {
     require(match connect(0, false, 0) { Err(JsError.Invalid(_)) => true, _ => false }, "invalid core timeout")
     require(match connect(0, true, 2147483648) { Err(JsError.Invalid(_)) => true, _ => false }, "invalid TLS timeout")
     require(backend_available(), "TLS backend available")
-    run_fixture(false, BrokerMode.Full) catch |error| { require(false, "management: " ++ error_label(error)) }
-    run_fixture(false, BrokerMode.Timeout) catch |error| { require(false, "core timeout: " ++ error_label(error)) }
-    run_fixture(false, BrokerMode.PartialTimeout) catch |error| { require(false, "partial reply: " ++ error_label(error)) }
-    run_fixture(false, BrokerMode.ControlFlood) catch |error| { require(false, "core control flood: " ++ error_label(error)) }
-    run_fixture(false, BrokerMode.OversizedFrame) catch |error| { require(false, "core oversized frame: " ++ error_label(error)) }
-    run_fixture(false, BrokerMode.Disconnect) catch |error| { require(false, "disconnect: " ++ error_label(error)) }
-    run_fixture(false, BrokerMode.Cancel) catch |error| { require(false, "core cancel: " ++ error_label(error)) }
-    run_fixture(false, BrokerMode.AdminPartialPublish) catch |error| {
-        require(false, "direct admin request: " ++ error_label(error))
+    run_fixture(false, BrokerMode.Full) catch error { require(false, "management: " + error_label(error)) }
+    run_fixture(false, BrokerMode.Timeout) catch error { require(false, "core timeout: " + error_label(error)) }
+    run_fixture(false, BrokerMode.PartialTimeout) catch error { require(false, "partial reply: " + error_label(error)) }
+    run_fixture(false, BrokerMode.ControlFlood) catch error { require(false, "core control flood: " + error_label(error)) }
+    run_fixture(false, BrokerMode.OversizedFrame) catch error { require(false, "core oversized frame: " + error_label(error)) }
+    run_fixture(false, BrokerMode.Disconnect) catch error { require(false, "disconnect: " + error_label(error)) }
+    run_fixture(false, BrokerMode.Cancel) catch error { require(false, "core cancel: " + error_label(error)) }
+    run_fixture(false, BrokerMode.AdminPartialPublish) catch error {
+        require(false, "direct admin request: " + error_label(error))
     }
-    run_fixture(true, BrokerMode.TlsRoundTrip) catch |error| { require(false, "TLS management: " ++ error_label(error)) }
-    run_fixture(true, BrokerMode.Timeout) catch |error| { require(false, "TLS timeout: " ++ error_label(error)) }
-    run_fixture(true, BrokerMode.ControlFlood) catch |error| { require(false, "TLS control flood: " ++ error_label(error)) }
-    run_fixture(true, BrokerMode.OversizedFrame) catch |error| { require(false, "TLS oversized frame: " ++ error_label(error)) }
-    run_fixture(true, BrokerMode.Cancel) catch |error| { require(false, "TLS cancel: " ++ error_label(error)) }
+    run_fixture(true, BrokerMode.TlsRoundTrip) catch error { require(false, "TLS management: " + error_label(error)) }
+    run_fixture(true, BrokerMode.Timeout) catch error { require(false, "TLS timeout: " + error_label(error)) }
+    run_fixture(true, BrokerMode.ControlFlood) catch error { require(false, "TLS control flood: " + error_label(error)) }
+    run_fixture(true, BrokerMode.OversizedFrame) catch error { require(false, "TLS oversized frame: " + error_label(error)) }
+    run_fixture(true, BrokerMode.Cancel) catch error { require(false, "TLS cancel: " + error_label(error)) }
     println("DWU 085 JetStream loopback broker OK")
     return 0
 }

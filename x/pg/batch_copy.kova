@@ -53,12 +53,12 @@ impl PgClient {
         defer self.slot.release()
         let sink_failed = UnsafeCell[bool].create(false)
         conn.copy_out_batches(sql, schema.fields.len, decoder, |batch: RecordBatch| {
-            sink(batch) catch |error| {
+            sink(batch) catch error {
                 sink_failed.set(true)
                 return Err(error)
             }
             return Ok(void)
-        }) catch |error| {
+        }) catch error {
             // The sink may relay a Server diagnostic from another connection.
             if sink_failed.get() { conn.disconnect(false) }
             else { conn.on_error(error) }
@@ -73,16 +73,16 @@ impl PgClient {
     pub fn copy_in_batch(self, sql: String, batch: RecordBatch) -> Result[String, PgError] {
         let columns = batch.num_columns()
         if columns > 32767 { return Err(pg_protocol("invalid binary COPY column count")) }
-        let pair = ArrowPair.create() catch |error| { return Err(pg_batch_error(error)) }
+        let pair = ArrowPair.create() catch error { return Err(pg_batch_error(error)) }
         defer pair.destroy()
-        export_batch(batch, pair.schema(), pair.array()) catch |error| { return Err(pg_batch_error(error)) }
+        export_batch(batch, pair.schema(), pair.array()) catch error { return Err(pg_batch_error(error)) }
         let encoder = unsafe { keel_pg_copy_encoder_new(pair.schema(), pair.array()) }
         if encoder == 0 { return Err(pg_memory()) }
         defer unsafe { keel_pg_copy_encoder_destroy(encoder) }
 
         let conn = try self.slot.acquire()
         defer self.slot.release()
-        let tag = conn.copy_in_batch(sql, columns, encoder) catch |error| {
+        let tag = conn.copy_in_batch(sql, columns, encoder) catch error {
             conn.on_error(error)
             return Err(error)
         }
@@ -137,7 +137,7 @@ impl PgBatchDecoder {
         if unsafe { keel_pg_copy_decoder_publish(self.handle, pair.schema(), pair.array()) } == 0 {
             return Ok(void)
         }
-        let batch = import_batch_trusted(pair.schema(), pair.array()) catch |error| { return Err(pg_batch_error(error)) }
+        let batch = import_batch_trusted(pair.schema(), pair.array()) catch error { return Err(pg_batch_error(error)) }
         defer batch.destroy()
         return sink(batch)
     }
@@ -175,7 +175,7 @@ impl PgConn {
         try pg_copy_fail(fail)
         try self.send_copy_query(out, sql)
         let mut reader = PgResponse.start(self)
-        reader.copy_start(71, fail, Some(columns)) catch |error| {
+        reader.copy_start(71, fail, Some(columns)) catch error {
             try reader.recover(error)
             return Err(error)
         }
@@ -183,9 +183,9 @@ impl PgConn {
             frame.clear()
             let offset = try pg_start(frame, 100)
             let size = unsafe { keel_pg_copy_encoder_fill(encoder, frame.as_mut_ptr(), capacity) }
-            pg_batch_status(size) catch |error| {
-                let deadline = monotonic_now_ns().checked_add(2000000000) orelse 1
-                self.wire.write_until(fail, deadline) catch |_| {}
+            pg_batch_status(size) catch error {
+                let deadline = monotonic_now_ns().checked_add(2000000000) ?? 1
+                self.wire.write_until(fail, deadline) catch {}
                 return Err(error)
             }
             if size == 0 { break }
@@ -203,12 +203,12 @@ impl PgConn {
         defer fail.destroy()
         let header = try pg_bytes(5)
         defer header.destroy()
-        let pair = ArrowPair.create() catch |error| { return Err(pg_batch_error(error)) }
+        let pair = ArrowPair.create() catch error { return Err(pg_batch_error(error)) }
         defer pair.destroy()
         try pg_copy_fail(fail)
         try self.send_copy_query(out, sql)
         let mut reader = PgResponse.start(self)
-        reader.copy_start(72, fail, Some(columns)) catch |error| {
+        reader.copy_start(72, fail, Some(columns)) catch error {
             try reader.recover(error)
             return Err(error)
         }
@@ -233,7 +233,7 @@ impl PgResponse {
                 if unsafe { keel_pg_copy_decoder_finished(decoder.handle) } == 0 {
                     return Err(pg_protocol("missing binary COPY trailer"))
                 }
-                let tag = self.copy_complete() catch |error| {
+                let tag = self.copy_complete() catch error {
                     try self.recover(error)
                     return Err(error)
                 }
@@ -242,7 +242,7 @@ impl PgResponse {
             }
             let raw = try self.conn.reader.body(self.conn.wire, frame)
             if try self.side_message(raw, false) { continue }
-            let message = pg_check_error(raw) catch |error| {
+            let message = pg_check_error(raw) catch error {
                 try self.recover(error)
                 return Err(error)
             }

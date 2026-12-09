@@ -26,33 +26,33 @@ struct Metrics {
 }
 
 fn main() -> void {
-    let mode = env_get("KDATA_PG_BATCH_MODE") orelse "roundtrip"
-    let port = parse_i64(env_get("KDATA_PG_BATCH_PORT") orelse "") orelse 0
-    let metrics = run(port, mode) catch |error| {
-        println(error.sqlstate ++ " " ++ error.message)
+    let mode = env_get("KDATA_PG_BATCH_MODE") ?? "roundtrip"
+    let port = parse_i64(env_get("KDATA_PG_BATCH_PORT") ?? "") ?? 0
+    let metrics = run(port, mode) catch error {
+        println(error.sqlstate + " " + error.message)
         assert(false)
         return
     }
     let rss = peak_rss()
     let live = unsafe { keel_rt_audit_live_bytes() }
-    assert_msg(live == 0, "audited live bytes after benchmark: " ++ fmt_i64(live))
+    assert_msg(live == 0, "audited live bytes after benchmark: " + fmt_i64(live))
     assert_msg(unsafe { keel_rt_audit_live_handles() } == 0, "audited live handles after benchmark")
-    assert_msg(metrics.count == 100000, "benchmark row count: " ++ fmt_i64(metrics.count))
-    println(mode ++ " " ++ fmt_i64(metrics.count) ++ " " ++ fmt_i64(metrics.checksum) ++
-        " " ++ fmt_i64(metrics.elapsed) ++ " " ++ fmt_i64(metrics.live) ++ " " ++ fmt_i64(rss) ++ " " ++ fmt_i64(live))
+    assert_msg(metrics.count == 100000, "benchmark row count: " + fmt_i64(metrics.count))
+    println(mode + " " + fmt_i64(metrics.count) + " " + fmt_i64(metrics.checksum) +
+        " " + fmt_i64(metrics.elapsed) + " " + fmt_i64(metrics.live) + " " + fmt_i64(rss) + " " + fmt_i64(live))
 }
 
 // Darwin and Linux 64-bit rusage begin with two timeval structures,
 // followed by ru_maxrss. The runner targets little-endian hosts and
 // converts the platform's units.
 fn peak_rss() -> i64 {
-    let buf = Bytes.owned_with_capacity(256) catch |_| { assert(false); return 0 }
+    let buf = Bytes.owned_with_capacity(256) catch { assert(false); return 0 }
     defer buf.destroy()
     assert(unsafe { getrusage(0, buf.as_mut_ptr()) } == 0)
     buf.set_len(40)
     let mut usage = 0
     for i in 0..8 {
-        usage |= ((buf.at(32 + i) orelse 0) as i64) << (i * 8)
+        usage |= ((buf.at(32 + i) ?? 0) as i64) << (i * 8)
     }
     return usage
 }
@@ -60,7 +60,7 @@ fn peak_rss() -> i64 {
 fn run(port: i64, mode: String) -> Result[Metrics, PgError] {
     let config = PgConfig.create("postgres", "postgres", "")
     let source = try PgClient.connect("127.0.0.1", port, config)
-    defer { source.close() catch |_| {} }
+    defer { source.close() catch {} }
     if mode == "rows" { return read_rows(source) }
 
     let fields = [
@@ -77,7 +77,7 @@ fn run(port: i64, mode: String) -> Result[Metrics, PgError] {
 
     assert(mode == "roundtrip")
     let target = try PgClient.connect("127.0.0.1", port, config)
-    defer { target.close() catch |_| {} }
+    defer { target.close() catch {} }
     let _created = try target.exec("CREATE TEMP TABLE pg_batch_output (LIKE pg_batch_input INCLUDING ALL)")
     let _begin = try target.exec("BEGIN")
     let metrics = try read_batches(source, schema, Some(target))
@@ -117,9 +117,9 @@ fn read_row_range(source: PgClient, sql: String, params: Vec[PgParam]) -> Result
     let live = unsafe { keel_rt_audit_live_bytes() }
     let mut checksum = 0
     for i in 0..rows.row_count() {
-        let row = rows.sql_row(i) orelse { assert_msg(false, "missing row " ++ fmt_i64(i)); break }
+        let row = rows.sql_row(i) ?? { assert_msg(false, "missing row " + fmt_i64(i)); break }
         for column in 0..rows.col_count() {
-            let value = row.value_at(column) catch |_| {
+            let value = row.value_at(column) catch {
                 return Err(PgError { kind: PgErrorKind.Protocol, sqlstate: "", message: "row-wise binary decode failed" })
             }
             checksum += match value {
@@ -129,7 +129,7 @@ fn read_row_range(source: PgClient, sql: String, params: Vec[PgParam]) -> Result
                 SqlValue.Text(value) => byte_len(value),
                 SqlValue.Bytes(value) => value.len(),
                 SqlValue.Float(_) | SqlValue.Decimal(_) | SqlValue.Timestamp(_) => 3,
-                _ => { assert_msg(false, "unexpected SqlValue at column " ++ fmt_i64(column)); 0 },
+                _ => { assert_msg(false, "unexpected SqlValue at column " + fmt_i64(column)); 0 },
             }
         }
     }
@@ -148,7 +148,7 @@ fn read_batches(source: PgClient, schema: Schema, target: Option[PgClient]) -> R
         if live > peak.get() { peak.set(live) }
         let mut sum = 0
         for i in 0..batch.num_columns() {
-            let column = batch.column(i) orelse { assert(false); break }
+            let column = batch.column(i) ?? { assert(false); break }
             for row in 0..batch.num_rows() {
                 sum += match column.value(row) {
                     None => -1,
@@ -163,7 +163,7 @@ fn read_batches(source: PgClient, schema: Schema, target: Option[PgClient]) -> R
         checksum.set(checksum.get() + sum)
         if let Some(dest) = target {
             let tag = try dest.copy_in_batch(COPY_IN, batch)
-            assert(tag == "COPY " ++ fmt_i64(batch.num_rows()))
+            assert(tag == "COPY " + fmt_i64(batch.num_rows()))
         }
         return Ok(void)
     })

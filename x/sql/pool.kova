@@ -147,9 +147,9 @@ pub fn sql_pool_open[C, E, M: ConnManager](manager: M, config: PoolConfig) -> Re
 
 fn open_sql_pool[C, E, M](manager: M, config: PoolConfig) -> Result[SqlConnPool[C, E], PoolErr[E]] {
     if !config.valid() { return Err(PoolErr[E].InvalidConfig) }
-    let budget = sizeof[M]().checked_add(4096) orelse { return Err(PoolErr[E].OutOfMemory) }
-    let arena = ArenaMgr.try_create(budget) orelse { return Err(PoolErr[E].OutOfMemory) }
-    let stored = ArenaRef[M].try_alloc(arena) orelse {
+    let budget = sizeof[M]().checked_add(4096) ?? { return Err(PoolErr[E].OutOfMemory) }
+    let arena = ArenaMgr.try_create(budget) ?? { return Err(PoolErr[E].OutOfMemory) }
+    let stored = ArenaRef[M].try_alloc(arena) ?? {
         arena.destroy()
         return Err(PoolErr[E].OutOfMemory)
     }
@@ -172,28 +172,28 @@ impl[C, E] SqlConnPool[C, E] {
     }
 
     fn open_owned(arena: ArenaMgr, ops: ManagerOps[C, E], config: PoolConfig) -> Result[SqlConnPool[C, E], PoolErr[E]] {
-        let identity = ArenaRef[i64].try_alloc(arena) orelse {
+        let identity = ArenaRef[i64].try_alloc(arena) ?? {
             arena.destroy()
             return Err(PoolErr[E].OutOfMemory)
         }
-        let counters = ArenaRef[PoolCounters].try_alloc(arena) orelse {
+        let counters = ArenaRef[PoolCounters].try_alloc(arena) ?? {
             arena.destroy()
             return Err(PoolErr[E].OutOfMemory)
         }
-        let reference = ArenaRef[SqlPoolState[C, E]].try_alloc(arena) orelse {
+        let reference = ArenaRef[SqlPoolState[C, E]].try_alloc(arena) ?? {
             arena.destroy()
             return Err(PoolErr[E].OutOfMemory)
         }
-        let slots = Vec[PoolSlot[C]].try_owned_with_capacity(config.max_size) orelse {
+        let slots = Vec[PoolSlot[C]].try_owned_with_capacity(config.max_size) ?? {
             arena.destroy()
             return Err(PoolErr[E].OutOfMemory)
         }
-        let waiters = Vec[PoolWaiter].try_owned_with_capacity(0) orelse {
+        let waiters = Vec[PoolWaiter].try_owned_with_capacity(0) ?? {
             slots.destroy()
             arena.destroy()
             return Err(PoolErr[E].OutOfMemory)
         }
-        let gate = CoMutex.try_create() orelse {
+        let gate = CoMutex.try_create() ?? {
             slots.destroy()
             waiters.destroy()
             arena.destroy()
@@ -224,9 +224,9 @@ impl[C, E] SqlConnPool[C, E] {
         let pool = SqlConnPool[C, E] { identity: identity, state: address, max_size: config.max_size }
         for i in 0..config.min_idle {
             let started = state.observed_time()
-            state.prewarm() catch |error| {
+            state.prewarm() catch error {
                 state.report_error("prewarm", error, started, None)
-                pool.destroy() catch |_| {}
+                pool.destroy() catch {}
                 return Err(error)
             }
         }
@@ -265,7 +265,7 @@ impl[C, E] SqlConnPool[C, E] {
         let state = try self.enter()
         defer state.leave()
         let started = state.observed_time()
-        let slot = state.checkout(lease) catch |error| {
+        let slot = state.checkout(lease) catch error {
             state.report_error("release", error, started, None)
             return Err(error)
         }
@@ -277,7 +277,7 @@ impl[C, E] SqlConnPool[C, E] {
         let state = try self.enter()
         defer state.leave()
         let started = state.observed_time()
-        let slot = state.checkout(lease) catch |error| {
+        let slot = state.checkout(lease) catch error {
             state.report_error("discard", error, started, None)
             return Err(error)
         }
@@ -286,7 +286,7 @@ impl[C, E] SqlConnPool[C, E] {
     }
 
     pub fn stats(self) -> PoolStats {
-        let state = self.enter() catch |_| {
+        let state = self.enter() catch {
             return PoolStats { active: 0, idle: 0, max_size: self.max_size, waiting: 0 }
         }
         defer state.leave()
@@ -316,7 +316,7 @@ impl[C, E] SqlConnPool[C, E] {
         let mut warmed = 0
         while warmed < state.config.min_idle {
             let started = state.observed_time()
-            let filled = state.prewarm() catch |error| {
+            let filled = state.prewarm() catch error {
                 state.report_error("prewarm", error, started, None)
                 return Err(error)
             }
@@ -327,7 +327,7 @@ impl[C, E] SqlConnPool[C, E] {
     }
 
     pub fn close(self) -> Result[void, PoolErr[E]] {
-        let state = self.enter() catch |error| {
+        let state = self.enter() catch error {
             return match error {
                 PoolErr.Closed => Ok(void),
                 _ => Err(error),
@@ -335,7 +335,7 @@ impl[C, E] SqlConnPool[C, E] {
         }
         defer state.leave()
         let started = state.observed_time()
-        let drain = state.start_close() catch |error| {
+        let drain = state.start_close() catch error {
             state.report_error("close", error, started, None)
             return Err(error)
         }

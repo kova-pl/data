@@ -40,22 +40,22 @@ struct AmqpWire {
 }
 
 fn amqp_buffer(size: i64) -> Result[ByteBuffer, AmqpError] {
-    return Ok(Bytes.owned_with_capacity(size) catch |e| { return Err(AmqpError.Bytes(e)) })
+    return Ok(Bytes.owned_with_capacity(size) catch e { return Err(AmqpError.Bytes(e)) })
 }
 
 fn amqp_append(out: ByteBuffer, data: ByteBuffer) -> Result[void, AmqpError] {
-    out.append_bytes(data) catch |e| { return Err(AmqpError.Bytes(e)) }
+    out.append_bytes(data) catch e { return Err(AmqpError.Bytes(e)) }
     return Ok(void)
 }
 
 fn amqp_text(out: ByteBuffer, value: String) -> Result[void, AmqpError] {
-    out.append_str(value) catch |e| { return Err(AmqpError.Bytes(e)) }
+    out.append_str(value) catch e { return Err(AmqpError.Bytes(e)) }
     return Ok(void)
 }
 
 fn amqp_word(data: ByteBuffer, pos: i64, width: i64) -> u64 {
     let mut value: u64 = 0
-    for i in pos..(pos + width) { value = (value << 8) | ((data.at(i) orelse 0) as u64) }
+    for i in pos..(pos + width) { value = (value << 8) | ((data.at(i) ?? 0) as u64) }
     return value
 }
 
@@ -63,7 +63,7 @@ fn amqp_write(out: ByteBuffer, value: u64, width: i64) -> Result[void, AmqpError
     let mut i = width
     while i > 0 {
         i -= 1
-        out.push_byte((value >> ((i * 8) as u64)) as u8) catch |e| { return Err(AmqpError.Bytes(e)) }
+        out.push_byte((value >> ((i * 8) as u64)) as u8) catch e { return Err(AmqpError.Bytes(e)) }
     }
     return Ok(void)
 }
@@ -78,7 +78,7 @@ fn amqp_shortstr(out: ByteBuffer, value: String) -> Result[void, AmqpError] {
 
 fn amqp_method(class_id: u16, method_id: u16) -> Result[ByteBuffer, AmqpError] {
     let out = try amqp_buffer(32)
-    write_amqp_method(out, class_id, method_id) catch |e| { out.destroy(); return Err(e) }
+    write_amqp_method(out, class_id, method_id) catch e { out.destroy(); return Err(e) }
     return Ok(out)
 }
 
@@ -109,9 +109,9 @@ impl AmqpFields {
         let len = (try self.number(size_width)) as i64
         let first = self.pos
         try self.skip(len)
-        let data = self.data.slice_owned(first, self.pos) catch |e| { return Err(AmqpError.Bytes(e)) }
+        let data = self.data.slice_owned(first, self.pos) catch e { return Err(AmqpError.Bytes(e)) }
         defer data.destroy()
-        return Ok(data.to_str() catch |e| { return Err(AmqpError.Bytes(e)) })
+        return Ok(data.to_str() catch e { return Err(AmqpError.Bytes(e)) })
     }
 
     fn skip_string(mut self, size_width: i64) -> Result[void, AmqpError] {
@@ -130,7 +130,7 @@ impl AmqpWire {
         let mut offset = 0
         while offset < data.len() {
             let count = if offset == 0 { try self.send_once(data) } else {
-                let chunk = data.slice_owned(offset, data.len()) catch |e| { return Err(AmqpError.Bytes(e)) }
+                let chunk = data.slice_owned(offset, data.len()) catch e { return Err(AmqpError.Bytes(e)) }
                 defer chunk.destroy()
                 try self.send_once(chunk)
             }
@@ -142,7 +142,7 @@ impl AmqpWire {
     }
 
     fn send_once(self, data: ByteBuffer) -> Result[i64, AmqpError] {
-        return Ok(self.stream.send_bytes(data) catch |e| { return Err(AmqpError.Network(e)) })
+        return Ok(self.stream.send_bytes(data) catch e { return Err(AmqpError.Network(e)) })
     }
 
     fn send_frame(mut self, kind: i64, channel: u16, payload: ByteBuffer) -> Result[void, AmqpError] {
@@ -163,10 +163,10 @@ impl AmqpWire {
     }
 
     fn read_available(mut self) -> Result[void, AmqpError] {
-        let mut input = self.buffered_input orelse { return Err(AmqpError.Protocol("missing AMQP read buffer")) }
+        let mut input = self.buffered_input ?? { return Err(AmqpError.Protocol("missing AMQP read buffer")) }
         if self.buffered_offset > 0 {
             let unread = input.slice_owned(self.buffered_offset, input.len())
-                catch |e| { return Err(AmqpError.Bytes(e)) }
+                catch e { return Err(AmqpError.Bytes(e)) }
             input.destroy()
             input = unread
             self.buffered_input = Some(unread)
@@ -196,13 +196,13 @@ impl AmqpWire {
     }
 
     fn drain_buffered(mut self, out: ByteBuffer, size: i64) -> Result[void, AmqpError] {
-        let buffered_input = self.buffered_input orelse { return Ok(void) }
+        let buffered_input = self.buffered_input ?? { return Ok(void) }
         if self.buffered_offset >= buffered_input.len() { return Ok(void) }
         let available = buffered_input.len() - self.buffered_offset
         let needed = size - out.len()
         let count = if available < needed { available } else { needed }
         let part = buffered_input.slice_owned(self.buffered_offset, self.buffered_offset + count)
-            catch |e| { return Err(AmqpError.Bytes(e)) }
+            catch e { return Err(AmqpError.Bytes(e)) }
         defer part.destroy()
         try amqp_append(out, part)
         self.buffered_offset += count
@@ -259,7 +259,7 @@ impl AmqpWire {
             if self.heartbeat_secs > 0 && (try self.wait_readable()) { continue }
             let remaining = size - out.len()
             let chunk = self.stream.recv_owned_bytes(if remaining > 65536 { 65536 } else { remaining })
-                catch |e| { return Err(AmqpError.Network(e)) }
+                catch e { return Err(AmqpError.Network(e)) }
             defer chunk.destroy()
             if chunk.is_empty() { return Err(AmqpError.Closed) }
             self.last_read_ns = monotonic_now_ns()
@@ -270,7 +270,7 @@ impl AmqpWire {
 
     fn recv(mut self, count: i64) -> Result[ByteBuffer, AmqpError] {
         let out = try amqp_buffer(0)
-        self.recv_into(out, count) catch |e| { out.destroy(); return Err(e) }
+        self.recv_into(out, count) catch e { out.destroy(); return Err(e) }
         return Ok(out)
     }
 

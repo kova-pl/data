@@ -63,8 +63,8 @@ impl KafkaTransaction {
         let partitions = try OwnedVec[KafkaTxnPartition].create(0)
         let state = OwnedSlot[KafkaTransactionState].create(KafkaTransactionState {
             active: false, touched: false, ending: None, failure: None, fenced: false, coordinator: Some(peer),
-        }) catch |error| { partitions.items.destroy(); return Err(error) }
-        let name = own_text(id) catch |error| {
+        }) catch error { partitions.items.destroy(); return Err(error) }
+        let name = own_text(id) catch error {
             state.destroy()
             partitions.items.destroy()
             return Err(error)
@@ -97,7 +97,7 @@ impl KafkaTransaction {
         self.gate.lock()
         defer self.gate.unlock()
         let mut state = self.state.get()
-        if state.fenced { return Err(state.failure orelse { return Err(broker_error(90)) }) }
+        if state.fenced { return Err(state.failure ?? { return Err(broker_error(90)) }) }
         if state.active { return Err(protocol("Kafka transaction is already active")) }
         state.active = true
         self.state.set(state)
@@ -131,7 +131,7 @@ impl KafkaTransaction {
         let name = try own_text(topic)
         state.touched = true
         self.state.set(state)
-        self.exchange(producer, |peer| { add_partition_to_txn(producer, peer, self.id, topic, partition) }) catch |error| {
+        self.exchange(producer, |peer| { add_partition_to_txn(producer, peer, self.id, topic, partition) }) catch error {
             free_text(name)
             self.remember_failure(error)
             return Err(error)
@@ -149,11 +149,11 @@ impl KafkaTransaction {
         if offsets.is_empty() { return Ok(void) }
         state.touched = true
         self.state.set(state)
-        self.exchange(producer, |peer| { add_offsets_to_txn(producer, peer, self.id, group.group_id) }) catch |error| {
+        self.exchange(producer, |peer| { add_offsets_to_txn(producer, peer, self.id, group.group_id) }) catch error {
             self.remember_failure(error)
             return Err(error)
         }
-        self.commit_offsets(producer, group, offsets) catch |error| {
+        self.commit_offsets(producer, group, offsets) catch error {
             self.remember_failure(error)
             return Err(error)
         }
@@ -164,13 +164,13 @@ impl KafkaTransaction {
                       offsets: Vec[KafkaTxnOffset]) -> Result[void, KafkaError] {
         let mut failure = disconnected()
         for attempt in 0..(producer.config.retries + 1) {
-            let peer = find_pool_coordinator(producer.pool, group.group_id, 0) catch |error| {
+            let peer = find_pool_coordinator(producer.pool, group.group_id, 0) catch error {
                 if !retry_transaction(error) { return Err(error) }
                 failure = error
                 txn_backoff(producer)
                 continue
             }
-            txn_offset_commit(producer, peer, self.id, group, offsets) catch |error| {
+            txn_offset_commit(producer, peer, self.id, group, offsets) catch error {
                 if !retry_transaction(error) { return Err(error) }
                 failure = error
                 txn_backoff(producer)
@@ -198,7 +198,7 @@ impl KafkaTransaction {
         if state.touched {
             state.ending = Some(commit)
             self.state.set(state)
-            self.exchange(producer, |peer| { end_txn(producer, peer, self.id, commit) }) catch |error| {
+            self.exchange(producer, |peer| { end_txn(producer, peer, self.id, commit) }) catch error {
                 if !retry_transaction(error) && error.kind != KafkaErrorKind.AmbiguousDelivery {
                     self.remember_failure(error)
                 }
@@ -221,13 +221,13 @@ impl KafkaTransaction {
                 operation: fn(KafkaPoolPeer) -> Result[void, KafkaError]) -> Result[void, KafkaError] {
         let mut failure = disconnected()
         for attempt in 0..(producer.config.retries + 1) {
-            let peer = self.coordinator(producer.pool) catch |error| {
+            let peer = self.coordinator(producer.pool) catch error {
                 if !retry_transaction(error) { return Err(error) }
                 failure = error
                 txn_backoff(producer)
                 continue
             }
-            operation(peer) catch |error| {
+            operation(peer) catch error {
                 if !retry_transaction(error) { return Err(error) }
                 failure = error
                 if error.code == 15 || error.code == 16 || retry_transport(error) {
@@ -301,12 +301,12 @@ impl AsyncProducer {
         self.admission.lock()
         defer self.admission.unlock()
         let transaction = try self.transactional()
-        self.drain(false) catch |_| {}
+        self.drain(false) catch {}
         return transaction.end(self, false, false)
     }
 
     fn transactional(self) -> Result[KafkaTransaction, KafkaError] {
-        return Ok(self.transaction orelse { return Err(protocol("Kafka producer has no transactional ID")) })
+        return Ok(self.transaction ?? { return Err(protocol("Kafka producer has no transactional ID")) })
     }
 }
 
@@ -320,14 +320,14 @@ fn initialize_async_producer(pool: KafkaBrokerPool, config: AsyncProducerConfig)
     if config.transactional_id != "" {
         let mut failure = disconnected()
         for attempt in 0..(config.retries + 1) {
-            let peer = find_pool_coordinator(pool, config.transactional_id, 1) catch |error| {
+            let peer = find_pool_coordinator(pool, config.transactional_id, 1) catch error {
                 if !retry_transaction(error) { return Err(error) }
                 failure = error
                 kafka_pause_until(monotonic_now_ns() + pool.reconnect_backoff_ms * 1000000)
                 continue
             }
             let init = KafkaInitIdentity { transactional_id: config.transactional_id, timeout_ms: config.transaction_timeout_ms }
-            let identity = init_producer_on(peer, pool, init) catch |error| {
+            let identity = init_producer_on(peer, pool, init) catch error {
                 if !retry_transaction(error) { return Err(error) }
                 failure = error
                 kafka_pause_until(monotonic_now_ns() + pool.reconnect_backoff_ms * 1000000)
@@ -421,7 +421,7 @@ fn txn_status(producer: AsyncProducer, peer: KafkaPoolPeer, key: i16, version: i
               compact: bool, body: ByteBuffer) -> Result[void, KafkaError] {
     let reply = try peer.request(producer.pool, key, version, compact, body)
     defer reply.destroy()
-    let code = read_txn_status(reply, compact) catch |error| {
+    let code = read_txn_status(reply, compact) catch error {
         if key == 26 {
             return Err(kafka_error(KafkaErrorKind.AmbiguousDelivery, "Kafka EndTxn response could not be decoded"))
         }
@@ -507,7 +507,7 @@ fn read_txn_offsets(r: KafkaWireReader, offsets: Vec[KafkaTxnOffset], compact: b
             let partition = try r.i32()
             let code = try r.i16()
             try r.tags(compact)
-            let index = txn_offset_index(offsets, name, partition) orelse { return Err(protocol("unexpected Kafka TxnOffsetCommit partition")) }
+            let index = txn_offset_index(offsets, name, partition) ?? { return Err(protocol("unexpected Kafka TxnOffsetCommit partition")) }
             for prior in 0..seen.items.len() {
                 if seen.items.iter_get(prior) == index { return Err(protocol("duplicate Kafka TxnOffsetCommit partition")) }
             }

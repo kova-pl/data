@@ -63,7 +63,7 @@ fn encode_batch_with_attributes(records: Vec[KafkaProduceRecord], codec: KafkaCo
     let payload = try kafka_compress(codec, raw)
     defer payload.destroy()
     let out = try buffer(61 + payload.len())
-    write_batch(out, payload, records.len(), codec, producer, sequence, timestamp, attributes) catch |error| {
+    write_batch(out, payload, records.len(), codec, producer, sequence, timestamp, attributes) catch error {
         out.destroy()
         return Err(error)
     }
@@ -99,8 +99,8 @@ fn read_headers(r: KafkaWireReader, headers: OwnedVec[KafkaHeader], count: i64) 
     let mut i = 0
     while i < count {
         let key = try r.text(try r.signed(32))
-        let bytes = record_bytes(r) catch |error| { free_text(key); return Err(error) }
-        headers.push(KafkaHeader { key: key, value: bytes }) catch |error| {
+        let bytes = record_bytes(r) catch error { free_text(key); return Err(error) }
+        headers.push(KafkaHeader { key: key, value: bytes }) catch error {
             free_text(key)
             destroy_bytes(bytes)
             return Err(error)
@@ -114,7 +114,7 @@ fn decode_headers(r: KafkaWireReader) -> Result[Vec[KafkaHeader], KafkaError] {
     let count = try r.signed(32)
     if count < 0 || count > r.remaining() / 2 { return Err(protocol("invalid Kafka record header count")) }
     let headers = try OwnedVec[KafkaHeader].create(count)
-    read_headers(r, headers, count) catch |error| {
+    read_headers(r, headers, count) catch error {
         destroy_headers(headers.items)
         return Err(error)
     }
@@ -129,16 +129,16 @@ fn read_record(r: KafkaWireReader, topic: String, partition: i32, base: i64, las
         return Err(protocol("invalid Kafka record offset delta"))
     }
     let key = try record_bytes(r)
-    let value = record_bytes(r) catch |error| {
+    let value = record_bytes(r) catch error {
         destroy_bytes(key)
         return Err(error)
     }
-    let headers = decode_headers(r) catch |error| {
+    let headers = decode_headers(r) catch error {
         destroy_bytes(key)
         destroy_bytes(value)
         return Err(error)
     }
-    let name = own_text(topic) catch |error| {
+    let name = own_text(topic) catch error {
         destroy_bytes(key)
         destroy_bytes(value)
         destroy_headers(headers)
@@ -160,7 +160,7 @@ fn read_records(r: KafkaWireReader, records: OwnedVec[KafkaRecord], topic: Strin
         }
         previous = decoded.offset
         if decoded.offset >= first {
-            records.push(decoded) catch |error| { decoded.destroy(); return Err(error) }
+            records.push(decoded) catch error { decoded.destroy(); return Err(error) }
         } else { decoded.destroy() }
         i += 1
     }
@@ -296,7 +296,7 @@ pub fn decode_kafka_batches(input: ByteBuffer, topic: String, partition: i32, fi
     let r = try KafkaWireReader.create(input)
     defer r.destroy()
     let records = try OwnedVec[KafkaRecord].create(0)
-    let _next = read_batches(r, records, topic, partition, first, false, None) catch |error| {
+    let _next = read_batches(r, records, topic, partition, first, false, None) catch error {
         destroy_kafka_records(records.items)
         return Err(error)
     }
@@ -308,7 +308,7 @@ pub fn decode_kafka_batches(input: ByteBuffer, topic: String, partition: i32, fi
 fn member_topics(members: Vec[KafkaGroupMember]) -> Result[Vec[String], KafkaError] {
     let names = try OwnedVec[String].create(0)
     for index in 0..members.len() {
-        merge_member_topics(members.iter_get(index), names) catch |error| {
+        merge_member_topics(members.iter_get(index), names) catch error {
             destroy_topic_names(names.items)
             return Err(error)
         }
@@ -330,7 +330,7 @@ fn merge_member_topics(member: KafkaGroupMember, names: OwnedVec[String]) -> Res
         }
         if known { free_text(name) }
         else {
-            names.push(name) catch |error| { free_text(name); return Err(error) }
+            names.push(name) catch error { free_text(name); return Err(error) }
         }
     }
     return Ok(void)
@@ -370,11 +370,11 @@ fn decode_subscription(member: KafkaGroupMember, index: i64, topic: String) -> R
     }
     try skip_nullable_bytes(r)
     let owned = try OwnedVec[i32].create(0)
-    let generation = subscription_ownership(r, owned, version, topic) catch |error| {
+    let generation = subscription_ownership(r, owned, version, topic) catch error {
         owned.items.destroy()
         return Err(error)
     }
-    let assigned = OwnedVec[i32].create(0) catch |error| {
+    let assigned = OwnedVec[i32].create(0) catch error {
         owned.items.destroy()
         return Err(error)
     }
@@ -466,8 +466,8 @@ fn plan_before(first: MemberPlan, second: MemberPlan) -> bool {
     let b = ByteString.from_str(second.member)
     let mut i = 0
     while i < a.len() && i < b.len() {
-        let left = a.at(i) orelse 0
-        let right = b.at(i) orelse 0
+        let left = a.at(i) ?? 0
+        let right = b.at(i) ?? 0
         if left != right { return left < right }
         i += 1
     }
@@ -568,7 +568,7 @@ fn read_assignments(r: KafkaWireReader) -> Result[Vec[KafkaTopicAssignment], Kaf
     if try r.i16() != 0 { return Err(protocol("unsupported Kafka assignment version")) }
     let count = try r.count(false, false)
     let assignments = try OwnedVec[KafkaTopicAssignment].create(count)
-    read_assignments_into(r, assignments.items, count) catch |error| {
+    read_assignments_into(r, assignments.items, count) catch error {
         destroy_kafka_assignments(assignments.items)
         return Err(error)
     }
@@ -578,7 +578,7 @@ fn read_assignments(r: KafkaWireReader) -> Result[Vec[KafkaTopicAssignment], Kaf
 fn read_assignments_into(r: KafkaWireReader, entries: Vec[KafkaTopicAssignment], count: i64) -> Result[void, KafkaError] {
     for index in 0..count {
         let name = try r.string(false)
-        let partitions = read_assigned_partitions(r, name, entries) catch |error| { free_text(name); return Err(error) }
+        let partitions = read_assigned_partitions(r, name, entries) catch error { free_text(name); return Err(error) }
         entries.push(KafkaTopicAssignment { topic: name, partitions: partitions })
     }
     try skip_nullable_bytes(r)
@@ -593,7 +593,7 @@ fn read_assigned_partitions(r: KafkaWireReader, name: String, entries: Vec[Kafka
     let count = try r.count(false, false)
     if count > r.remaining() / 4 { return Err(protocol("truncated Kafka assigned partitions")) }
     let partitions = try OwnedVec[i32].create(count)
-    read_partition_ids(r, partitions.items, count) catch |error| { partitions.items.destroy(); return Err(error) }
+    read_partition_ids(r, partitions.items, count) catch error { partitions.items.destroy(); return Err(error) }
     return Ok(partitions.items)
 }
 

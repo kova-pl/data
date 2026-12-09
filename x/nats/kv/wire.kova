@@ -63,7 +63,7 @@ impl KvWireMessage {
             Some(value) => { value.len() },
             None => { 0 },
         }
-        return byte_len(self.subject) + byte_len(self.reply_to orelse "") +
+        return byte_len(self.subject) + byte_len(self.reply_to ?? "") +
         headers + self.payload.len()
     }
 }
@@ -170,11 +170,11 @@ fn kv_wire_copy(out: ByteBuffer, source: ByteBuffer, first: i64,
     last: i64,
 ) -> Result[void, KvError] {
     if first == last { return Ok(void) }
-    let part = source.slice_owned(first, last) catch |error| {
+    let part = source.slice_owned(first, last) catch error {
         return Err(kv_wire_bytes_error(error))
     }
     defer part.destroy()
-    out.append_bytes(part) catch |error| { return Err(kv_wire_bytes_error(error)) }
+    out.append_bytes(part) catch error { return Err(kv_wire_bytes_error(error)) }
     return Ok(void)
 }
 
@@ -193,8 +193,8 @@ fn kv_wire_header_value(text: String, wanted: String) -> Result[Option[String], 
             if name == wanted_lower {
                 let mut value = ""
                 for j in 1..pair.len() {
-                    if j > 1 { value = value ++ ":" }
-                    value = value ++ trim_ascii(pair.iter_get(j))
+                    if j > 1 { value = value + ":" }
+                    value = value + trim_ascii(pair.iter_get(j))
                 }
                 return Ok(Some(value))
             }
@@ -210,17 +210,17 @@ fn kv_wire_status(text: String) -> i64 {
     let fields = split_vec(lines.iter_get(0), " ")
     defer fields.destroy()
     if fields.len() < 2 || fields.iter_get(0) != "NATS/1.0" { return 0 }
-    return parse_i64(fields.iter_get(1)) orelse 0
+    return parse_i64(fields.iter_get(1)) ?? 0
 }
 
 fn kv_wire_read_header_int(text: String, name: String) -> Result[Option[i64], KvError] {
     let value = try kv_wire_header_value(text, name)
-    let raw = value orelse { return Ok(None) }
-    let parsed = parse_i64(raw) orelse {
-        return Err(KvError.InvalidResponse("invalid " ++ name ++ " header"))
+    let raw = value ?? { return Ok(None) }
+    let parsed = parse_i64(raw) ?? {
+        return Err(KvError.InvalidResponse("invalid " + name + " header"))
     }
     if parsed < 0 {
-        return Err(KvError.InvalidResponse("invalid " ++ name ++ " header"))
+        return Err(KvError.InvalidResponse("invalid " + name + " header"))
     }
     return Ok(Some(parsed))
 }
@@ -228,20 +228,20 @@ fn kv_wire_read_header_int(text: String, name: String) -> Result[Option[i64], Kv
 fn kv_wire_pub_ack(source: String, stream_name: String,
     expected: Option[u64],
 ) -> Result[u64, KvError] {
-    let description = json_get_string(source, "$.error.description") catch |error| {
+    let description = json_get_string(source, "$.error.description") catch error {
         return Err(KvError.Json(error))
     }
     if let Some(message) = description {
-        let code = json_get_i64(source, "$.error.code") catch |error| {
+        let code = json_get_i64(source, "$.error.code") catch error {
             return Err(KvError.Json(error))
         }
-        let err_code = json_get_i64(source, "$.error.err_code") catch |error| {
+        let err_code = json_get_i64(source, "$.error.err_code") catch error {
             return Err(KvError.Json(error))
         }
-        let api_code = code orelse {
+        let api_code = code ?? {
             return Err(KvError.InvalidResponse("JetStream PubAck error is missing code"))
         }
-        let api_err = err_code orelse {
+        let api_err = err_code ?? {
             return Err(KvError.InvalidResponse("JetStream PubAck error is missing err_code"))
         }
         if api_code < 1 || api_err < 0 || message == "" {
@@ -254,19 +254,19 @@ fn kv_wire_pub_ack(source: String, stream_name: String,
         }
         return Err(KvError.Api(api_code, api_err, message))
     }
-    let stream = json_get_string(source, "$.stream") catch |error| {
+    let stream = json_get_string(source, "$.stream") catch error {
         return Err(KvError.Json(error))
     }
-    let sequence = json_get_i64(source, "$.seq") catch |error| {
+    let sequence = json_get_i64(source, "$.seq") catch error {
         return Err(KvError.Json(error))
     }
-    let name = stream orelse {
+    let name = stream ?? {
         return Err(KvError.InvalidResponse("JetStream PubAck is missing stream"))
     }
     if name != stream_name {
         return Err(KvError.InvalidResponse("JetStream PubAck has the wrong stream"))
     }
-    let seq = sequence orelse {
+    let seq = sequence ?? {
         return Err(KvError.InvalidResponse("JetStream PubAck is missing seq"))
     }
     if seq < 1 {
@@ -276,7 +276,7 @@ fn kv_wire_pub_ack(source: String, stream_name: String,
 }
 
 fn kv_wire_parse_headers(headers: ByteBuffer) -> Result[KvHeaderMeta, KvError] {
-    let text = headers.to_str() catch |error| {
+    let text = headers.to_str() catch error {
         return Err(kv_wire_bytes_error(error))
     }
     let mut meta = KvHeaderMeta.create()
@@ -294,17 +294,17 @@ fn kv_wire_parse_headers(headers: ByteBuffer) -> Result[KvHeaderMeta, KvError] {
 fn kv_wire_read_initial_line(stream: TcpStream,
     deadline_ns: i64,
 ) -> Result[String, KvError] {
-    let out = Bytes.owned_with_capacity(0) catch |_| { return Err(KvError.OutOfMemory) }
+    let out = Bytes.owned_with_capacity(0) catch { return Err(KvError.OutOfMemory) }
     defer out.destroy()
     while out.len() <= KV_MAX_CONTROL_LINE {
         try kv_wire_check_deadline(deadline_ns)
         try kv_wire_wait_readable(stream.fd, deadline_ns)
-        let chunk = stream.recv_owned_bytes(32768) catch |error| {
+        let chunk = stream.recv_owned_bytes(32768) catch error {
             return Err(KvError.Network(error))
         }
         defer chunk.destroy()
         if chunk.is_empty() { return Err(KvError.Closed) }
-        out.append_bytes(chunk) catch |error| { return Err(kv_wire_bytes_error(error)) }
+        out.append_bytes(chunk) catch error { return Err(kv_wire_bytes_error(error)) }
         if let Some(newline) = chunk.index_of_byte(10, 0) {
             let consumed = out.len() - chunk.len() + newline + 1
             if consumed != out.len() {
@@ -313,7 +313,7 @@ fn kv_wire_read_initial_line(stream: TcpStream,
             if out.len() < 2 || out.at(out.len() - 2) != Some(13 as u8) {
                 return Err(KvError.Protocol("expected NATS INFO CRLF"))
             }
-            let text = out.to_str() catch |error| { return Err(kv_wire_bytes_error(error)) }
+            let text = out.to_str() catch error { return Err(kv_wire_bytes_error(error)) }
             return Ok(byte_slice(text, 0, out.len() - 2))
         }
     }
@@ -351,11 +351,11 @@ impl KvConnection {
             return Err(KvError.Invalid("invalid NATS connection settings"))
         }
         let deadline = kv_deadline_after_ms(config.request_timeout_ms)
-        let mut stream = TcpStream.connect(host, port) catch |error| {
+        let mut stream = TcpStream.connect(host, port) catch error {
             if error == NetErr.OutOfMemory { return Err(KvError.OutOfMemory) }
             return Err(KvError.Network(error))
         }
-        let info_line = kv_wire_read_initial_line(stream, deadline) catch |error| {
+        let info_line = kv_wire_read_initial_line(stream, deadline) catch error {
             stream.close()
             return Err(error)
         }
@@ -363,7 +363,7 @@ impl KvConnection {
             stream.close()
             return Err(KvError.Protocol("expected initial NATS INFO"))
         }
-        let info = parse_nats_tls_info(byte_slice(info_line, 5, byte_len(info_line))) catch |error| {
+        let info = parse_nats_tls_info(byte_slice(info_line, 5, byte_len(info_line))) catch error {
             stream.close()
             return Err(kv_tls_error(error))
         }
@@ -377,7 +377,7 @@ impl KvConnection {
                     stream.close()
                     return Err(KvError.Protocol("NATS server did not advertise TLS"))
                 }
-                let upgraded = TlsStream.connect(stream, tls_config) catch |error| {
+                let upgraded = TlsStream.connect(stream, tls_config) catch error {
                     stream.close()
                     if error == TlsErr.OutOfMemory { return Err(KvError.OutOfMemory) }
                     return Err(KvError.Tls(NatsTlsError.Tls(error)))
@@ -392,7 +392,7 @@ impl KvConnection {
                 KvTransport.Plain(stream)
             },
         }
-        let pending = Vec[KvWireMessage].try_owned_with_capacity(0) orelse {
+        let pending = Vec[KvWireMessage].try_owned_with_capacity(0) ?? {
             match transport {
                 KvTransport.Plain(value) => { let mut value = value; value.close() },
                 KvTransport.Tls(value) => { let mut value = value; value.abort() },
@@ -413,15 +413,15 @@ impl KvConnection {
                 config.max_pending_bytes
             },
             max_message_bytes: config.max_message_bytes,
-            server_max_payload: info.max_payload orelse 1048576,
+            server_max_payload: info.max_payload ?? 1048576,
             inbox_prefix: "", inbox_sid: 0, next_inbox: 1, next_sid: 1,
             timeout_ms: config.request_timeout_ms, closed: false,
         }
-        connection.handshake(config, info) catch |error| {
+        connection.handshake(config, info) catch error {
             connection.destroy()
             return Err(error)
         }
-        connection.subscribe_inbox() catch |error| {
+        connection.subscribe_inbox() catch error {
             connection.destroy()
             return Err(error)
         }
@@ -431,7 +431,7 @@ impl KvConnection {
     fn handshake(mut self, config: NatsConfig,
         info: NatsTlsInfo,
     ) -> Result[void, KvError] {
-        let connect = nats_tls_connect_line(config, info.headers) catch |error| {
+        let connect = nats_tls_connect_line(config, info.headers) catch error {
             return Err(kv_tls_error(error))
         }
         try self.send_text(connect, kv_deadline_after_ms(self.timeout_ms))
@@ -443,11 +443,11 @@ impl KvConnection {
                 try self.send_text("PONG\r\n", kv_deadline_after_ms(self.timeout_ms))
             } else if line == "+OK" {
             } else if starts_with(line, "INFO ") {
-                let update = parse_nats_tls_info(byte_slice(line, 5, byte_len(line))) catch |error| {
+                let update = parse_nats_tls_info(byte_slice(line, 5, byte_len(line))) catch error {
                     return Err(kv_tls_error(error))
                 }
                 if update.max_payload != None {
-                    self.server_max_payload = update.max_payload orelse self.server_max_payload
+                    self.server_max_payload = update.max_payload ?? self.server_max_payload
                 }
             } else if line == "-ERR" || starts_with(line, "-ERR ") {
                 return Err(KvError.Server(kv_quote_strip(trim_ascii(byte_slice(
@@ -461,9 +461,9 @@ impl KvConnection {
     }
 
     fn subscribe_inbox(mut self) -> Result[void, KvError] {
-        let token = random_hex(16) catch |error| { return Err(KvError.Random(error)) }
-        self.inbox_prefix = "_INBOX." ++ token
-        self.inbox_sid = try self.subscribe(self.inbox_prefix ++ ".*")
+        let token = random_hex(16) catch error { return Err(KvError.Random(error)) }
+        self.inbox_prefix = "_INBOX." + token
+        self.inbox_sid = try self.subscribe(self.inbox_prefix + ".*")
         return Ok(void)
     }
 
@@ -474,18 +474,18 @@ impl KvConnection {
     fn transport_send(self, data: ByteBuffer,
         deadline_ns: i64,
     ) -> Result[void, KvError] {
-        let transport = self.transport orelse { return Err(KvError.Closed) }
+        let transport = self.transport ?? { return Err(KvError.Closed) }
         let mut sent = 0
         while sent < data.len() {
             try kv_wire_check_deadline(deadline_ns)
             let last = if data.len() - sent > 16384 { sent + 16384 } else { data.len() }
-            let part = data.slice_owned(sent, last) catch |error| {
+            let part = data.slice_owned(sent, last) catch error {
                 return Err(kv_wire_bytes_error(error))
             }
             defer part.destroy()
             let count = match transport {
                 KvTransport.Plain(stream) => {
-                    stream.send_bytes(part) catch |error| {
+                    stream.send_bytes(part) catch error {
                         if error == NetErr.OutOfMemory { return Err(KvError.OutOfMemory) }
                         return Err(KvError.Network(error))
                     }
@@ -512,7 +512,7 @@ impl KvConnection {
     }
 
     fn send_text(mut self, text: String, deadline_ns: i64) -> Result[void, KvError] {
-        let data = Bytes.owned_from_str(text) catch |error| {
+        let data = Bytes.owned_from_str(text) catch error {
             return Err(kv_wire_bytes_error(error))
         }
         defer data.destroy()
@@ -530,17 +530,17 @@ impl KvConnection {
             self.chunk = None
         }
         try kv_wire_check_deadline(deadline_ns)
-        let transport = self.transport orelse { return Err(KvError.Closed) }
+        let transport = self.transport ?? { return Err(KvError.Closed) }
         let chunk = match transport {
             KvTransport.Plain(stream) => {
                 try kv_wire_wait_readable(stream.fd, deadline_ns)
-                stream.recv_owned_bytes(32768) catch |error| {
+                stream.recv_owned_bytes(32768) catch error {
                     if error == NetErr.OutOfMemory { return Err(KvError.OutOfMemory) }
                     return Err(KvError.Network(error))
                 }
             },
             KvTransport.Tls(stream) => {
-                let value = Bytes.owned_with_capacity(32768) catch |_| {
+                let value = Bytes.owned_with_capacity(32768) catch {
                     return Err(KvError.OutOfMemory)
                 }
                 let status = unsafe {
@@ -566,12 +566,12 @@ impl KvConnection {
     }
 
     fn read_line(mut self, deadline_ns: i64) -> Result[String, KvError] {
-        let out = Bytes.owned_with_capacity(0) catch |_| { return Err(KvError.OutOfMemory) }
+        let out = Bytes.owned_with_capacity(0) catch { return Err(KvError.OutOfMemory) }
         defer out.destroy()
         let mut abort_on_error = false
         errdefer { if abort_on_error { self.destroy() } }
         while true {
-            let chunk = self.available(deadline_ns) catch |error| {
+            let chunk = self.available(deadline_ns) catch error {
                 match error {
                     KvError.Timeout => {},
                     KvError.Canceled => {},
@@ -580,7 +580,7 @@ impl KvConnection {
                 return Err(error)
             }
             let newline = chunk.index_of_byte(10, self.offset)
-            let last = newline orelse chunk.len()
+            let last = newline ?? chunk.len()
             if last - self.offset > KV_MAX_CONTROL_LINE - out.len() {
                 return Err(KvError.Protocol("NATS control line exceeds limit"))
             }
@@ -592,7 +592,7 @@ impl KvConnection {
                     return Err(KvError.Protocol("expected NATS control line CRLF"))
                 }
                 out.set_len(out.len() - 1)
-                return Ok(out.to_str() catch |error| { return Err(kv_wire_bytes_error(error)) })
+                return Ok(out.to_str() catch error { return Err(kv_wire_bytes_error(error)) })
             }
         }
         return Err(KvError.Protocol("truncated NATS control line"))
@@ -601,9 +601,9 @@ impl KvConnection {
     fn read_bytes(mut self, size: i64,
         deadline_ns: i64,
     ) -> Result[ByteBuffer, KvError] {
-        let out = Bytes.owned_with_capacity(0) catch |_| { return Err(KvError.OutOfMemory) }
+        let out = Bytes.owned_with_capacity(0) catch { return Err(KvError.OutOfMemory) }
         while out.len() < size {
-            let chunk = self.available(deadline_ns) catch |error| {
+            let chunk = self.available(deadline_ns) catch error {
                 out.destroy()
                 return Err(error)
             }
@@ -613,7 +613,7 @@ impl KvConnection {
             } else {
                 chunk.len()
             }
-            kv_wire_copy(out, chunk, self.offset, last) catch |error| {
+            kv_wire_copy(out, chunk, self.offset, last) catch error {
                 out.destroy()
                 return Err(error)
             }
@@ -653,7 +653,7 @@ impl KvConnection {
         }
         if sid <= 0 || !kv_wire_subject(subject, false) || total > self.max_message_bytes ||
             head_size > total || (hmsg && head_size == 0) ||
-            (reply != None && !kv_wire_subject(reply orelse "", false)) {
+            (reply != None && !kv_wire_subject(reply ?? "", false)) {
             return Err(KvError.Protocol("invalid NATS message metadata"))
         }
         let headers: Option[ByteBuffer] = if hmsg {
@@ -661,11 +661,11 @@ impl KvConnection {
         } else {
             None
         }
-        let payload = self.read_bytes(total - head_size, deadline_ns) catch |error| {
+        let payload = self.read_bytes(total - head_size, deadline_ns) catch error {
             if let Some(value) = headers { value.destroy() }
             return Err(error)
         }
-        let terminator = self.read_bytes(2, deadline_ns) catch |error| {
+        let terminator = self.read_bytes(2, deadline_ns) catch error {
             if let Some(value) = headers { value.destroy() }
             payload.destroy()
             return Err(error)
@@ -693,11 +693,11 @@ impl KvConnection {
                 try self.send_text("PONG\r\n", deadline_ns)
             } else if line == "PONG" || line == "+OK" {
             } else if starts_with(line, "INFO ") {
-                let update = parse_nats_tls_info(byte_slice(line, 5, byte_len(line))) catch |error| {
+                let update = parse_nats_tls_info(byte_slice(line, 5, byte_len(line))) catch error {
                     return Err(kv_tls_error(error))
                 }
                 if update.max_payload != None {
-                    self.server_max_payload = update.max_payload orelse self.server_max_payload
+                    self.server_max_payload = update.max_payload ?? self.server_max_payload
                 }
             } else if line == "-ERR" || starts_with(line, "-ERR ") {
                 return Err(KvError.Server(kv_quote_strip(trim_ascii(byte_slice(
@@ -729,7 +729,7 @@ impl KvConnection {
         for i in 0..self.pending.len() {
             let message = self.pending.iter_get(i)
             if message.sid == sid && (subject == None || subject == Some(message.subject)) {
-                let found = self.pending.remove(i) orelse {
+                let found = self.pending.remove(i) ?? {
                     return Err(KvError.Protocol("pending message disappeared"))
                 }
                 self.pending_size -= found.byte_count()
@@ -755,7 +755,7 @@ impl KvConnection {
         if self.next_inbox == 9223372036854775807 {
             return Err(KvError.Invalid("NATS inbox sequence exhausted"))
         }
-        let inbox = self.inbox_prefix ++ "." ++ fmt_i64(self.next_inbox)
+        let inbox = self.inbox_prefix + "." + fmt_i64(self.next_inbox)
         self.next_inbox += 1
         return Ok(inbox)
     }
@@ -767,7 +767,7 @@ impl KvConnection {
         }
         let sid = self.next_sid
         try self.send_text(
-            "SUB " ++ subject ++ " " ++ fmt_i64(sid) ++ "\r\n",
+            "SUB " + subject + " " + fmt_i64(sid) + "\r\n",
             kv_deadline_after_ms(self.timeout_ms),
         )
         self.next_sid = sid + 1
@@ -779,7 +779,7 @@ impl KvConnection {
             return Err(KvError.Invalid("invalid NATS unsubscribe"))
         }
         return self.send_text(
-            "UNSUB " ++ fmt_i64(sid) ++ "\r\n",
+            "UNSUB " + fmt_i64(sid) + "\r\n",
             kv_deadline_after_ms(self.timeout_ms),
         )
     }
@@ -790,7 +790,7 @@ impl KvConnection {
         while index < self.pending.len() {
             let message = self.pending.iter_get(index)
             if message.sid == sid {
-                let removed = self.pending.remove(index) orelse { return }
+                let removed = self.pending.remove(index) ?? { return }
                 self.pending_size -= removed.byte_count()
                 removed.destroy()
             } else {
@@ -819,12 +819,12 @@ impl KvConnection {
         }
         let inbox = try self.new_inbox()
         try self.send_publish(
-            "PUB " ++ subject ++ " " ++ inbox ++ " " ++ fmt_i64(payload.len()) ++ "\r\n",
+            "PUB " + subject + " " + inbox + " " + fmt_i64(payload.len()) + "\r\n",
             None, payload, deadline_ns,
         )
         let reply = try self.take_for(self.inbox_sid, Some(inbox), deadline_ns)
         if let Some(header_block) = reply.headers {
-            let header_meta = kv_wire_parse_headers(header_block) catch |error| {
+            let header_meta = kv_wire_parse_headers(header_block) catch error {
                 reply.destroy()
                 return Err(error)
             }
@@ -850,8 +850,8 @@ impl KvConnection {
             return Err(KvError.Invalid("NATS payload exceeds configured or server limit"))
         }
         try self.send_publish(
-            "HPUB " ++ subject ++ " " ++ inbox ++ " " ++ fmt_i64(header_size) ++
-            " " ++ fmt_i64(total) ++ "\r\n", Some(headers), payload, deadline_ns,
+            "HPUB " + subject + " " + inbox + " " + fmt_i64(header_size) +
+            " " + fmt_i64(total) + "\r\n", Some(headers), payload, deadline_ns,
         )
         let reply = try self.take_for(self.inbox_sid, Some(inbox), deadline_ns)
         defer reply.destroy()
@@ -862,7 +862,7 @@ impl KvConnection {
                 return Err(KvError.Server("JetStream publish rejected"))
             }
         }
-        let text = reply.payload.to_str() catch |error| {
+        let text = reply.payload.to_str() catch error {
             return Err(kv_wire_bytes_error(error))
         }
         return kv_wire_pub_ack(text, stream, expected)
@@ -909,5 +909,5 @@ fn kv_quote_strip(message: String) -> String {
 
 fn kv_deadline_after_ms(milliseconds: i64) -> i64 {
     let now = monotonic_now_ns()
-    return now.checked_add(milliseconds * 1000000) orelse 9223372036854775807
+    return now.checked_add(milliseconds * 1000000) ?? 9223372036854775807
 }

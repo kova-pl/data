@@ -131,7 +131,7 @@ impl KafkaSession {
 
     fn sequence(self, topic: String, partition: i32) -> Result[i32, KafkaError] {
         let mut state = self.state.get()
-        let seqs = state.sequences orelse {
+        let seqs = state.sequences ?? {
             let entries = try OwnedVec[PartitionSequence].create(0)
             state.sequences = Some(entries)
             self.state.set(state)
@@ -142,7 +142,7 @@ impl KafkaSession {
             if entry.topic == topic && entry.partition == partition { return Ok(entry.next) }
         }
         let stable_topic = try own_text(topic)
-        seqs.push(PartitionSequence { topic: stable_topic, partition: partition, next: 0 }) catch |error| {
+        seqs.push(PartitionSequence { topic: stable_topic, partition: partition, next: 0 }) catch error {
             free_text(stable_topic)
             return Err(error)
         }
@@ -151,7 +151,7 @@ impl KafkaSession {
 
     fn advance_sequence(self, batch: PendingBatch) -> void {
         if batch.sequence < 0 { return }
-        let seqs = self.state.get().sequences orelse { return }
+        let seqs = self.state.get().sequences ?? { return }
         let mut i = 0
         while i < seqs.items.len() {
             let entry = seqs.items.iter_get(i)
@@ -172,18 +172,18 @@ impl KafkaSession {
         let producer = if self.idempotent { try self.ensure_producer() } else { KafkaProducerId { id: -1, epoch: -1 } }
         try self.make_batches(records, batches, producer, codec)
         let results = try OwnedVec[KafkaProduceResult].create(batches.items.len())
-        self.write_batches(batches.items, min_version, recover) catch |error| {
+        self.write_batches(batches.items, min_version, recover) catch error {
             results.items.destroy()
             return Err(error)
         }
         for batch_index in 0..batches.items.len() {
             let batch = batches.items.iter_get(batch_index)
-            let ack = batch.result orelse {
+            let ack = batch.result ?? {
                 destroy_kafka_produce_results(results.items)
                 return Err(protocol("missing Kafka Produce acknowledgement"))
             }
             if self.idempotent && ack.error_code == 45 { self.reset_producer() }
-            let name = own_text(ack.topic) catch |error| { destroy_kafka_produce_results(results.items); return Err(error) }
+            let name = own_text(ack.topic) catch error { destroy_kafka_produce_results(results.items); return Err(error) }
             results.items.push(KafkaProduceResult {
                 topic: name, partition: ack.partition, offset: ack.offset, error_code: ack.error_code,
             })
@@ -203,7 +203,7 @@ impl KafkaSession {
             }
             if !found {
                 let pending = try self.make_batch(records, record, producer, codec, timestamp)
-                batches.push(pending) catch |error| { destroy_batch(pending); return Err(error) }
+                batches.push(pending) catch error { destroy_batch(pending); return Err(error) }
             }
         }
         return Ok(void)
@@ -221,7 +221,7 @@ impl KafkaSession {
         let leader = try self.leader(record.topic, record.partition)
         let sequence = if self.idempotent { try self.sequence(record.topic, record.partition) } else { -1 as i32 }
         let batch = try encode_kafka_batch(group.items, codec, producer, sequence, timestamp)
-        let target = leader.copy() catch |error| { batch.destroy(); return Err(error) }
+        let target = leader.copy() catch error { batch.destroy(); return Err(error) }
         return Ok(PendingBatch {
             topic: record.topic, partition: record.partition, leader: target, data: batch,
             count: group.items.len(), sequence: sequence, result: None,
@@ -260,7 +260,7 @@ impl KafkaSession {
     fn send_with_replay(self, batches: Vec[PendingBatch], first: PendingBatch,
                         version: i16, recover: bool) -> Result[void, KafkaError] {
         let request = ProduceRequest { client: self, batches: batches, first: first, version: version }
-        with_transport_retry(request, send_produce, recover && self.idempotent) catch |error| {
+        with_transport_retry(request, send_produce, recover && self.idempotent) catch error {
             if retry_transport(error) {
                 return Err(kafka_error(KafkaErrorKind.AmbiguousDelivery, "Kafka Produce delivery could not be confirmed"))
             }
@@ -320,7 +320,7 @@ impl KafkaSession {
             if version >= 5 { try r.skip(8) }
             if version >= 8 { try skip_produce_errors(r, compact) }
             try r.tags(compact)
-            let index = pending_index(batches, first, partition) orelse {
+            let index = pending_index(batches, first, partition) ?? {
                 return Err(protocol("unexpected Kafka Produce partition"))
             }
             let mut batch = batches.iter_get(index)
@@ -339,7 +339,7 @@ impl KafkaSession {
     }
 
     fn fetch_retry(self, topic: String, partition: i32, offset: i64, bytes: i64, wait: i64) -> Result[KafkaFetchResult, KafkaError] {
-        return Ok(self.fetch_impl(topic, partition, offset, bytes, wait) catch |error| {
+        return Ok(self.fetch_impl(topic, partition, offset, bytes, wait) catch error {
             if !stale_leader(error.code) { return Err(error) }
             try self.refresh_topic(topic)
             return self.fetch_impl(topic, partition, offset, bytes, wait)
@@ -364,7 +364,7 @@ impl KafkaSession {
     }
 
     fn list_offsets_retry(self, topic: String, partition: i32, timestamp: i64) -> Result[KafkaOffset, KafkaError] {
-        return Ok(self.list_offsets_impl(topic, partition, timestamp) catch |error| {
+        return Ok(self.list_offsets_impl(topic, partition, timestamp) catch error {
             if !stale_leader(error.code) { return Err(error) }
             try self.refresh_topic(topic)
             return self.list_offsets_impl(topic, partition, timestamp)
@@ -384,7 +384,7 @@ impl KafkaSession {
 
 fn with_transport_retry[C, T](request: C, send: fn(C) -> Result[T, KafkaError],
                                recover: bool) -> Result[T, KafkaError] {
-    return Ok(send(request) catch |error| {
+    return Ok(send(request) catch error {
         if recover && retry_transport(error) { return send(request) }
         return Err(error)
     })

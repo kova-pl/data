@@ -28,23 +28,23 @@ impl StreamSocket {
 
     fn recv(self, max_bytes: i64) -> Result[ByteBuffer, StreamError] {
         if let Some(tls) = self.tls {
-            return Ok(tls.recv_owned_bytes(max_bytes) catch |e| { return Err(StreamError.Tls(e)) })
+            return Ok(tls.recv_owned_bytes(max_bytes) catch e { return Err(StreamError.Tls(e)) })
         }
-        return Ok(self.tcp.recv_owned_bytes(max_bytes) catch |e| { return Err(StreamError.Network(e)) })
+        return Ok(self.tcp.recv_owned_bytes(max_bytes) catch e { return Err(StreamError.Network(e)) })
     }
 
     fn send(self, data: ByteBuffer) -> Result[void, StreamError] {
         let mut offset = 0
         while offset < data.len() {
             let end = if data.len() - offset > 65536 { offset + 65536 } else { data.len() }
-            let chunk = data.slice_owned(offset, end) catch |e| { return Err(StreamError.Bytes(e)) }
+            let chunk = data.slice_owned(offset, end) catch e { return Err(StreamError.Bytes(e)) }
             defer chunk.destroy()
             let count = match self.tls {
                 Some(tls) => {
-                    tls.send_bytes(chunk) catch |e| { return Err(StreamError.Tls(e)) }
+                    tls.send_bytes(chunk) catch e { return Err(StreamError.Tls(e)) }
                 },
                 None => {
-                    self.tcp.send_bytes(chunk) catch |e| { return Err(StreamError.Network(e)) }
+                    self.tcp.send_bytes(chunk) catch e { return Err(StreamError.Network(e)) }
                 },
             }
             if count <= 0 { return Err(StreamError.Protocol("HTTP write made no progress")) }
@@ -112,7 +112,7 @@ impl StreamHttpReader {
                 return Err(StreamError.Protocol("truncated HTTP line"))
             }
             let newline = chunk.index_of_byte(10, start)
-            let end = newline orelse chunk.len()
+            let end = newline ?? chunk.len()
             if end - start > 65536 - out.len() {
                 return Err(StreamError.Protocol("HTTP line exceeds limit"))
             }
@@ -123,7 +123,7 @@ impl StreamHttpReader {
                     return Err(StreamError.Protocol("expected HTTP CRLF"))
                 }
                 out.set_len(out.len() - 1)
-                return Ok(out.to_str() catch |e| { return Err(StreamError.Bytes(e)) })
+                return Ok(out.to_str() catch e { return Err(StreamError.Bytes(e)) })
             }
         }
         return Err(StreamError.Protocol("truncated HTTP line"))
@@ -177,7 +177,7 @@ impl StreamHttpReader {
         while true {
             let line = try self.line()
             if line == "" { return Ok(headers) }
-            let colon = find_byte_offset(line, ":", 0) orelse {
+            let colon = find_byte_offset(line, ":", 0) ?? {
                 return Err(StreamError.Protocol("invalid HTTP field"))
             }
             if colon == 0 || byte_len(line) + byte_len(headers) > max_bytes ||
@@ -192,7 +192,7 @@ impl StreamHttpReader {
             if name == "content-range" && stream_header_value(headers, name) != None {
                 return Err(StreamError.Protocol("duplicate Content-Range"))
             }
-            headers = headers ++ line ++ "\r\n"
+            headers = headers + line + "\r\n"
         }
         return Err(StreamError.Protocol("missing HTTP fields"))
     }
@@ -200,7 +200,7 @@ impl StreamHttpReader {
     fn chunked(mut self, out: ByteBuffer, limit: i64) -> Result[void, StreamError] {
         while true {
             let line = try self.line()
-            let semicolon = find_byte_offset(line, ";", 0) orelse byte_len(line)
+            let semicolon = find_byte_offset(line, ";", 0) ?? byte_len(line)
             let size = try stream_unsigned_number(byte_slice(line, 0, semicolon), 16)
             if size == 0 {
                 let _trailers = try self.headers(65536)
@@ -233,7 +233,7 @@ impl StreamHttpReader {
             if status < 200 { continue }
             let out = try stream_bytes(0)
             let limit = if status >= 200 && status < 300 { success_limit } else { error_limit }
-            self.response_body(out, headers, status, limit) catch |e| {
+            self.response_body(out, headers, status, limit) catch e {
                 out.destroy()
                 return Err(e)
             }
@@ -276,23 +276,23 @@ fn stream_http_get_range(raw_url: String, start: i64, end: i64, etag: String,
     if stream_has_newline(etag) {
         return Err(StreamError.Invalid("invalid object ETag"))
     }
-    let url = Url.parse(raw_url) catch |_| {
+    let url = Url.parse(raw_url) catch {
         return Err(StreamError.Invalid("invalid presigned S3 URL"))
     }
     if (url.scheme != "http" && url.scheme != "https") || url.host == "" ||
     url.username != "" || url.password != None || url.fragment != None {
         return Err(StreamError.Invalid("unsupported presigned S3 URL"))
     }
-    let port = url.effective_port() orelse {
+    let port = url.effective_port() ?? {
         return Err(StreamError.Invalid("invalid S3 URL port"))
     }
     if stream_cancel_requested(cancel) { return Err(StreamError.Canceled) }
     let mut tcp = TcpStream.connect(
         url.host,
         port,
-    ) catch |e| { return Err(StreamError.Network(e)) }
+    ) catch e { return Err(StreamError.Network(e)) }
     let tls: Option[TlsStream] = if url.scheme == "https" {
-        let mut config = tls_config orelse TlsClientConfig.create(url.host)
+        let mut config = tls_config ?? TlsClientConfig.create(url.host)
         if config.hostname == "" { config.hostname = url.host }
         match TlsStream.connect(tcp, config) {
             Ok(stream) => { Some(stream) },
@@ -308,11 +308,11 @@ fn stream_http_get_range(raw_url: String, start: i64, end: i64, etag: String,
     let mut reader = StreamHttpReader { socket: socket, chunk: None, offset: 0, cancel: cancel }
     defer reader.close()
     if stream_cancel_requested(cancel) { return Err(StreamError.Canceled) }
-    let request = "GET " ++ url.request_target() ++ " HTTP/1.1\r\nHost: " ++ url.authority() ++
-    "\r\nAccept-Encoding: identity\r\nRange: bytes=" ++ fmt_i64(start) ++ "-" ++ fmt_i64(end) ++
-    (if etag == "" { "" } else { "\r\nIf-Match: " ++ etag }) ++
+    let request = "GET " + url.request_target() + " HTTP/1.1\r\nHost: " + url.authority() +
+    "\r\nAccept-Encoding: identity\r\nRange: bytes=" + fmt_i64(start) + "-" + fmt_i64(end) +
+    (if etag == "" { "" } else { "\r\nIf-Match: " + etag }) +
     "\r\nConnection: close\r\n\r\n"
-    let wire = Bytes.owned_from_str(request) catch |e| { return Err(StreamError.Bytes(e)) }
+    let wire = Bytes.owned_from_str(request) catch e { return Err(StreamError.Bytes(e)) }
     defer wire.destroy()
     try reader.socket.send(wire)
     let count = end - start + 1
@@ -322,12 +322,12 @@ fn stream_http_get_range(raw_url: String, start: i64, end: i64, etag: String,
 fn stream_validate_content_range(value: Option[String], start: i64, end: i64,
     total: i64,
 ) -> Result[void, StreamError] {
-    let field = value orelse { return Err(StreamError.Protocol("missing Content-Range")) }
+    let field = value ?? { return Err(StreamError.Protocol("missing Content-Range")) }
     let invalid = StreamError.Protocol("invalid Content-Range")
-    let (unit, range) = split_once(field, " ") orelse { return Err(invalid) }
+    let (unit, range) = split_once(field, " ") ?? { return Err(invalid) }
     if to_lower(unit) != "bytes" { return Err(invalid) }
-    let (bounds, size) = split_once(range, "/") orelse { return Err(invalid) }
-    let (first, last) = split_once(bounds, "-") orelse { return Err(invalid) }
+    let (bounds, size) = split_once(range, "/") ?? { return Err(invalid) }
+    let (first, last) = split_once(bounds, "-") ?? { return Err(invalid) }
     let actual_start = try stream_unsigned_number(first, 10)
     let actual_end = try stream_unsigned_number(last, 10)
     let actual_total = try stream_unsigned_number(size, 10)
@@ -338,7 +338,7 @@ fn stream_validate_content_range(value: Option[String], start: i64, end: i64,
 }
 
 fn stream_bytes(capacity: i64) -> Result[ByteBuffer, StreamError] {
-    return Ok(Bytes.owned_with_capacity(capacity) catch |e| { return Err(StreamError.Bytes(e)) })
+    return Ok(Bytes.owned_with_capacity(capacity) catch e { return Err(StreamError.Bytes(e)) })
 }
 
 fn stream_append_range(
@@ -348,9 +348,9 @@ fn stream_append_range(
     end: i64,
 ) -> Result[void, StreamError] {
     if start == end { return Ok(void) }
-    let part = data.slice_owned(start, end) catch |e| { return Err(StreamError.Bytes(e)) }
+    let part = data.slice_owned(start, end) catch e { return Err(StreamError.Bytes(e)) }
     defer part.destroy()
-    out.append_bytes(part) catch |e| { return Err(StreamError.Bytes(e)) }
+    out.append_bytes(part) catch e { return Err(StreamError.Bytes(e)) }
     return Ok(void)
 }
 
@@ -387,9 +387,9 @@ fn stream_http_token(text: String) -> bool {
 fn stream_header_value(headers: String, name: String) -> Option[String] {
     let mut start = 0
     while start < byte_len(headers) {
-        let end = find_byte_offset(headers, "\r\n", start) orelse byte_len(headers)
+        let end = find_byte_offset(headers, "\r\n", start) ?? byte_len(headers)
         let line = byte_slice(headers, start, end)
-        let colon = find_byte_offset(line, ":", 0) orelse {
+        let colon = find_byte_offset(line, ":", 0) ?? {
             start = end + 2
             continue
         }

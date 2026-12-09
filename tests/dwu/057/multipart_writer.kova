@@ -26,14 +26,14 @@ fn require(ok: bool, label: String) -> void {
 }
 
 fn own (text: String) -> ByteBuffer {
-    return Bytes.owned_from_str(text) catch |_| {
+    return Bytes.owned_from_str(text) catch {
         require(false, "fixture allocation")
         return own ("")
     }
 }
 
 fn payload(length: i64) -> Result[ByteBuffer, StreamError] {
-    let data = Bytes.owned_with_capacity(length) catch |e| { return Err(StreamError.Bytes(e)) }
+    let data = Bytes.owned_with_capacity(length) catch e { return Err(StreamError.Bytes(e)) }
     data.set_len(length)
     return Ok(data)
 }
@@ -44,7 +44,7 @@ fn receive(stream: TcpStream, out: ByteBuffer, count: i64) -> Result[void, NetEr
         let chunk = try stream.recv_owned_bytes(if remaining < 65536 { remaining } else { 65536 })
         defer chunk.destroy()
         if chunk.is_empty() { return Err(NetErr.IoFailed) }
-        out.append_bytes(chunk) catch |_| { return Err(NetErr.OutOfMemory) }
+        out.append_bytes(chunk) catch { return Err(NetErr.OutOfMemory) }
     }
     return Ok(void)
 }
@@ -53,7 +53,7 @@ fn read_head(stream: TcpStream) -> Result[String, NetErr] {
     let out = own ("")
     defer out.destroy()
     while true {
-        let text = out.to_str() catch |_| { return Err(NetErr.IoFailed) }
+        let text = out.to_str() catch { return Err(NetErr.IoFailed) }
         if find_byte_offset(text, "\r\n\r\n", 0) != None {
             return Ok(text)
         }
@@ -79,19 +79,19 @@ fn respond(
     headers: String,
     body: String,
 ) -> Result[void, NetErr] {
-    return send_text(stream, "HTTP/1.1 " ++ status ++ "\r\n" ++ headers ++ "Content-Length: " ++
-        fmt_i64(byte_len(body)) ++ "\r\nConnection: close\r\n\r\n" ++ body,
+    return send_text(stream, "HTTP/1.1 " + status + "\r\n" + headers + "Content-Length: " +
+        fmt_i64(byte_len(body)) + "\r\nConnection: close\r\n\r\n" + body,
     )
 }
 
 fn field(headers: String, name: String) -> String {
-    return header_value(headers, name) orelse ""
+    return header_value(headers, name) ?? ""
 }
 
 fn serve(mode: i64, port: Channel, token: CancelToken) -> Result[void, NetErr] {
     let mut listener = try tcp_listen_loopback()
     defer listener.close()
-    port.send(listener.port) catch |_| { return Err(NetErr.IoFailed) }
+    port.send(listener.port) catch { return Err(NetErr.IoFailed) }
     let count = match mode {
         0 => 5,
         1 => 7,
@@ -103,15 +103,15 @@ fn serve(mode: i64, port: Channel, token: CancelToken) -> Result[void, NetErr] {
         let mut stream = try listener.accept()
         defer stream.close()
         let head = try read_head(stream)
-        let first_end = find_byte_offset(head, "\r\n", 0) orelse { return Err(NetErr.IoFailed) }
-        let (method, rest) = split_once(byte_slice(head, 0, first_end), " ") orelse {
+        let first_end = find_byte_offset(head, "\r\n", 0) ?? { return Err(NetErr.IoFailed) }
+        let (method, rest) = split_once(byte_slice(head, 0, first_end), " ") ?? {
             return Err(NetErr.IoFailed)
         }
-        let (target, _version) = split_once(rest, " ") orelse { return Err(NetErr.IoFailed) }
+        let (target, _version) = split_once(rest, " ") ?? { return Err(NetErr.IoFailed) }
         let headers = byte_slice(head, first_end + 2, byte_len(head))
         let body = own ("")
         defer body.destroy()
-        try receive(stream, body, parse_i64(field(headers, "content-length")) orelse 0)
+        try receive(stream, body, parse_i64(field(headers, "content-length")) ?? 0)
 
         if index == 0 {
             require(
@@ -152,13 +152,13 @@ fn serve(mode: i64, port: Channel, token: CancelToken) -> Result[void, NetErr] {
                 continue
             }
             let expected_part = if mode == 0 { index } else { 1 }
-            require(find_byte_offset(target, "partNumber=" ++ fmt_i64(expected_part), 0) != None,
+            require(find_byte_offset(target, "partNumber=" + fmt_i64(expected_part), 0) != None,
                 "part sequence",
             )
             let expected_size = if mode == 0 && index == 3 { 1 } else { PART_SIZE }
             require(body.len() == expected_size, "part size")
             if mode == 4 { token.cancel() }
-            try respond(stream, "200 OK", "ETag: \"p" ++ fmt_i64(expected_part) ++ "\"\r\n", "")
+            try respond(stream, "200 OK", "ETag: \"p" + fmt_i64(expected_part) + "\"\r\n", "")
             continue
         }
 
@@ -166,7 +166,7 @@ fn serve(mode: i64, port: Channel, token: CancelToken) -> Result[void, NetErr] {
             method == "POST" && find_byte_offset(target, "uploadId=up", 0) != None,
             "complete multipart",
         )
-        let body_text = body.to_str() catch |_| { return Err(NetErr.IoFailed) }
+        let body_text = body.to_str() catch { return Err(NetErr.IoFailed) }
         require(find_byte_offset(body_text, "<PartNumber>1</PartNumber>", 0) != None &&
             find_byte_offset(body_text, "<ETag>\"p1\"</ETag>", 0) != None, "first complete part",
         )
@@ -176,7 +176,7 @@ fn serve(mode: i64, port: Channel, token: CancelToken) -> Result[void, NetErr] {
             )
         }
         try respond(stream, "200 OK", "",
-            "<CompleteMultipartUploadResult><Location>mock://bucket/key</Location><Bucket>bucket</Bucket>" ++
+            "<CompleteMultipartUploadResult><Location>mock://bucket/key</Location><Bucket>bucket</Bucket>" +
             "<Key>key</Key><ETag>\"complete\"</ETag></CompleteMultipartUploadResult>",
         )
     }
@@ -185,11 +185,11 @@ fn serve(mode: i64, port: Channel, token: CancelToken) -> Result[void, NetErr] {
 
 fn keel_vthread_entry(entry: i64, arg: i64) -> void {
     let fixture = unsafe { ptr_load[WriterFixture](arg, 0) }
-    let port = Channel.from_task_arg(fixture.port_arg) orelse {
+    let port = Channel.from_task_arg(fixture.port_arg) ?? {
         require(false, "writer channel")
         return
     }
-    serve(entry, port, fixture.token) catch |_| { require(false, "writer mock I/O") }
+    serve(entry, port, fixture.token) catch { require(false, "writer mock I/O") }
 }
 
 fn writer_client(
@@ -197,9 +197,9 @@ fn writer_client(
     config: WriterConfig,
     cancel: Option[CancelToken],
 ) -> Result[Writer, StreamError] {
-    let client = S3Client.create(S3Config.create("http://127.0.0.1:" ++ fmt_i64(port),
+    let client = S3Client.create(S3Config.create("http://127.0.0.1:" + fmt_i64(port),
         "us-east-1", "access", "secret",
-    )) catch |_| {
+    )) catch {
         return Err(StreamError.Invalid("writer client"))
     }
     return match cancel {
@@ -243,7 +243,7 @@ fn test_success(port: i64, token: CancelToken) -> Result[void, StreamError] {
         "writer credit window",
     )
     require(first.yielded_parts == 2 && !first.stalled, "writer yielded parts")
-    let tail = data.slice(window, window + 1) catch |e| { return Err(StreamError.Bytes(e)) }
+    let tail = data.slice(window, window + 1) catch e { return Err(StreamError.Bytes(e)) }
     defer tail.destroy()
     let second = try writer.write(tail)
     require(second.accepted == 1 && second.remaining == 0 && second.credit == window - 1, "writer tail")
@@ -372,7 +372,7 @@ fn test_cancel(port: i64, token: CancelToken) -> Result[void, StreamError] {
 }
 
 fn test_cancel_during_create(port: i64, token: CancelToken) -> Result[void, StreamError] {
-    let writer = writer_client(port, writer_config(), Some(token)) catch |e| {
+    let writer = writer_client(port, writer_config(), Some(token)) catch e {
         return match e {
             StreamError.Canceled => Ok(void),
             _ => Err(e),
@@ -416,13 +416,13 @@ fn run_case(manager: TaskMgr, mode: i64) -> Result[void, StreamError] {
     let deadline_ns = monotonic_now_ns() + 5000000000
     let scope = TaskScope.create(manager, deadline_ns)
     defer scope.destroy()
-    scope.spawn(mode, address) catch |_| {
+    scope.spawn(mode, address) catch {
         return Err(StreamError.Invalid("spawn writer mock"))
     }
     let remaining_ms = (deadline_ns - monotonic_now_ns() + 999999) / 1000000
     let timeout_ms = if remaining_ms > 0 { remaining_ms } else { 0 }
     let ready = select {
-        recv(port) => |received| match received {
+        received = recv(port) => match received {
             Ok(value) => value,
             Err(_) => { return Err(StreamError.Invalid("writer mock port")) },
         },
@@ -448,7 +448,7 @@ fn main() -> i64 {
     let manager = TaskMgr.isolated(1, 2)
     defer manager.destroy()
     for mode in 0..5 {
-        run_case(manager, mode) catch |_| { return mode + 1 }
+        run_case(manager, mode) catch { return mode + 1 }
     }
     println("DWU 057 multipart writer PASS")
     return 0

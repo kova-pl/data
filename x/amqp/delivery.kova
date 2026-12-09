@@ -51,8 +51,8 @@ impl AmqpIncoming {
     }
 
     fn take_delivery(self, channel: u16) -> Result[AmqpDelivery, AmqpError] {
-        let content = self.content orelse { self.destroy(); return Err(AmqpError.Protocol("missing AMQP content header")) }
-        let delivery = read_amqp_delivery(channel, self.method, content) catch |e| { self.destroy(); return Err(e) }
+        let content = self.content ?? { self.destroy(); return Err(AmqpError.Protocol("missing AMQP content header")) }
+        let delivery = read_amqp_delivery(channel, self.method, content) catch e { self.destroy(); return Err(e) }
         let method = self.method
         let header = content.header
         method.destroy()
@@ -78,7 +78,7 @@ impl AmqpEvent {
 }
 
 fn amqp_clone(bytes: ByteBuffer) -> Result[ByteBuffer, AmqpError] {
-    return Ok(bytes.slice_owned(0, bytes.len()) catch |e| { return Err(AmqpError.Bytes(e)) })
+    return Ok(bytes.slice_owned(0, bytes.len()) catch e { return Err(AmqpError.Bytes(e)) })
 }
 
 fn read_amqp_content_header(data: ByteBuffer) -> Result[u64, AmqpError] {
@@ -146,7 +146,7 @@ impl AmqpClient {
         let size = frame.payload.len()
         if size > self.max_pending_bytes - self.pending_bytes { return Err(AmqpError.DeliveryLimit) }
         let data = try amqp_clone(frame.payload)
-        self.push_event(AmqpEvent.ConsumerCancel(frame.channel, data)) catch |e| {
+        self.push_event(AmqpEvent.ConsumerCancel(frame.channel, data)) catch e {
             data.destroy()
             return Err(e)
         }
@@ -168,7 +168,7 @@ impl AmqpClient {
         }
         if frame.is_method(60, 30) { return self.consumer_cancel(frame) }
         if frame.kind != 2 && frame.kind != 3 { return Err(AmqpError.Protocol("unexpected AMQP channel method")) }
-        let mut incoming = channel.incoming orelse { return Err(AmqpError.Protocol("AMQP content arrived without Basic.Deliver")) }
+        let mut incoming = channel.incoming ?? { return Err(AmqpError.Protocol("AMQP content arrived without Basic.Deliver")) }
         if frame.kind == 2 {
             if incoming.content != None { return Err(AmqpError.Protocol("duplicate AMQP content header")) }
             let size = try read_amqp_content_header(frame.payload)
@@ -179,19 +179,19 @@ impl AmqpClient {
                 return Err(AmqpError.DeliveryLimit)
             }
             let header = try amqp_clone(frame.payload)
-            let body = amqp_buffer(0) catch |e| { header.destroy(); return Err(e) }
+            let body = amqp_buffer(0) catch e { header.destroy(); return Err(e) }
             incoming.content = Some(AmqpContent { header: header, body: body, size: size as i64 })
             channel.incoming = Some(incoming)
             self.channels.set(index, channel)
             self.pending_bytes += header_size + size as i64
         } else {
-            let content = incoming.content orelse { return Err(AmqpError.Protocol("AMQP body arrived without content header")) }
+            let content = incoming.content ?? { return Err(AmqpError.Protocol("AMQP body arrived without content header")) }
             if frame.payload.is_empty() || frame.payload.len() > content.size - content.body.len() {
                 return Err(AmqpError.Protocol("AMQP body length disagrees with content header"))
             }
             try amqp_append(content.body, frame.payload)
         }
-        let content = incoming.content orelse { return Err(AmqpError.Protocol("missing AMQP content header")) }
+        let content = incoming.content ?? { return Err(AmqpError.Protocol("missing AMQP content header")) }
         if content.body.len() == content.size {
             try self.push_event(AmqpEvent.Delivery(frame.channel, incoming))
             channel.incoming = None
@@ -206,7 +206,7 @@ impl AmqpClient {
             defer frame.destroy()
             try self.dispatch(frame, None)
         }
-        let event = self.pending.remove(0) orelse { return Err(AmqpError.Protocol("missing AMQP event")) }
+        let event = self.pending.remove(0) ?? { return Err(AmqpError.Protocol("missing AMQP event")) }
         match event {
             AmqpEvent.Delivery(channel, incoming) => {
                 try self.release_pending(incoming.byte_count())

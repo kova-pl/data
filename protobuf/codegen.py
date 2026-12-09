@@ -343,7 +343,7 @@ class Generator:
                 out.line()
                 with out.block("pub fn marshal(self) -> Result[ByteBuffer, ProtoError]"):
                     out.line("let out = try WireWriter.create()")
-                    with out.block("self.write_message(out, 0) catch |error|"):
+                    with out.block("self.write_message(out, 0) catch error"):
                         out.line("out.destroy()")
                         out.line("return Err(error)")
                     out.line("return Ok(out.buffer())")

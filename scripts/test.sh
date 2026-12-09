@@ -45,7 +45,7 @@ PY
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 issue_dir=tests/issues/002_sql_row
-scratch=$(mktemp -d "$repo/.kova-test.XXXXXX")
+scratch=$(mktemp -d "${TMPDIR:-$repo}/.kova-test.XXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 
 mkdir "$scratch/project" "$scratch/tmp"
@@ -61,17 +61,20 @@ export KOVA_GLOBAL_CACHE_DIR="$scratch/global-cache"
 export KEEL_CACHE_DIR="$scratch/cache"
 export KEEL_LOCAL_CACHE_DIR="$scratch/local-cache"
 export KEEL_GLOBAL_CACHE_DIR="$scratch/global-cache"
-
-for model_source in "$issue_dir"/*.kova.in; do
-    printf 'Deriving SQL row models from %s\n' "$model_source"
-    python3 x/sql/derive_sql_row.py "$model_source" "${model_source%.in}" --kova "$kova_bin"
-done
+export KEEL_CGU_COUNT=1
 
 # Stage .keel module aliases in temporary scratch until Stage-1 loader resolves .kova imports directly.
 while IFS= read -r -d '' src; do
     compat="${src%.kova}.keel"
     [[ -e "$compat" ]] || cp "$src" "$compat"
 done < <(find "$scratch/project" -type f -name '*.kova' ! -name 'mod.kova' -print0)
+
+for model_source in "$issue_dir"/*.kova.in; do
+    printf 'Deriving SQL row models from %s\n' "$model_source"
+    derived="${model_source%.in}"
+    python3 x/sql/derive_sql_row.py "$model_source" "$derived" --kova "$kova_bin"
+    cp "$derived" "${derived%.kova}.keel"
+done
 
 printf 'Building x/sql with mod.kova\n'
 "$kova_bin" build x/sql -o "$scratch/libsql.a"
@@ -83,11 +86,17 @@ printf 'PASS x/sqlite native build\n'
 
 printf '\nBuilding tests/test_rt_sqlite.cpp\n'
 native_libs=(-pthread)
+kova_libc_flags=()
 if [[ $(uname -s) == Linux ]]; then
     native_libs+=(-ldl -lm)
+    kova_libc_flags+=(--libc=gnu)
+fi
+runtime_extra=()
+if [[ -f "$(dirname "$runtime_lib")/libkova_rt_core.a" ]]; then
+    runtime_extra+=("$(dirname "$runtime_lib")/libkova_rt_core.a" "$runtime_lib")
 fi
 "$cxx_bin" -std=c++17 -O2 tests/test_rt_sqlite.cpp \
-    "$scratch/libsqlite.a" "$runtime_lib" "${native_libs[@]}" \
+    "$scratch/libsqlite.a" "$runtime_lib" "${runtime_extra[@]}" "${native_libs[@]}" \
     -o "$scratch/test_rt_sqlite"
 printf 'Running tests/test_rt_sqlite.cpp\n'
 "$scratch/test_rt_sqlite"
@@ -96,18 +105,18 @@ printf 'PASS tests/test_rt_sqlite.cpp\n'
 printf '\nRunning obs sketch tests\n'
 for sketch_test in latency_histogram_test hyperloglog_test integration_test; do
     printf '\nRunning %s (normal)\n' "$sketch_test"
-    "$kova_bin" test "tests/obs_sketches/$sketch_test.kova"
+    "$kova_bin" test "${kova_libc_flags[@]}" "tests/obs_sketches/$sketch_test.kova"
     printf 'PASS %s (normal)\n' "$sketch_test"
 
     printf '\nRunning %s (--sanitize=mem)\n' "$sketch_test"
-    "$kova_bin" test "tests/obs_sketches/$sketch_test.kova" --sanitize=mem
+    "$kova_bin" test "${kova_libc_flags[@]}" "tests/obs_sketches/$sketch_test.kova" --sanitize=mem
     printf 'PASS %s (--sanitize=mem)\n' "$sketch_test"
 done
 
 run_fixture() {
     local name=$1
     printf '\nRunning %s\n' "$name"
-    "$kova_bin" run "tests/fixtures/$name.kova"
+    "$kova_bin" run "${kova_libc_flags[@]}" "tests/fixtures/$name.kova"
     printf 'PASS %s\n' "$name"
 }
 
@@ -134,13 +143,13 @@ run_fixture x_nats_amqp_demo
 
 issue_tests=0
 for fixture in "$issue_dir"/*.kova; do
-    if ! grep -qE '^[[:space:]]*test[[:space:]]' "$fixture"; then
+    if ! grep -qE '^[[:space:]]*(@test[[:space:]]*\(|test[[:space:]])' "$fixture"; then
         continue
     fi
     printf '\nRunning %s\n' "$fixture"
-    "$kova_bin" test "$fixture"
+    "$kova_bin" test "${kova_libc_flags[@]}" "$fixture"
     printf 'Running %s with memory sanitizer\n' "$fixture"
-    "$kova_bin" test "$fixture" --sanitize=mem
+    "$kova_bin" test "${kova_libc_flags[@]}" "$fixture" --sanitize=mem
     issue_tests=$((issue_tests + 1))
 done
 if [[ $issue_tests -eq 0 ]]; then

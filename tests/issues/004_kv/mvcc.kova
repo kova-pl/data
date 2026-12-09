@@ -5,8 +5,8 @@ import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
 import x.kv.{Database, KvErr, PAGE_SIZE}
 
 fn byte_buffer(byte: i64) -> Result[ByteBuffer, KvErr] {
-    let buffer = Bytes.owned_with_capacity(1) catch |_| { return Err(KvErr.OutOfMemory) }
-    buffer.push_byte(byte as u8) catch |_| {
+    let buffer = Bytes.owned_with_capacity(1) catch { return Err(KvErr.OutOfMemory) }
+    buffer.push_byte(byte as u8) catch {
         buffer.destroy()
         return Err(KvErr.OutOfMemory)
     }
@@ -25,17 +25,17 @@ fn publish(db: Database, epoch: i64) -> Result[void, KvErr] {
 }
 
 fn file_pages(fs: OsFs, path: String) -> Result[i64, KvErr] {
-    let data = fs.read_bytes(path, 65536) catch |_| { return Err(KvErr.Io) }
+    let data = fs.read_bytes(path, 65536) catch { return Err(KvErr.Io) }
     defer data.destroy()
     assert_eq(data.len() % PAGE_SIZE, 0)
     return Ok(data.len() / PAGE_SIZE)
 }
 
 fn check_value(value: Option[ByteBuffer], epoch: i64) -> Result[void, KvErr] {
-    let actual = value orelse { return Err(KvErr.Corrupt) }
+    let actual = value ?? { return Err(KvErr.Corrupt) }
     defer actual.destroy()
     assert_eq(actual.len(), 1)
-    assert_eq((actual.at(0) orelse 0) as i64, epoch)
+    assert_eq((actual.at(0) ?? 0) as i64, epoch)
     return Ok(void)
 }
 
@@ -46,35 +46,35 @@ fn hold_snapshot(db: Database, epoch: i64, ready: Completion, release: Completio
     assert_eq(snapshot.root_tx_id(), epoch)
     try check_value(try snapshot.get(key), epoch)
     ready.complete()
-    release.wait_until(deadline) catch |_| { return Err(KvErr.Busy) }
+    release.wait_until(deadline) catch { return Err(KvErr.Busy) }
     assert_eq(snapshot.root_tx_id(), epoch)
     try check_value(try snapshot.get(key), epoch)
     using let rows = try snapshot.scan_range(None, None)
     assert_eq(rows.len(), 1)
-    let row = rows.get(0) orelse { return Err(KvErr.Corrupt) }
+    let row = rows.get(0) ?? { return Err(KvErr.Corrupt) }
     assert(row.key.eq(key))
-    assert_eq((row.value.at(0) orelse 0) as i64, epoch)
+    assert_eq((row.value.at(0) ?? 0) as i64, epoch)
     return Ok(void)
 }
 
 fn start_reader(scope: TaskScope, db: Database, epoch: i64,
     ready: Completion, release: Completion, deadline: i64) -> Result[void, KvErr] {
     scope.spawn(move || {
-        hold_snapshot(db, epoch, ready, release, deadline) catch |_| {
+        hold_snapshot(db, epoch, ready, release, deadline) catch {
             assert_msg(false, "reader fiber failed")
         }
-    }) catch |_| { return Err(KvErr.Busy) }
-    ready.wait_until(deadline) catch |_| { return Err(KvErr.Busy) }
+    }) catch { return Err(KvErr.Busy) }
+    ready.wait_until(deadline) catch { return Err(KvErr.Busy) }
     return Ok(void)
 }
 
 fn concurrent_reuse() -> Result[void, KvErr] {
-    let fs = OsFs.open(".") catch |_| { return Err(KvErr.Io) }
+    let fs = OsFs.open(".") catch { return Err(KvErr.Io) }
     defer fs.destroy()
-    let dir = fs.temp_dir() catch |_| { return Err(KvErr.Io) }
-    defer { fs.remove(dir) catch |_| {} }
-    let path = dir ++ "/store"
-    defer { fs.remove(path) catch |_| {} }
+    let dir = fs.temp_dir() catch { return Err(KvErr.Io) }
+    defer { fs.remove(dir) catch {} }
+    let path = dir + "/store"
+    defer { fs.remove(path) catch {} }
     {
         let db = try Database.open(path)
         defer db.destroy()
@@ -139,11 +139,12 @@ fn concurrent_reuse() -> Result[void, KvErr] {
     return Ok(void)
 }
 
-test "concurrent fibers pin old roots and retired pages are reused after the epoch boundary" {
-    concurrent_reuse() catch |_| { assert_msg(false, "concurrent reclamation failed") }
+@test("concurrent fibers pin old roots and retired pages are reused after the epoch boundary")
+fn __test_tests_issues_004_kv_mvcc_0_19() -> void {
+    concurrent_reuse() catch { assert_msg(false, "concurrent reclamation failed") }
 }
 
 fn main() -> void {
-    concurrent_reuse() catch |_| { assert_msg(false, "concurrent reclamation failed") }
+    concurrent_reuse() catch { assert_msg(false, "concurrent reclamation failed") }
     println("concurrent snapshots and retired-page reuse PASS")
 }

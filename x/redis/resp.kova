@@ -39,7 +39,7 @@ impl RedisValue {
     // Attributes carry a Map at index 0 and the decorated value at index 1.
     pub fn data(self) -> RedisValue {
         if let RedisValue.Attributed(items) = self {
-            let value = items.get(1) orelse { return RedisValue.Null }
+            let value = items.get(1) ?? { return RedisValue.Null }
             return value.data()
         }
         return self
@@ -60,7 +60,7 @@ impl RedisValue {
 fn destroy_values(items: Vec[RedisValue]) -> void {
     let mut i = 0
     while i < items.len() {
-        let value = items.get(i) orelse { break }
+        let value = items.get(i) ?? { break }
         value.destroy()
         i += 1
     }
@@ -75,19 +75,19 @@ enum RedisWire {
 impl RedisWire {
     fn send(self, data: ByteBuffer) -> Result[i64, RedisErr] {
         let count = match self {
-            RedisWire.Tcp(stream) => stream.send_bytes(data) catch |error| { return Err(RedisErr.Network(error)) },
-            RedisWire.Tls(stream) => stream.send_bytes(data) catch |error| { return Err(RedisErr.Tls(error)) },
+            RedisWire.Tcp(stream) => stream.send_bytes(data) catch error { return Err(RedisErr.Network(error)) },
+            RedisWire.Tls(stream) => stream.send_bytes(data) catch error { return Err(RedisErr.Tls(error)) },
         }
         return Ok(count)
     }
 
     fn recv(self) -> Result[ByteBuffer, RedisErr] {
         let data = match self {
-            RedisWire.Tcp(stream) => stream.recv_owned_bytes(8192) catch |error| {
+            RedisWire.Tcp(stream) => stream.recv_owned_bytes(8192) catch error {
                 if error == NetErr.OutOfMemory { return Err(RedisErr.OutOfMemory) }
                 return Err(RedisErr.Network(error))
             },
-            RedisWire.Tls(stream) => stream.recv_owned_bytes(8192) catch |error| {
+            RedisWire.Tls(stream) => stream.recv_owned_bytes(8192) catch error {
                 if error == TlsErr.OutOfMemory { return Err(RedisErr.OutOfMemory) }
                 return Err(RedisErr.Tls(error))
             },
@@ -103,7 +103,7 @@ impl RedisWire {
         match self {
             RedisWire.Tcp(stream) => { let mut tcp = stream
                 tcp.close() },
-            RedisWire.Tls(stream) => { stream.close() catch |_| {} },
+            RedisWire.Tls(stream) => { stream.close() catch {} },
         }
     }
 
@@ -112,7 +112,7 @@ impl RedisWire {
         let mut written = first
         if written <= 0 || written > data.len() { return Err(RedisErr.Network(NetErr.IoFailed)) }
         while written < data.len() {
-            let tail = data.slice_owned(written, data.len()) catch |error| { return Err(redis_memory(error)) }
+            let tail = data.slice_owned(written, data.len()) catch error { return Err(redis_memory(error)) }
             let count = self.send(tail)
             tail.destroy()
             let progress = try count
@@ -174,7 +174,7 @@ impl RedisReader {
         if self.state.get().remaining == 0 { return Err(RedisErr.FrameTooLarge) }
         let data = try self.fill(wire)
         let mut state = self.state.get()
-        let byte = data.at(state.offset) orelse { return Err(RedisErr.Protocol) }
+        let byte = data.at(state.offset) ?? { return Err(RedisErr.Protocol) }
         state.offset += 1
         state.remaining -= 1
         self.state.set(state)
@@ -187,18 +187,18 @@ impl RedisReader {
     }
 
     fn line(self, wire: RedisWire) -> Result[String, RedisErr] {
-        let line = Bytes.owned_with_capacity(32) catch |error| { return Err(redis_memory(error)) }
+        let line = Bytes.owned_with_capacity(32) catch error { return Err(redis_memory(error)) }
         defer line.destroy()
         while true {
             let byte = try self.byte(wire)
             if byte == 13 {
                 if try self.byte(wire) != 10 { return Err(RedisErr.Protocol) }
-                let text = line.to_str() catch |error| { return Err(redis_memory(error)) }
+                let text = line.to_str() catch error { return Err(redis_memory(error)) }
                 return Ok(text)
             }
             if byte == 10 { return Err(RedisErr.Protocol) }
             if line.len() == 65536 { return Err(RedisErr.FrameTooLarge) }
-            line.push_byte(byte) catch |error| { return Err(redis_memory(error)) }
+            line.push_byte(byte) catch error { return Err(redis_memory(error)) }
         }
         return Err(RedisErr.Protocol)
     }
@@ -212,10 +212,10 @@ impl RedisReader {
             let mut state = self.state.get()
             let available = data.len() - state.offset
             let count = if left < available { left } else { available }
-            let part = data.slice_owned(state.offset, state.offset + count) catch |error| { return Err(redis_memory(error)) }
+            let part = data.slice_owned(state.offset, state.offset + count) catch error { return Err(redis_memory(error)) }
             let appended = output.append_bytes(part)
             part.destroy()
-            appended catch |error| { return Err(redis_memory(error)) }
+            appended catch error { return Err(redis_memory(error)) }
             state.offset += count
             state.remaining -= count
             self.state.set(state)
@@ -229,8 +229,8 @@ impl RedisReader {
         let streamed = tag == 36 && header == "?"
         let size = if streamed { 0 } else { try redis_length(header) }
         if size > self.state.get().remaining - 2 { return Err(RedisErr.FrameTooLarge) }
-        let data = Bytes.owned_with_capacity(size) catch |error| { return Err(redis_memory(error)) }
-        self.bulk_payload(wire, data, size, streamed) catch |error| {
+        let data = Bytes.owned_with_capacity(size) catch error { return Err(redis_memory(error)) }
+        self.bulk_payload(wire, data, size, streamed) catch error {
             data.destroy()
             return Err(error)
         }
@@ -297,7 +297,7 @@ impl RedisReader {
         state.aggregates += 1
         self.state.set(state)
         let items = Vec[RedisValue].create()
-        self.aggregate_items(wire, items, count * width, streamed, depth) catch |error| {
+        self.aggregate_items(wire, items, count * width, streamed, depth) catch error {
             destroy_values(items)
             return Err(error)
         }
@@ -315,11 +315,11 @@ impl RedisReader {
             self.state.set(state)
             // A top-level attribute can decorate a push. Track nesting even
             // though it does not take a position in the parent's contents.
-            let next = self.byte(wire) catch |error| {
+            let next = self.byte(wire) catch error {
                 destroy_values(items)
                 return Err(error)
             }
-            let value = self.value(wire, next, depth + 1, allow_push) catch |error| {
+            let value = self.value(wire, next, depth + 1, allow_push) catch error {
                 destroy_values(items)
                 return Err(error)
             }
@@ -346,7 +346,7 @@ impl RedisReader {
 }
 
 fn redis_char(text: ByteString, index: i64) -> i64 {
-    let byte = text.at(index) orelse { return -1 }
+    let byte = text.at(index) ?? { return -1 }
     return byte as i64
 }
 
@@ -356,13 +356,13 @@ fn redis_digit(text: ByteString, index: i64) -> bool {
 }
 
 fn redis_decimal_integer(input: String) -> Result[RedisValue, RedisErr] {
-    let text = Bytes.owned_from_str(input) catch |error| { return Err(redis_memory(error)) }
+    let text = Bytes.owned_from_str(input) catch error { return Err(redis_memory(error)) }
     defer text.destroy()
-    let first = text.at(0) orelse { return Err(RedisErr.Protocol) }
+    let first = text.at(0) ?? { return Err(RedisErr.Protocol) }
     let mut i = if first == 45 || first == 43 { 1 } else { 0 }
     if i == text.len() { return Err(RedisErr.Protocol) }
     while i < text.len() {
-        let byte = text.at(i) orelse { return Err(RedisErr.Protocol) }
+        let byte = text.at(i) ?? { return Err(RedisErr.Protocol) }
         if byte < 48 || byte > 57 { return Err(RedisErr.Protocol) }
         i += 1
     }
@@ -423,7 +423,7 @@ fn redis_double(input: String) -> bool {
 fn write_text(output: ByteBuffer, text: String) -> Result[void, RedisErr] {
     let size = ByteString.from_str(text).len()
     if size > max_wire_bytes() - output.len() { return Err(RedisErr.FrameTooLarge) }
-    output.append_str(text) catch |error| { return Err(redis_memory(error)) }
+    output.append_str(text) catch error { return Err(redis_memory(error)) }
     return Ok(void)
 }
 
@@ -434,7 +434,7 @@ fn write_count(output: ByteBuffer, prefix: String, count: i64) -> Result[void, R
     while scale > 0 {
         if output.len() == max_wire_bytes() { return Err(RedisErr.FrameTooLarge) }
         let digit = ((count / scale) % 10 + 48) as u8
-        output.push_byte(digit) catch |error| { return Err(redis_memory(error)) }
+        output.push_byte(digit) catch error { return Err(redis_memory(error)) }
         scale /= 10
     }
     return write_text(output, "\r\n")
@@ -450,7 +450,7 @@ fn write_arg(output: ByteBuffer, arg: RedisArg) -> Result[void, RedisErr] {
     match arg {
         RedisArg.Text(text) => { try write_text(output, text) },
         RedisArg.Binary(bytes) => {
-            output.append_bytes(bytes) catch |error| { return Err(redis_memory(error)) }
+            output.append_bytes(bytes) catch error { return Err(redis_memory(error)) }
         },
     }
     return write_text(output, "\r\n")
@@ -462,7 +462,7 @@ fn encode_args(output: ByteBuffer, args: Vec[RedisArg]) -> Result[void, RedisErr
     try write_count(output, "*", args.len())
     let mut i = 0
     while i < args.len() {
-        let arg = args.get(i) orelse { return Err(RedisErr.Protocol) }
+        let arg = args.get(i) ?? { return Err(RedisErr.Protocol) }
         try write_arg(output, arg)
         i += 1
     }

@@ -47,9 +47,9 @@ fn with_egress(rule: String, run: fn() -> void) -> void {
     let policy = __alloc_state(sizeof[EgressPolicy]())
     require(policy != 0, "allocate test egress policy")
     defer __free_state(policy)
-    let entry = Bytes.owned_from_str(rule) catch |_| { assert(false); return }
+    let entry = Bytes.owned_from_str(rule) catch { assert(false); return }
     defer entry.destroy()
-    entry.push_byte(0) catch |_| { assert(false); return }
+    entry.push_byte(0) catch { assert(false); return }
     let entries = __alloc_state(sizeof[usize]())
     require(entries != 0, "allocate test egress rule pointer")
     defer __free_state(entries)
@@ -61,13 +61,13 @@ fn with_egress(rule: String, run: fn() -> void) -> void {
 
 fn read_request(stream: TlsStream) -> Result[String, TlsErr] {
     // Exercise native unwind lowering for the transport and the fixture.
-    using let request = Bytes.owned_with_capacity(0) catch |_| { return Err(TlsErr.OutOfMemory) }
+    using let request = Bytes.owned_with_capacity(0) catch { return Err(TlsErr.OutOfMemory) }
     while request.len() < 8192 {
         let chunk = try stream.recv_owned_bytes(1024)
         defer chunk.destroy()
         if chunk.is_empty() { return Err(TlsErr.IoFailed) }
-        request.append_bytes(chunk) catch |_| { return Err(TlsErr.OutOfMemory) }
-        let text = request.to_str() catch |_| { return Err(TlsErr.IoFailed) }
+        request.append_bytes(chunk) catch { return Err(TlsErr.OutOfMemory) }
+        let text = request.to_str() catch { return Err(TlsErr.IoFailed) }
         if find_byte_offset(text, "\r\n\r\n", 0) != None { return Ok(text) }
     }
     return Err(TlsErr.IoFailed)
@@ -84,7 +84,7 @@ fn write_response(stream: TlsStream, text: String) -> Result[void, TlsErr] {
 }
 
 fn hold_open(finished: Completion) -> void {
-    finished.wait_until(monotonic_now_ns() + 2000000000) catch |_| {}
+    finished.wait_until(monotonic_now_ns() + 2000000000) catch {}
 }
 
 fn stall_handshake(tcp: TcpStream, token: CancelToken, finished: Completion) -> Result[void, NetErr] {
@@ -92,7 +92,7 @@ fn stall_handshake(tcp: TcpStream, token: CancelToken, finished: Completion) -> 
     let hello = try tcp.recv_owned_bytes(1)
     defer hello.destroy()
     require(!hello.is_empty(), "HTTPS HEAD started the handshake")
-    finished.wait_until(monotonic_now_ns() + 75000000) catch |_| {}
+    finished.wait_until(monotonic_now_ns() + 75000000) catch {}
     token.cancel()
     hold_open(finished)
     return Ok(void)
@@ -103,7 +103,7 @@ fn serve_https(tcp: TcpStream, mode: i64, token: CancelToken,
 ) -> Result[void, TlsErr] {
     let mut config = TlsServerConfig.create(TLS_PEM, TLS_PEM)
     config.deadline_ns = (monotonic_now_ns() + 3000000000) as u64
-    let stream = TlsStream.accept(tcp, config) catch |e| {
+    let stream = TlsStream.accept(tcp, config) catch e {
         let mut unclaimed = tcp
         unclaimed.close()
         return Err(e)
@@ -113,16 +113,16 @@ fn serve_https(tcp: TcpStream, mode: i64, token: CancelToken,
     require(starts_with(request, "GET ") && find_byte_offset(request, "Range: bytes=0-3\r\n", 0) != None,
         "HTTPS GET sent the requested range")
     // Allow a receive wait to cross the former 10 ms deadline.
-    finished.wait_until(monotonic_now_ns() + 75000000) catch |_| {}
-    let response_head = "HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n" ++
+    finished.wait_until(monotonic_now_ns() + 75000000) catch {}
+    let response_head = "HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n" +
         "Content-Range: bytes 0-3/10\r\nETag: \"pin\"\r\n\r\n"
     if mode == GET_DELAYED {
-        try write_response(stream, response_head ++ "abcd")
+        try write_response(stream, response_head + "abcd")
     } else if mode == GET_CANCEL {
         token.cancel()
     } else {
         // A partial reply must not renew the operation deadline.
-        try write_response(stream, response_head ++ "ab")
+        try write_response(stream, response_head + "ab")
     }
     hold_open(finished)
     return Ok(void)
@@ -136,7 +136,7 @@ fn get(client: S3Client, mode: i64, token: CancelToken) -> void {
     match result {
         Ok(reply) => {
             defer reply.destroy()
-            let text = reply.body.to_str() catch |_| { "" }
+            let text = reply.body.to_str() catch { "" }
             require(mode == GET_DELAYED && text == "abcd", "delayed HTTPS response bytes")
         },
         Err(RangeError.Canceled) => { require(mode == GET_CANCEL, "HTTPS GET cancellation") },
@@ -190,21 +190,21 @@ fn run_case(mode: i64, scoped_egress: bool) -> void {
     let manager = TaskMgr.isolated(2, 2)
     defer manager.destroy()
     manager.spawn(move || {
-        let mut listener = tcp_listen_loopback() catch |_| { assert(false); return }
+        let mut listener = tcp_listen_loopback() catch { assert(false); return }
         defer listener.close()
-        port.send(listener.port) catch |_| { assert(false); return }
-        let mut tcp = listener.accept() catch |_| { assert(false); return }
+        port.send(listener.port) catch { assert(false); return }
+        let mut tcp = listener.accept() catch { assert(false); return }
         if mode == HEAD_CANCEL {
             defer tcp.close()
-            stall_handshake(tcp, token, finished) catch |_| { require(false, "stalled HTTPS HEAD fixture") }
+            stall_handshake(tcp, token, finished) catch { require(false, "stalled HTTPS HEAD fixture") }
         } else {
-            serve_https(tcp, mode, token, finished) catch |_| { require(false, "HTTPS GET fixture") }
+            serve_https(tcp, mode, token, finished) catch { require(false, "HTTPS GET fixture") }
         }
-    }) catch |_| { assert(false); return }
-    let ready = port.recv() catch |_| { assert(false); return }
-    let mut config = S3Config.create("https://localhost:" ++ fmt_i64(ready), "us-east-1", "access", "secret")
+    }) catch { assert(false); return }
+    let ready = port.recv() catch { assert(false); return }
+    let mut config = S3Config.create("https://localhost:" + fmt_i64(ready), "us-east-1", "access", "secret")
     config.tls = Some(TlsClientConfig.create("localhost").with_ca(TLS_PEM))
-    let client = S3Client.create(config) catch |_| { assert(false); return }
+    let client = S3Client.create(config) catch { assert(false); return }
     let started = monotonic_now_ns()
     if mode == GET_TIMEOUT {
         let scope = TaskScope.create(manager, started + 500000000)
@@ -212,7 +212,7 @@ fn run_case(mode: i64, scoped_egress: bool) -> void {
         scope.spawn(move || {
             run_client(client, mode, token, scoped_egress)
             finished.complete()
-        }) catch |_| { assert(false); return }
+        }) catch { assert(false); return }
         require(finished.wait_until(started + 1500000000).is_ok(), "HTTPS GET obeyed its operation deadline")
     } else {
         run_client(client, mode, token, scoped_egress)

@@ -26,7 +26,7 @@ impl AmqpTlsSession {
     pub fn connect_endpoint(endpoint: AmqpEndpoint,
         config: Option[AmqpTlsConfig],
     ) -> Result[AmqpTlsSession, AmqpTlsError] {
-        let tls = (try amqp_select_tls(endpoint, config)) orelse {
+        let tls = (try amqp_select_tls(endpoint, config)) ?? {
             return Err(amqp_tls_invalid("AMQP TLS session requires an amqps:// URL"))
         }
         let host = try amqp_endpoint_host(endpoint.host)
@@ -42,15 +42,15 @@ impl AmqpTlsSession {
             tls_has_zero(settings.user) || tls_has_zero(settings.password) || tls_has_zero(settings.vhost) {
             return Err(amqp_tls_invalid("invalid AMQP connection settings"))
         }
-        let mut tcp = TcpStream.connect(host, endpoint.port) catch |e| { return Err(AmqpTlsError.Network(e)) }
-        let stream = TlsStream.connect(tcp, tls) catch |e| {
+        let mut tcp = TcpStream.connect(host, endpoint.port) catch e { return Err(AmqpTlsError.Network(e)) }
+        let stream = TlsStream.connect(tcp, tls) catch e {
             tcp.close()
             return Err(AmqpTlsError.Tls(e))
         }
         let mut session = AmqpTlsSession {
             stream: Some(stream), frame_max: 4096, channel_max: 0, heartbeat_secs: 0,
         }
-        session.handshake(settings) catch |e| { session.destroy(); return Err(e) }
+        session.handshake(settings) catch e { session.destroy(); return Err(e) }
         return Ok(session)
     }
 
@@ -61,7 +61,7 @@ impl AmqpTlsSession {
 
     // The caller retains ownership of payload.
     pub fn send_frame(mut self, kind: i64, channel: u16, payload: ByteBuffer) -> Result[void, AmqpTlsError] {
-        let stream = self.stream orelse { return Err(AmqpTlsError.Closed) }
+        let stream = self.stream ?? { return Err(AmqpTlsError.Closed) }
         let size = payload.len()
         try tls_frame_header(kind, channel, size, self.frame_max, self.channel_max)
         let out = try tls_buffer(size + 8)
@@ -69,25 +69,25 @@ impl AmqpTlsSession {
         try tls_write(out, kind as u64, 1)
         try tls_write(out, channel as u64, 2)
         try tls_write(out, size as u64, 4)
-        out.append_bytes(payload) catch |e| { return Err(amqp_tls_bytes(e)) }
+        out.append_bytes(payload) catch e { return Err(amqp_tls_bytes(e)) }
         try tls_write(out, 206, 1)
-        tls_send_all(stream, out) catch |e| { self.destroy(); return Err(e) }
+        tls_send_all(stream, out) catch e { self.destroy(); return Err(e) }
         return Ok(void)
     }
 
     pub fn read_frame(mut self) -> Result[AmqpTlsFrame, AmqpTlsError] {
-        let stream = self.stream orelse { return Err(AmqpTlsError.Closed) }
-        let frame = tls_recv_frame(stream, self.frame_max, self.channel_max) catch |e| {
+        let stream = self.stream ?? { return Err(AmqpTlsError.Closed) }
+        let frame = tls_recv_frame(stream, self.frame_max, self.channel_max) catch e {
             match e {
-                AmqpTlsError.Closed => { self.shutdown() catch |_| {} },
+                AmqpTlsError.Closed => { self.shutdown() catch {} },
                 _ => { self.destroy() },
             }
             return Err(e)
         }
         if frame.channel == 0 && frame.is_method(10, 50) {
             defer frame.destroy()
-            let error = self.remote_close(frame) catch |e| { self.destroy(); return Err(e) }
-            self.shutdown() catch |_| {}
+            let error = self.remote_close(frame) catch e { self.destroy(); return Err(e) }
+            self.shutdown() catch {}
             return Err(error)
         }
         return Ok(frame)
@@ -121,7 +121,7 @@ impl AmqpTlsSession {
     }
 
     fn handshake(mut self, settings: AmqpConfig) -> Result[void, AmqpTlsError] {
-        let stream = self.stream orelse { return Err(AmqpTlsError.Closed) }
+        let stream = self.stream ?? { return Err(AmqpTlsError.Closed) }
         let header = try tls_buffer(8)
         defer header.destroy()
         try tls_text(header, "AMQP")
@@ -150,7 +150,7 @@ impl AmqpTlsSession {
         let mechanisms = try fields.string(4)
         let locales = try fields.string(4)
         try fields.done()
-        if !contains(" " ++ mechanisms ++ " ", " PLAIN ") || !contains(" " ++ locales ++ " ", " en_US ") {
+        if !contains(" " + mechanisms + " ", " PLAIN ") || !contains(" " + locales + " ", " en_US ") {
             return Err(amqp_tls_protocol("broker did not offer PLAIN and en_US"))
         }
         let reply = try tls_method(11)
@@ -195,8 +195,8 @@ impl AmqpTlsSession {
     // Finish the AMQP close exchange and release TLS even if the exchange fails.
     pub fn close(mut self) -> Result[void, AmqpTlsError] {
         if !self.is_open() { return Ok(void) }
-        self.close_exchange() catch |e| {
-            self.shutdown() catch |_| {}
+        self.close_exchange() catch e {
+            self.shutdown() catch {}
             return Err(e)
         }
         return self.shutdown()
@@ -214,15 +214,15 @@ impl AmqpTlsSession {
     }
 
     fn shutdown(mut self) -> Result[void, AmqpTlsError] {
-        let stream = self.stream orelse { return Ok(void) }
+        let stream = self.stream ?? { return Ok(void) }
         self.stream = None
-        stream.close() catch |e| { return Err(AmqpTlsError.Tls(e)) }
+        stream.close() catch e { return Err(AmqpTlsError.Tls(e)) }
         return Ok(void)
     }
 
     // Release the transport immediately after a failed exchange.
     pub fn destroy(mut self) -> void {
-        let stream = self.stream orelse { return }
+        let stream = self.stream ?? { return }
         self.stream = None
         stream.abort()
     }

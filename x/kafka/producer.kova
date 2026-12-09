@@ -114,15 +114,15 @@ impl AsyncProducer {
         let mut transferred = false
         defer { if !transferred { if let Some(transaction) = init.transaction { transaction.destroy() } } }
         let queue = try OwnedVec[KafkaQueuedBatch].create(0)
-        let active = OwnedVec[KafkaQueuedBatch].create(0) catch |error| { queue.items.destroy(); return Err(error) }
-        let sequences = OwnedVec[PartitionSequence].create(0) catch |error| {
+        let active = OwnedVec[KafkaQueuedBatch].create(0) catch error { queue.items.destroy(); return Err(error) }
+        let sequences = OwnedVec[PartitionSequence].create(0) catch error {
             queue.items.destroy()
             active.items.destroy()
             return Err(error)
         }
         let state = OwnedSlot[KafkaProducerState].create(KafkaProducerState {
             reserved: 0, jobs: 0, stopping: false, wake: None, drain: None, fatal: None,
-        }) catch |error| {
+        }) catch error {
             queue.items.destroy()
             active.items.destroy()
             sequences.items.destroy()
@@ -135,7 +135,7 @@ impl AsyncProducer {
             workers: TaskMgr.isolated(2, 0),
         }
         transferred = true
-        producer.workers.spawn(move || { producer.sender() }) catch |_| {
+        producer.workers.spawn(move || { producer.sender() }) catch {
             producer.destroy()
             return Err(memory())
         }
@@ -167,12 +167,12 @@ impl AsyncProducer {
         }
 
         let future = try ProduceFuture.create(record.topic, record.partition)
-        let copy = copy_produce_record(record, future.topic) catch |error| {
+        let copy = copy_produce_record(record, future.topic) catch error {
             future.release()
             future.release()
             return Err(error)
         }
-        self.enqueue(KafkaQueuedRecord { value: copy, future: future }, size, reserved) catch |error| {
+        self.enqueue(KafkaQueuedRecord { value: copy, future: future }, size, reserved) catch error {
             destroy_queued_record(copy)
             future.release()
             future.release()
@@ -207,11 +207,11 @@ impl AsyncProducer {
             break
         }
         let mut batch = try KafkaQueuedBatch.create(record.value.topic, record.value.partition, self.config.linger_ms)
-        batch.records.push(record) catch |error| { batch.destroy(); return Err(error) }
+        batch.records.push(record) catch error { batch.destroy(); return Err(error) }
         batch.size += size
         batch.reserved = reserved
         batch.sealed = batch.size >= self.config.batch_size_bytes
-        self.queue.push(batch) catch |error| { batch.destroy(); return Err(error) }
+        self.queue.push(batch) catch error { batch.destroy(); return Err(error) }
         return Ok(void)
     }
 
@@ -252,10 +252,10 @@ impl AsyncProducer {
         let admission = self.admission
         admission.lock()
         let mut failure: Option[KafkaError] = None
-        self.drain(true) catch |error| { failure = Some(error) }
+        self.drain(true) catch error { failure = Some(error) }
         let _joined = self.workers.join(0)
         if let Some(transaction) = self.transaction {
-            transaction.end(self, false, true) catch |error| { if failure == None { failure = Some(error) } }
+            transaction.end(self, false, true) catch error { if failure == None { failure = Some(error) } }
         }
         admission.unlock()
         self.destroy()
@@ -286,7 +286,7 @@ impl AsyncProducer {
         defer done.destroy()
         self.start_drain(done, stopping)
         // Drain owns the completion until the dispatcher detaches it.
-        with_cancel_shield(2147483647, || { done.wait() }) catch |_| {}
+        with_cancel_shield(2147483647, || { done.wait() }) catch {}
         self.gate.lock()
         defer self.gate.unlock()
         if let Some(error) = self.state.get().fatal { return Err(error) }
@@ -310,7 +310,7 @@ impl AsyncProducer {
                 KafkaProducerSchedule.Stop => { wake.destroy(); return },
                 KafkaProducerSchedule.Send(target) => { wake.destroy(); self.dispatch(target) },
                 KafkaProducerSchedule.Wait(deadline) => {
-                    wake.wait_until(deadline) catch |_| {}
+                    wake.wait_until(deadline) catch {}
                     self.clear_wake()
                     wake.destroy()
                 },
@@ -362,15 +362,15 @@ impl AsyncProducer {
     }
 
     fn dispatch(self, target: KafkaProduceTarget) -> void {
-        let leader = self.pool.leader_id(target.topic, target.partition) catch |error| {
+        let leader = self.pool.leader_id(target.topic, target.partition) catch error {
             if !retry_transport(error) { self.reject_target(target, error); return }
             -1 as i32
         }
-        let metadata = self.pool.metadata() catch |error| { self.reject_target(target, error); return }
+        let metadata = self.pool.metadata() catch error { self.reject_target(target, error); return }
         defer metadata.destroy()
-        let job = self.take_job(target, leader, metadata) catch |error| { self.reject_target(target, error); return }
+        let job = self.take_job(target, leader, metadata) catch error { self.reject_target(target, error); return }
         let producer = self
-        self.workers.spawn(move || { producer.run_job(job) }) catch |_| {
+        self.workers.spawn(move || { producer.run_job(job) }) catch {
             // If a previous job just released a slot and is still exiting,
             // complete this job on the dispatcher.
             self.run_job(job)
@@ -436,14 +436,14 @@ impl AsyncProducer {
         let batches = job.batches.items
         defer batches.destroy()
         defer self.finish_job()
-        let prepared = OwnedVec[KafkaPreparedProduce].create(batches.len()) catch |error| {
+        let prepared = OwnedVec[KafkaPreparedProduce].create(batches.len()) catch error {
             for index in 0..batches.len() { self.finish_batch(batches.iter_get(index), -1, Some(error), -1) }
             return
         }
         defer prepared.items.destroy()
         for index in 0..batches.len() {
             let batch = batches.iter_get(index)
-            let ready = self.prepare_batch(batch) catch |error| { self.finish_batch(batch, -1, Some(error), -1); continue }
+            let ready = self.prepare_batch(batch) catch error { self.finish_batch(batch, -1, Some(error), -1); continue }
             prepared.items.push(ready)
         }
         if prepared.items.is_empty() { return }
@@ -462,7 +462,7 @@ impl AsyncProducer {
 
     fn resolve_ack(self, batch: KafkaPreparedProduce, failure: Option[KafkaError]) -> Result[KafkaProduceAck, KafkaError] {
         if let Some(error) = failure { return self.replay_batch(batch, error) }
-        let ack = batch.ack orelse { return Err(ambiguous_produce()) }
+        let ack = batch.ack ?? { return Err(ambiguous_produce()) }
         if ack.code == 0 || (self.config.idempotent && ack.code == 46) { return Ok(ack) }
         return self.replay_batch(batch, broker_error(ack.code))
     }
@@ -475,7 +475,7 @@ impl AsyncProducer {
         let attributes = if self.transaction != None { 16 } else { 0 }
         let data = try encode_batch_with_attributes(values.items, self.config.compression, self.identity, sequence, unix_now_ms(), attributes)
         if let Some(transaction) = self.transaction {
-            transaction.enlist(self, batch.topic, batch.partition) catch |error| {
+            transaction.enlist(self, batch.topic, batch.partition) catch error {
                 data.destroy()
                 return Err(error)
             }
@@ -486,7 +486,7 @@ impl AsyncProducer {
     fn replay_batch(self, batch: KafkaPreparedProduce, first: KafkaError) -> Result[KafkaProduceAck, KafkaError] {
         let mut error = first
         let mut uncertain = uncertain_produce(first)
-        let single = OwnedVec[KafkaPreparedProduce].create(1) catch |failure| {
+        let single = OwnedVec[KafkaPreparedProduce].create(1) catch failure {
             return Err(if uncertain { ambiguous_produce() } else { failure })
         }
         defer single.items.destroy()
@@ -496,20 +496,20 @@ impl AsyncProducer {
         for attempt in 0..self.config.retries {
             if !retry_leader(error.code) && !retry_produce(error, self.config.idempotent) { break }
             if retry_leader(error.code) || retry_transport(error) {
-                self.pool.refresh_metadata() catch |_| {}
+                self.pool.refresh_metadata() catch {}
             }
             kafka_pause_until(monotonic_now_ns() + self.pool.reconnect_backoff_ms * 1000000)
-            let broker = self.pool.leader_id(batch.queued.topic, batch.queued.partition) catch |route| {
+            let broker = self.pool.leader_id(batch.queued.topic, batch.queued.partition) catch route {
                 error = route
                 continue
             }
             let _stored = single.items.set(0, replay)
-            send_producer_request(self, single.items, broker) catch |send| {
+            send_producer_request(self, single.items, broker) catch send {
                 error = send
                 uncertain = uncertain || uncertain_produce(send)
                 continue
             }
-            let ack = single.items.iter_get(0).ack orelse { return Err(ambiguous_produce()) }
+            let ack = single.items.iter_get(0).ack ?? { return Err(ambiguous_produce()) }
             if ack.code == 0 || (self.config.idempotent && ack.code == 46) { return Ok(ack) }
             error = broker_error(ack.code)
             uncertain = uncertain || uncertain_produce(error)
@@ -528,7 +528,7 @@ impl AsyncProducer {
             if entry.topic == batch.topic && entry.partition == batch.partition { return Ok(entry.next) }
         }
         let topic = try own_text(batch.topic)
-        self.sequences.push(PartitionSequence { topic: topic, partition: batch.partition, next: 0 }) catch |error| {
+        self.sequences.push(PartitionSequence { topic: topic, partition: batch.partition, next: 0 }) catch error {
             free_text(topic)
             return Err(error)
         }
@@ -684,9 +684,9 @@ fn send_producer_request(producer: AsyncProducer, batches: Vec[KafkaPreparedProd
     }
     let reply = try peer.request(producer.pool, 0, version, false, body)
     defer reply.destroy()
-    let r = kafka_response_body(reply, false) catch |_| { return Err(ambiguous_produce()) }
+    let r = kafka_response_body(reply, false) catch { return Err(ambiguous_produce()) }
     defer r.destroy()
-    read_producer_reply(r, batches, version) catch |_| { return Err(ambiguous_produce()) }
+    read_producer_reply(r, batches, version) catch { return Err(ambiguous_produce()) }
     return Ok(void)
 }
 

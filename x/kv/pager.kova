@@ -7,26 +7,42 @@ import page
 import std.bytes.{Bytes}
 import std.fs.{OsFs, path_dirname}
 
-@no_suspend extern "c" fn open(path: String, flags: i32) -> i32
-@no_suspend extern "c" fn close(fd: i32) -> i32
-@no_suspend extern "c" fn flock(fd: i32, operation: i32) -> i32
-@no_suspend extern "c" fn lseek(fd: i32, offset: i64, whence: i32) -> i64
-@no_suspend @no_alloc extern "c" fn pread(fd: i32, data: i64, length: usize, offset: i64) -> i64
-@no_suspend extern "c" fn pwrite(fd: i32, data: i64, length: usize, offset: i64) -> i64
-@no_suspend extern "c" fn fsync(fd: i32) -> i32
+@no_suspend
+extern "c" fn open(path: String, flags: i32) -> i32
+@no_suspend
+extern "c" fn close(fd: i32) -> i32
+@no_suspend
+extern "c" fn flock(fd: i32, operation: i32) -> i32
+@no_suspend
+extern "c" fn lseek(fd: i32, offset: i64, whence: i32) -> i64
+@no_suspend
+@no_alloc
+extern "c" fn pread(fd: i32, data: i64, length: usize, offset: i64) -> i64
+@no_suspend
+extern "c" fn pwrite(fd: i32, data: i64, length: usize, offset: i64) -> i64
+@no_suspend
+extern "c" fn fsync(fd: i32) -> i32
 extern "c" fn mkostemp(path: *mut u8, flags: i32) -> i32
 extern "c" fn link(source: *const u8, dest: String) -> i32
 extern "c" fn unlink(path: *const u8) -> i32
 
 @cfg(target_os: "macos")
-@no_suspend @no_alloc extern "c" fn __error() -> *mut i32
+@no_suspend
+@no_alloc
+extern "c" fn __error() -> *mut i32
 @cfg(target_os: "linux")
-@no_suspend @no_alloc extern "c" fn __errno_location() -> *mut i32
+@no_suspend
+@no_alloc
+extern "c" fn __errno_location() -> *mut i32
 
 @cfg(target_os: "macos")
-@no_suspend @no_alloc fn file_errno() -> i32 { return unsafe { *__error() } }
+@no_suspend
+@no_alloc
+fn file_errno() -> i32 { return unsafe { *__error() } }
 @cfg(target_os: "linux")
-@no_suspend @no_alloc fn file_errno() -> i32 { return unsafe { *__errno_location() } }
+@no_suspend
+@no_alloc
+fn file_errno() -> i32 { return unsafe { *__errno_location() } }
 
 @cfg(target_os: "macos")
 const CLOSE_ON_EXEC: i32 = 0x01000000
@@ -80,12 +96,12 @@ impl Pager {
             None => match try Pager.create_file(path, parent) {
                 Some(created) => created,
                 // Another opener installed a complete file while we made ours.
-                None => (try Pager.open_existing(path)) orelse { return Err(KvErr.Io) },
+                None => (try Pager.open_existing(path)) ?? { return Err(KvErr.Io) },
             },
         }
         // A prior opener can have died after installing an initialized file
         // but before syncing its directory. Cover that window on every open.
-        (Pager { fd: dir_fd }).sync() catch |err| {
+        (Pager { fd: dir_fd }).sync() catch err {
             file.destroy()
             return Err(err)
         }
@@ -99,7 +115,7 @@ impl Pager {
             return Err(KvErr.Io)
         }
         let file = Pager { fd: fd }
-        file.lock() catch |err| {
+        file.lock() catch err {
             file.destroy()
             return Err(err)
         }
@@ -107,18 +123,18 @@ impl Pager {
     }
 
     fn create_file(path: String, dir: String) -> Result[Option[Pager], KvErr] {
-        let template = Bytes.owned_from_str(dir ++ "/.keel-kv-XXXXXX") catch |_| {
+        let template = Bytes.owned_from_str(dir + "/.keel-kv-XXXXXX") catch {
             return Err(KvErr.OutOfMemory)
         }
         defer template.destroy()
-        template.push_byte(0) catch |_| { return Err(KvErr.OutOfMemory) }
+        template.push_byte(0) catch { return Err(KvErr.OutOfMemory) }
         let name = template.as_mut_ptr()
         let fd = unsafe { mkostemp(name, CLOSE_ON_EXEC) }
         if fd < 0 { return Err(KvErr.Io) }
         let file = Pager { fd: fd }
         let installed = file.initialize(unsafe { name as *const u8 }, path)
         let removed = unsafe { unlink(name as *const u8) }
-        let linked = installed catch |err| {
+        let linked = installed catch err {
             file.destroy()
             return Err(err)
         }
@@ -165,7 +181,8 @@ impl Pager {
         return Ok(size / PAGE_SIZE)
     }
 
-    @no_suspend @no_alloc
+    @no_suspend
+    @no_alloc
     fn read_page(self, id: i64, data: i64) -> Result[void, KvErr] {
         let mut done = 0
         while done < PAGE_SIZE {
@@ -226,12 +243,12 @@ impl Pager {
 }
 
 fn pager_round_trip() -> Result[void, KvErr] {
-    let fs = OsFs.open(".") catch |_| { return Err(KvErr.Io) }
+    let fs = OsFs.open(".") catch { return Err(KvErr.Io) }
     defer fs.destroy()
-    let dir = fs.temp_dir() catch |_| { return Err(KvErr.Io) }
-    defer { fs.remove(dir) catch |_| {} }
-    let path = dir ++ "/store"
-    defer { fs.remove(path) catch |_| {} }
+    let dir = fs.temp_dir() catch { return Err(KvErr.Io) }
+    defer { fs.remove(dir) catch {} }
+    let path = dir + "/store"
+    defer { fs.remove(path) catch {} }
     let file = try Pager.open_file(path)
     defer file.destroy()
     match Pager.open_file(path) {
@@ -252,6 +269,7 @@ fn pager_round_trip() -> Result[void, KvErr] {
     return Ok(void)
 }
 
-test "pager creates a locked file and alternates superblocks" {
-    pager_round_trip() catch |_| { assert(false) }
+@test("pager creates a locked file and alternates superblocks")
+fn __test_x_kv_pager_0_14() -> void {
+    pager_round_trip() catch { assert(false) }
 }

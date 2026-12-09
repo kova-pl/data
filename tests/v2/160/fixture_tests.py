@@ -70,7 +70,7 @@ def emit_case(kind, index, case):
         "let arena = ArenaMgr.create(1048576)",
         "defer arena.destroy()",
         f"let input = try input_hex({literal(source)})",
-        f"let msg = {cls}.unmarshal(input, arena) catch |error| {{",
+        f"let msg = {cls}.unmarshal(input, arena) catch error {{",
         "    input.destroy()",
         "    return Err(error)",
         "}",
@@ -93,7 +93,7 @@ def emit_case(kind, index, case):
     if case["id"] == "v1-preserves-v2-fields":
         lines[-1:-1] = [
             "let upgraded = try EvolutionV2.unmarshal(wire, arena)",
-            'assert((upgraded.label orelse { return Err(ProtoError.InvalidReference) }).as_str() == Some("canary"))',
+            'assert((upgraded.label ?? { return Err(ProtoError.InvalidReference) }).as_str() == Some("canary"))',
             "assert(upgraded.shards.len() == 3)",
             "assert(upgraded.archived == Some(true))",
             "assert(upgraded.unknown_fields.wire().len() == 0)",
@@ -115,8 +115,8 @@ import std.encoding.{ByteString, hex_decode, hex_encode_bytes}
 import std.mem.{ArenaMgr}
 
 fn input_hex(text: String) -> Result[ByteBuffer, ProtoError] {
-    let bytes = hex_decode(text) catch |_| { return Err(ProtoError.InvalidLength) }
-    let input = bytes.to_bytes() catch |_| { return Err(ProtoError.OutOfMemory) }
+    let bytes = hex_decode(text) catch { return Err(ProtoError.InvalidLength) }
+    let input = bytes.to_bytes() catch { return Err(ProtoError.OutOfMemory) }
     return Ok(input)
 }
 ''')
@@ -127,7 +127,7 @@ fn input_hex(text: String) -> Result[ByteBuffer, ProtoError] {
             cases.append(emit_case(kind.replace("-", "_"), index, case))
     print("fn main() -> void {")
     for function, label in cases:
-        print(f'    {function}() catch |_| {{ assert_msg(false, "fixture {label}") }}')
+        print(f'    {function}() catch {{ assert_msg(false, "fixture {label}") }}')
         print(f'    println("PASS {label}")')
     print("}")
 

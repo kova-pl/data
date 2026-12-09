@@ -37,15 +37,15 @@ impl RedisPipeline {
         if redis_subscription_ack(name) != "" { return Err(RedisErr.Protocol) }
         let mut batch = self.state.get()
         if batch.count == max_commands() { return Err(RedisErr.FrameTooLarge) }
-        let frame = Bytes.owned_with_capacity(0) catch |error| { return Err(redis_memory(error)) }
-        encode_args(frame, args) catch |error| {
+        let frame = Bytes.owned_with_capacity(0) catch error { return Err(redis_memory(error)) }
+        encode_args(frame, args) catch error {
             frame.destroy()
             return Err(error)
         }
         if let Some(bytes) = batch.bytes {
             defer frame.destroy()
             if frame.len() > max_wire_bytes() - bytes.len() { return Err(RedisErr.FrameTooLarge) }
-            bytes.append_bytes(frame) catch |error| { return Err(redis_memory(error)) }
+            bytes.append_bytes(frame) catch error { return Err(redis_memory(error)) }
         } else {
             batch.bytes = Some(frame)
         }
@@ -122,11 +122,11 @@ impl RedisClient {
     }
 
     fn from_wire(wire: RedisWire) -> Result[RedisClient, RedisErr] {
-        let arena = ArenaMgr.try_create(4096) orelse {
+        let arena = ArenaMgr.try_create(4096) ?? {
             wire.close()
             return Err(RedisErr.OutOfMemory)
         }
-        let reference = ArenaRef[usize].try_alloc(arena) orelse {
+        let reference = ArenaRef[usize].try_alloc(arena) ?? {
             arena.destroy()
             wire.close()
             return Err(RedisErr.OutOfMemory)
@@ -143,13 +143,13 @@ impl RedisClient {
     }
 
     pub fn connect(host: String, port: i64) -> Result[RedisClient, RedisErr] {
-        let tcp = TcpStream.connect(host, port) catch |error| { return Err(RedisErr.Network(error)) }
+        let tcp = TcpStream.connect(host, port) catch error { return Err(RedisErr.Network(error)) }
         return RedisClient.from_wire(RedisWire.Tcp(tcp))
     }
 
     pub fn connect_tls(host: String, port: i64, tls_cfg: TlsClientConfig) -> Result[RedisClient, RedisErr] {
-        let mut tcp = TcpStream.connect(host, port) catch |error| { return Err(RedisErr.Network(error)) }
-        let tls = TlsStream.connect(tcp, tls_cfg) catch |error| {
+        let mut tcp = TcpStream.connect(host, port) catch error { return Err(RedisErr.Network(error)) }
+        let tls = TlsStream.connect(tcp, tls_cfg) catch error {
             tcp.close()
             return Err(RedisErr.Tls(error))
         }
@@ -213,7 +213,7 @@ impl RedisClient {
                         reply.destroy()
                         return Err(RedisErr.FrameTooLarge)
                     }
-                    let pending = state.pushes orelse { Vec[RedisValue].create() }
+                    let pending = state.pushes ?? { Vec[RedisValue].create() }
                     pending.push(reply)
                     state.pushes = Some(pending)
                     self.state.set(state)
@@ -225,7 +225,7 @@ impl RedisClient {
     }
 
     fn write(self, wire: RedisWire, request: ByteBuffer) -> Result[void, RedisErr] {
-        wire.write_all(request) catch |error| {
+        wire.write_all(request) catch error {
             self.close()
             return Err(error)
         }
@@ -235,9 +235,9 @@ impl RedisClient {
 
     fn exchange(self, request: ByteBuffer, subscription_ack: String) -> Result[RedisValue, RedisErr] {
         if !self.is_open() { return Err(RedisErr.Closed) }
-        let wire = self.state.get().wire orelse { return Err(RedisErr.Closed) }
+        let wire = self.state.get().wire ?? { return Err(RedisErr.Closed) }
         try self.write(wire, request)
-        let reply = self.read_reply(wire, subscription_ack) catch |error| {
+        let reply = self.read_reply(wire, subscription_ack) catch error {
             self.close()
             return Err(error)
         }
@@ -252,7 +252,7 @@ impl RedisClient {
     // Once a write starts, the batch is drained even if the exchange fails.
     pub fn flush(self, pipeline: RedisPipeline) -> Result[RedisReplies, RedisErr] {
         if !self.is_open() { return Err(RedisErr.Closed) }
-        let wire = self.state.get().wire orelse { return Err(RedisErr.Closed) }
+        let wire = self.state.get().wire ?? { return Err(RedisErr.Closed) }
         let batch = pipeline.take()
         if batch.changes_session { self.mark_session_changed() }
         if let Some(bytes) = batch.bytes {
@@ -261,7 +261,7 @@ impl RedisClient {
         }
         let items = Vec[RedisValue].with_capacity(batch.count)
         while items.len() < batch.count {
-            let reply = self.read_reply(wire, "") catch |error| {
+            let reply = self.read_reply(wire, "") catch error {
                 destroy_values(items)
                 self.close()
                 return Err(error)
@@ -284,7 +284,7 @@ impl RedisClient {
 
     fn command_raw(self, args: Vec[RedisArg]) -> Result[RedisValue, RedisErr] {
         if !self.is_open() { return Err(RedisErr.Closed) }
-        let request = Bytes.owned_with_capacity(0) catch |error| { return Err(redis_memory(error)) }
+        let request = Bytes.owned_with_capacity(0) catch error { return Err(redis_memory(error)) }
         defer request.destroy()
         try encode_args(request, args)
         let name = redis_command_name(args)
@@ -302,7 +302,7 @@ impl RedisClient {
     }
 
     fn request_raw(self, name: String, args: [3]RedisArg, count: i64) -> Result[RedisValue, RedisErr] {
-        let request = Bytes.owned_with_capacity(0) catch |error| { return Err(redis_memory(error)) }
+        let request = Bytes.owned_with_capacity(0) catch error { return Err(redis_memory(error)) }
         defer request.destroy()
         if !self.is_open() { return Err(RedisErr.Closed) }
         try write_count(request, "*", count + 1)
@@ -343,7 +343,7 @@ impl RedisClient {
         return match reply.data() {
             RedisValue.Null => Ok(None),
             RedisValue.Bulk(data) => {
-                let copy = data.slice_owned(0, data.len()) catch |error| { return Err(redis_memory(error)) }
+                let copy = data.slice_owned(0, data.len()) catch error { return Err(redis_memory(error)) }
                 Ok(Some(copy))
             },
             _ => Err(RedisErr.Protocol),
@@ -430,7 +430,7 @@ fn redis_hook_error(error: RedisErr) -> SqlHookError {
 }
 
 fn redis_command_name(args: Vec[RedisArg]) -> ByteString {
-    let command = args.get(0) orelse { return ByteString.from_str("") }
+    let command = args.get(0) ?? { return ByteString.from_str("") }
     return match command {
         RedisArg.Text(text) => ByteString.from_str(text),
         RedisArg.Binary(bytes) => ByteString.from_bytes(bytes),
@@ -459,7 +459,7 @@ fn redis_subscription_ack(name: ByteString) -> String {
 }
 
 fn redis_subscription_reply(items: Vec[RedisValue], command: String) -> bool {
-    let first = items.get(0) orelse { return false }
+    let first = items.get(0) ?? { return false }
     return match first.data() {
         RedisValue.Simple(text) => redis_command_is(ByteString.from_str(text), command),
         RedisValue.Bulk(bytes) => redis_command_is(ByteString.from_bytes(bytes), command),
@@ -471,7 +471,7 @@ fn redis_command_is(name: ByteString, upper: String) -> bool {
     let expected = ByteString.from_str(upper)
     if name.len() != expected.len() { return false }
     for i in 0..name.len() {
-        let byte = name.at(i) orelse { return false }
+        let byte = name.at(i) ?? { return false }
         let folded = if byte >= 97 && byte <= 122 { byte - 32 } else { byte }
         if expected.at(i) != Some(folded) { return false }
     }
@@ -510,7 +510,7 @@ fn text_reply(reply: RedisValue) -> Result[Option[String], RedisErr] {
     return match reply.data() {
         RedisValue.Null => Ok(None),
         RedisValue.Bulk(data) => {
-            let text = data.to_str() catch |error| { return Err(redis_memory(error)) }
+            let text = data.to_str() catch error { return Err(redis_memory(error)) }
             Ok(Some(text))
         },
         _ => Err(RedisErr.Protocol),

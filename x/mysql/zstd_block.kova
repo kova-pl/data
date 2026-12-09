@@ -45,7 +45,7 @@ struct MysqlZstdBlock {
 impl MysqlZstdBlock {
     fn create(literal_limit: i64) -> Result[MysqlZstdBlock, MysqlError] {
         let literals = try mysql_bytes(literal_limit)
-        let scratch = MysqlZstdBlock.workspace(literals) catch |error| {
+        let scratch = MysqlZstdBlock.workspace(literals) catch error {
             literals.destroy()
             return Err(error)
         }
@@ -54,16 +54,16 @@ impl MysqlZstdBlock {
 
     fn workspace(literals: ByteBuffer) -> Result[MysqlZstdBlock, MysqlError] {
         let weights = try mysql_bytes(256)
-        let huffman = MysqlList[u16].create(2048) catch |error| {
+        let huffman = MysqlList[u16].create(2048) catch error {
             weights.destroy()
             return Err(error)
         }
-        let counts = MysqlList[i16].create(256) catch |error| {
+        let counts = MysqlList[i16].create(256) catch error {
             huffman.destroy()
             weights.destroy()
             return Err(error)
         }
-        let tables = MysqlZstdBlock.tables(literals, weights, huffman, counts) catch |error| {
+        let tables = MysqlZstdBlock.tables(literals, weights, huffman, counts) catch error {
             counts.destroy()
             huffman.destroy()
             weights.destroy()
@@ -74,16 +74,16 @@ impl MysqlZstdBlock {
 
     fn tables(literals: ByteBuffer, weights: ByteBuffer, huffman: MysqlList[u16], counts: MysqlList[i16]) -> Result[MysqlZstdBlock, MysqlError] {
         let weight_codes = try MysqlFseTable.create(6)
-        let literal_codes = MysqlFseTable.create(9) catch |error| {
+        let literal_codes = MysqlFseTable.create(9) catch error {
             weight_codes.entries.destroy()
             return Err(error)
         }
-        let offset_codes = MysqlFseTable.create(8) catch |error| {
+        let offset_codes = MysqlFseTable.create(8) catch error {
             weight_codes.entries.destroy()
             literal_codes.entries.destroy()
             return Err(error)
         }
-        let match_codes = MysqlFseTable.create(9) catch |error| {
+        let match_codes = MysqlFseTable.create(9) catch error {
             weight_codes.entries.destroy()
             literal_codes.entries.destroy()
             offset_codes.entries.destroy()
@@ -137,11 +137,11 @@ impl MysqlZstdBlock {
         for i in 0..12 { self.counts.replace(i, 0) }
         let mut units = 0
         for i in 0..self.weights.len() {
-            let weight = (self.weights.at(i) orelse 0) as i64
+            let weight = (self.weights.at(i) ?? 0) as i64
             if weight > 11 { return Err(mysql_zstd_error()) }
             if weight != 0 {
                 units += 1 << (weight - 1)
-                self.counts.replace(weight, (self.counts.get(weight) orelse 0) + 1)
+                self.counts.replace(weight, (self.counts.get(weight) ?? 0) + 1)
             }
         }
         let log = mysql_zstd_log2(units) + 1
@@ -150,8 +150,8 @@ impl MysqlZstdBlock {
         if (remaining & (remaining - 1)) != 0 { return Err(mysql_zstd_error()) }
         let last = mysql_zstd_log2(remaining) + 1
         try mysql_put(self.weights, last as u8)
-        self.counts.replace(last, (self.counts.get(last) orelse 0) + 1)
-        let ones = self.counts.get(1) orelse 0
+        self.counts.replace(last, (self.counts.get(last) ?? 0) + 1)
+        let ones = self.counts.get(1) ?? 0
         if ones < 2 || (ones & 1) != 0 { return Err(mysql_zstd_error()) }
 
         let mut start = 0
@@ -177,7 +177,7 @@ impl MysqlZstdBlock {
             let count = header - 127
             let pos = try cursor.take((count + 1) / 2)
             for i in 0..count {
-                let byte = input.at(pos + i / 2) orelse 0
+                let byte = input.at(pos + i / 2) ?? 0
                 try mysql_put(self.weights, if i % 2 == 0 { byte >> 4 } else { byte & 15 })
             }
         } else {
@@ -191,7 +191,7 @@ impl MysqlZstdBlock {
     fn huffman_stream(self, input: ByteBuffer, start: i64, end: i64, count: i64) -> Result[void, MysqlError] {
         let mut stream = try MysqlZstdBits.open(input, start, end)
         for i in 0..count {
-            let entry = self.huffman.get(stream.peek(self.huff_log) as i64) orelse 0
+            let entry = self.huffman.get(stream.peek(self.huff_log) as i64) ?? 0
             let width = (entry & 255) as i64
             if width == 0 || width > stream.remaining { return Err(mysql_zstd_error()) }
             stream.remaining -= width
@@ -342,7 +342,7 @@ fn mysql_zstd_distribution(kind: i64) -> Result[ByteString, MysqlError] {
         1 => "010101010101020202010101010101010101010101010101ffffffffff",
         _ => "01040302020202020201010101010101010101010101010101010101010101010101010101010101010101010101ffffffffffffff",
     }
-    return Ok(hex_decode(text) catch |_| { return Err(mysql_zstd_error()) })
+    return Ok(hex_decode(text) catch { return Err(mysql_zstd_error()) })
 }
 
 impl MysqlZstdBits {
@@ -353,18 +353,18 @@ impl MysqlZstdBits {
                 let width = code - 36
                 return Ok((1 << width) + 3 + (try self.take(width)))
             }
-            let table = hex_decode("23012501270129012b022f0233033b03430453046305") catch |_| { return Err(mysql_zstd_error()) }
+            let table = hex_decode("23012501270129012b022f0233033b03430453046305") catch { return Err(mysql_zstd_error()) }
             let index = (code - 32) * 2
-            return Ok((table.at(index) orelse 0) as i64 + (try self.take((table.at(index + 1) orelse 0) as i64)))
+            return Ok((table.at(index) ?? 0) as i64 + (try self.take((table.at(index + 1) ?? 0) as i64)))
         }
         if code < 16 { return Ok(code) }
         if code >= 25 {
             let width = code - 19
             return Ok((1 << width) + (try self.take(width)))
         }
-        let table = hex_decode("100112011401160118021c02200328033004") catch |_| { return Err(mysql_zstd_error()) }
+        let table = hex_decode("100112011401160118021c02200328033004") catch { return Err(mysql_zstd_error()) }
         let index = (code - 16) * 2
-        return Ok((table.at(index) orelse 0) as i64 + (try self.take((table.at(index + 1) orelse 0) as i64)))
+        return Ok((table.at(index) ?? 0) as i64 + (try self.take((table.at(index + 1) ?? 0) as i64)))
     }
 }
 

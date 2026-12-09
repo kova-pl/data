@@ -11,8 +11,8 @@ extern "c" fn keel_rt_audit_live_bytes() -> i64
 extern "c" fn keel_rt_audit_live_handles() -> i64
 
 fn main() -> void {
-    let port = parse_i64(env_get("KDATA_PG_BATCH_PORT") orelse "") orelse 0
-    run(port) catch |error| { println(error.message); assert_msg(false, error.message) }
+    let port = parse_i64(env_get("KDATA_PG_BATCH_PORT") ?? "") ?? 0
+    run(port) catch error { println(error.message); assert_msg(false, error.message) }
     assert(unsafe { keel_rt_audit_live_bytes() } == 0)
     assert(unsafe { keel_rt_audit_live_handles() } == 0)
     println("PostgreSQL COPY connection and batch edge cases PASS")
@@ -21,7 +21,7 @@ fn main() -> void {
 fn run(port: i64) -> Result[void, PgError] {
     let config = PgConfig.create("postgres", "postgres", "")
     let pg = try PgClient.connect("127.0.0.1", port, config)
-    defer { pg.close() catch |_| {} }
+    defer { pg.close() catch {} }
     let fields = [FieldSpec { name: "id", data_type: ColumnType.Int64, nullable: false }]
     let schema = Schema { fields: fields }
 
@@ -37,24 +37,24 @@ fn run(port: i64) -> Result[void, PgError] {
     try pg.copy_out_batches("COPY (SELECT i::bigint FROM generate_series(1, 9) AS i) TO STDOUT BINARY",
         schema, 2, |batch: RecordBatch| {
             if seen.get() == 0 {
-                let first = batch.slice(0, batch.num_rows()) catch |_| { assert(false); return Ok(void) }
+                let first = batch.slice(0, batch.num_rows()) catch { assert(false); return Ok(void) }
                 retained.set(Some(first))
             }
             seen.set(seen.get() + batch.num_rows())
             return Ok(void)
         })
     assert(seen.get() == 9)
-    let first = retained.get() orelse { assert(false); return Ok(void) }
-    let id = first.column(0) orelse { assert(false); return Ok(void) }
+    let first = retained.get() ?? { assert(false); return Ok(void) }
+    let id = first.column(0) ?? { assert(false); return Ok(void) }
     match id.value(0) {
         Some(ColumnValue.Int64(n)) => { assert(n == 1) },
         _ => { assert(false) },
     }
     let _created = try pg.exec("CREATE TEMP TABLE selected (id bigint)")
-    let empty = first.slice(0, 0) catch |_| { assert(false); return Ok(void) }
+    let empty = first.slice(0, 0) catch { assert(false); return Ok(void) }
     defer empty.destroy()
     assert(try pg.copy_in_batch("COPY selected FROM STDIN BINARY", empty) == "COPY 0")
-    let selected = first.take([1, 0, 1]) catch |_| { assert(false); return Ok(void) }
+    let selected = first.take([1, 0, 1]) catch { assert(false); return Ok(void) }
     defer selected.destroy()
     assert(try pg.copy_in_batch("COPY selected FROM STDIN BINARY", selected) == "COPY 3")
     let rows = try pg.query("SELECT string_agg(id::text, ',' ORDER BY ctid) FROM selected")
@@ -68,7 +68,7 @@ fn run(port: i64) -> Result[void, PgError] {
         "COPY (SELECT 1::int) TO STDOUT BINARY",
     ] {
         let connection = try PgClient.connect("127.0.0.1", port, config)
-        defer { connection.close() catch |_| {} }
+        defer { connection.close() catch {} }
         let invalid = connection.copy_out_batches(sql, schema, 2, |_| { assert(false); return Ok(void) })
         match invalid {
             Err(error) => { assert(error.kind == PgErrorKind.Protocol) },
@@ -78,7 +78,7 @@ fn run(port: i64) -> Result[void, PgError] {
 
     for kind in [PgErrorKind.Protocol, PgErrorKind.Server] {
         let connection = try PgClient.connect("127.0.0.1", port, config)
-        defer { connection.close() catch |_| {} }
+        defer { connection.close() catch {} }
         let aborted = connection.copy_out_batches(
             "COPY (SELECT i::bigint FROM generate_series(1, 9) AS i) TO STDOUT BINARY",
             schema, 2, |_| Err(PgError { kind: kind, sqlstate: "", message: "sink stopped" }))
@@ -99,7 +99,7 @@ fn run(port: i64) -> Result[void, PgError] {
     values.push(0)
     values.push(1)
     let array = [ColumnInput { data: ColumnData.TimestampNs(values), validity: None }]
-    let invalid = RecordBatch.new(Schema { fields: time_fields }, array, 2) catch |_| { assert(false); return Ok(void) }
+    let invalid = RecordBatch.new(Schema { fields: time_fields }, array, 2) catch { assert(false); return Ok(void) }
     defer invalid.destroy()
     match pg.copy_in_batch("COPY stamps FROM STDIN BINARY", invalid) {
         Err(error) => { assert(error.kind == PgErrorKind.Protocol) },

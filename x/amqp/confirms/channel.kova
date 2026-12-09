@@ -39,12 +39,12 @@ impl AmqpConfirmChannel {
             session.destroy()
             return Err(ConfirmError.Invalid("invalid publisher confirm channel settings"))
         }
-        let tracker = ConfirmTracker.create(max_inflight) catch |e| { session.destroy(); return Err(e) }
+        let tracker = ConfirmTracker.create(max_inflight) catch e { session.destroy(); return Err(e) }
         let mut publisher = AmqpConfirmChannel {
             session: session, channel: channel, active: true, tracker: tracker, returning: None,
             reader: TaskMgr.isolated(1, 0),
         }
-        publisher.select(nowait, deadline_ns) catch |e| { publisher.destroy(); return Err(e) }
+        publisher.select(nowait, deadline_ns) catch e { publisher.destroy(); return Err(e) }
         return Ok(publisher)
     }
 
@@ -56,13 +56,13 @@ impl AmqpConfirmChannel {
     fn send(mut self, kind: i64, channel: u16, payload: ByteBuffer, deadline_ns: i64) -> Result[void, ConfirmError] {
         try check_confirm_deadline(deadline_ns)
         if deadline_ns == 0 {
-            return Ok(self.session.send_frame(kind, channel, payload) catch |e| {
+            return Ok(self.session.send_frame(kind, channel, payload) catch e {
                 return Err(confirm_session_error(e))
             })
         }
         // A write can block on TLS backpressure. Run it under the absolute
         // deadline so it cannot outlast the confirmation wait.
-        let result = Vec[ConfirmWrite].try_owned_with_capacity(1) orelse { return Err(ConfirmError.OutOfMemory) }
+        let result = Vec[ConfirmWrite].try_owned_with_capacity(1) ?? { return Err(ConfirmError.OutOfMemory) }
         defer result.destroy()
         let scope = TaskScope.create(self.reader, deadline_ns)
         let session = self.session
@@ -73,19 +73,19 @@ impl AmqpConfirmChannel {
                 Err(error) => Err(error),
             }
             result.push(ConfirmWrite { session: current, result: move written })
-        }) catch |_| {
+        }) catch {
             scope.destroy()
             try check_confirm_deadline(deadline_ns)
             return Err(ConfirmError.Closed)
         }
         scope.join()
         scope.destroy()
-        let write = result.first() orelse {
+        let write = result.first() ?? {
             try check_confirm_deadline(deadline_ns)
             return Err(ConfirmError.Closed)
         }
         self.session = write.session
-        return Ok(write.result catch |e| {
+        return Ok(write.result catch e {
             if e == AmqpTlsError.Tls(TlsErr.TimedOut) || (e == AmqpTlsError.Tls(TlsErr.Canceled) &&
                 monotonic_now_ns() >= deadline_ns) {
                 return Err(ConfirmError.TimedOut)
@@ -144,7 +144,7 @@ impl AmqpConfirmChannel {
         try publish_header(header, body.len(), content_type, mandatory, self.next_publish_seqno())
 
         let seqno = try self.tracker.reserve(mandatory)
-        self.send_publish(method, header, body) catch |e| { self.fail(e); return Err(e) }
+        self.send_publish(method, header, body) catch e { self.fail(e); return Err(e) }
         return Ok(seqno)
     }
 
@@ -155,7 +155,7 @@ impl AmqpConfirmChannel {
         let mut offset = 0
         while offset < body.len() {
             let end = if body.len() - offset > limit { offset + limit } else { body.len() }
-            let part = body.slice_owned(offset, end) catch |e| { return Err(ConfirmError.Bytes(e)) }
+            let part = body.slice_owned(offset, end) catch e { return Err(ConfirmError.Bytes(e)) }
             defer part.destroy()
             try self.send(3, self.channel, part, 0)
             offset = end
@@ -169,9 +169,9 @@ impl AmqpConfirmChannel {
     pub fn poll(mut self, deadline_ns: i64) -> Result[void, ConfirmError] {
         if let Some(error) = self.tracker.failure { return Err(error) }
         try check_confirm_deadline(deadline_ns)
-        let frame = self.read_frame(deadline_ns) catch |e| { self.fail(e); return Err(e) }
+        let frame = self.read_frame(deadline_ns) catch e { self.fail(e); return Err(e) }
         defer frame.destroy()
-        self.dispatch(frame, deadline_ns) catch |e| { self.fail(e); return Err(e) }
+        self.dispatch(frame, deadline_ns) catch e { self.fail(e); return Err(e) }
         return Ok(void)
     }
 
@@ -193,7 +193,7 @@ impl AmqpConfirmChannel {
     pub fn wait_for_seqno(mut self, seqno: u64, deadline_ns: i64) -> Result[PublishConfirmation, ConfirmError] {
         while true {
             if let Some(result) = try self.tracker.take(seqno) { return Ok(result) }
-            self.poll(deadline_ns) catch |e| {
+            self.poll(deadline_ns) catch e {
                 if let Some(result) = try self.tracker.take(seqno) { return Ok(result) }
                 return Err(e)
             }
@@ -205,7 +205,7 @@ impl AmqpConfirmChannel {
     // and terminal failures. The caller owns the vector and must destroy it.
     pub fn wait_for_all(mut self, deadline_ns: i64) -> Result[Vec[PublishConfirmation], ConfirmError] {
         while self.tracker.inflight() > 0 {
-            self.poll(deadline_ns) catch |e| {
+            self.poll(deadline_ns) catch e {
                 if self.tracker.inflight() > 0 { return Err(e) }
             }
         }
@@ -214,11 +214,11 @@ impl AmqpConfirmChannel {
 
     fn read_frame(mut self, deadline_ns: i64) -> Result[AmqpTlsFrame, ConfirmError] {
         if deadline_ns == 0 {
-            return Ok(self.session.read_frame() catch |e| { return Err(confirm_session_error(e)) })
+            return Ok(self.session.read_frame() catch e { return Err(confirm_session_error(e)) })
         }
         // AMQPS reads inherit a task deadline. The scoped reader has exclusive
         // access to the session until it joins, even on cancellation.
-        let result = Vec[ConfirmRead].try_owned_with_capacity(1) orelse { return Err(ConfirmError.OutOfMemory) }
+        let result = Vec[ConfirmRead].try_owned_with_capacity(1) ?? { return Err(ConfirmError.OutOfMemory) }
         defer result.destroy()
         let scope = TaskScope.create(self.reader, deadline_ns)
         let session = self.session
@@ -226,19 +226,19 @@ impl AmqpConfirmChannel {
             let mut current = session
             let frame = current.read_frame()
             result.push(ConfirmRead { session: current, frame: move frame })
-        }) catch |_| {
+        }) catch {
             scope.destroy()
             try check_confirm_deadline(deadline_ns)
             return Err(ConfirmError.Closed)
         }
         scope.join()
         scope.destroy()
-        let read = result.first() orelse {
+        let read = result.first() ?? {
             try check_confirm_deadline(deadline_ns)
             return Err(ConfirmError.Closed)
         }
         self.session = read.session
-        return Ok(read.frame catch |e| {
+        return Ok(read.frame catch e {
             if e == AmqpTlsError.Tls(TlsErr.TimedOut) || (e == AmqpTlsError.Tls(TlsErr.Canceled) &&
                 monotonic_now_ns() >= deadline_ns) {
                 return Err(ConfirmError.TimedOut)
@@ -256,11 +256,11 @@ impl AmqpConfirmChannel {
             let reply = try confirm_buffer(4)
             defer reply.destroy()
             try confirm_method(reply, 20, 41)
-            self.send(1, self.channel, reply, deadline_ns) catch |_| {}
+            self.send(1, self.channel, reply, deadline_ns) catch {}
             return Err(error)
         }
         if let Some(mut returning) = self.returning {
-            let remaining = returning.content(frame) catch |e| {
+            let remaining = returning.content(frame) catch e {
                 returning.metadata.destroy()
                 self.returning = None
                 return Err(e)
@@ -327,7 +327,7 @@ impl AmqpConfirmChannel {
     // deadline. Collect confirms before closing if their outcomes are needed.
     pub fn close(mut self) -> Result[void, ConfirmError] {
         if self.tracker.failure != None { return Ok(void) }
-        self.session.close() catch |e| {
+        self.session.close() catch e {
             let error = confirm_session_error(e)
             self.fail(error)
             return Err(error)

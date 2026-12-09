@@ -17,7 +17,7 @@ import x.sql.{Date, Decimal, DecimalErr, ScanErr, SqlRow, SqlRowView, SqlValue, 
 
 impl PgRows {
     pub fn sql_row(self, index: i64) -> Option[SqlRowView[PgRow]] {
-        let row = self.row(index) orelse { return None }
+        let row = self.row(index) ?? { return None }
         return Some(row.as_sql_row())
     }
 }
@@ -41,7 +41,7 @@ impl PgClient {
 
 impl PgStmt {
     pub fn query_binary(self, params: Vec[PgParam]) -> Result[PgRows, PgError] {
-        let conn = self.slot.acquire() catch |error| {
+        let conn = self.slot.acquire() catch error {
             return pg_query_observed(self.observer, self.observed_wait_ns, "", params.len(), || Err(error))
         }
         let index = conn.prepared_index(self.id)
@@ -51,7 +51,7 @@ impl PgStmt {
         }
         return pg_query_observed(self.observer, self.observed_wait_ns, sql, params.len(), || {
             defer self.slot.release()
-            let i = index orelse { return Err(pg_closed()) }
+            let i = index ?? { return Err(pg_closed()) }
             let entry = try conn.touch_statement(i)
             return conn.pg_scan_query_binary("", entry.name.text, PgBindings.Typed(params))
         })
@@ -62,7 +62,7 @@ impl PgConn {
     fn pg_scan_query_binary(self, sql: String, name: String, params: PgBindings) -> Result[PgRows, PgError] {
         let out = try self.output(128)
         defer out.destroy()
-        pg_scan_bind_binary(out, sql, name, params) catch |error| {
+        pg_scan_bind_binary(out, sql, name, params) catch error {
             if error.kind == PgErrorKind.OutOfMemory { self.disconnect(false) }
             return Err(error)
         }
@@ -81,14 +81,14 @@ impl SqlRow for PgRow {
     pub fn column_name(self, index: i64) -> Option[String] { return self.rows.col_name(index) }
 
     pub fn value_at(self, index: i64) -> Result[SqlValue, ScanErr] {
-        let oid = self.rows.col_oid(index) orelse { return Err(ScanErr.IndexOutOfBounds) }
-        let cell = self.rows.cell(self.index, index) orelse { return Err(ScanErr.IndexOutOfBounds) }
-        let value = cell orelse { return Ok(SqlValue.Null) }
+        let oid = self.rows.col_oid(index) ?? { return Err(ScanErr.IndexOutOfBounds) }
+        let cell = self.rows.cell(self.index, index) ?? { return Err(ScanErr.IndexOutOfBounds) }
+        let value = cell ?? { return Ok(SqlValue.Null) }
         return match value {
             PgCell.Text(text) => pg_scan_text(oid, text.text),
             PgCell.Bytes(bytes) => pg_scan_binary(oid, bytes),
             PgCell.Bytea(_, decoded) => {
-                let bytes = decoded orelse { return Err(ScanErr.InvalidValue) }
+                let bytes = decoded ?? { return Err(ScanErr.InvalidValue) }
                 Ok(SqlValue.Bytes(bytes))
             },
         }
@@ -98,23 +98,23 @@ impl SqlRow for PgRow {
 fn pg_scan_text(oid: u32, text: String) -> Result[SqlValue, ScanErr] {
     return match oid {
         16 => {
-            let flag = pg_parse_bool(text) orelse { return Err(ScanErr.InvalidValue) }
+            let flag = pg_parse_bool(text) ?? { return Err(ScanErr.InvalidValue) }
             Ok(SqlValue.Bool(flag))
         },
         20 | 21 | 23 | 26 => {
-            let integer = pg_parse_i64(text) orelse { return Err(ScanErr.InvalidValue) }
+            let integer = pg_parse_i64(text) ?? { return Err(ScanErr.InvalidValue) }
             Ok(SqlValue.Int(integer))
         },
         700 | 701 => Ok(SqlValue.Float(try pg_scan_float_text(text))),
         1082 => Ok(SqlValue.Date(try pg_scan_date(text))),
         1083 => {
-            let clock = Time.parse(text) catch |error| { return Err(ScanErr.Temporal(error)) }
+            let clock = Time.parse(text) catch error { return Err(ScanErr.Temporal(error)) }
             Ok(SqlValue.Time(clock))
         },
         1114 | 1184 => Ok(SqlValue.Timestamp(try pg_scan_timestamp(text))),
         1700 => pg_scan_decimal(text),
         2950 => {
-            let uuid = Uuid.parse(text) catch |error| { return Err(ScanErr.Uuid(error)) }
+            let uuid = Uuid.parse(text) catch error { return Err(ScanErr.Uuid(error)) }
             Ok(SqlValue.Uuid(uuid))
         },
         _ => Ok(SqlValue.Text(text)),
@@ -129,15 +129,15 @@ fn pg_scan_date(raw: String) -> Result[Date, ScanErr] {
         if dash < 4 || byte_at(text, dash) != 45 || byte_at(text, dash + 3) != 45 {
             return Err(ScanErr.InvalidValue)
         }
-        let year = parse_i64(byte_slice(text, 0, dash)) orelse { return Err(ScanErr.InvalidValue) }
+        let year = parse_i64(byte_slice(text, 0, dash)) ?? { return Err(ScanErr.InvalidValue) }
         if year < 1 { return Err(ScanErr.InvalidValue) }
         let month = try pg_scan_offset_digits(text, dash + 1)
         let day = try pg_scan_offset_digits(text, dash + 4)
-        let date = Date.create(1 - year, month, day) catch |error| { return Err(ScanErr.Temporal(error)) }
+        let date = Date.create(1 - year, month, day) catch error { return Err(ScanErr.Temporal(error)) }
         return Ok(date)
     }
-    let iso = if text.len > 10 && byte_at(text, 0) != 43 && byte_at(text, 0) != 45 { "+" ++ text } else { text }
-    let date = Date.parse(iso) catch |error| { return Err(ScanErr.Temporal(error)) }
+    let iso = if text.len > 10 && byte_at(text, 0) != 43 && byte_at(text, 0) != 45 { "+" + text } else { text }
+    let date = Date.parse(iso) catch error { return Err(ScanErr.Temporal(error)) }
     return Ok(date)
 }
 
@@ -176,33 +176,33 @@ fn pg_scan_timestamp(raw: String) -> Result[Timestamp, ScanErr] {
     }
     if text.len - split < 9 { return Err(ScanErr.InvalidValue) }
     let date_text = byte_slice(text, 0, split)
-    let date = try pg_scan_date(if bc { date_text ++ " BC" } else { date_text })
+    let date = try pg_scan_date(if bc { date_text + " BC" } else { date_text })
     let mut zone = split + 9
     while zone < text.len {
         let ch = byte_at(text, zone)
         if ch == 43 || ch == 45 || ch == 90 || ch == 122 { break }
         zone += 1
     }
-    let clock = Time.parse(byte_slice(text, split + 1, zone)) catch |error| { return Err(ScanErr.Temporal(error)) }
+    let clock = Time.parse(byte_slice(text, split + 1, zone)) catch error { return Err(ScanErr.Temporal(error)) }
     let offset = try pg_scan_offset(text, zone)
     if offset % 60 == 0 {
-        let stamp = Timestamp.from_date_time(date, clock, Some(offset as i32)) catch |error| { return Err(ScanErr.Temporal(error)) }
+        let stamp = Timestamp.from_date_time(date, clock, Some(offset as i32)) catch error { return Err(ScanErr.Temporal(error)) }
         return Ok(stamp)
     }
     // RFC 3339 has no second field in the offset. Preserve the instant in UTC.
-    let local = Timestamp.from_date_time(date, clock, Some(0)) catch |error| { return Err(ScanErr.Temporal(error)) }
-    let seconds = local.to_unix_seconds().checked_sub(offset) orelse { return Err(ScanErr.InvalidValue) }
-    let utc = Timestamp.from_parts(seconds, clock.nanosecond()) catch |error| { return Err(ScanErr.Temporal(error)) }
+    let local = Timestamp.from_date_time(date, clock, Some(0)) catch error { return Err(ScanErr.Temporal(error)) }
+    let seconds = local.to_unix_seconds().checked_sub(offset) ?? { return Err(ScanErr.InvalidValue) }
+    let utc = Timestamp.from_parts(seconds, clock.nanosecond()) catch error { return Err(ScanErr.Temporal(error)) }
     return Ok(utc)
 }
 
 fn pg_scan_decimal(text: String) -> Result[SqlValue, ScanErr] {
-    let number = Decimal.parse(text) catch |error| { return Err(ScanErr.Decimal(error)) }
+    let number = Decimal.parse(text) catch error { return Err(ScanErr.Decimal(error)) }
     return Ok(SqlValue.Decimal(number))
 }
 
 fn pg_scan_uint(bytes: ByteBuffer, offset: i64, width: i64) -> Result[u32, ScanErr] {
-    let value = pg_uint_at(bytes, offset, width) catch |_| { return Err(ScanErr.InvalidValue) }
+    let value = pg_uint_at(bytes, offset, width) catch { return Err(ScanErr.InvalidValue) }
     return Ok(value)
 }
 
@@ -231,13 +231,13 @@ fn pg_scan_binary(oid: u32, bytes: ByteBuffer) -> Result[SqlValue, ScanErr] {
         1082 => {
             let days = (try pg_scan_word(bytes, 4)) as i32 as i64
             if days == -2147483648 || days == 2147483647 { return Err(ScanErr.InvalidValue) }
-            let date = Date.from_epoch_days(days + 10957) catch |error| { return Err(ScanErr.Temporal(error)) }
+            let date = Date.from_epoch_days(days + 10957) catch error { return Err(ScanErr.Temporal(error)) }
             Ok(SqlValue.Date(date))
         },
         1083 => {
             let micros = (try pg_scan_word(bytes, 8)) as i64
             if micros < 0 || micros >= 86400000000 { return Err(ScanErr.InvalidValue) }
-            let clock = Time.from_day_nanos(micros * 1000) catch |error| { return Err(ScanErr.Temporal(error)) }
+            let clock = Time.from_day_nanos(micros * 1000) catch error { return Err(ScanErr.Temporal(error)) }
             Ok(SqlValue.Time(clock))
         },
         1114 | 1184 => {
@@ -247,16 +247,16 @@ fn pg_scan_binary(oid: u32, bytes: ByteBuffer) -> Result[SqlValue, ScanErr] {
             // Convert the epoch in seconds so the microsecond word can use
             // the entire finite PostgreSQL range.
             let timestamp = Timestamp.from_parts(pg_epoch.to_unix_seconds() + 946684800, pg_epoch.nanosecond())
-                catch |error| { return Err(ScanErr.Temporal(error)) }
+                catch error { return Err(ScanErr.Temporal(error)) }
             Ok(SqlValue.Timestamp(timestamp))
         },
         1700 => pg_scan_numeric(bytes),
         2950 => {
-            let uuid = Uuid.from_bytes(bytes) catch |error| { return Err(ScanErr.Uuid(error)) }
+            let uuid = Uuid.from_bytes(bytes) catch error { return Err(ScanErr.Uuid(error)) }
             Ok(SqlValue.Uuid(uuid))
         },
         18 | 19 | 25 | 1042 | 1043 | 114 | 142 => {
-            let text = bytes.to_str() catch |_| { return Err(ScanErr.InvalidValue) }
+            let text = bytes.to_str() catch { return Err(ScanErr.InvalidValue) }
             Ok(SqlValue.Text(text))
         },
         _ => Ok(SqlValue.Bytes(bytes)),
@@ -267,15 +267,15 @@ fn pg_scan_float_text(text: String) -> Result[f64, ScanErr] {
     if text == "NaN" { return pg_scan_float_bits(0x7ff8000000000000, true) }
     if text == "Infinity" { return pg_scan_float_bits(0x7ff0000000000000, true) }
     if text == "-Infinity" { return pg_scan_float_bits(0xfff0000000000000, true) }
-    let value = pg_parse_f64(text) orelse { return Err(ScanErr.InvalidValue) }
+    let value = pg_parse_f64(text) ?? { return Err(ScanErr.InvalidValue) }
     return Ok(value)
 }
 
 fn pg_scan_float_bits(word: u64, double: bool) -> Result[f64, ScanErr] {
-    let scratch = pg_bytes(8) catch |_| { return Err(ScanErr.DriverError) }
+    let scratch = pg_bytes(8) catch { return Err(ScanErr.DriverError) }
     defer scratch.destroy()
     // The backing allocation is aligned for both integer and float loads.
-    pg_put(scratch, 0) catch |_| { return Err(ScanErr.DriverError) }
+    pg_put(scratch, 0) catch { return Err(ScanErr.DriverError) }
     let address = byte_address(unsafe { keel_bytes_borrow_cstr(scratch.runtime_handle(), 0) })
     if double {
         unsafe { ptr_store[u64](address, 0, word) }
@@ -328,7 +328,7 @@ fn pg_scan_numeric_digits(numeric: PgNumeric) -> Result[SqlValue, ScanErr] {
         }
         i += 1
     }
-    let out = pg_bytes(2 + 4 * (integer + 1 + fraction)) catch |_| { return Err(ScanErr.DriverError) }
+    let out = pg_bytes(2 + 4 * (integer + 1 + fraction)) catch { return Err(ScanErr.DriverError) }
     defer out.destroy()
     if numeric.negative { try pg_numeric_put(out, 45) }
     let mut group = integer
@@ -347,11 +347,11 @@ fn pg_scan_numeric_digits(numeric: PgNumeric) -> Result[SqlValue, ScanErr] {
         if value != 0 { return Err(ScanErr.InvalidValue) }
         group -= 1
     }
-    let text = out.to_str() catch |_| { return Err(ScanErr.DriverError) }
+    let text = out.to_str() catch { return Err(ScanErr.DriverError) }
     return pg_scan_decimal(text)
 }
 
 fn pg_numeric_put(out: ByteBuffer, byte: u8) -> Result[void, ScanErr] {
-    pg_put(out, byte) catch |_| { return Err(ScanErr.DriverError) }
+    pg_put(out, byte) catch { return Err(ScanErr.DriverError) }
     return Ok(void)
 }

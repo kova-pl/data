@@ -13,7 +13,7 @@ import tempfile
 # Keep annotations inside comments, quoted strings and chars intact.
 TOKENS = re.compile(
     r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\''
-    r'|@derive\s*\((?P<recipes>[^()]*)\)'
+    r'|(?P<lead>[ \t]*)@derive\s*\((?P<recipes>[^()]*)\)(?P<trail>[ \t]*\r?\n)?'
 )
 IMPORTS = """import std.collections.{Vec}
 import x.sql.{SqlRowModel, SqlRowField, SqlValue, ScanErr, sql_scan_value,
@@ -32,9 +32,17 @@ def replace_derive(source, marker):
             return match[0]
         if recipes.count("SqlRow") != 1:
             raise ValueError("duplicate SqlRow recipe")
+        lead = match["lead"] or ""
+        trail = match["trail"] or ""
         remaining = [item for item in recipes if item and item != "SqlRow"]
         other = "@derive(" + ", ".join(remaining) + ")" if remaining else ""
-        return f"{marker} {other}" if marker else other
+        if marker and other:
+            return f"{lead}{marker}\n{lead}{other}{trail}"
+        if marker:
+            return f"{lead}{marker}{trail}"
+        if other:
+            return f"{lead}{other}{trail}"
+        return "" if trail else ""
 
     return TOKENS.sub(replace, source)
 

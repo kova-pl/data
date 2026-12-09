@@ -44,7 +44,7 @@ impl BindingSession {
             defer { self.shared = Some(session) }
             return session.send_frame(kind, channel, payload)
         }
-        let mut session = self.direct orelse { return Err(AmqpTlsError.Closed) }
+        let mut session = self.direct ?? { return Err(AmqpTlsError.Closed) }
         defer { self.direct = Some(session) }
         return session.send_frame(kind, channel, payload)
     }
@@ -55,7 +55,7 @@ impl BindingSession {
             defer { self.shared = Some(session) }
             return session.read_frame()
         }
-        let mut session = self.direct orelse { return Err(AmqpTlsError.Closed) }
+        let mut session = self.direct ?? { return Err(AmqpTlsError.Closed) }
         defer { self.direct = Some(session) }
         return session.read_frame()
     }
@@ -66,7 +66,7 @@ impl BindingSession {
             defer { self.shared = Some(session) }
             return session.close()
         }
-        let mut session = self.direct orelse { return Ok(void) }
+        let mut session = self.direct ?? { return Ok(void) }
         defer { self.direct = Some(session) }
         return session.close()
     }
@@ -95,7 +95,7 @@ struct BindingTlsSession {
 fn binding_connect_session(url: String, config: Option[AmqpTlsConfig], deadline_ns: i64,
 ) -> Result[BindingTlsSession, AmqpTlsError] {
     let endpoint = try AmqpEndpoint.parse(url)
-    let tls = (try amqp_select_tls(endpoint, config)) orelse {
+    let tls = (try amqp_select_tls(endpoint, config)) ?? {
         return Err(AmqpTlsError.Invalid("AMQP TLS session requires an amqps:// URL"))
     }
     let guest = endpoint.username == "" && endpoint.password == ""
@@ -112,7 +112,7 @@ fn binding_connect_session(url: String, config: Option[AmqpTlsConfig], deadline_
     }
     let stream = try binding_tls_connect(endpoint, tls, deadline_ns)
     let mut session = BindingTlsSession { stream: Some(stream), frame_max: 4096, channel_max: 0, heartbeat_secs: 0 }
-    session.handshake(settings) catch |e| { session.destroy(); return Err(e) }
+    session.handshake(settings) catch e { session.destroy(); return Err(e) }
     return Ok(session)
 }
 
@@ -145,7 +145,7 @@ impl BindingConnectionFields {
         if length > self.data.len() - self.offset { return Err(AmqpTlsError.Protocol("truncated AMQP fields")) }
         let start = self.offset
         self.offset += length
-        return Ok(self.data.slice_owned(start, self.offset) catch |e| { return Err(binding_bytes_error(e)) })
+        return Ok(self.data.slice_owned(start, self.offset) catch e { return Err(binding_bytes_error(e)) })
     }
 
     fn done(self) -> Result[void, AmqpTlsError] {
@@ -189,9 +189,9 @@ impl BindingTlsSession {
         let locales = try fields.text(4)
         defer locales.destroy()
         try fields.done()
-        let auth = mechanisms.to_str() catch |e| { return Err(binding_bytes_error(e)) }
-        let languages = locales.to_str() catch |e| { return Err(binding_bytes_error(e)) }
-        if !contains(" " ++ auth ++ " ", " PLAIN ") || !contains(" " ++ languages ++ " ", " en_US ") {
+        let auth = mechanisms.to_str() catch e { return Err(binding_bytes_error(e)) }
+        let languages = locales.to_str() catch e { return Err(binding_bytes_error(e)) }
+        if !contains(" " + auth + " ", " PLAIN ") || !contains(" " + languages + " ", " en_US ") {
             return Err(AmqpTlsError.Protocol("broker did not offer PLAIN and en_US"))
         }
         let response = try binding_method(CONNECTION_CLASS, 11)
@@ -241,21 +241,21 @@ impl BindingTlsSession {
         try binding_write(data, payload.len() as u64, 4)
         try binding_append(data, payload)
         try binding_write(data, 206, 1)
-        self.send_all(data) catch |e| { self.destroy(); return Err(e) }
+        self.send_all(data) catch e { self.destroy(); return Err(e) }
         return Ok(void)
     }
 
     fn send_all(self, data: ByteBuffer) -> Result[void, AmqpTlsError] {
-        let stream = self.stream orelse { return Err(AmqpTlsError.Closed) }
+        let stream = self.stream ?? { return Err(AmqpTlsError.Closed) }
         let mut offset = 0
         while offset < data.len() {
             let sent = if offset == 0 {
-                stream.send_bytes(data) catch |e| { return Err(AmqpTlsError.Tls(e)) }
+                stream.send_bytes(data) catch e { return Err(AmqpTlsError.Tls(e)) }
             } else {
                 let end = if data.len() - offset > 16384 { offset + 16384 } else { data.len() }
-                let chunk = data.slice_owned(offset, end) catch |e| { return Err(binding_bytes_error(e)) }
+                let chunk = data.slice_owned(offset, end) catch e { return Err(binding_bytes_error(e)) }
                 defer chunk.destroy()
-                stream.send_bytes(chunk) catch |e| { return Err(AmqpTlsError.Tls(e)) }
+                stream.send_bytes(chunk) catch e { return Err(AmqpTlsError.Tls(e)) }
             }
             if sent == 0 { return Err(AmqpTlsError.Closed) }
             offset += sent
@@ -264,13 +264,13 @@ impl BindingTlsSession {
     }
 
     fn receive_exact(self, size: i64) -> Result[ByteBuffer, AmqpTlsError] {
-        let stream = self.stream orelse { return Err(AmqpTlsError.Closed) }
+        let stream = self.stream ?? { return Err(AmqpTlsError.Closed) }
         let data = try binding_buffer(0)
         errdefer data.destroy()
         while data.len() < size {
             let remaining = size - data.len()
             let chunk = stream.recv_owned_bytes(if remaining > 16384 { 16384 } else { remaining })
-                catch |e| { return Err(AmqpTlsError.Tls(e)) }
+                catch e { return Err(AmqpTlsError.Tls(e)) }
             defer chunk.destroy()
             if chunk.is_empty() { return Err(AmqpTlsError.Closed) }
             try binding_append(data, chunk)
@@ -304,14 +304,14 @@ impl BindingTlsSession {
 
     fn read_frame(mut self) -> Result[AmqpTlsFrame, AmqpTlsError] {
         if !self.is_open() { return Err(AmqpTlsError.Closed) }
-        let frame = self.receive_frame() catch |e| {
-            if e == AmqpTlsError.Closed { self.shutdown() catch |_| {} } else { self.destroy() }
+        let frame = self.receive_frame() catch e {
+            if e == AmqpTlsError.Closed { self.shutdown() catch {} } else { self.destroy() }
             return Err(e)
         }
         if frame.channel == 0 && frame.is_method(CONNECTION_CLASS, 50) {
             defer frame.destroy()
-            let error = self.remote_close(frame) catch |e| { self.destroy(); return Err(e) }
-            self.shutdown() catch |_| {}
+            let error = self.remote_close(frame) catch e { self.destroy(); return Err(e) }
+            self.shutdown() catch {}
             return Err(error)
         }
         return Ok(frame)
@@ -338,8 +338,8 @@ impl BindingTlsSession {
 
     fn close(mut self) -> Result[void, AmqpTlsError] {
         if !self.is_open() { return Ok(void) }
-        self.close_exchange() catch |e| {
-            self.shutdown() catch |_| {}
+        self.close_exchange() catch e {
+            self.shutdown() catch {}
             return Err(e)
         }
         return self.shutdown()
@@ -358,14 +358,14 @@ impl BindingTlsSession {
     }
 
     fn shutdown(mut self) -> Result[void, AmqpTlsError] {
-        let stream = self.stream orelse { return Ok(void) }
+        let stream = self.stream ?? { return Ok(void) }
         self.stream = None
-        stream.close() catch |e| { return Err(AmqpTlsError.Tls(e)) }
+        stream.close() catch e { return Err(AmqpTlsError.Tls(e)) }
         return Ok(void)
     }
 
     fn destroy(mut self) -> void {
-        let stream = self.stream orelse { return }
+        let stream = self.stream ?? { return }
         self.stream = None
         stream.abort()
     }

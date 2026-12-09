@@ -57,7 +57,7 @@ impl PgStmt {
     }
 
     fn run(self, conn: PgConn, params: PgBindings) -> Result[PgRows, PgError] {
-        let index = conn.prepared_index(self.id) orelse { return Err(pg_closed()) }
+        let index = conn.prepared_index(self.id) ?? { return Err(pg_closed()) }
         let entry = try conn.touch_statement(index)
         return conn.query_bound("", entry.name.text, params)
     }
@@ -65,7 +65,7 @@ impl PgStmt {
     pub fn close(self) -> Result[void, PgError] {
         let conn = try self.slot.acquire()
         defer self.slot.release()
-        let index = conn.prepared_index(self.id) orelse { return Err(pg_closed()) }
+        let index = conn.prepared_index(self.id) ?? { return Err(pg_closed()) }
         return conn.close_statement(index)
     }
 }
@@ -91,7 +91,7 @@ impl PgClient {
         let mut oldest: Option[i64] = None
         let mut last_used: u64 = 0
         while i < conn.prepared.len() {
-            let entry = conn.prepared.get(i) orelse { break }
+            let entry = conn.prepared.get(i) ?? { break }
             if entry.cached {
                 if entry.sql.text == sql {
                     let used = try conn.touch_statement(i)
@@ -106,10 +106,10 @@ impl PgClient {
             i += 1
         }
         if count == PG_CACHE_CAPACITY {
-            let index = oldest orelse { return Err(pg_protocol("missing cached statement")) }
+            let index = oldest ?? { return Err(pg_protocol("missing cached statement")) }
             try conn.close_statement(index)
         }
-        let name = conn.cache_name() catch |error| {
+        let name = conn.cache_name() catch error {
             if error.kind == PgErrorKind.OutOfMemory { conn.disconnect(false) }
             return Err(error)
         }
@@ -128,7 +128,7 @@ impl PgClient {
         let mut i = conn.prepared.len()
         while i > 0 {
             i -= 1
-            let entry = conn.prepared.get(i) orelse { break }
+            let entry = conn.prepared.get(i) ?? { break }
             if entry.cached { try conn.close_statement(i) }
         }
         return Ok(void)
@@ -139,7 +139,7 @@ impl PgConn {
     fn prepared_index(self, id: u64) -> Option[i64] {
         let mut i = 0
         while i < self.prepared.len() {
-            let entry = self.prepared.get(i) orelse { break }
+            let entry = self.prepared.get(i) ?? { break }
             if entry.id == id { return Some(i) }
             i += 1
         }
@@ -149,7 +149,7 @@ impl PgConn {
     fn named_statement(self, name: String) -> Option[PgPrepared] {
         let mut i = 0
         while i < self.prepared.len() {
-            let entry = self.prepared.get(i) orelse { break }
+            let entry = self.prepared.get(i) ?? { break }
             if entry.name.text == name { return Some(entry) }
             i += 1
         }
@@ -165,7 +165,7 @@ impl PgConn {
     }
 
     fn touch_statement(self, index: i64) -> Result[PgPrepared, PgError] {
-        let mut entry = self.prepared.get(index) orelse { return Err(pg_closed()) }
+        let mut entry = self.prepared.get(index) ?? { return Err(pg_closed()) }
         if entry.cached {
             entry.last_used = try self.statement_sequence()
             let _updated = self.prepared.set(index, entry)
@@ -177,7 +177,7 @@ impl PgConn {
         while true {
             let id = try self.statement_sequence()
             let bytes = try pg_bytes(32)
-            let name = pg_format_cache_name(bytes, id) catch |error| {
+            let name = pg_format_cache_name(bytes, id) catch error {
                 bytes.destroy()
                 return Err(error)
             }
@@ -192,7 +192,7 @@ impl PgConn {
             return Err(pg_limit())
         }
         let id = try self.statement_sequence()
-        self.install_statement(id, name, sql, cached) catch |error| {
+        self.install_statement(id, name, sql, cached) catch error {
             self.on_error(error)
             return Err(error)
         }
@@ -206,7 +206,7 @@ impl PgConn {
         try pg_target(out, 68, 83, name)
         try pg_empty_message(out, 83)
         let entry = try pg_prepared_entry(id, name, sql, cached)
-        self.prepare_exchange(out, entry) catch |error| {
+        self.prepare_exchange(out, entry) catch error {
             entry.destroy()
             return Err(error)
         }
@@ -216,7 +216,7 @@ impl PgConn {
     fn prepare_exchange(self, out: ByteBuffer, entry: PgPrepared) -> Result[void, PgError] {
         try self.wire.write_all(out)
         let mut reader = PgResponse.start(self)
-        reader.prepare_result() catch |error| {
+        reader.prepare_result() catch error {
             try reader.recover(error)
             return Err(error)
         }
@@ -225,8 +225,8 @@ impl PgConn {
     }
 
     fn close_statement(self, index: i64) -> Result[void, PgError] {
-        let entry = self.prepared.get(index) orelse { return Err(pg_closed()) }
-        self.deallocate(entry.name.text) catch |error| {
+        let entry = self.prepared.get(index) ?? { return Err(pg_closed()) }
+        self.deallocate(entry.name.text) catch error {
             self.on_error(error)
             return Err(error)
         }
@@ -241,7 +241,7 @@ impl PgConn {
         try pg_empty_message(out, 83)
         try self.wire.write_all(out)
         let mut reader = PgResponse.start(self)
-        reader.expect_empty(51) catch |error| {
+        reader.expect_empty(51) catch error {
             try reader.recover(error)
             return Err(error)
         }
@@ -251,7 +251,7 @@ impl PgConn {
 
 fn pg_prepared_entry(id: u64, name: String, sql: String, cached: bool) -> Result[PgPrepared, PgError] {
     let owned_name = try pg_string_owner(name)
-    let owned_sql = pg_string_owner(sql) catch |error| {
+    let owned_sql = pg_string_owner(sql) catch error {
         owned_name.destroy()
         return Err(error)
     }

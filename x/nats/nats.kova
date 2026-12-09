@@ -92,7 +92,7 @@ impl NatsPending {
     }
 
     fn take_message(self) -> Result[NatsMessage, NatsError] {
-        let text = self.line.to_str() catch |e| { self.destroy(); return Err(NatsError.Bytes(e)) }
+        let text = self.line.to_str() catch e { self.destroy(); return Err(NatsError.Bytes(e)) }
         let line = self.line
         let message = NatsMessage {
             subject: byte_slice(text, self.subject_first, self.subject_last), sid: self.sid,
@@ -149,7 +149,7 @@ fn nats_headers_no_responders(headers: ByteBuffer) -> bool {
     for i in 0..end {
         if headers.at(i) != Some(byte_at(status, i) as u8) { return false }
     }
-    let separator = headers.at(end) orelse 0
+    let separator = headers.at(end) ?? 0
     return separator == 32 || separator == 13
 }
 
@@ -162,15 +162,15 @@ impl NatsClient {
             config.request_timeout_ms > 2147483647 {
             return Err(NatsError.Invalid("invalid NATS connection settings"))
         }
-        let pending = Vec[NatsPending].try_owned_with_capacity(0) orelse { return Err(NatsError.OutOfMemory) }
-        let stream = TcpStream.connect(host, port) catch |e| { pending.destroy(); return Err(NatsError.Network(e)) }
+        let pending = Vec[NatsPending].try_owned_with_capacity(0) ?? { return Err(NatsError.OutOfMemory) }
+        let stream = TcpStream.connect(host, port) catch e { pending.destroy(); return Err(NatsError.Network(e)) }
         let mut client = NatsClient {
             wire: NatsWire { stream: stream, chunk: None, offset: 0, read_deadline_ns: 0 }, pending: Some(pending),
             pending_size: 0, next_sid: 1, server_max_payload: 1048576, max_message_bytes: config.max_message_bytes,
             max_pending_messages: config.max_pending_messages, max_pending_bytes: config.max_pending_bytes,
             request_timeout_ms: config.request_timeout_ms,
         }
-        client.handshake(config) catch |e| { client.close(); return Err(e) }
+        client.handshake(config) catch e { client.close(); return Err(e) }
         return Ok(client)
     }
 
@@ -178,7 +178,7 @@ impl NatsClient {
         let line = try self.wire.line_text()
         if !starts_with(line, "INFO ") { return Err(NatsError.Protocol("expected initial NATS INFO")) }
         let info = try parse_nats_info(byte_slice(line, 5, byte_len(line)))
-        self.server_max_payload = info.max_payload orelse self.server_max_payload
+        self.server_max_payload = info.max_payload ?? self.server_max_payload
         if info.tls_required { return Err(NatsError.Protocol("NATS server requires TLS")) }
         try self.wire.command(try nats_connect_line(config, info.headers))
         try self.wire.command("PING\r\n")
@@ -207,12 +207,12 @@ impl NatsClient {
     pub fn destroy(mut self) -> void { self.close() }
 
     fn on_wire_result[T](mut self, result: Result[T, NatsError]) -> Result[T, NatsError] {
-        return Ok(result catch |error| { self.close(); return Err(error) })
+        return Ok(result catch error { self.close(); return Err(error) })
     }
 
     fn check_publish(self, subject: String, reply: Option[String], payload: ByteBuffer) -> Result[void, NatsError] {
         try self.open()
-        if byte_len(subject) + byte_len(reply orelse "") > 4020 || !nats_subject(subject, false) || (reply != None && !nats_subject(reply orelse "", false)) {
+        if byte_len(subject) + byte_len(reply ?? "") > 4020 || !nats_subject(subject, false) || (reply != None && !nats_subject(reply ?? "", false)) {
             return Err(NatsError.Invalid("invalid NATS publish subject"))
         }
         if payload.len() > self.server_max_payload || payload.len() > self.max_message_bytes {
@@ -222,8 +222,8 @@ impl NatsClient {
     }
 
     fn write_publish(self, subject: String, reply: Option[String], payload: ByteBuffer) -> Result[void, NatsError] {
-        let reply_field = if reply == None { "" } else { " " ++ (reply orelse "") }
-        try self.wire.command("PUB " ++ subject ++ reply_field ++ " " ++ fmt_i64(payload.len()) ++ "\r\n")
+        let reply_field = if reply == None { "" } else { " " + (reply ?? "") }
+        try self.wire.command("PUB " + subject + reply_field + " " + fmt_i64(payload.len()) + "\r\n")
         try self.wire.send(payload)
         return self.wire.command("\r\n")
     }
@@ -242,16 +242,16 @@ impl NatsClient {
 
     fn write_subscribe(mut self, subject: String, queue_group: Option[String]) -> Result[i64, NatsError] {
         let sid = self.next_sid
-        let queue = if queue_group == None { "" } else { " " ++ (queue_group orelse "") }
-        try self.wire.command("SUB " ++ subject ++ queue ++ " " ++ fmt_i64(sid) ++ "\r\n")
+        let queue = if queue_group == None { "" } else { " " + (queue_group ?? "") }
+        try self.wire.command("SUB " + subject + queue + " " + fmt_i64(sid) + "\r\n")
         self.next_sid = sid + 1
         return Ok(sid)
     }
 
     pub fn subscribe(mut self, subject: String, queue_group: Option[String]) -> Result[i64, NatsError] {
         try self.open()
-        if !nats_subject(subject, true) || (queue_group != None && !nats_token(queue_group orelse "")) ||
-            byte_len(subject) > 2000 || byte_len(queue_group orelse "") > 2000 || self.next_sid == 9223372036854775807 {
+        if !nats_subject(subject, true) || (queue_group != None && !nats_token(queue_group ?? "")) ||
+            byte_len(subject) > 2000 || byte_len(queue_group ?? "") > 2000 || self.next_sid == 9223372036854775807 {
             return Err(NatsError.Invalid("invalid NATS subscription"))
         }
         let sent = self.write_subscribe(subject, queue_group)
@@ -259,13 +259,13 @@ impl NatsClient {
     }
 
     fn write_unsubscribe(self, sid: i64, max_msgs: Option[i64]) -> Result[void, NatsError] {
-        let max = if max_msgs == None { "" } else { " " ++ fmt_i64(max_msgs orelse 0) }
-        return self.wire.command("UNSUB " ++ fmt_i64(sid) ++ max ++ "\r\n")
+        let max = if max_msgs == None { "" } else { " " + fmt_i64(max_msgs ?? 0) }
+        return self.wire.command("UNSUB " + fmt_i64(sid) + max + "\r\n")
     }
 
     pub fn unsubscribe(mut self, sid: i64, max_msgs: Option[i64]) -> Result[void, NatsError] {
         try self.open()
-        if sid < 1 || sid >= self.next_sid || (max_msgs != None && (max_msgs orelse 0) < 1) {
+        if sid < 1 || sid >= self.next_sid || (max_msgs != None && (max_msgs ?? 0) < 1) {
             return Err(NatsError.Invalid("invalid NATS unsubscribe"))
         }
         let sent = self.write_unsubscribe(sid, max_msgs)
@@ -273,7 +273,7 @@ impl NatsClient {
     }
 
     fn stash(mut self, message: NatsPending) -> Result[void, NatsError] {
-        let pending = self.pending orelse { message.destroy(); return Err(NatsError.Closed) }
+        let pending = self.pending ?? { message.destroy(); return Err(NatsError.Closed) }
         let size = message.byte_count()
         if pending.len() >= self.max_pending_messages || size > self.max_pending_bytes - self.pending_size {
             message.destroy()
@@ -291,9 +291,9 @@ impl NatsClient {
     fn receive(mut self, sid: Option[i64], wait_pong: bool) -> Result[Option[NatsMessage], NatsError] {
         while true {
             let line = try self.wire.line()
-            let text = line.to_str() catch |e| { line.destroy(); return Err(NatsError.Bytes(e)) }
+            let text = line.to_str() catch e { line.destroy(); return Err(NatsError.Bytes(e)) }
             if starts_with(text, "MSG ") || starts_with(text, "MSG\t") || starts_with(text, "HMSG ") || starts_with(text, "HMSG\t") {
-                let frame = self.wire.message(line, text, self.max_message_bytes) catch |e| { line.destroy(); return Err(e) }
+                let frame = self.wire.message(line, text, self.max_message_bytes) catch e { line.destroy(); return Err(e) }
                 if !wait_pong && (sid == None || sid == Some(frame.sid)) {
                     return Ok(Some(try frame.take_message()))
                 }
@@ -309,7 +309,7 @@ impl NatsClient {
                 }
                 else if starts_with(text, "INFO ") {
                     let info = try parse_nats_info(byte_slice(text, 5, byte_len(text)))
-                    self.server_max_payload = info.max_payload orelse self.server_max_payload
+                    self.server_max_payload = info.max_payload ?? self.server_max_payload
                 }
                 else if text != "+OK" { return Err(NatsError.Protocol("unknown NATS command")) }
             }
@@ -328,20 +328,20 @@ impl NatsClient {
     }
 
     pub fn next_message(mut self) -> Result[NatsMessage, NatsError] {
-        let pending = self.pending orelse { return Err(NatsError.Closed) }
+        let pending = self.pending ?? { return Err(NatsError.Closed) }
         if let Some(message) = pending.remove(0) {
             self.pending_size -= message.byte_count()
             return message.take_message()
         }
         let message = self.receive(None, false)
-        return Ok((try self.on_wire_result(move message)) orelse { return Err(NatsError.Protocol("missing NATS message")) })
+        return Ok((try self.on_wire_result(move message)) ?? { return Err(NatsError.Protocol("missing NATS message")) })
     }
 
     pub fn request(mut self, subject: String, payload: ByteBuffer) -> Result[NatsMessage, NatsError] {
         try self.check_publish(subject, None, payload)
         if byte_len(subject) > 3981 { return Err(NatsError.Invalid("NATS request subject exceeds limit")) }
-        let id = random_hex(16) catch |e| { return Err(NatsError.Random(e)) }
-        let inbox = "_INBOX." ++ id
+        let id = random_hex(16) catch e { return Err(NatsError.Random(e)) }
+        let inbox = "_INBOX." + id
         let sid = try self.subscribe(inbox, None)
         let limit = self.write_unsubscribe(sid, Some(1))
         try self.on_wire_result(move limit)
@@ -351,7 +351,7 @@ impl NatsClient {
         self.wire.read_deadline_ns = monotonic_now_ns() + timeout_ms * 1000000
         let reply = self.receive(Some(sid), false)
         self.wire.read_deadline_ns = 0
-        let message = (try self.on_wire_result(move reply)) orelse {
+        let message = (try self.on_wire_result(move reply)) ?? {
             self.close()
             return Err(NatsError.Protocol("missing NATS reply"))
         }
