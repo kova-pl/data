@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-compiler=$(command -v -- "${KEELC:-keelc}")
+compiler=$(command -v -- "${KOVA_BIN:-${KEELC:-kova}}")
 case "$compiler" in
     /*) ;;
     *) compiler="$PWD/$compiler" ;;
@@ -23,10 +23,11 @@ trap cleanup EXIT
 mkdir "$scratch/project" "$scratch/tmp"
 (
     cd "$repo"
-    tar -c --exclude=.keel-cache -f - keel.mod x "$fixture"
+    tar -c --exclude=.kova-cache -f - mod.kova x "$fixture"
 ) | tar -x -f - -C "$scratch/project"
 cd "$scratch/project"
 export TMPDIR="$scratch/tmp"
+while IFS= read -r -d '' s; do cp "$s" "${s%.kova}.keel"; done < <(find "$scratch" -type f -name '*.kova' ! -name 'mod.kova' -print0)
 export KEEL_CACHE_DIR="$scratch/cache"
 export KEEL_LOCAL_CACHE_DIR="$scratch/local-cache"
 export KEEL_GLOBAL_CACHE_DIR="$scratch/global-cache"
@@ -44,7 +45,7 @@ export KDATA_PG_BATCH_PORT
 "$pg_bin/psql" -X -q -v ON_ERROR_STOP=1 -h 127.0.0.1 -p "$KDATA_PG_BATCH_PORT" \
     -U postgres -d postgres -f "$fixture/input.sql"
 
-for file in "$fixture"/*.keel; do
+for file in "$fixture"/*.kova; do
     "$compiler" check "$file"
 done
 
@@ -60,14 +61,14 @@ run_suite() {
     local label=$1
     shift
     printf '\n%s\n' "$label"
-    "$compiler" run "$fixture/sqlite_bridge.keel" -O2 "$@"
-    "$compiler" run "$fixture/sqlite_batch_field_name.keel" -O2 "$@"
-    "$compiler" run "$fixture/edge_cases.keel" -O2 "$@"
-    "$compiler" run "$fixture/copy_out_16m_bytea.keel" -O2 "$@"
+    "$compiler" run "$fixture/sqlite_bridge.kova" -O2 "$@"
+    "$compiler" run "$fixture/sqlite_batch_field_name.kova" -O2 "$@"
+    "$compiler" run "$fixture/edge_cases.kova" -O2 "$@"
+    "$compiler" run "$fixture/copy_out_16m_bytea.kova" -O2 "$@"
     local output="$scratch/$label.tsv"
     local mode
     for mode in rows copy rows copy rows copy roundtrip; do
-        KDATA_PG_BATCH_MODE=$mode "$compiler" run "$fixture/postgres.keel" -O2 "$@" |
+        KDATA_PG_BATCH_MODE=$mode "$compiler" run "$fixture/postgres.kova" -O2 "$@" |
             tee -a "$output"
     done
 

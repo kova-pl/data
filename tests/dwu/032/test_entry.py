@@ -26,9 +26,9 @@ class SQLiteTestEntry(unittest.TestCase):
                 shutil.copytree(
                     repo / name,
                     project / name,
-                    ignore=shutil.ignore_patterns(".keel-cache", "*.o", "*.a"),
+                    ignore=shutil.ignore_patterns(".kova-cache", "*.o", "*.a"),
                 )
-            shutil.copy2(repo / "keel.mod", project / "keel.mod")
+            shutil.copy2(repo / "mod.kova", project / "mod.kova")
 
             source = (repo / "tests/test_rt_sqlite.cpp").read_text()
             main = "int main() {\n"

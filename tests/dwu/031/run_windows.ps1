@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [string]$Keelc,
+    [Alias('Keelc')]
+    [string]$Kova,
 
     [Parameter(Mandatory = $true)]
     [string]$VcpkgRoot,
@@ -22,7 +23,7 @@ function Invoke-Native([string]$Command, [string[]]$Arguments) {
 }
 
 $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../../..')).ProviderPath
-$Keelc = (Resolve-Path -LiteralPath $Keelc).ProviderPath
+$Kova = (Resolve-Path -LiteralPath $Kova).ProviderPath
 $VcpkgRoot = (Resolve-Path -LiteralPath $VcpkgRoot).ProviderPath
 $Runtime = [System.IO.Path]::GetFullPath($Runtime)
 $Work = [System.IO.Path]::GetFullPath($Work)
@@ -83,17 +84,20 @@ try {
         Copy-Item -LiteralPath $dll.FullName -Destination (Join-Path $Runtime $dll.Name) -Force
     }
 
-    Copy-Item -LiteralPath (Join-Path $repo 'keel.mod') -Destination $project
+    Copy-Item -LiteralPath (Join-Path $repo 'mod.kova') -Destination $project
     Copy-Item -LiteralPath (Join-Path $repo 'x') -Destination $project -Recurse
     $fixturePath = Join-Path $project 'tests/dwu/031'
     New-Item -ItemType Directory -Path $fixturePath -Force | Out-Null
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'windows_runtime.keel') -Destination $fixturePath
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'windows_runtime.kova') -Destination $fixturePath
+    Get-ChildItem -LiteralPath $project -Recurse -Filter '*.kova' | Where-Object { $_.Name -ne 'mod.kova' } | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination ([System.IO.Path]::ChangeExtension($_.FullName, '.keel'))
+    }
 
     $env:TMP = $scratch
     $env:TEMP = $scratch
-    $env:KEEL_CACHE_DIR = Join-Path $Work 'cache'
-    $env:KEEL_LOCAL_CACHE_DIR = Join-Path $Work 'local-cache'
-    $env:KEEL_GLOBAL_CACHE_DIR = Join-Path $Work 'global-cache'
+    $env:KOVA_CACHE_DIR = $env:KEEL_CACHE_DIR = Join-Path $Work 'cache'
+    $env:KOVA_LOCAL_CACHE_DIR = $env:KEEL_LOCAL_CACHE_DIR = Join-Path $Work 'local-cache'
+    $env:KOVA_GLOBAL_CACHE_DIR = $env:KEEL_GLOBAL_CACHE_DIR = Join-Path $Work 'global-cache'
 
     $shim = Join-Path $build 'dlopen_shim.dll'
     $shimLib = Join-Path $build 'dlopen_shim.lib'
@@ -117,8 +121,8 @@ try {
     $exe = Join-Path $Runtime 'dwu031_windows_runtime.exe'
     Push-Location -LiteralPath $project
     try {
-        Invoke-Native -Command $Keelc -Arguments @(
-            'build', 'tests/dwu/031/windows_runtime.keel', '-o', $exe,
+        Invoke-Native -Command $Kova -Arguments @(
+            'build', 'tests/dwu/031/windows_runtime.kova', '-o', $exe,
             "--link-lib=$shimLib"
         )
     }

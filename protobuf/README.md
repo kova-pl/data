@@ -5,7 +5,7 @@ proto3 file. The generator uses Python 3.10 or later and its standard library.
 The generated code uses this package and the public Keel standard library.
 
 ```sh
-python3 protobuf/codegen.py contracts/data-protocols/protobuf/interop.proto -o interop.keel
+python3 protobuf/codegen.py contracts/data-protocols/protobuf/interop.proto -o interop.kova
 ```
 
 The output filename stem is the default Keel package name. Use `--package`

@@ -41,7 +41,7 @@ def replace_derive(source, marker):
 
 def analyze(source, directory, compiler):
     with tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", suffix=".keel", prefix="sql_row_input_", dir=directory
+        mode="w", encoding="utf-8", suffix=".kova", prefix="sql_row_input_", dir=directory
     ) as probe, tempfile.TemporaryDirectory() as scratch:
         probe.write(source)
         probe.flush()
@@ -139,7 +139,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="Keel model declarations with @derive(SqlRow)")
     parser.add_argument("output", type=Path, help="Keel source to compile in place of the declarations")
-    parser.add_argument("--keelc", default=os.environ.get("KEELC", "keelc"))
+    parser.add_argument("--kova", "--keelc", dest="keelc", default=os.environ.get("KOVA_BIN") or os.environ.get("KEELC") or "kova")
     args = parser.parse_args()
     try:
         output = generate(args.source.read_text(encoding="utf-8"), args.source.parent, args.keelc)

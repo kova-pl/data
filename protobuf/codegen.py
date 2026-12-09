@@ -456,7 +456,7 @@ def generate(source: str, package: str) -> str:
 def main() -> int:
     args = argparse.ArgumentParser(description=__doc__)
     args.add_argument("schema", type=Path)
-    args.add_argument("-o", "--out", type=Path, help="output .keel file (default: stdout)")
+    args.add_argument("-o", "--out", type=Path, help="output .kova file (default: stdout)")
     args.add_argument("--package", help="Keel package name (default: output or schema stem)")
     options = args.parse_args()
     try:

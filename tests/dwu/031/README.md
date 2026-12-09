@@ -1,6 +1,6 @@
 # DWU 031: Windows clean-runtime loading
 
-`windows_runtime.keel` opens an in-memory SQLite database, checks the value
+`windows_runtime.kova` opens an in-memory SQLite database, checks the value
 returned by `SELECT 42`, and round-trips a non-empty Kafka payload through the
 Gzip, Lz4, and Zstd dynamic codecs. Each batch is checked for its advertised
 compression code, and the test-only `dlopen_shim.dll` records the absolute
@@ -27,10 +27,10 @@ stream until end.
 
 The host acceptance command is `./scripts/test.sh`. It requires an installed
 Keel toolchain (`>= 0.2.0`), including its standard library and native runtime.
-The host must either put `keelc` on `PATH` or supply the executable explicitly:
+The host must either put `kova` on `PATH` or supply the executable explicitly:
 
 ```sh
-KEELC=/absolute/path/to/keelc ./scripts/test.sh
+KOVA_BIN=/absolute/path/to/keelc ./scripts/test.sh
 ```
 
 `Cannot find executable Keel compiler keelc` means the prerequisite is missing;

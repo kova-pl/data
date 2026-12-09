@@ -93,7 +93,7 @@ Run each fixture individually from the repository root.
 
 ```sh
 for fixture in transactions typed recovery mvcc overflow; do
-  entry="tests/issues/004_kv/$fixture.keel"
+  entry="tests/issues/004_kv/$fixture.kova"
   keelc check "$entry"
   keelc run "$entry"
   keelc run "$entry" --sanitize=mem

@@ -45,7 +45,7 @@ class SQLiteSanitizers(unittest.TestCase):
             self.copy_project(project)
             self.run_command(project / "cmake/sqlite_sanitizers",
                              "cmake", "--workflow", "--preset", f"sqlite-{mode}")
-            build = project / ".keel-test.sqlite-sanitizers" / f"sqlite-{mode}"
+            build = project / ".kova-test.sqlite-sanitizers" / f"sqlite-{mode}"
             commands = json.loads((build / "compile_commands.json").read_text())
             self.assertEqual({Path(c["file"]).resolve() for c in commands},
                              {(project / BRIDGE).resolve(), (project / CPP_TEST).resolve()})

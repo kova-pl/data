@@ -1,16 +1,16 @@
 # SQL row mapping
 
-Put model declarations in a file such as `models.keel.in`. Import
+Put model declarations in a file such as `models.kova.in`. Import
 `x.sql.{sql}` for field annotations. This repository's `scripts/test.sh`
 uses Python 3 to generate the issue 002 models from their annotated sources
 in a scratch workspace, then compiles and tests those models in both modes.
-Edit the `.keel.in` source when changing a fixture model.
+Edit the `.kova.in` source when changing a fixture model.
 
 For a consuming project, add this command to the build before invoking
-`keelc` on sources that import the generated module.
+`kova` on sources that import the generated module.
 
 ```sh
-python3 x/sql/derive_sql_row.py src/models.keel.in src/models.keel --keelc keelc
+python3 x/sql/derive_sql_row.py src/models.kova.in src/models.kova --keelc keelc
 ```
 
 Keel 0.2 has a fixed set of built-in derive recipes. The generator reads
