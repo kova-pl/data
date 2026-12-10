@@ -1251,22 +1251,22 @@ SCENARIOS = (
 )
 
 
-def find_keelc(explicit: str | None) -> Path:
+def find_kova(explicit: str | None) -> Path:
     candidates: list[Path] = []
     if explicit:
         candidates.append(Path(explicit))
-    if (os.environ.get("KOVA_BIN") or os.environ.get("KEELC")):
-        candidates.append(Path(os.environ["KEELC"]))
-    which = shutil.which("keelc")
+    compiler = os.environ.get("KOVA_BIN") or os.environ.get("KEELC")
+    if compiler:
+        candidates.append(Path(shutil.which(compiler) or compiler))
+    which = shutil.which("kova")
     if which:
         candidates.append(Path(which))
-    candidates.append(Path.home() / "code/keel/build/keelc")
     for candidate in candidates:
         candidate = candidate.expanduser()
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate.resolve()
     raise InteropFailure(
-        "cannot find keelc; set KEELC or pass --keelc=/path/to/keelc"
+        "cannot find kova; set KOVA_BIN or pass --kova=/path/to/kova"
     )
 
 
@@ -1278,10 +1278,10 @@ def prepare_scratch(scratch: Path) -> None:
     for source in SUITE.glob("*.kova"):
         shutil.copy2(source, scratch / source.name)
     manifest = (
-        ".{\n"
+        "pub const mod_info = Mod {\n"
         '    name: "test_grpc",\n'
         '    version: "0.1.0",\n'
-        '    keel: "0.2.0",\n'
+        '    kova: "0.4.5",\n'
         '    paths: ["mod.kova", "wire_test.kova", "loopback_test.kova", '
         '"interop_peer.kova", "interop.kova", "rpc", "protobuf"],\n'
         "}\n"
@@ -1293,15 +1293,15 @@ def compiler_env(scratch: Path) -> dict[str, str]:
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["TMPDIR"] = str(scratch / "tmp")
-    env["KEEL_CACHE_DIR"] = str(scratch / "cache")
-    env["KEEL_LOCAL_CACHE_DIR"] = str(scratch / "local-cache")
-    env["KEEL_GLOBAL_CACHE_DIR"] = str(scratch / "global-cache")
+    env["KOVA_CACHE_DIR"] = str(scratch / "cache")
+    env["KOVA_LOCAL_CACHE_DIR"] = str(scratch / "local-cache")
+    env["KOVA_GLOBAL_CACHE_DIR"] = str(scratch / "global-cache")
     return env
 
 
-def check_peer(keelc: Path, scratch: Path, env: dict[str, str]) -> None:
+def check_peer(kova: Path, scratch: Path, env: dict[str, str]) -> None:
     completed = subprocess.run(
-        [str(keelc), "check", "interop_peer.kova"],
+        [str(kova), "check", "interop_peer.kova"],
         cwd=scratch,
         env=env,
         capture_output=True,
@@ -1310,7 +1310,7 @@ def check_peer(keelc: Path, scratch: Path, env: dict[str, str]) -> None:
     )
     if completed.returncode != 0:
         detail = (completed.stdout + completed.stderr).strip()
-        raise InteropFailure(f"keelc check interop_peer.kova failed:\n{detail}")
+        raise InteropFailure(f"kova check interop_peer.kova failed:\n{detail}")
 
 
 def wait_for_ready(
@@ -1357,7 +1357,7 @@ def log_tail(path: Path, limit: int = 12_000) -> str:
 
 
 def run_peer(
-    keelc: Path,
+    kova: Path,
     scratch: Path,
     fixtures: dict,
     sanitize: str | None,
@@ -1367,7 +1367,7 @@ def run_peer(
         "interop connection count is out of sync with the peer",
     )
     env = compiler_env(scratch)
-    check_peer(keelc, scratch, env)
+    check_peer(kova, scratch, env)
     ready = scratch / f".interop-ready-{os.getpid()}"
     log = scratch / f".interop-peer-{os.getpid()}.log"
     for path in (ready, log):
@@ -1375,7 +1375,9 @@ def run_peer(
             path.unlink()
         except FileNotFoundError:
             pass
-    command = [str(keelc), "run"]
+    command = [str(kova), "run"]
+    if sys.platform.startswith("linux"):
+        command.append("--libc=gnu")
     if sanitize:
         command.append("--sanitize=mem")
     command.extend(("interop_peer.kova", "--", ready.name))
@@ -1420,22 +1422,22 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sanitize", choices=("mem",), default=None)
     parser.add_argument("--keep-scratch", type=Path, default=None)
-    parser.add_argument("--keelc", default=None)
+    parser.add_argument("--kova", default=None)
     args = parser.parse_args(argv)
 
     fixtures = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
-    keelc = find_keelc(args.kovac)
+    kova = find_kova(args.kova)
     if args.keep_scratch is not None:
         scratch = args.keep_scratch.resolve()
         require(scratch.is_dir(), f"scratch directory does not exist: {scratch}")
         if not (scratch / "interop_peer.kova").is_file():
             prepare_scratch(scratch)
-        run_peer(keelc, scratch, fixtures, args.sanitize)
+        run_peer(kova, scratch, fixtures, args.sanitize)
     else:
-        with tempfile.TemporaryDirectory(prefix="keel-grpc-172-python-") as root:
+        with tempfile.TemporaryDirectory(prefix="kova-grpc-172-python-") as root:
             scratch = Path(root)
             prepare_scratch(scratch)
-            run_peer(keelc, scratch, fixtures, args.sanitize)
+            run_peer(kova, scratch, fixtures, args.sanitize)
 
     mode = "sanitize=mem" if args.sanitize else "regular"
     print(
