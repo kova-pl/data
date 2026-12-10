@@ -42,6 +42,12 @@ struct MysqlStreamState {
     done: bool,
 }
 
+// Protocol metadata for classifying streamed cell values.
+pub struct MysqlStreamColumn {
+    pub field_type: u8,
+    pub charset: u16,
+}
+
 // The connection is reserved through close, including after next_row returns
 // None. Copies share the same cursor. Read errors end the cursor.
 pub struct MysqlStream {
@@ -80,6 +86,24 @@ impl MysqlStmt {
 }
 
 impl MysqlStream {
+    // Return a snapshot independent of the cursor. The caller destroys it.
+    @io
+    pub fn copy_columns(self) -> Result[Vec[MysqlStreamColumn], MysqlError] {
+        let conn = try self.slot.borrow()
+        defer self.slot.release()
+        let state = try conn.stream_state(self.generation)
+        let columns = state.columns ?? { return Ok(Vec[MysqlStreamColumn].new()) }
+        let result = Vec[MysqlStreamColumn].try_owned_with_capacity(columns.len()) ?? { return Err(mysql_memory()) }
+        for index in 0..columns.len() {
+            let column = columns.get(index) ?? {
+                result.destroy()
+                return Err(mysql_protocol("missing MySQL stream column"))
+            }
+            result.push(MysqlStreamColumn { field_type: column.field_type, charset: column.charset })
+        }
+        return Ok(result)
+    }
+
     pub fn col_count(self) -> Result[i64, MysqlError] {
         let conn = try self.slot.borrow()
         defer self.slot.release()
