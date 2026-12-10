@@ -10,7 +10,7 @@ import std.json.{JsonBuilder}
 import std.encoding.{ByteString, hex_encode}
 import std.mem.{UnsafeCell}
 import std.text.{byte_slice, find_byte_offset, parse_i64, replace_all, starts_with, to_upper, trim_start}
-import x.mysql.{MysqlClient, MysqlConfig, MysqlError, MysqlErrorKind, MysqlLease, MysqlParam, MysqlPool, MysqlStmt}
+import x.mysql.{MysqlClient, MysqlConfig, MysqlError, MysqlErrorKind, MysqlLease, MysqlParam, MysqlPool, MysqlStmt, MysqlTxStatus}
 import x.sql.{PoolConfig, PoolErr}
 
 struct MysqlPrepared {
@@ -20,7 +20,6 @@ struct MysqlPrepared {
 
 struct MysqlSessionState {
     prepared: Option[MysqlPrepared],
-    in_tx: bool,
 }
 
 // Stage-1 also registers the private x.mysql.MysqlSession type by its bare name.
@@ -50,7 +49,7 @@ pub fn open_mysql(target: Target, steps: String) -> Result[TckMysqlSession, Obse
     let opened = if target.tls { MysqlClient.connect_tls(target.host, target.port, config, tls_config(target)) }
         else { MysqlClient.connect(target.host, target.port, config) }
     let client = opened catch error { return Err(mysql_failure(error)) }
-    let state = UnsafeCell[MysqlSessionState].create(MysqlSessionState { prepared: None, in_tx: false })
+    let state = UnsafeCell[MysqlSessionState].create(MysqlSessionState { prepared: None })
     return Ok(TckMysqlSession { client: client, target: target, state: state })
 }
 
@@ -105,18 +104,6 @@ fn mysql_command_word(command: String) -> String {
     return to_upper(byte_slice(command, 0, end))
 }
 
-fn mysql_track_exec(session: TckMysqlSession, sql: String) -> void {
-    let command = mysql_command(sql)
-    let word = mysql_command_word(command)
-    let mut state = session.state.get()
-    if word == "START" || word == "BEGIN" {
-        state.in_tx = word == "BEGIN" || starts_with(to_upper(command), "START TRANSACTION")
-    } else if word == "COMMIT" || word == "ROLLBACK" {
-        if !starts_with(to_upper(command), "ROLLBACK TO ") { state.in_tx = false }
-    }
-    session.state.set(state)
-}
-
 fn mysql_sentinel_sql(step: String) -> String {
     let token = get_text(step, "token") ?? "kova_sync_ok"
     if find_byte_offset(token, "\\", 0) != None || find_byte_offset(token, "\x1a", 0) != None {
@@ -125,7 +112,7 @@ fn mysql_sentinel_sql(step: String) -> String {
     return "SELECT '" + replace_all(token, "'", "''") + "' AS sentinel"
 }
 
-fn mysql_statement_value(session: TckMysqlSession, stmt: MysqlStmt, sql: String, params: Vec[MysqlParam],
+fn mysql_statement_value(stmt: MysqlStmt, params: Vec[MysqlParam],
     query: bool, resources: ResourceAudit) -> Result[String, MysqlError] {
     if query {
         let rows = try stmt.query(params)
@@ -134,7 +121,6 @@ fn mysql_statement_value(session: TckMysqlSession, stmt: MysqlStmt, sql: String,
         return mysql_rows_value(rows)
     }
     let result = try stmt.exec(params)
-    mysql_track_exec(session, sql)
     return Ok(mysql_affected_rows(result))
 }
 
@@ -142,7 +128,7 @@ fn mysql_prepare_once(session: TckMysqlSession, sql: String, params: Vec[MysqlPa
     resources: ResourceAudit) -> Result[String, MysqlError] {
     let stmt = try session.client.prepare(sql)
     resources.acquire()
-    let value = mysql_statement_value(session, stmt, sql, params, query, resources)
+    let value = mysql_statement_value(stmt, params, query, resources)
     let closed = mysql_close_statement(session.client, stmt, resources)
     if let Err(error) = value {
         if let Err(secondary) = closed {
@@ -178,7 +164,7 @@ fn mysql_prepared_value(session: TckMysqlSession, op: String, sql: String, step:
             session.state.set(state)
             cached
         }
-        return mysql_statement_value(session, prepared.statement, sql, params, true, resources)
+        return mysql_statement_value(prepared.statement, params, true, resources)
     }
 
     let query = if op == "mysql.prepare_loop" {
@@ -223,14 +209,17 @@ fn mysql_step_value(session: TckMysqlSession, op: String, step: String, resource
     if op == "mysql.commit" { sql = "COMMIT" }
     if op == "mysql.rollback" { sql = "ROLLBACK" }
     let result = try session.client.exec(sql)
-    mysql_track_exec(session, sql)
     return Ok(if op == "mysql.exec" { mysql_affected_rows(result) } else { void_value() })
 }
 
 @io
 pub fn mysql_session_observation(session: TckMysqlSession, mut obs: Observation) -> Observation {
     obs.alive = session.client.is_open()
-    if obs.alive { obs.tx = if session.state.get().in_tx { "in_tx" } else { "idle" } }
+    obs.tx = match session.client.transaction_status() {
+        MysqlTxStatus.InTransaction => "in_tx",
+        MysqlTxStatus.Idle => "idle",
+        MysqlTxStatus.Closed | MysqlTxStatus.Unknown => "none",
+    }
     return obs
 }
 
@@ -262,11 +251,6 @@ pub fn mysql_step(session: TckMysqlSession, op: String, step: String, resources:
 }
 
 fn mysql_step_failure(session: TckMysqlSession, error: MysqlError, resources: ResourceAudit) -> Observation {
-    if error.kind == MysqlErrorKind.Server && error.code == 1213 {
-        let mut state = session.state.get()
-        state.in_tx = false
-        session.state.set(state)
-    }
     let local_oom = error.kind != MysqlErrorKind.Server && mysql_error_category(error) == "oom"
     let result = mysql_failure(error)
     if local_oom { mysql_close(session, resources) }

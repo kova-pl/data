@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -57,6 +58,9 @@ func (s *Session) Connect(ctx context.Context) error {
 		return err
 	}
 	s.db, s.conn, s.socket = db, conn, socket
+	if err := s.observeResult(nil); err != nil {
+		return errors.Join(err, s.Close(ctx))
+	}
 	return nil
 }
 
@@ -158,17 +162,14 @@ func (s *Session) Execute(ctx context.Context, step contract.Step) (contract.Val
 		return nil, nil, contract.PoolLeaseCycle(ctx, db, "SELECT CONNECTION_ID()", "")
 	case "mysql.stream_query":
 		value, err := s.streamQuery(ctx, step)
-		s.trackFailure(err)
-		return value, nil, err
+		return value, nil, s.observeResult(err)
 	case "mysql.query", "mysql.exec", "mysql.prepare_query", "mysql.prepare_exec":
 	case "mysql.multi_query":
 		value, err := s.multiQuery(ctx, statement)
-		s.trackFailure(err)
-		return value, nil, err
+		return value, nil, s.observeResult(err)
 	case "mysql.prepare_loop":
 		value, err := s.prepareLoop(ctx, step)
-		s.trackFailure(err)
-		return value, nil, err
+		return value, nil, s.observeResult(err)
 	case "mysql.begin":
 		statement = "START TRANSACTION"
 	case "mysql.commit":
@@ -215,22 +216,16 @@ func (s *Session) Execute(ctx context.Context, step contract.Step) (contract.Val
 
 	if query {
 		rows, err := runQuery()
-		if err == nil {
-			var value contract.Value
-			value, err = encodeRows(rows)
-			if err == nil {
-				return value, nil, nil
-			}
+		if err != nil {
+			return nil, nil, s.observeResult(err)
 		}
-		s.trackFailure(err)
-		return nil, nil, err
+		value, err := encodeRows(rows)
+		return value, nil, s.observeResult(err)
 	}
 	result, err := runExec()
-	if err != nil {
-		s.trackFailure(err)
+	if err := s.observeResult(err); err != nil {
 		return nil, nil, err
 	}
-	s.trackTransaction(statement)
 	if step.Op == "mysql.begin" || step.Op == "mysql.commit" || step.Op == "mysql.rollback" {
 		return nil, nil, nil
 	}
@@ -238,16 +233,25 @@ func (s *Session) Execute(ctx context.Context, step contract.Step) (contract.Val
 	return value, nil, err
 }
 
-func (s *Session) trackTransaction(statement string) {
-	tag := command(statement)
-	switch tag {
-	case "START", "BEGIN":
-		s.inTx = tag == "BEGIN" || strings.HasPrefix(strings.ToUpper(strings.TrimSpace(statement)), "START TRANSACTION")
-	case "COMMIT", "ROLLBACK":
-		if !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(statement)), "ROLLBACK TO ") {
-			s.inTx = false
-		}
+func (s *Session) observeResult(err error) error {
+	if err != nil {
+		s.trackFailure(err)
+		return err
 	}
+	// The pinned go-sql-driver/mysql keeps the status flags from OK and EOF
+	// packets in mysqlConn.status. Read the field under Conn.Raw's lock.
+	return s.conn.Raw(func(conn any) error {
+		raw := reflect.Indirect(reflect.ValueOf(conn))
+		if raw.Kind() == reflect.Struct {
+			status := raw.FieldByName("status")
+			if status.Kind() == reflect.Uint16 {
+				const serverStatusInTrans = 0x0001
+				s.inTx = status.Uint()&serverStatusInTrans != 0
+				return nil
+			}
+		}
+		return fmt.Errorf("go-sql-driver/mysql %T does not expose the expected wire status field", conn)
+	})
 }
 
 func affectedRows(result sql.Result) (contract.Value, error) {
@@ -318,12 +322,12 @@ func (s *Session) prepareOnce(ctx context.Context, statement string, params []an
 	if err != nil {
 		return nil, err
 	}
-	s.trackTransaction(statement)
 	return affectedRows(result)
 }
 
 func (s *Session) trackFailure(err error) {
 	var server *mysql.MySQLError
+	// ERR packets have no status flags, but a deadlock rolls back the transaction.
 	if errors.As(err, &server) && server.Number == 1213 {
 		s.inTx = false
 	}

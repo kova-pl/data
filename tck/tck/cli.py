@@ -68,7 +68,7 @@ def _parser():
     run.add_argument("--artifacts-dir")
     run.add_argument("--junit")
     run.add_argument("--strict-runtime-audit", action="store_true",
-                     help="require runtime instrumentation for Kova OOM sweeps")
+                     help="compatibility flag (Kova OOM sweeps always require runtime instrumentation)")
     _target(run)
     _format(run)
     return parser

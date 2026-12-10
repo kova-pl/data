@@ -151,7 +151,7 @@ jobs:
             exit 1
           fi
 
-      - name: Exercise each native TCK runner against its Go oracle
+      - name: Exercise the native TCK runners, Go oracles, and SQLite OOM sweep
         working-directory: tck
         env:
           KOVA_BIN: ${{ steps.setup-kova.outputs.kova-path }}
@@ -161,15 +161,22 @@ jobs:
             pg.scram_auth_and_query.01 \
             redis.server_error_sync.01 \
             mysql.handshake_and_query.01 \
+            mysql.commit_disconnect_ambiguity.01 \
             kafka.api_versions_and_metadata.01 \
-            sqlite.memory_crud_and_sentinel.01; do
+            sqlite.memory_crud_and_sentinel.01 \
+            sqlite.oom_alloc_sweep.01; do
+            runner=both
+            if [[ "$scenario" == sqlite.oom_alloc_sweep.01 ]]; then
+              # The Kova runner links the runtime audit hooks. The sweep arms them per trial.
+              runner=kova
+            fi
             artifacts="$scratch/$scenario"
-            if ! ./bin/tck run --scenario "$scenario" --runner both --strict-runtime-audit \
+            if ! ./bin/tck run --scenario "$scenario" --runner "$runner" \
                 --artifacts-dir "$artifacts" >"$artifacts.log" 2>&1; then
               tail -n 80 "$artifacts.log"
               exit 1
             fi
-            python3 - "$artifacts/report.json" "${scenario%%.*}" <<'PY'
+            python3 - "$artifacts/report.json" "${scenario%%.*}" "$runner" <<'PY'
           import json
           from pathlib import Path
           import sys
@@ -177,12 +184,12 @@ jobs:
           report = json.loads(Path(sys.argv[1]).read_text())
           expected_runners = [
               {"protocol": sys.argv[2], "runner": runner, "count": 1}
-              for runner in ("go", "kova")
+              for runner in (("go", "kova") if sys.argv[3] == "both" else ("kova",))
           ]
           if report["summary"] != {"passed": 1, "failed": 0, "skipped": 0} or report["runner"] != expected_runners:
-              raise SystemExit(f"Expected one passed scenario with both runners, got {report['summary']} {report['runner']}")
+              raise SystemExit(f"Expected one passed scenario with {expected_runners}, got {report['summary']} {report['runner']}")
           PY
-            printf 'PASS %s (Kova and Go)\n' "$scenario"
+            printf 'PASS %s (--runner %s)\n' "$scenario" "$runner"
           done
 
   windows-x64:

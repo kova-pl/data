@@ -1105,9 +1105,6 @@ class Suite:
             return None, None
 
         injected = audit.get("oom_injected")
-        if audit.get("runtime_audit") is False and injected == 0:
-            if not getattr(self.args, "strict_runtime_audit", False):
-                return None, "Kova runner reports no runtime OOM instrumentation"
         if failure := check_audit(audit, require_runtime=True):
             return failure, None
         if injected is None:

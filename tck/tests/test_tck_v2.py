@@ -382,6 +382,21 @@ class SuiteV2Tests(unittest.TestCase):
         self.assertEqual(len(set(trials.values())), 3)
         self.assertTrue(all(not path.parent.exists() for path in trials.values()))
 
+    def test_sqlite_oom_sweep_fails_run_without_runtime_audit(self):
+        candidate = scenario("sqlite", fixture={"kind": "sqlite", "mode": "memory", "sweep": "oom_alloc"})
+
+        def request(_binary, runner, payload, _directory, *, extra_args=()):
+            result = v2_audit(observation(runner, payload))
+            if extra_args:
+                result["audit"]["runtime_audit"] = False
+            return result
+
+        with patch.object(self.suite, "_request", side_effect=request):
+            report = self.suite.run([(candidate, ["kova"])])
+        self.assertEqual(report["exit_code"], 2)
+        self.assertEqual(report["summary"], {"passed": 0, "failed": 1, "skipped": 0})
+        self.assertEqual(report["scenarios"][0]["failure_kind"], "audit_unavailable")
+
     def test_independent_post_check_pass_mismatch_and_after_timeout(self):
         direct = {"host": "127.0.0.1", "port": 15432, "tls": True, "ca_file": str(self.path / "ca.pem")}
         value = {"kind": "int", "val": 1}
@@ -531,7 +546,7 @@ class SuiteV2Tests(unittest.TestCase):
                     else:
                         self.assertEqual(flags, ["--oom-fail-after", "0"])
 
-    def test_oom_sweep_success_skip_strict_leak_and_crash(self):
+    def test_oom_sweep_success_missing_audit_leak_and_crash(self):
         candidate = scenario(fixture={"kind": "twin", "twin_id": "http.test",
                                       "sweep": "oom_alloc", "sweep_points": 4})
         payload = candidate.request({}, "ns")
@@ -543,7 +558,7 @@ class SuiteV2Tests(unittest.TestCase):
             if case == "crash":
                 raise InfraError("Kova runner exited -6")
             result = v2_audit(observation(runner, payload))
-            if case in {"skip", "strict"}:
+            if case == "missing_audit":
                 result["audit"]["runtime_audit"] = False
             elif oom_after == 0 and case not in {"no_hits", "ignored_hit"}:
                 result["steps"][1].update(outcome="err", error_category="oom", conn_alive_after=False)
@@ -554,17 +569,16 @@ class SuiteV2Tests(unittest.TestCase):
                 result["audit"]["live_bytes_delta"] = 16
             return payload, result, None
 
-        cases = {"success": (None, 4), "skip": (None, 1), "strict": ("audit_unavailable", 1),
+        cases = {"success": (None, 4), "missing_audit": ("audit_unavailable", 1),
                  "leak": ("audit_leak", 1), "crash": ("infrastructure", 1),
                  "no_hits": ("audit_unavailable", 4), "ignored_hit": ("observation_mismatch", 1)}
         for case, (kind, attempts) in cases.items():
             with self.subTest(case=case), TemporaryDirectory(dir=self.path) as directory:
                 calls.clear()
-                self.args.strict_runtime_audit = case == "strict"
                 with patch.object(self.suite, "_run_twin", side_effect=twin):
                     failure, skipped = self.suite._sweep(candidate, "kova", "ns", Path(directory), baseline)
                 self.assertEqual(failure.kind if failure else None, kind)
-                self.assertEqual(bool(skipped), case == "skip")
+                self.assertIsNone(skipped)
                 self.assertEqual(calls, list(range(attempts)))
 
     def test_oom_sweep_requires_closed_session_through_explicit_close(self):
