@@ -52,9 +52,9 @@ run_kova() {
     printf '\nChecking %s\n' "$name"
     "$kova_bin" check "$scratch/$name.kova"
     printf 'Running %s\n' "$name"
-    "$kova_bin" run "${libc[@]}" "$scratch/$name.kova"
+    "$kova_bin" run ${libc[@]+"${libc[@]}"} "$scratch/$name.kova"
     printf 'Running %s with memory sanitizer\n' "$name"
-    "$kova_bin" run "${libc[@]}" --sanitize=mem "$scratch/$name.kova"
+    "$kova_bin" run ${libc[@]+"${libc[@]}"} --sanitize=mem "$scratch/$name.kova"
 }
 
 cd -- "$scratch"
@@ -62,8 +62,8 @@ run_kova wire_test
 
 printf '\nChecking HTTP/2 transport tests\n'
 "$kova_bin" check "$scratch/rpc/grpc/http2_test.kova"
-"$kova_bin" test "${libc[@]}" "$scratch/rpc/grpc/http2_test.kova"
-"$kova_bin" test "${libc[@]}" --sanitize=mem "$scratch/rpc/grpc/http2_test.kova"
+"$kova_bin" test ${libc[@]+"${libc[@]}"} "$scratch/rpc/grpc/http2_test.kova"
+"$kova_bin" test ${libc[@]+"${libc[@]}"} --sanitize=mem "$scratch/rpc/grpc/http2_test.kova"
 
 run_kova loopback_test
 printf '\nRunning independent Python HTTP/2 interop\n'

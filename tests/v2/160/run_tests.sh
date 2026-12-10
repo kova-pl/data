@@ -49,6 +49,6 @@ libc=()
 if [[ $(uname -s) == Linux ]]; then
     libc+=(--libc=gnu)
 fi
-"$kova_bin" run "${libc[@]}" fixture_tests.kova
-"$kova_bin" run "${libc[@]}" feature_tests.kova
+"$kova_bin" run ${libc[@]+"${libc[@]}"} fixture_tests.kova
+"$kova_bin" run ${libc[@]+"${libc[@]}"} feature_tests.kova
 printf '\nPASS DWU 160 (0 skipped)\n'

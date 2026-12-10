@@ -73,11 +73,11 @@ for model_source in "$issue_dir"/*.kova.in; do
 done
 
 printf 'Building x/sql with mod.kova\n'
-"$kova_bin" build "${kova_libc_flags[@]}" x/sql -o "$scratch/libsql.a"
+"$kova_bin" build ${kova_libc_flags[@]+"${kova_libc_flags[@]}"} x/sql -o "$scratch/libsql.a"
 printf 'PASS x/sql native build\n'
 
 printf 'Building x/sqlite with mod.kova\n'
-"$kova_bin" build "${kova_libc_flags[@]}" x/sqlite -o "$scratch/libsqlite.a"
+"$kova_bin" build ${kova_libc_flags[@]+"${kova_libc_flags[@]}"} x/sqlite -o "$scratch/libsqlite.a"
 printf 'PASS x/sqlite native build\n'
 
 printf '\nBuilding tests/test_rt_sqlite.cpp\n'
@@ -86,7 +86,7 @@ if [[ -f "$(dirname "$runtime_lib")/libkova_rt_core.a" ]]; then
     runtime_extra+=("$(dirname "$runtime_lib")/libkova_rt_core.a" "$runtime_lib")
 fi
 "$cxx_bin" -std=c++17 -O2 tests/test_rt_sqlite.cpp \
-    "$scratch/libsqlite.a" "$runtime_lib" "${runtime_extra[@]}" "${native_libs[@]}" \
+    "$scratch/libsqlite.a" "$runtime_lib" ${runtime_extra[@]+"${runtime_extra[@]}"} "${native_libs[@]}" \
     -o "$scratch/test_rt_sqlite"
 printf 'Running tests/test_rt_sqlite.cpp\n'
 "$scratch/test_rt_sqlite"
@@ -95,18 +95,18 @@ printf 'PASS tests/test_rt_sqlite.cpp\n'
 printf '\nRunning obs sketch tests\n'
 for sketch_test in latency_histogram_test hyperloglog_test integration_test; do
     printf '\nRunning %s (normal)\n' "$sketch_test"
-    "$kova_bin" test "${kova_libc_flags[@]}" "tests/obs_sketches/$sketch_test.kova"
+    "$kova_bin" test ${kova_libc_flags[@]+"${kova_libc_flags[@]}"} "tests/obs_sketches/$sketch_test.kova"
     printf 'PASS %s (normal)\n' "$sketch_test"
 
     printf '\nRunning %s (--sanitize=mem)\n' "$sketch_test"
-    "$kova_bin" test "${kova_libc_flags[@]}" "tests/obs_sketches/$sketch_test.kova" --sanitize=mem
+    "$kova_bin" test ${kova_libc_flags[@]+"${kova_libc_flags[@]}"} "tests/obs_sketches/$sketch_test.kova" --sanitize=mem
     printf 'PASS %s (--sanitize=mem)\n' "$sketch_test"
 done
 
 run_fixture() {
     local name=$1
     printf '\nRunning %s\n' "$name"
-    "$kova_bin" run "${kova_libc_flags[@]}" "tests/fixtures/$name.kova"
+    "$kova_bin" run ${kova_libc_flags[@]+"${kova_libc_flags[@]}"} "tests/fixtures/$name.kova"
     printf 'PASS %s\n' "$name"
 }
 
@@ -137,9 +137,9 @@ for fixture in "$issue_dir"/*.kova; do
         continue
     fi
     printf '\nRunning %s\n' "$fixture"
-    "$kova_bin" test "${kova_libc_flags[@]}" "$fixture"
+    "$kova_bin" test ${kova_libc_flags[@]+"${kova_libc_flags[@]}"} "$fixture"
     printf 'Running %s with memory sanitizer\n' "$fixture"
-    "$kova_bin" test "${kova_libc_flags[@]}" "$fixture" --sanitize=mem
+    "$kova_bin" test ${kova_libc_flags[@]+"${kova_libc_flags[@]}"} "$fixture" --sanitize=mem
     issue_tests=$((issue_tests + 1))
 done
 if [[ $issue_tests -eq 0 ]]; then
