@@ -317,7 +317,7 @@ def serve(twin, port, ready_file, trace_file, fragment_pattern, timeout, *,
             context, ca_file = None, ""
             if tls:
                 directory = resources.enter_context(
-                    tempfile.TemporaryDirectory(prefix="keel-tck-tls-", dir=tls_dir)
+                    tempfile.TemporaryDirectory(prefix="kova-tck-tls-", dir=tls_dir)
                 )
                 context, ca_file = localhost_tls(directory, bad_cert=bad_cert)
 

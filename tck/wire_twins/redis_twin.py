@@ -62,7 +62,7 @@ def next_command(peer):
 def sentinel(peer, args=None):
     if args is None:
         args = command(peer)
-    peer.check("redis.same_connection_sentinel", args == [b"PING", b"keel_sync_ok"], repr(args))
+    peer.check("redis.same_connection_sentinel", args == [b"PING", b"kova_sync_ok"], repr(args))
     peer.send(bulk(args[1]), "RESP sentinel")
 
 
@@ -144,7 +144,7 @@ def tls_auth_acl_error(peer):
     authenticated = wrongpass_seen = noperm_seen = False
     while True:
         args = next_command(peer)
-        if args == [b"PING", b"keel_sync_ok"]:
+        if args == [b"PING", b"kova_sync_ok"]:
             peer.check("redis.tls_auth_and_acl_sequence", authenticated and wrongpass_seen and noperm_seen)
             sentinel(peer, args)
             return
@@ -203,7 +203,7 @@ def pipeline_limit_1024_boundary(peer):
             args = command(peer)
         request_bytes += sum(map(len, args))
         peer.check("redis.pipeline_request_limit", request_bytes <= 16 * 1024 * 1024)
-        peer.check("redis.pipeline_before_sentinel", args != [b"PING", b"keel_sync_ok"], f"command {index + 1}")
+        peer.check("redis.pipeline_before_sentinel", args != [b"PING", b"kova_sync_ok"], f"command {index + 1}")
         response = reply(peer, args, values, version=version)
         response_bytes += len(response)
         peer.check("redis.pipeline_response_limit", response_bytes <= 16 * 1024 * 1024)

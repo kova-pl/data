@@ -1,0 +1,211 @@
+package kova_tck_runner
+
+import runtime_abi
+import audit
+import observation
+import request
+import session_storage
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.json.{JsonBuilder}
+import std.mem.{ArenaMgr}
+import std.task.{monotonic_now_ns}
+
+extern "c" fn read(fd: i32, buffer: *mut u8, count: usize) -> i64
+
+pub trait RunnerDriver {
+    @io
+    fn connect(self, target: Target, target_doc: String, steps: String, resources: ResourceAudit) -> Result[(SessionSlot, Observation), Observation]
+    @io
+    fn close(self, session: SessionSlot, resources: ResourceAudit) -> Observation
+    @io
+    fn current(self, session: SessionSlot) -> Observation
+    @io
+    fn step(self, session: SessionSlot, target: Target, op: String, step: String, resources: ResourceAudit) -> Observation
+}
+
+struct Exchange {
+    session: Option[SessionSlot],
+    observation: Observation,
+}
+
+fn close_session(driver: dyn RunnerDriver, session: Option[SessionSlot], resources: ResourceAudit) -> Observation {
+    let slot = session ?? { return observed(void_value()) }
+    defer resources.release()
+    return driver.close(slot, resources)
+}
+
+fn run_step(driver: dyn RunnerDriver, session: Option[SessionSlot], target: Target, target_doc: String,
+            steps: String, op: String, step: String, resources: ResourceAudit) -> Exchange {
+    if op == "close" {
+        return Exchange { session: None, observation: close_session(driver, session, resources) }
+    }
+    if op == "connect" {
+        if let Some(slot) = session {
+            let mut obs = driver.current(slot)
+            obs.category = "protocol_violation"
+            obs.message = "connection is already open"
+            obs.alive = true
+            return Exchange { session: session, observation: obs }
+        }
+        let (slot, mut obs) = driver.connect(target, target_doc, steps, resources) catch error {
+            return Exchange { session: None, observation: error }
+        }
+        resources.acquire()
+        obs.alive = true
+        return Exchange { session: Some(slot), observation: obs }
+    }
+    let slot = session ?? { return Exchange { session: None, observation: failed("closed", "connection is closed") } }
+    let obs = driver.step(slot, target, op, step, resources)
+    if !obs.alive {
+        close_session(driver, session, resources)
+        return Exchange { session: None, observation: obs }
+    }
+    return Exchange { session: session, observation: obs }
+}
+
+fn write_step(mut json: JsonBuilder, id: String, op: String, obs: Observation, elapsed_ns: i64) -> void {
+    json.begin_object()
+    json.field_str("id", id)
+    json.field_str("op", op)
+    json.field_str("outcome", if obs.category == "none" { "ok" } else { "err" })
+    json.field_str("error_category", obs.category)
+    json.field_str("protocol_code", obs.code)
+    json.field_str("error_message", obs.message)
+    json.field_str("tx_status", obs.tx)
+    json.field_bool("conn_alive_after", obs.alive)
+    json.field_raw("value", obs.value)
+    json.field_raw("pushes", obs.pushes)
+    json.field_f64("elapsed_ms", builtin.lossy_to[f64](elapsed_ns) / 1000000.0)
+    json.end_object()
+}
+
+fn execute(driver: dyn RunnerDriver, expected_protocol: String, doc: String, output_path: String, oom: i64) -> i64 {
+    let protocol = get_text(doc, "protocol") ?? ""
+    let scenario = get_text(doc, "scenario_id") ?? ""
+    let target_doc = get_raw(doc, "target") ?? "{}"
+    let target = read_target(target_doc)
+    let steps = get_raw(doc, "steps") ?? "[]"
+    let plan = read_steps(steps) catch { return 1 }
+    defer plan.destroy()
+    if protocol != expected_protocol { return 1 }
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_str("schema_version", "1.0")
+    json.field_str("runner", "kova")
+    json.field_str("scenario_id", scenario)
+    json.field_str("protocol", protocol)
+    json.field_str("status", "completed")
+    let mut result_steps = JsonBuilder.create()
+    defer result_steps.close()
+    result_steps.begin_array()
+
+    initialize_audit_reactor()
+    let resources = ResourceAudit.create()
+    defer resources.destroy()
+    let live_before = resources.live()
+    let before = open_fds()
+    let runtime_before = runtime_audit_snapshot()
+    if oom >= 0 { arm_oom(oom) }
+    let mut session: Option[SessionSlot] = None
+    let mut index = 0
+    while index < plan.len() {
+        let step = plan.index_get(index)
+        index += 1
+        let id = get_text(step, "id") ?? ""
+        let op = get_text(step, "op") ?? ""
+        let started = monotonic_now_ns()
+        let cancel_ms = get_int(step, "cancel_after_ms") ?? 0
+        let cancel_ns = cancel_ms * 1000000
+        let cancel_first = cancel_ns > 0 && cancel_ns <= target.timeout_ns
+        let mut step_target = target
+        if cancel_first { step_target.timeout_ns = cancel_ns }
+        let mut obs = {
+            let previous = set_deadline(started + step_target.timeout_ns)
+            defer { set_deadline(previous) }
+            let exchange = run_step(driver, session, step_target, target_doc, steps, op, step, resources)
+            session = exchange.session
+            let mut observation = exchange.observation
+            // A fault trial stops using the session after the driver reports OOM.
+            if oom >= 0 && observation.category == "oom" {
+                disarm_oom()
+                close_session(driver, session, resources)
+                session = None
+                observation.alive = false
+            }
+            observation
+        }
+        let elapsed = monotonic_now_ns() - started
+        // TCP and PG can collapse reactor deadline expiry into generic I/O.
+        if !obs.preserve_category && elapsed >= step_target.timeout_ns &&
+            (obs.category == "timeout" || obs.category == "cancelled" || obs.category == "transport_error") {
+            obs.category = if cancel_first { "cancelled" } else { "timeout" }
+            obs.message = if cancel_first { "step cancellation deadline exceeded" } else { "step timed out" }
+        }
+        write_step(result_steps, id, op, obs, elapsed)
+    }
+    let previous = set_deadline(monotonic_now_ns() + target.timeout_ns)
+    close_session(driver, session, resources)
+    set_deadline(previous)
+    if oom >= 0 { disarm_oom() }
+    let after = open_fds()
+
+    result_steps.end_array()
+    json.field_raw("steps", result_steps.finish())
+    json.field_raw("audit", audit_value(before, after, resources.live() - live_before, runtime_before))
+    json.end_object()
+    write_file(output_path, json.finish()) catch {
+        println("cannot write observation JSON")
+        return 1
+    }
+    return 0
+}
+
+fn execute_request(driver: dyn RunnerDriver, protocol: String, request_path: String, output_path: String, oom: i64) -> i64 {
+    let doc = read_file(request_path) catch {
+        println("cannot read request JSON")
+        return 1
+    }
+    validate_request(doc) catch {
+        println("malformed request JSON")
+        return 1
+    }
+    return execute(driver, protocol, doc, output_path, oom)
+}
+
+fn execute_cli(driver: dyn RunnerDriver, protocol: String, request_path: String, output_path: String, oom: i64) -> i64 {
+    // The debug RESP decoder can reach its depth limit on the main stack.
+    // Give the root frame a cancellation token so its I/O still has deadlines.
+    let token_buffer = Bytes.with_capacity(256) catch { return 1 }
+    defer token_buffer.destroy()
+    let saved = install_root_cancel(token_buffer)
+    defer restore_root_cancel(saved)
+
+    let memory = ArenaMgr.create(268435456)
+    defer memory.destroy()
+    return with (mem: memory) { execute_request(driver, protocol, request_path, output_path, oom) }
+}
+
+fn wait_for_round() -> i64 {
+    let buffer = Bytes.with_capacity(1) catch { return -1 }
+    defer buffer.destroy()
+    return unsafe { read(0, buffer.as_mut_ptr(), 1) }
+}
+
+@io
+pub fn execute_rounds(driver: dyn RunnerDriver, protocol: String, request_path: String, output_path: String, oom: i64, rounds: i64, controlled: bool) -> i64 {
+    let mut index = 0
+    while index < rounds {
+        if controlled {
+            let signal = wait_for_round()
+            if signal <= 0 { return if signal == 0 { 0 } else { 1 } }
+        }
+        index += 1
+        let path = if !controlled && index < rounds { output_path + ".round-" + fmt_i64(index) + ".json" } else { output_path }
+        let status = execute_cli(driver, protocol, request_path, path, oom)
+        if status != 0 { return status }
+    }
+    return 0
+}

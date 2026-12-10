@@ -12,7 +12,7 @@ NATIVE = b"mysql_native_password"
 CLEAR = b"mysql_clear_password"
 CACHING_SHA2 = b"caching_sha2_password"
 CHALLENGE = b"tck-seedabcdefghijkl"
-SENTINEL_SQL = b"SELECT 'keel_sync_ok' AS sentinel"
+SENTINEL_SQL = b"SELECT 'kova_sync_ok' AS sentinel"
 
 CONNECT_WITH_DB = 1 << 3
 PROTOCOL_41 = 1 << 9
@@ -99,7 +99,7 @@ def caching_sha2_password():
 
 def login(peer, *, auth_plugin=NATIVE, capabilities=CAPABILITIES):
     greeting = (
-        b"\x0a8.0.36-keel-tck\0" + struct.pack("<I", 1) + CHALLENGE[:8] + b"\0"
+        b"\x0a8.0.36-kova-tck\0" + struct.pack("<I", 1) + CHALLENGE[:8] + b"\0"
         + struct.pack("<HBHHB", capabilities & 0xFFFF, 45, 2, capabilities >> 16, 21)
         + bytes(10) + CHALLENGE[8:] + b"\0" + auth_plugin + b"\0"
     )
@@ -176,7 +176,7 @@ def resultset(peer, sequence, columns, rows, *, more=False, binary=False):
 
 def sentinel(peer):
     _, sequence = query(peer, SENTINEL_SQL)
-    resultset(peer, sequence, [column(b"sentinel", 253, 12)], [b"keel_sync_ok"])
+    resultset(peer, sequence, [column(b"sentinel", 253, 12)], [b"kova_sync_ok"])
     peer.check("mysql.same_connection_sentinel", True, SENTINEL_SQL.decode())
 
 

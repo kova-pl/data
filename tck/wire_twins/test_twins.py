@@ -408,7 +408,7 @@ class TwinTests(unittest.TestCase):
                 self.assertEqual(headers[b"content-type"], b"text/event-stream; charset=utf-8")
                 data = exact(stream, int(headers[b"content-length"])).decode("utf-8")
                 self.assertEqual(data.split("\r\n\r\n"), [
-                    "id: 1\r\nevent: greeting\r\ndata: Keel 猫\r\ndata: launch 🚀\r\nretry: 1500",
+                    "id: 1\r\nevent: greeting\r\ndata: Kova 猫\r\ndata: launch 🚀\r\nretry: 1500",
                     "id: 2\r\ndata: second", "id: 3\r\nevent: done\r\ndata: third", "",
                 ])
                 self.assertEqual(stream.read(), b"")
@@ -538,9 +538,9 @@ class TwinTests(unittest.TestCase):
         self.assertEqual(self.pg_read(stream, b"D"), expected)
 
     def pg_sentinel(self, client, stream):
-        client.sendall(self.pg_message(b"Q", b"SELECT 'keel_sync_ok' AS sentinel\0"))
+        client.sendall(self.pg_message(b"Q", b"SELECT 'kova_sync_ok' AS sentinel\0"))
         self.pg_columns(stream, [(b"sentinel", 25, -1)])
-        self.pg_values(stream, b"keel_sync_ok")
+        self.pg_values(stream, b"kova_sync_ok")
         self.assertEqual(self.pg_read(stream, b"C"), b"SELECT 1\0")
         self.assertEqual(self.pg_read(stream, b"Z"), b"I")
 
@@ -574,7 +574,7 @@ class TwinTests(unittest.TestCase):
                 self.pg_login_ok(stream)
                 client.sendall(self.pg_message(b"Q", b"SELECT id, name FROM users ORDER BY id\0"))
                 self.pg_columns(stream, [(b"id", 20, 8), (b"name", 25, -1)])
-                self.pg_values(stream, b"7", "Keel 猫".encode())
+                self.pg_values(stream, b"7", "Kova 猫".encode())
                 self.pg_values(stream, b"-9223372036854775808", None)
                 self.assertEqual(self.pg_read(stream, b"C"), b"SELECT 2\0")
                 self.assertEqual(self.pg_read(stream, b"Z"), b"I")
@@ -786,8 +786,8 @@ class TwinTests(unittest.TestCase):
         return b"*%d\r\n" % len(args) + b"".join(b"$%d\r\n%s\r\n" % (len(arg), arg) for arg in args)
 
     def redis_sentinel(self, client, stream):
-        client.sendall(self.redis_request(b"PING", b"keel_sync_ok"))
-        self.assertEqual(exact(stream, 19), b"$12\r\nkeel_sync_ok\r\n")
+        client.sendall(self.redis_request(b"PING", b"kova_sync_ok"))
+        self.assertEqual(exact(stream, 19), b"$12\r\nkova_sync_ok\r\n")
 
     def test_redis_resp3_pipeline(self):
         with self.start("redis.resp3_pipeline_push_recovery") as (ready, _):
@@ -914,7 +914,7 @@ class TwinTests(unittest.TestCase):
         self.assertEqual(sum("pipeline reply " in frame["name"] for frame in trace["frames"]), 1024)
         with self.start("redis.pipeline_limit_1024_boundary", success=False) as (ready, trace):
             with self.connect(ready) as (client, stream):
-                client.sendall(self.redis_request(b"PING") * 1023 + self.redis_request(b"PING", b"keel_sync_ok"))
+                client.sendall(self.redis_request(b"PING") * 1023 + self.redis_request(b"PING", b"kova_sync_ok"))
                 self.assertEqual(stream.read(), b"")
         self.assertEqual(trace["assertions"][-1]["name"], "redis.pipeline_before_sentinel")
 
@@ -970,9 +970,9 @@ class TwinTests(unittest.TestCase):
         self.assertEqual(self.mysql_read(stream, sequence + 2), b"\xfe\0\0\2\0")
 
     def mysql_sentinel(self, client, stream):
-        self.mysql_send(client, 0, b"\x03SELECT 'keel_sync_ok' AS sentinel")
+        self.mysql_send(client, 0, b"\x03SELECT 'kova_sync_ok' AS sentinel")
         self.mysql_columns(stream, 1, b"sentinel", 253, 12)
-        self.assertEqual(self.mysql_read(stream, 4), b"\x0ckeel_sync_ok")
+        self.assertEqual(self.mysql_read(stream, 4), b"\x0ckova_sync_ok")
         self.assertEqual(self.mysql_read(stream, 5), b"\xfe\0\0\2\0")
 
     def test_mysql_handshake_and_query(self):
@@ -1150,7 +1150,7 @@ class TwinTests(unittest.TestCase):
                 self.kafka_send(client, 3, 9, 103, b"\2\4tck\0\1\0\0\0", flexible=True)
                 expected = (
                     bytes(5) + b"\2" + struct.pack("!i", 1) + b"\x0a127.0.0.1"
-                    + struct.pack("!i", ready["port"]) + b"\0\0\x09keel-tck"
+                    + struct.pack("!i", ready["port"]) + b"\0\0\x09kova-tck"
                     + struct.pack("!i", 1) + b"\2\0\0\4tck\0\2"
                     + struct.pack("!hiii", 0, 0, 1, 0)
                     + b"\2\0\0\0\1\2\0\0\0\1\1\0"

@@ -8,8 +8,8 @@ import struct
 
 from . import Twin
 
-SENTINEL_SQL = b"SELECT 'keel_sync_ok' AS sentinel"
-SALT = b"keel-tck-scram-salt"
+SENTINEL_SQL = b"SELECT 'kova_sync_ok' AS sentinel"
+SALT = b"kova-tck-scram-salt"
 ITERATIONS = 4096
 INT8 = 20
 TEXT = 25
@@ -116,7 +116,7 @@ def scram(peer, *, bad_signature=False):
     match = re.fullmatch(rb"([ny],,)(n=(?:tck)?,r=([!-+\x2d-~]+))", first)
     peer.check("pg.scram_client_first", match is not None, repr(first))
     gs2_header, first_bare, nonce = match.groups()
-    nonce += b"keel-tck-server"
+    nonce += b"kova-tck-server"
     challenge = b"r=%s,s=%s,i=%d" % (nonce, base64.b64encode(SALT), ITERATIONS)
     auth(peer, 11, challenge)
 
@@ -279,7 +279,7 @@ def sentinel(peer, *, sql=None):
     else:
         peer.check("pg.simple_query", sql == SENTINEL_SQL, repr(sql))
     description(peer, [(b"sentinel", TEXT)])
-    data_row(peer, [b"keel_sync_ok"])
+    data_row(peer, [b"kova_sync_ok"])
     complete(peer, b"SELECT 1")
     ready(peer)
     peer.check("pg.same_connection_sentinel", True, SENTINEL_SQL.decode())
@@ -295,7 +295,7 @@ def scram_auth_and_query(peer):
     sql = query(peer)
     peer.check("pg.select_query", sql.upper().startswith(b"SELECT "), repr(sql))
     description(peer, [(b"id", INT8), (b"name", TEXT)])
-    data_row(peer, [b"7", "Keel 猫".encode()])
+    data_row(peer, [b"7", "Kova 猫".encode()])
     data_row(peer, [b"-9223372036854775808", None])
     complete(peer, b"SELECT 2")
     ready(peer)

@@ -127,7 +127,7 @@ func (s Step) SentinelToken() string {
 	if s.Token != nil {
 		return *s.Token
 	}
-	return "keel_sync_ok"
+	return "kova_sync_ok"
 }
 
 type BlobWrite struct {

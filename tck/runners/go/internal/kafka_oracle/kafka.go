@@ -12,7 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/jihuayu/keel-driver-tck/runners/go/internal/contract"
+	"github.com/kova-pl/data/tck/runners/go/internal/contract"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
@@ -111,7 +111,7 @@ func (s *Session) Connect(ctx context.Context) error {
 	timeout := s.target.Timeout()
 	sockets := new(socketHooks)
 	opts := []kgo.Opt{
-		kgo.SeedBrokers(s.target.Address()), kgo.ClientID("keel-tck-go"),
+		kgo.SeedBrokers(s.target.Address()), kgo.ClientID("kova-tck-go"),
 		kgo.DialTimeout(timeout), kgo.RequestTimeoutOverhead(timeout),
 		kgo.RequestRetries(0), kgo.RecordRetries(0), kgo.UnknownTopicRetries(0),
 		kgo.RecordDeliveryTimeout(timeout),

@@ -42,7 +42,7 @@ def _format(parser):
 
 def _target(parser):
     parser.add_argument("--driver-target")
-    parser.add_argument("--keelc")
+    parser.add_argument("--kova")
 
 
 def _parser():
@@ -64,11 +64,11 @@ def _parser():
     run.add_argument("--protocol", type=_protocols)
     run.add_argument("--tier", type=_tiers, default=TIERS, metavar="TIER[,TIER...]")
     run.add_argument("--scenario", help="shell glob matched against scenario IDs")
-    run.add_argument("--runner", choices=("keel", "go", "both"), default="both")
+    run.add_argument("--runner", choices=("kova", "go", "both"), default="both")
     run.add_argument("--artifacts-dir")
     run.add_argument("--junit")
     run.add_argument("--strict-runtime-audit", action="store_true",
-                     help="require runtime instrumentation for Keel OOM sweeps")
+                     help="require runtime instrumentation for Kova OOM sweeps")
     _target(run)
     _format(run)
     return parser
@@ -96,7 +96,7 @@ def _dispatch(args):
         compose_action(args.command, getattr(args, "profiles", "core"))
         return 0
     if args.command == "env":
-        result = environment(resolve_target(args.driver_target, args.keelc))
+        result = environment(resolve_target(args.driver_target, args.kova))
         lines = [f"{name}: {item.get('version', 'available') if item['available'] else 'unavailable'}"
                  for name, item in result.items() if isinstance(item, dict) and "available" in item]
         _emit(result, args.format, [f"Driver target {result['driver_target']}", *lines])
@@ -133,7 +133,7 @@ def _dispatch(args):
             selections.append((scenario, runners))
     if not selections:
         raise SchemaError("no scenarios match the requested filters and runner")
-    target = resolve_target(args.driver_target, args.keelc)
+    target = resolve_target(args.driver_target, args.kova)
     report = Suite(target, args).run(selections)
     summary = " ".join(f"{count} {key}" for key, count in report["summary"].items())
     lines = [f"{item['status']} {item['scenario_id']}" +

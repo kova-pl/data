@@ -13,7 +13,7 @@ import (
 	"sync/atomic"
 
 	"github.com/go-sql-driver/mysql"
-	"github.com/jihuayu/keel-driver-tck/runners/go/internal/contract"
+	"github.com/kova-pl/data/tck/runners/go/internal/contract"
 )
 
 type Session struct {
@@ -74,7 +74,7 @@ func (s *Session) connector(socket *contract.Socket) (driver.Connector, error) {
 		return nil, err
 	}
 	if tlsConfig != nil {
-		name := fmt.Sprintf("keel-tck-go-%d", tlsConfigID.Add(1))
+		name := fmt.Sprintf("kova-tck-go-%d", tlsConfigID.Add(1))
 		if err := mysql.RegisterTLSConfig(name, tlsConfig); err != nil {
 			return nil, contract.Failure(contract.TLSError, err.Error())
 		}

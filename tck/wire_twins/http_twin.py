@@ -218,7 +218,7 @@ def sse_utf8_crlf_split(peer):
     request(peer, b"GET", b"/sse")
     cat, rocket = "猫".encode(), "🚀".encode()
     parts = (
-        b"id: 1\r", b"\nevent: greeting\r\ndata: Keel " + cat[:1],
+        b"id: 1\r", b"\nevent: greeting\r\ndata: Kova " + cat[:1],
         cat[1:] + b"\r\ndata: launch " + rocket[:2], rocket[2:] + b"\r\nretry: 1500\r\n\r",
         b"\nid: 2\r\ndata: second\r\n\r\nid: 3\r\nevent: done\r\ndata: third\r\n\r\n",
     )

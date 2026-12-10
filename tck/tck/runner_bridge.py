@@ -245,7 +245,7 @@ def _proxy_toxic(service, definition):
     # Static published proxy listeners are shared by local runs.
     import tempfile
 
-    lock = Path(tempfile.gettempdir()) / f"keel-tck-toxiproxy-{service}.lock"
+    lock = Path(tempfile.gettempdir()) / f"kova-tck-toxiproxy-{service}.lock"
     with lock.open("a") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         name = f"tck-{uuid4().hex}"
@@ -482,56 +482,67 @@ class Suite:
         self.compose_errors = {}
         self.twins = None
 
-    def build(self, runner):
-        if runner in self.build_errors:
-            raise InfraError(self.build_errors[runner])
-        if runner in self.binaries:
-            return self.binaries[runner]
-        output = self.build_dir / f"{runner}-runner"
-        if runner == "keel":
-            missing = self.target.missing_packages()
+    @staticmethod
+    def _build_name(runner, protocol):
+        return f"{runner}-{protocol}" if runner == "kova" else runner
+
+    def build(self, runner, protocol=None):
+        build_name = self._build_name(runner, protocol)
+        if build_name in self.build_errors:
+            raise InfraError(self.build_errors[build_name])
+        if build_name in self.binaries:
+            return self.binaries[build_name]
+        output = self.build_dir / f"{build_name}-runner"
+        if runner == "kova":
+            if protocol not in self.target.driver_packages:
+                raise InfraError(f"{self.target.name} has no Kova binding for {protocol}")
+            missing = self.target.missing_packages(protocol)
             if missing:
                 roots = self.target.resolved_package_roots
                 locations = [f"{package} in {roots[package.partition('.')[0]]}" for package in missing]
                 raise InfraError(f"{self.target.name} is missing {', '.join(locations)}")
             try:
-                entry = self.target.stage_keel_runner(self.build_dir)
-                if entry.parent == self.build_dir / "src" and self.target.driver_packages.get("pg") == "std.pg":
-                    shutil.copy2(ROOT / "runners/keel/unbound/pg_production.keel", entry.parent / "pg_production.keel")
+                entry = self.target.stage_kova_runner(self.build_dir, protocol)
             except OSError as exc:
-                message = f"cannot stage Keel runner: {exc}"
-                self.build_errors[runner] = message
+                message = f"cannot stage Kova runner: {exc}"
+                self.build_errors[build_name] = message
                 raise InfraError(message) from exc
-            command = [str(self.target.keelc), "build", str(entry),
-                       "-o", str(output), f"--global-cache-dir={self.build_dir / 'keel-cache'}"]
+            command = [str(self.target.kova), "build", str(entry),
+                       "-o", str(output), f"--global-cache-dir={self.build_dir / 'kova-cache'}"]
+            if sys.platform.startswith("linux"):
+                command.append("--libc=gnu")
             cwd = self.build_dir
-            env = os.environ | {"KEEL_CACHE_DIR": str(self.build_dir / "keel-cache")}
+            # RC2's partitioned LLVM build cannot pass SQL query views across units.
+            compat = ROOT.parent / "tests/support/kova_rc2_build_env.json"
+            env = json.loads(compat.read_text(encoding="utf-8")) | os.environ
+            env["KOVA_CACHE_DIR"] = str(self.build_dir / "kova-cache")
+            env.setdefault("KOVA_MAX_JOBS", "4")
         else:
             command = ["go", "build", "-mod=readonly", "-o", str(output), "./cmd/go-runner"]
             cwd = self.target.go_runner
             env = None
         try:
-            write_json(self.build_dir / f"{runner}.command.json", {"argv": command, "cwd": str(cwd)})
-            result = _execute(command, cwd=cwd, directory=self.build_dir, name=runner, timeout=600, env=env)
-            _require_success(result, f"{runner} build", self.build_dir / f"{runner}.stderr")
+            write_json(self.build_dir / f"{build_name}.command.json", {"argv": command, "cwd": str(cwd)})
+            result = _execute(command, cwd=cwd, directory=self.build_dir, name=build_name, timeout=600, env=env)
+            _require_success(result, f"{build_name} build", self.build_dir / f"{build_name}.stderr")
             caps_result = _execute([str(output), "--capabilities"], timeout=15)
-            (self.build_dir / f"{runner}.capabilities.stdout").write_text(caps_result.stdout, encoding="utf-8")
-            (self.build_dir / f"{runner}.capabilities.stderr").write_text(caps_result.stderr, encoding="utf-8")
+            (self.build_dir / f"{build_name}.capabilities.stdout").write_text(caps_result.stdout, encoding="utf-8")
+            (self.build_dir / f"{build_name}.capabilities.stderr").write_text(caps_result.stderr, encoding="utf-8")
             caps = _output_json(caps_result, f"{runner} --capabilities")
             if (not isinstance(caps, dict) or caps.get("runner") != runner
                     or caps.get("schema_version") != "1.0" or not isinstance(caps.get("version"), str)
                     or not isinstance(caps.get("protocols"), dict)):
                 raise InfraError(f"invalid {runner} capabilities")
         except InfraError as exc:
-            self.build_errors[runner] = str(exc)
+            self.build_errors[build_name] = str(exc)
             raise
-        self.binaries[runner] = output
-        self.capabilities[runner] = caps["protocols"]
+        self.binaries[build_name] = output
+        self.capabilities[build_name] = caps["protocols"]
         return output
 
     def check_capabilities(self, runner, protocol):
-        self.build(runner)
-        metadata = self.capabilities[runner].get(protocol)
+        self.build(runner, protocol)
+        metadata = self.capabilities[self._build_name(runner, protocol)].get(protocol)
         if (not isinstance(metadata, dict) or metadata.get("status") not in ("active", "not_implemented")
                 or not isinstance(metadata.get("features"), list)
                 or any(not isinstance(feature, str) for feature in metadata["features"])):
@@ -611,7 +622,7 @@ class Suite:
                 raise InfraError("wire twin ready file does not match registered metadata")
             request = scenario.request({key: endpoint[key] for key in ("host", "port", "tls", "ca_file")}, namespace)
             flags = {} if oom_after is None else {"extra_args": ("--oom-fail-after", str(oom_after))}
-            observation = self._request(self.binaries[runner], runner, request, directory, **flags)
+            observation = self._request(self.build(runner, scenario.protocol), runner, request, directory, **flags)
             if observation["status"] != "completed":
                 return request, observation, None
             if oom_after is not None and any(step["error_category"] == "oom" for step in observation["steps"]):
@@ -655,10 +666,10 @@ class Suite:
             # Leave the final observed response untouched by the request limit.
             count += 1
         command = [
-            str(self.build(server)), "--http-server", "--port", "0", "--ready-file", str(ready),
+            str(self.build(server, scenario.protocol)), "--http-server", "--port", "0", "--ready-file", str(ready),
             "--max-requests", str(count), "--timeout-ms", str(timeout_ms * max(2, count)),
         ]
-        features = self.capabilities.get(server, {}).get("http", {}).get("features", ())
+        features = self.capabilities.get(self._build_name(server, scenario.protocol), {}).get("http", {}).get("features", ())
         audit_path = directory / f"{server}-server.audit.json" if "server_runtime_audit" in features else None
         if audit_path is not None:
             command += ["--audit-file", str(audit_path)]
@@ -672,7 +683,7 @@ class Suite:
             if endpoint.get("runner") != server:
                 raise InfraError("HTTP ready file reports the wrong runner")
             request = scenario.request({key: endpoint[key] for key in ("host", "port")} | tls, namespace)
-            obs = self._request(self.binaries[runner], runner, request, directory)
+            obs = self._request(self.build(runner, scenario.protocol), runner, request, directory)
             assertion = None
             if obs["status"] == "completed" and (
                 drain_index is not None or all(step["outcome"] == "ok" for step in obs["steps"])
@@ -776,7 +787,7 @@ class Suite:
 
         def execute(worker, worker_dir):
             request = worker.request(endpoint, namespace)
-            result = self._request(self.binaries[runner], runner, request, worker_dir)
+            result = self._request(self.build(runner, scenario.protocol), runner, request, worker_dir)
             return request, result, None
 
         observer_failure = None
@@ -827,7 +838,7 @@ class Suite:
 
             def execute(worker, worker_dir):
                 request = worker.request(endpoint, namespace)
-                observation = self._request(self.binaries[runner], runner, request, worker_dir, extra_args=flags)
+                observation = self._request(self.build(runner, scenario.protocol), runner, request, worker_dir, extra_args=flags)
                 return request, observation, None
 
             results = _parallel(workers, execute)
@@ -842,8 +853,8 @@ class Suite:
     def _repro(self, scenario):
         command = [str(ROOT / "bin/tck"), "run", "--scenario", scenario.id,
                    "--runner", self.args.runner, "--driver-target", self.target.name]
-        if self.args.keelc:
-            command += ["--keelc", str(self.target.keelc)]
+        if self.args.kova:
+            command += ["--kova", str(self.target.kova)]
         if getattr(self.args, "strict_runtime_audit", False):
             command.append("--strict-runtime-audit")
         return shlex.join(command)
@@ -857,7 +868,7 @@ class Suite:
             for name, filename in ((f"{runner}_request", "request.json"),
                                    (f"{runner}_result", f"{runner}.result.json"),
                                    (f"{runner}_trace", "twin.trace.json"),
-                                   ("keel_server_audit", "keel-server.audit.json"),
+                                   ("kova_server_audit", "kova-server.audit.json"),
                                    (f"{runner}_observer", "go.result.post_check.json")):
                 path = runner_dir / filename
                 if path.is_file():
@@ -895,7 +906,7 @@ class Suite:
         count = int(scenario.data.get("concurrency", {}).get("workers", 1))
         with ExitStack() as stack:
             persistent = {runner: [stack.enter_context(SoakRunner.start(
-                self.binaries[runner], directory / f"soak-{runner}-{index + 1:02d}", runner, rounds,
+                self.build(runner, scenario.protocol), directory / f"soak-{runner}-{index + 1:02d}", runner, rounds,
             )) for index in range(count)] for runner in runners}
             stack.callback(lambda: self.soak_requests.clear())
             pids = {runner: [worker.process.pid for worker in workers] for runner, workers in persistent.items()}
@@ -994,14 +1005,14 @@ class Suite:
 
         if sweep := scenario.fixture.get("sweep"):
             for runner, sessions in results.items():
-                if sweep == "oom_alloc" and runner != "keel":
+                if sweep == "oom_alloc" and runner != "kova":
                     continue
                 for worker, worker_dir, namespace, _, baseline in sessions:
                     failure, skipped = self._sweep(worker, runner, namespace, worker_dir, baseline)
                     if failure or skipped:
                         return failure, skipped, rss
-            if sweep == "oom_alloc" and "keel" not in results:
-                return Failure("not_implemented", "runner", {"message": "OOM sweep requires the Keel runner"}), None, rss
+            if sweep == "oom_alloc" and "kova" not in results:
+                return Failure("not_implemented", "runner", {"message": "OOM sweep requires the Kova runner"}), None, rss
         return None, None, rss
 
     @staticmethod
@@ -1096,7 +1107,7 @@ class Suite:
         injected = audit.get("oom_injected")
         if audit.get("runtime_audit") is False and injected == 0:
             if not getattr(self.args, "strict_runtime_audit", False):
-                return None, "Keel runner reports no runtime OOM instrumentation"
+                return None, "Kova runner reports no runtime OOM instrumentation"
         if failure := check_audit(audit, require_runtime=True):
             return failure, None
         if injected is None:
@@ -1178,7 +1189,7 @@ def write_junit(path, report):
     errors = {"infrastructure", "audit_unavailable"}
     count_errors = sum(item.get("failure_kind") in errors for item in scenarios)
     summary = report["summary"]
-    suite = ET.Element("testsuite", name="keel-driver-tck", tests=str(len(scenarios)),
+    suite = ET.Element("testsuite", name="kova-driver-tck", tests=str(len(scenarios)),
                        failures=str(summary["failed"] - count_errors), errors=str(count_errors),
                        skipped=str(summary["skipped"]))
     for item in scenarios:
@@ -1201,9 +1212,9 @@ def environment(target):
     result = {
         "python": {"path": sys.executable, "version": sys.version.split()[0],
                    "available": sys.version_info >= (3, 14)},
-        "driver_target": target.name, "keel_root": str(target.keel_root),
+        "driver_target": target.name, "kova_root": str(target.kova_root),
         "package_roots": {namespace: str(path) for namespace, path in target.resolved_package_roots.items()},
-        "keel_runner": str(target.keel_runner), "go_runner": str(target.go_runner),
+        "kova_runner": str(target.kova_runner), "go_runner": str(target.go_runner),
     }
     try:
         import yaml
@@ -1211,7 +1222,7 @@ def environment(target):
     except ImportError:
         result["pyyaml"] = {"available": False}
     for name, command in {
-        "keelc": [str(target.keelc), "--version"],
+        "kova": [str(target.kova), "--version"],
         "go": ["go", "version"], "docker": ["docker", "info", "--format", "{{.ServerVersion}}"],
         "compose": ["docker", "compose", "version", "--short"],
     }.items():
@@ -1226,7 +1237,7 @@ def environment(target):
             except InfraError as exc:
                 result[name]["error"] = str(exc)
     missing = target.missing_packages()
-    result["keel_drivers"] = {"available": not missing, "packages": target.driver_packages, "missing": missing}
-    result["ready"] = all(result[tool]["available"] for tool in ("python", "pyyaml", "keelc", "go", "keel_drivers"))
+    result["kova_drivers"] = {"available": not missing, "packages": target.driver_packages, "missing": missing}
+    result["ready"] = all(result[tool]["available"] for tool in ("python", "pyyaml", "kova", "go", "kova_drivers"))
     result["l2_ready"] = result["ready"] and result["docker"]["available"] and result["compose"]["available"]
     return result

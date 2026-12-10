@@ -29,7 +29,7 @@ CONFIG
 
 # Keep the fixture identity and SANs stable, and generate private keys locally.
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$work/ca.key"
-openssl req -new -key "$work/ca.key" -subj '/CN=Keel Driver TCK Test CA' -out "$work/ca.csr"
+openssl req -new -key "$work/ca.key" -subj '/CN=Kova Driver TCK Test CA' -out "$work/ca.csr"
 openssl x509 -req -in "$work/ca.csr" -signkey "$work/ca.key" -sha256 -days 3650 \
     -set_serial 1 -extfile "$work/extensions.cnf" -extensions ca -out "$work/ca.pem"
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$work/server.key"

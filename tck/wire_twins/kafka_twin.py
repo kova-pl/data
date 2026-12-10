@@ -214,7 +214,7 @@ def metadata_response(host, port, topics, version, partition_count=1, leader_epo
     data = bytearray(bytes(4) if version >= 3 else b"")
     data.extend(length(1, compact) + broker + tags(compact))
     if version >= 2:
-        data.extend(string(b"keel-tck", compact))
+        data.extend(string(b"kova-tck", compact))
     if version >= 1:
         data.extend(broker_id)
     data.extend(length(len(topics), compact))

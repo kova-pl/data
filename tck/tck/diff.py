@@ -122,7 +122,7 @@ def compare(request, observations, expected=(), *, expected_by_runner=None, name
         if failure := check_audit(audit, managed_heap=runner == "go"):
             return Failure(failure.kind, failure.layer, {"runner": runner, **failure.detail})
 
-    keel = observations.get("keel")
+    kova = observations.get("kova")
     projections = {item["id"]: item for item in expected}
     runner_projections = {
         runner: {item["id"]: item for item in entries}
@@ -146,15 +146,15 @@ def compare(request, observations, expected=(), *, expected_by_runner=None, name
                         diff = _difference(projection[field], actual[field], field)
                         if diff:
                             return _step_failure(step, {"runner": runner, "reference": "fixture", **diff})
-        if keel and baseline:
-            left, right = baseline["steps"][index], keel["steps"][index]
+        if kova and baseline:
+            left, right = baseline["steps"][index], kova["steps"][index]
             if namespaces:
                 left = replace_strings(left, namespaces["go"], "${namespace}")
-                right = replace_strings(right, namespaces["keel"], "${namespace}")
+                right = replace_strings(right, namespaces["kova"], "${namespace}")
             for field in FIELDS:
                 diff = _difference(left[field], right[field], field)
                 if diff:
-                    return _step_failure(step, {"runner": "keel", "reference": "go", **diff})
+                    return _step_failure(step, {"runner": "kova", "reference": "go", **diff})
     return None
 
 
