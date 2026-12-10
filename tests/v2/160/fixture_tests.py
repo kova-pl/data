@@ -27,9 +27,8 @@ def scalar_checks(name, value):
     if name == "archived":
         return [f"assert(msg.{name} == Some({literal(value)}))"]
     if isinstance(value, list):
-        typ = {"samples": "i32", "shards": "u64"}[name]
         return [f"assert(msg.{name}.len() == {len(value)})"] + [
-            f"assert(msg.{name}.get({index}) == Some({item} as {typ}))"
+            f"assert(msg.{name}.get({index}) == Some({item}))"
             for index, item in enumerate(value)
         ]
     return [f"assert(msg.{name} == {value})"]

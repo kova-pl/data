@@ -289,7 +289,7 @@ class Generator:
         out = self.source
         if seen >= 0:
             flags = f"self.seen_{seen // 64}"
-            out.line(f"let mask = (1 as u64) << {seen % 64}")
+            out.line(f"let mask: u64 = 1 << {seen % 64}")
             out.line(f"if ({flags} & mask) != 0 {{ return Err(ProtoError.DuplicateScalar) }}")
             out.line(f"{flags} |= mask")
         if field.packable:
@@ -342,10 +342,12 @@ class Generator:
                 with out.block(f"pub fn create(arena: ArenaMgr) -> Result[{name}, ProtoError]"):
                     out.line(f"return with (mem: arena) {{ {name}.initialize() }}")
                 out.line()
+                out.line("@io")
                 with out.block(f"pub fn unmarshal(input: ByteBuffer, arena: ArenaMgr) -> Result[{name}, ProtoError]"):
                     with out.block("return with (mem: arena)"):
                         out.line(f"{name}.read_message(WireReader.create(input), arena, 0)")
                 out.line()
+                out.line("@io")
                 with out.block("pub fn marshal(self) -> Result[ByteBuffer, ProtoError]"):
                     out.line("let out = try WireWriter.create()")
                     with out.block("self.write_message(out, 0) catch error"):
