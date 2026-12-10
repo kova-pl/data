@@ -308,7 +308,7 @@ class SuiteV2Tests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.path = Path(self.temporary.name).resolve()
         self.args = SimpleNamespace(artifacts_dir=self.path, junit=None, runner="keel", keelc=None,
-                                    allow_not_implemented=False, strict_runtime_audit=False)
+                                    strict_runtime_audit=False)
         self.suite = Suite(SimpleNamespace(name="test"), self.args)
         self.suite.binaries = {"keel": Path("keel-runner"), "go": Path("go-runner")}
         self.capabilities = patch.object(self.suite, "check_capabilities", return_value=True)

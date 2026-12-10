@@ -844,8 +844,6 @@ class Suite:
                    "--runner", self.args.runner, "--driver-target", self.target.name]
         if self.args.keelc:
             command += ["--keelc", str(self.target.keelc)]
-        if self.args.allow_not_implemented:
-            command.append("--allow-not-implemented")
         if getattr(self.args, "strict_runtime_audit", False):
             command.append("--strict-runtime-audit")
         return shlex.join(command)
@@ -875,11 +873,7 @@ class Suite:
         info = self._twin_metadata(scenario) if kind == "twin" else None
         if info and info.get("status") != "spec_ready" and "go" in runners and not info["supports_go_oracle"]:
             message = f"wire twin {scenario.fixture['twin_id']} does not support the Go oracle"
-            if not self.args.allow_not_implemented:
-                return Failure("not_implemented", "wire_twin", {"runner": "go", "message": message}), None
-            runners = [runner for runner in runners if runner != "go"]
-            if not runners:
-                return None, message
+            return Failure("not_implemented", "wire_twin", {"runner": "go", "message": message}), None
         participating = list(runners)
         if kind == "http_server":
             participating.append(scenario.fixture["runner"])
@@ -888,8 +882,6 @@ class Suite:
                 return self._unsupported(scenario, runner)
         if info and info.get("status") == "spec_ready":
             message = f"wire twin {scenario.fixture['twin_id']}: not_implemented"
-            if self.args.allow_not_implemented:
-                return None, message
             return Failure("infrastructure", "wire_twin", {"message": message}), None
         rounds = int(scenario.data.get("soak_rounds", 1))
         if rounds == 1 and scenario.tier != "soak":
@@ -1133,15 +1125,14 @@ class Suite:
                 compare(request, {runner: result}, expected)), None
 
     def _unsupported(self, scenario, runner):
-        if (self.args.allow_not_implemented and runner == "keel"
-                and scenario.data["driver_maturity"] == "spec_ready"):
-            return None, f"{runner}: not_implemented"
         return Failure("not_implemented", "driver", {"runner": runner}), None
 
     def run(self, selections):
         results = []
+        runner_counts = Counter()
         exit_code = 0
         for scenario, runners in selections:
+            runner_counts.update((scenario.protocol, runner) for runner in runners)
             directory = self.root / scenario.id
             directory.mkdir()
             try:
@@ -1165,6 +1156,10 @@ class Suite:
         report = {
             "schema_version": "1.0", "run_id": self.run_id, "driver_target": self.target.name,
             "artifacts_dir": str(self.root), "exit_code": exit_code,
+            "runner": [
+                {"protocol": protocol, "runner": runner, "count": count}
+                for (protocol, runner), count in sorted(runner_counts.items())
+            ],
             "summary": {status: counts[status] for status in ("passed", "failed", "skipped")},
             "scenarios": results,
         }

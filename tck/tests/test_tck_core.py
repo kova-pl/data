@@ -547,6 +547,7 @@ class ExitCodeTests(unittest.TestCase):
                 ):
                     code, report = invoke("run", "--scenario", self.SCENARIO, "--runner", "keel",
                                           "--artifacts-dir", str(root), "--junit", str(junit))
+                self.assertEqual(report["runner"], [{"protocol": "pg", "runner": "keel", "count": 1}])
                 self.assertEqual(code, status)
                 self.assertEqual(report["exit_code"], status)
                 validate(report, "report")
@@ -596,27 +597,16 @@ class ExitCodeTests(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertEqual(report["scenarios"][0]["failure_kind"], "infrastructure")
 
-    def test_not_implemented_skips_only_when_requested(self):
-        sample = next(item for item in load_scenarios() if item.id == "mysql.handshake_and_query.01")
-        pending = Scenario(sample.path, {**sample.data, "driver_maturity": "spec_ready"})
-        for allow in (False, True):
-            with (
-                self.subTest(allow=allow), TemporaryDirectory() as directory,
-                patch("tck.cli.load_scenarios", return_value=[pending]),
-                patch.object(Suite, "check_capabilities", return_value=False),
-            ):
-                flags = ["--allow-not-implemented"] if allow else []
-                code, report = invoke("run", "--scenario", pending.id,
-                                      "--artifacts-dir", directory, *flags)
-                self.assertEqual(code, 0 if allow else 1)
-                self.assertEqual(report["scenarios"][0]["status"], "skipped" if allow else "failed")
-
-    def test_unavailable_active_fixture_does_not_skip(self):
+    def test_unavailable_runner_fails(self):
         with TemporaryDirectory() as directory, patch.object(Suite, "check_capabilities", return_value=False):
-            code, report = invoke("run", "--scenario", self.SCENARIO, "--allow-not-implemented",
+            code, report = invoke("run", "--scenario", self.SCENARIO,
                                   "--artifacts-dir", directory)
         self.assertEqual(code, 1)
         self.assertEqual(report["scenarios"][0]["failure_kind"], "not_implemented")
+        self.assertEqual(report["runner"], [
+            {"protocol": "pg", "runner": "go", "count": 1},
+            {"protocol": "pg", "runner": "keel", "count": 1},
+        ])
 
     def test_wire_assertion_fails_even_when_projections_agree(self):
         def fixture(suite, scenario, runner, namespace, directory):

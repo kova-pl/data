@@ -67,7 +67,6 @@ def _parser():
     run.add_argument("--runner", choices=("keel", "go", "both"), default="both")
     run.add_argument("--artifacts-dir")
     run.add_argument("--junit")
-    run.add_argument("--allow-not-implemented", action="store_true")
     run.add_argument("--strict-runtime-audit", action="store_true",
                      help="require runtime instrumentation for Keel OOM sweeps")
     _target(run)
