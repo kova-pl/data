@@ -111,7 +111,7 @@ class SchemaTests(unittest.TestCase):
                     parse(proto(body))
         with self.assertRaisesRegex(SchemaError, "expected proto3"):
             parse('syntax = "proto2";')
-        with self.assertRaisesRegex(SchemaError, "invalid Keel package"):
+        with self.assertRaisesRegex(SchemaError, "invalid Kova package"):
             generate(proto("message A {}"), "1wrong")
 
 

@@ -1,4 +1,4 @@
-"""Check the frozen contract with its reference and generate Keel fixture tests."""
+"""Check the frozen contract with its reference and generate Kova fixture tests."""
 
 import json
 from pathlib import Path
@@ -19,7 +19,7 @@ def scalar_checks(name, value):
     if value is None:
         return [f"assert(msg.{name} == None)"]
     if name in {"explicit_text", "label"}:
-        return [f"assert((msg.{name} orelse {{ return Err(ProtoError.InvalidReference) }}).as_str() == Some({literal(value)}))"]
+        return [f"assert((msg.{name} ?? {{ return Err(ProtoError.InvalidReference) }}).as_str() == Some({literal(value)}))"]
     if isinstance(value, str):
         return [f"assert(msg.{name}.as_str() == Some({literal(value)}))"]
     if name == "explicit_i64":

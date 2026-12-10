@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate Keel message bindings and binary codecs from a proto3 schema."""
+"""Generate Kova message bindings and binary codecs from a proto3 schema."""
 
 from __future__ import annotations
 
@@ -22,12 +22,12 @@ SCALAR_TYPES = {
 INTEGER_CASTS = {
     "int32": "i32", "int64": "i64", "sfixed32": "i32", "sfixed64": "i64",
 }
-KEEL_KEYWORDS = set("""
+KOVA_KEYWORDS = set("""
     _ as bench break catch comptime const context continue defer dyn else enum errdefer
     extern false fn for fuzz if impl import in let match move mut new orelse own package
     pub ref return select struct test trait true try type unsafe void while with
 """.split())
-KEEL_BUILTINS = set("""
+KOVA_BUILTINS = set("""
     Option Some None Result Ok Err String i8 i16 i32 i64 i128 isize u8 u16 u32 u64
     u128 usize f32 f64 bool
 """.split())
@@ -39,7 +39,7 @@ RUNTIME_NAMES = set("""
 
 class Names:
     def __init__(self, reserved=()):
-        self.used = KEEL_KEYWORDS | KEEL_BUILTINS | set(reserved)
+        self.used = KOVA_KEYWORDS | KOVA_BUILTINS | set(reserved)
 
     def claim(self, name: str) -> str:
         while name in self.used:
@@ -160,7 +160,8 @@ class Generator:
         kind = "int32" if isinstance(field.type, Enum) else field.type
         if kind in INTEGER_CASTS:
             method = {0: "varint", 1: "fixed64", 5: "fixed32"}[field.wire]
-            return f"(try {reader}.read_{method}()) as {INTEGER_CASTS[kind]}"
+            cast = "truncate" if kind == "int32" else "bitcast"
+            return f"builtin.{cast}[{INTEGER_CASTS[kind]}](try {reader}.read_{method}())"
         if kind == "bool":
             return f"(try {reader}.read_varint()) != 0"
         if kind == "uint64":
@@ -170,13 +171,17 @@ class Generator:
     def write_payload(self, field: Field, value: str, writer: str):
         kind = "int32" if isinstance(field.type, Enum) else field.type
         if kind == "int32":
-            kind, value = "varint", f"({value} as i64) as u64"
-        elif kind in {"int64", "uint32", "uint64"}:
+            kind, value = "varint", f"builtin.bitcast[u64]({value} as i64)"
+        elif kind == "int64":
+            kind, value = "varint", f"builtin.bitcast[u64]({value})"
+        elif kind == "uint32":
             kind, value = "varint", f"{value} as u64"
+        elif kind == "uint64":
+            kind = "varint"
         elif kind == "bool":
             kind, value = "varint", f"if {value} {{ 1 }} else {{ 0 }}"
         elif kind in {"sfixed32", "sfixed64"}:
-            kind, value = kind[1:], f"{value} as u{kind[-2:]}"
+            kind, value = kind[1:], f"builtin.bitcast[u{kind[-2:]}]({value})"
         elif kind == "string":
             kind, value = "bytes", f"{value}.bytes()"
         self.source.line(f"try {writer}.write_{kind}({value})")
@@ -201,12 +206,12 @@ class Generator:
                     out.line("let packed = try WireWriter.create()")
                     out.line("defer packed.destroy()")
                     with out.block(f"for index in 0..{expr}.len()"):
-                        out.line(f"let value = {expr}.get(index) orelse {{ return Err(ProtoError.InvalidReference) }}")
+                        out.line(f"let value = {expr}.get(index) ?? {{ return Err(ProtoError.InvalidReference) }}")
                         self.write_payload(field, "value", "packed")
                     out.line(f"try out.write_delimited({field.number}, packed)")
             else:
                 with out.block(f"for index in 0..{expr}.len()"):
-                    out.line(f"let value = {expr}.get(index) orelse {{ return Err(ProtoError.InvalidReference) }}")
+                    out.line(f"let value = {expr}.get(index) ?? {{ return Err(ProtoError.InvalidReference) }}")
                     self.write_tagged(field, "value", "out")
         elif oneof_type:
             with out.block(f"if let Some(choice) = {expr}"):
@@ -230,7 +235,7 @@ class Generator:
     def write_map(self, field: Field, expr: str):
         out = self.source
         with out.block(f"for index in 0..{expr}.len()"):
-            out.line(f"let entry = {expr}.at(index) orelse {{ return Err(ProtoError.InvalidReference) }}")
+            out.line(f"let entry = {expr}.at(index) ?? {{ return Err(ProtoError.InvalidReference) }}")
             out.line("if depth >= protobuf_max_depth() { return Err(ProtoError.DepthLimit) }")
             out.line("let encoded = try WireWriter.create()")
             out.line("defer encoded.destroy()")
@@ -446,8 +451,8 @@ class Generator:
 
 def generate(source: str, package: str) -> str:
     names = package.split(".")
-    if any(not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", name) or name in KEEL_KEYWORDS for name in names):
-        raise SchemaError(f"invalid Keel package name {package!r}")
+    if any(not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", name) or name in KOVA_KEYWORDS for name in names):
+        raise SchemaError(f"invalid Kova package name {package!r}")
     if package == "protobuf":
         raise SchemaError("choose a package name other than the protobuf runtime package")
     return Generator(parse(source)).generate(package)
@@ -457,7 +462,7 @@ def main() -> int:
     args = argparse.ArgumentParser(description=__doc__)
     args.add_argument("schema", type=Path)
     args.add_argument("-o", "--out", type=Path, help="output .kova file (default: stdout)")
-    args.add_argument("--package", help="Keel package name (default: output or schema stem)")
+    args.add_argument("--package", help="Kova package name (default: output or schema stem)")
     options = args.parse_args()
     try:
         package = options.package or (options.out or options.schema).stem
