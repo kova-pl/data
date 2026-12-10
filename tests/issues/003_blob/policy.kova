@@ -5,6 +5,17 @@ import std.resilience.{RetryPolicy}
 import std.task.{monotonic_now_ns}
 import x.blob.{BlobErr, BlobOperator, BlobPolicy, BlobPolicyConfig, ChaosBlob, ChaosConfig, MemBlob, PutOpts}
 
+fn test_read_buffer(values: []u8) -> Bytes {
+    let out = Bytes.owned_with_capacity(values.len) catch {
+        assert_msg(false, "blob test allocation failed")
+        return test_read_buffer([])
+    }
+    for byte in values {
+        out.push_byte(byte) catch { assert(false) }
+    }
+    return out
+}
+
 fn hedge_policy() -> void {
     let mem = MemBlob.create()
     defer mem.destroy()
@@ -50,10 +61,11 @@ fn retry_and_rate_policy() -> void {
     config.retry = RetryPolicy.create(2, 1, 1)
     let retrying = BlobPolicy.create(chaos, config)
     defer retrying.destroy()
-    let dst: []mut u8 = [0, 0, 0]
-    let got = retrying.read_range_into("object", 0, dst) catch { assert_msg(false, "retry"); return }
-    assert_eq(got as i64, 3)
-    assert_eq(dst[0] as i64, 97)
+    let dst = test_read_buffer([0, 0, 0])
+    defer dst.destroy()
+    let got = retrying.read_range_into("object", 0, dst, dst.len()) catch { assert_msg(false, "retry"); return }
+    assert_eq(builtin.lossy_to[i64](got), 3)
+    assert(dst.at(0) == Some(97))
     assert_eq(retrying.stats().admitted, 2)
     assert_eq(retrying.stats().retries, 1)
 
@@ -84,9 +96,10 @@ fn bandwidth_policy() -> void {
     defer policy.destroy()
 
     let _ = policy.put("object", data) catch { assert_msg(false, "three-byte write"); return }
-    let dst: []mut u8 = [0, 0, 0]
-    match policy.read_range_into("object", 0, dst) {
-        Err(BlobErr.RateLimited) => assert_eq(dst[0] as i64, 0),
+    let dst = test_read_buffer([0, 0, 0])
+    defer dst.destroy()
+    match policy.read_range_into("object", 0, dst, dst.len()) {
+        Err(BlobErr.RateLimited) => assert(dst.at(0) == Some(0)),
         _ => assert_msg(false, "read exceeded remaining bandwidth"),
     }
     let bytes = policy.read_range("object", 1, 2) catch { assert_msg(false, "two-byte read"); return }
@@ -124,16 +137,17 @@ fn snapshot_retry(owned: bool, always_short: bool) -> Result[void, BlobErr] {
             Err(error) => assert_msg(always_short && error == BlobErr.Corrupt, "owned retry result"),
         }
     } else {
-        let dst: []mut u8 = [0, 0, 0, 0, 0, 0, 255]
+        let dst = test_read_buffer([0, 0, 0, 0, 0, 0, 255])
+        defer dst.destroy()
         match reader.read(dst) {
             Ok(count) => {
                 assert_msg(!always_short, "short reads must exhaust the retry budget")
-                assert_eq(count as i64, 6)
-                assert_eq(dst[5] as i64, 102)
+                assert_eq(builtin.lossy_to[i64](count), 6)
+                assert(dst.at(5) == Some(102))
             },
             Err(error) => assert_msg(always_short && error == BlobErr.Corrupt, "slice retry result"),
         }
-        assert_eq(dst[6] as i64, 255)
+        assert(dst.at(6) == Some(255))
     }
     assert_eq(reader.remaining(), if always_short { 6 } else { 0 })
     assert_eq(policy.stats().admitted, 3)
@@ -176,7 +190,8 @@ fn open_retry(writer: bool) -> Result[void, BlobErr] {
     } else {
         using let mut reader = try policy.get_reader_bounded("object", 3)
         assert_eq(reader.size(), 3)
-        let dst: []mut u8 = [0]
+        let dst = test_read_buffer([0])
+        defer dst.destroy()
         match reader.read(dst) {
             Err(BlobErr.RateLimited) => {},
             _ => assert_msg(false, "opened reader must enforce admission"),

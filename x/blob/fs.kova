@@ -28,9 +28,7 @@ extern "c" fn keel_blob_fs_file(root: i64, slots: i64, key: String, name: String
 extern "c" fn keel_blob_fs_close_snapshot(handle: i64) -> void
 extern "c" fn keel_blob_fs_read(handle: i64, offset: i64, buffer: i64, count: i64) -> i64
 @no_suspend
-extern "c" fn keel_blob_fs_read_chunk(handle: i64, offset: i64, count: i64) -> i64
-@no_suspend
-extern "c" fn keel_blob_fs_chunk_address() -> i64
+extern "c" fn keel_blob_fs_read_chunk_into(handle: i64, offset: i64, buffer: i64, start: i64, count: i64) -> i64
 extern "c" fn keel_blob_fs_stage(root: i64, key: String, name: String, typ: *mut u8, size: i64) -> i64
 extern "c" fn keel_blob_fs_append(stage: i64, data: *mut u8, size: i64) -> i64
 extern "c" fn keel_blob_fs_stage_etag(stage: i64, out: *mut u8) -> void
@@ -119,35 +117,24 @@ fn blob_fs_open_file(fs: FsBlob, key: String) -> Result[FsFile, BlobErr] {
 
 fn blob_fs_close_file(file: FsFile) -> void { unsafe { keel_blob_fs_close_snapshot(file.handle) } }
 
-// Consume worker-local scratch before any suspension or further native read.
-@no_suspend
-fn blob_fs_copy_chunk(file: FsFile, offset: i64, dst: []mut u8) -> i64 {
-    let count = unsafe { keel_blob_fs_read_chunk(file.handle, offset, dst.len) }
-    let address = unsafe { keel_blob_fs_chunk_address() }
-    let mut i = 0
-    while i < count {
-        dst[i] = unsafe { ptr_load[u8](address, i) }
-        i += 1
-    }
-    return count
-}
-
-fn blob_fs_read_into(file: FsFile, offset: i64, dst: []mut u8) -> Result[usize, BlobErr] {
-    if offset < 0 { return Err(BlobErr.Corrupt) }
+fn blob_fs_read_into(file: FsFile, offset: i64, dst: Bytes, max_bytes: i64) -> Result[usize, BlobErr] {
+    if offset < 0 || max_bytes < 0 || max_bytes > dst.len() { return Err(BlobErr.Corrupt) }
     if offset >= file.size { return Ok(0) }
     let remaining = file.size - offset
-    let count = if dst.len < remaining { dst.len } else { remaining }
+    let count = if max_bytes < remaining { max_bytes } else { remaining }
     let mut done = 0
     while done < count {
         if is_canceled() { return Err(BlobErr.Canceled) }
         let available = count - done
         let request = if available < 4096 { available } else { 4096 }
-        let chunk = blob_fs_copy_chunk(file, file.start + offset + done, dst[done..done + request])
+        let chunk = unsafe {
+            keel_blob_fs_read_chunk_into(file.handle, file.start + offset + done, dst.runtime_handle(), done, request)
+        }
         if chunk < 0 { return Err(blob_fs_error(chunk)) }
         done += chunk
         if chunk < request { break }
     }
-    return Ok(done as usize)
+    return Ok(builtin.lossy_to[usize](done))
 }
 
 fn blob_fs_read_bytes(file: FsFile, offset: i64, count: i64) -> Result[Bytes, BlobErr] {
@@ -190,14 +177,17 @@ fn blob_fs_range_bytes(file: FsFile, offset: i64, max_bytes: i64) -> Result[Byte
 struct FsReadSource { file: FsFile }
 
 impl BlobReadSource for FsReadSource {
-    fn read_into(self, offset: i64, dst: []mut u8) -> Result[usize, BlobErr] {
-        return blob_fs_read_into(self.file, offset, dst)
+    @io
+    fn read_into(self, offset: i64, dst: Bytes, max_bytes: i64) -> Result[usize, BlobErr] {
+        return blob_fs_read_into(self.file, offset, dst, max_bytes)
     }
 
+    @io
     fn read_bytes(self, offset: i64, count: i64) -> Result[Bytes, BlobErr] {
         return blob_fs_range_bytes(self.file, offset, count)
     }
 
+    @io
     fn close(self) -> void { blob_fs_close_file(self.file) }
 }
 
@@ -218,12 +208,14 @@ struct FsUpload {
 }
 
 impl BlobUploadStage for FsUpload {
+    @io
     fn append(self, part: Bytes) -> Result[void, BlobErr] {
         let status = unsafe { keel_blob_fs_append(self.handle, part.as_mut_ptr(), part.len()) }
         if status < 0 { return Err(blob_fs_error(status)) }
         return Ok(void)
     }
 
+    @io
     fn commit(self) -> Result[String, BlobErr] {
         let buffer = try blob_fs_buffer(32)
         defer buffer.destroy()
@@ -248,6 +240,7 @@ impl BlobUploadStage for FsUpload {
         return Ok(etag)
     }
 
+    @io
     fn abort(self) -> void { unsafe { keel_blob_fs_abort(self.handle) } }
 }
 
@@ -335,6 +328,7 @@ pub struct FsBlob {
 }
 
 impl FsBlob {
+    @io
     pub fn open(root: String) -> Result[FsBlob, BlobErr] {
         if root.len == 0 { return Err(BlobErr.PermissionDenied) }
         let mut i = 0
@@ -352,8 +346,10 @@ impl FsBlob {
         return Ok(FsBlob { root: fd, read_slots: slots })
     }
 
+    @io
     pub fn create(root: String) -> Result[FsBlob, BlobErr] { return FsBlob.open(root) }
     pub fn capability(self) -> BlobCapability { return blob_fs_capability() }
+    @io
     pub fn destroy(self) -> void {
         unsafe {
             keel_blob_fs_close(self.root)
@@ -365,14 +361,16 @@ impl FsBlob {
 impl BlobOperator for FsBlob {
     pub fn capability(self) -> BlobCapability { return blob_fs_capability() }
 
-    pub fn read_range_into(self, key: String, offset: i64, dst: []mut u8) -> Result[usize, BlobErr] {
+    @io
+    pub fn read_range_into(self, key: String, offset: i64, dst: Bytes, max_bytes: i64) -> Result[usize, BlobErr] {
         if !blob_valid_key(key) { return Err(BlobErr.PermissionDenied) }
-        if offset < 0 { return Err(BlobErr.Corrupt) }
+        if offset < 0 || max_bytes < 0 || max_bytes > dst.len() { return Err(BlobErr.Corrupt) }
         let file = try blob_fs_open_file(self, key)
         defer blob_fs_close_file(file)
-        return blob_fs_read_into(file, offset, dst)
+        return blob_fs_read_into(file, offset, dst, max_bytes)
     }
 
+    @io
     pub fn read_range(self, key: String, offset: i64, max_bytes: i64) -> Result[Bytes, BlobErr] {
         if !blob_valid_key(key) { return Err(BlobErr.PermissionDenied) }
         if offset < 0 || max_bytes < 0 { return Err(BlobErr.Corrupt) }
@@ -381,6 +379,7 @@ impl BlobOperator for FsBlob {
         return blob_fs_range_bytes(file, offset, max_bytes)
     }
 
+    @io
     pub fn stat(self, key: String) -> Result[BlobStat, BlobErr] {
         if !blob_valid_key(key) { return Err(BlobErr.PermissionDenied) }
         let file = try blob_fs_open_file(self, key)
@@ -391,38 +390,46 @@ impl BlobOperator for FsBlob {
         return Ok(BlobStat { key: blob_copy_text(key), size: file.size, etag: etag, content_type: content_type })
     }
 
+    @io
     pub fn get_reader(self, key: String) -> Result[BlobReader, BlobErr] {
         return blob_fs_get_reader(self, key, 9223372036854775807)
     }
 
+    @io
     pub fn get_reader_bounded(self, key: String, max_bytes: i64) -> Result[BlobReader, BlobErr] {
         return blob_fs_get_reader(self, key, max_bytes)
     }
 
+    @io
     pub fn read(self, key: String, max_bytes: i64) -> Result[Bytes, BlobErr] {
         using let mut reader = try blob_fs_get_reader(self, key, max_bytes)
         return reader.read_all(max_bytes)
     }
 
+    @io
     pub fn put(self, key: String, data: Bytes) -> Result[String, BlobErr] {
         return self.put_with(key, data, PutOpts.plain())
     }
 
+    @io
     pub fn put_with(self, key: String, data: Bytes, opts: PutOpts) -> Result[String, BlobErr] {
         using let mut writer = try blob_fs_open_writer(self.root, key, opts.content_type, opts)
         try writer.write_part(data)
         return writer.complete()
     }
 
+    @io
     pub fn open_multipart_writer(self, key: String, content_type: String) -> Result[MultipartWriter, BlobErr] {
         return blob_fs_open_writer(self.root, key, content_type, PutOpts.plain())
     }
 
+    @io
     pub fn open_multipart_writer_with(self, key: String, content_type: String,
                                       opts: PutOpts) -> Result[MultipartWriter, BlobErr] {
         return blob_fs_open_writer(self.root, key, content_type, opts)
     }
 
+    @io
     pub fn delete(self, key: String) -> Result[void, BlobErr] {
         if !blob_valid_key(key) { return Err(BlobErr.PermissionDenied) }
         if is_canceled() { return Err(BlobErr.Canceled) }
@@ -435,6 +442,7 @@ impl BlobOperator for FsBlob {
         return Ok(void)
     }
 
+    @io
     pub fn list_prefix(self, prefix: String) -> Result[Vec[BlobEntry], BlobErr] {
         if !blob_valid_prefix(prefix) { return Err(BlobErr.PermissionDenied) }
         let entries = Vec[BlobEntry].create()
@@ -445,6 +453,7 @@ impl BlobOperator for FsBlob {
         return Ok(entries)
     }
 
+    @io
     pub fn presign(self, key: String, ttl_seconds: i64) -> Result[String, BlobErr] {
         return Err(BlobErr.UnsupportedCapability)
     }

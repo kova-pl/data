@@ -4,24 +4,36 @@ import std.bytes.{Bytes}
 import std.task.{monotonic_now_ns}
 import x.blob.{BlobErr, BlobOperator, ChaosBlob, ChaosConfig, MemBlob}
 
+fn test_read_buffer(values: []u8) -> Bytes {
+    let out = Bytes.owned_with_capacity(values.len) catch {
+        assert_msg(false, "blob test allocation failed")
+        return test_read_buffer([])
+    }
+    for byte in values {
+        out.push_byte(byte) catch { assert(false) }
+    }
+    return out
+}
+
 fn seeded_faults() -> void {
     let mem = MemBlob.create()
     defer mem.destroy()
     let data = Bytes.owned_from_str("abcdef") catch { assert_msg(false, "input"); return }
     defer data.destroy()
     let _ = mem.put("object", data) catch { assert_msg(false, "put object"); return }
-    let dst: []mut u8 = [0, 0, 0, 0]
+    let dst = test_read_buffer([0, 0, 0, 0])
+    defer dst.destroy()
 
     let mut partial_config = ChaosConfig.create(1)
     partial_config.partial_read_per_million = 1000000
     partial_config.partial_max_bytes = 2
     let partial = ChaosBlob.create(mem, partial_config)
     defer partial.destroy()
-    let got = partial.read_range_into("object", 1, dst) catch { assert_msg(false, "partial read"); return }
-    assert_eq(got as i64, 2)
-    assert_eq(dst[0] as i64, 98)
-    assert_eq(dst[1] as i64, 99)
-    assert_eq(dst[2] as i64, 0)
+    let got = partial.read_range_into("object", 1, dst, dst.len()) catch { assert_msg(false, "partial read"); return }
+    assert_eq(builtin.lossy_to[i64](got), 2)
+    assert(dst.at(0) == Some(98))
+    assert(dst.at(1) == Some(99))
+    assert(dst.at(2) == Some(0))
     using let mut reader = partial.get_reader("object") catch { assert_msg(false, "partial reader"); return }
     match reader.read(dst) {
         Err(BlobErr.Corrupt) => assert_eq(reader.remaining(), 6),

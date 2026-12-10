@@ -16,7 +16,18 @@ extern "c" fn keel_blob_fs_open_dir(parent: i64, name: String) -> i64
 extern "c" fn keel_blob_fs_next_record(dir: i64, name: *mut u8) -> i64
 extern "c" fn keel_blob_fs_close_dir(dir: i64) -> void
 
-// Keel resolves patterns for the first union member by variant name.
+fn test_read_buffer(values: []u8) -> Bytes {
+    let out = Bytes.owned_with_capacity(values.len) catch {
+        assert_msg(false, "blob test allocation failed")
+        return test_read_buffer([])
+    }
+    for byte in values {
+        out.push_byte(byte) catch { assert(false) }
+    }
+    return out
+}
+
+// Kova resolves patterns for the first union member by variant name.
 fn error_name(error: BytesErr | BlobErr | FsErr | SpawnErr | SyncErr) -> String {
     return match error {
         BlobErr.NotFound => "BlobErr.NotFound",
@@ -125,18 +136,20 @@ fn filesystem_behaviour() -> Result[void, String] {
     assert_eq(range_info.size, 10)
     assert_eq(range_info.etag, range_tag)
 
-    let destination: []mut u8 = [0, 0, 0, 0]
-    let count = try with_operation(b.read_range_into("range", 3, destination), "read interior range into buffer")
-    assert_eq(count as i64, 4)
-    assert_eq(destination[0] as i64, 51)
-    assert_eq(destination[3] as i64, 54)
-    let tail: []mut u8 = [0, 0, 255, 255]
-    let tail_count = try with_operation(b.read_range_into("range", 8, tail), "read short tail into buffer")
-    assert_eq(tail_count as i64, 2)
-    assert_eq(tail[0] as i64, 56)
-    assert_eq(tail[1] as i64, 57)
-    assert_eq(tail[2] as i64, 255)
-    assert_eq(tail[3] as i64, 255)
+    let destination = test_read_buffer([0, 0, 0, 0])
+    defer destination.destroy()
+    let count = try with_operation(b.read_range_into("range", 3, destination, destination.len()), "read interior range into buffer")
+    assert_eq(builtin.lossy_to[i64](count), 4)
+    assert(destination.at(0) == Some(51))
+    assert(destination.at(3) == Some(54))
+    let tail = test_read_buffer([0, 0, 255, 255])
+    defer tail.destroy()
+    let tail_count = try with_operation(b.read_range_into("range", 8, tail, tail.len()), "read short tail into buffer")
+    assert_eq(builtin.lossy_to[i64](tail_count), 2)
+    assert(tail.at(0) == Some(56))
+    assert(tail.at(1) == Some(57))
+    assert(tail.at(2) == Some(255))
+    assert(tail.at(3) == Some(255))
 
     let suffix = try with_operation(a.read_range("range", 7, 100), "read suffix")
     defer suffix.destroy()
@@ -149,10 +162,10 @@ fn filesystem_behaviour() -> Result[void, String] {
 
     expect_error(a.read_range("missing", -1, 1), BlobErr.Corrupt, "read missing key with negative offset")
     expect_error(a.read_range("missing", 0, -1), BlobErr.Corrupt, "read missing key with negative limit")
-    expect_error(b.read_range_into("missing", -1, destination), BlobErr.Corrupt,
+    expect_error(b.read_range_into("missing", -1, destination, destination.len()), BlobErr.Corrupt,
         "read missing key into buffer with negative offset")
     expect_error(a.read_range("", -1, -1), BlobErr.PermissionDenied, "read invalid key with negative range")
-    expect_error(b.read_range_into("", -1, destination), BlobErr.PermissionDenied,
+    expect_error(b.read_range_into("", -1, destination, destination.len()), BlobErr.PermissionDenied,
         "read invalid key into buffer with negative offset")
 
     let payload = try with_operation(Bytes.owned_from_str("new payload"), "allocate multipart payload")

@@ -17,6 +17,17 @@ extern "c" fn keel_blob_fs_open_dir(fd: i64, name: String) -> i64
 extern "c" fn keel_blob_fs_next_record(dir: i64, name: *mut u8) -> i64
 extern "c" fn keel_blob_fs_close_dir(dir: i64) -> void
 
+fn test_read_buffer(values: []u8) -> Bytes {
+    let out = Bytes.owned_with_capacity(values.len) catch {
+        assert_msg(false, "blob test allocation failed")
+        return test_read_buffer([])
+    }
+    for byte in values {
+        out.push_byte(byte) catch { assert(false) }
+    }
+    return out
+}
+
 fn remove_fs_fixture(cwd: OsFs, root: String) -> void {
     let fd = unsafe { keel_blob_fs_open(root) }
     assert_msg(fd >= 0, "open filesystem fixture for cleanup")
@@ -76,12 +87,13 @@ fn verify_object_matrix(op: dyn BlobOperator) -> Result[void, BlobErr] {
     assert_eq(info.etag, etag)
     assert_eq(info.content_type, "text/plain")
 
-    let dst: []mut u8 = [0, 0, 0, 255]
-    assert_eq((try op.read_range_into("object", 3, dst)) as i64, 3)
-    assert_eq(dst[0] as i64, 100)
-    assert_eq(dst[2] as i64, 102)
-    assert_eq(dst[3] as i64, 255)
-    assert_eq((try op.read_range_into("object", 900, dst)) as i64, 0)
+    let dst = test_read_buffer([0, 0, 0, 255])
+    defer dst.destroy()
+    assert_eq(builtin.lossy_to[i64](try op.read_range_into("object", 3, dst, dst.len())), 3)
+    assert(dst.at(0) == Some(100))
+    assert(dst.at(2) == Some(102))
+    assert(dst.at(3) == Some(255))
+    assert_eq(builtin.lossy_to[i64](try op.read_range_into("object", 900, dst, dst.len())), 0)
     let range = try op.read_range("object", 2, 2)
     defer range.destroy()
     assert_eq(range.to_str() catch { "" }, "cd")
@@ -140,8 +152,9 @@ fn verify_object_matrix(op: dyn BlobOperator) -> Result[void, BlobErr] {
 fn verify_invalid_key(op: dyn BlobOperator, key: String, data: Bytes) -> void {
     expect_error(op.put(key, data), BlobErr.PermissionDenied, "put must reject invalid key")
     expect_error(op.stat(key), BlobErr.PermissionDenied, "stat must reject invalid key")
-    let dst: []mut u8 = [0]
-    expect_error(op.read_range_into(key, 0, dst), BlobErr.PermissionDenied, "range must reject invalid key")
+    let dst = test_read_buffer([0])
+    defer dst.destroy()
+    expect_error(op.read_range_into(key, 0, dst, dst.len()), BlobErr.PermissionDenied, "range must reject invalid key")
     expect_error(op.delete(key), BlobErr.PermissionDenied, "delete must reject invalid key")
 }
 
@@ -352,9 +365,10 @@ fn verify_reopen(a: FsBlob, root: String) -> Result[void, BlobErr] {
     defer data.destroy()
     assert_eq(data.at(0) ?? 0, 71)
     assert_eq(data.at(4096) ?? 0, 73)
-    let dst: []mut u8 = [0, 0, 0]
-    assert_eq((try b.read_range_into("persistent", 8190, dst)) as i64, 3)
-    assert_eq(dst[2] as i64, 73)
+    let dst = test_read_buffer([0, 0, 0])
+    defer dst.destroy()
+    assert_eq(builtin.lossy_to[i64](try b.read_range_into("persistent", 8190, dst, dst.len())), 3)
+    assert(dst.at(2) == Some(73))
     try b.delete("persistent")
     return Ok(void)
 }
@@ -481,7 +495,8 @@ fn verify_lock_cancel(root: String, fs: FsBlob, publish: bool) -> Result[void, B
     let lock = unsafe { keel_blob_fs_open(root) }
     assert_msg(lock >= 0, "open descriptor to hold the root lock")
     defer { unsafe { keel_blob_fs_close(lock) } }
-    assert_eq(unsafe { flock(lock as i32, 2) } as i64, 0)
+    let fd = builtin.truncate[i32](lock)
+    assert_eq(unsafe { flock(fd, 2) } as i64, 0)
 
     let workers = TaskMgr.isolated(1, 2)
     defer workers.destroy()
@@ -494,7 +509,7 @@ fn verify_lock_cancel(root: String, fs: FsBlob, publish: bool) -> Result[void, B
     let scope = TaskScope.create(workers, 0)
     defer {
         scope.cancel()
-        assert_eq(unsafe { flock(lock as i32, 8) } as i64, 0)
+        assert_eq(unsafe { flock(fd, 8) } as i64, 0)
         scope.destroy()
     }
     scope.spawn(move || {

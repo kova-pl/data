@@ -7,6 +7,17 @@ import std.sync.{Completion, Mutex, WaitGroup}
 import std.task.{TaskMgr, TaskScope, is_canceled, monotonic_now_ns}
 import x.blob.{BlobCapability, BlobErr, BlobOperator, MemBlob, PutOpts}
 
+fn test_read_buffer(values: []u8) -> Bytes {
+    let out = Bytes.owned_with_capacity(values.len) catch {
+        assert_msg(false, "blob test allocation failed")
+        return test_read_buffer([])
+    }
+    for byte in values {
+        out.push_byte(byte) catch { assert(false) }
+    }
+    return out
+}
+
 fn fail[T](label: String) -> T {
     assert_msg(false, label)
     return fail[T](label)
@@ -76,17 +87,19 @@ fn check_range_boundaries(op: dyn BlobOperator, expected: BlobCapability) -> voi
     defer data.destroy()
     let _ = need(op.put("ranges/object", data), "range fixture put")
 
-    let dst: []mut u8 = [0, 0, 0, 255]
-    assert_eq((need(op.read_range_into("ranges/object", 3, dst), "range into tail")) as i64, 3)
-    assert_eq(dst[0] as i64, 100)
-    assert_eq(dst[1] as i64, 101)
-    assert_eq(dst[2] as i64, 102)
-    assert_eq(dst[3] as i64, 255)
-    assert_eq((need(op.read_range_into("ranges/object", 6, dst), "range into EOF")) as i64, 0)
-    assert_eq(dst[0] as i64, 100)
-    assert_eq((need(op.read_range_into("ranges/object", 99, dst), "range into past EOF")) as i64, 0)
-    let empty: []mut u8 = []
-    assert_eq((need(op.read_range_into("ranges/object", 0, empty), "empty range into")) as i64, 0)
+    let dst = test_read_buffer([0, 0, 0, 255])
+    defer dst.destroy()
+    assert_eq(builtin.lossy_to[i64](need(op.read_range_into("ranges/object", 3, dst, dst.len()), "range into tail")), 3)
+    assert(dst.at(0) == Some(100))
+    assert(dst.at(1) == Some(101))
+    assert(dst.at(2) == Some(102))
+    assert(dst.at(3) == Some(255))
+    assert_eq(builtin.lossy_to[i64](need(op.read_range_into("ranges/object", 6, dst, dst.len()), "range into EOF")), 0)
+    assert(dst.at(0) == Some(100))
+    assert_eq(builtin.lossy_to[i64](need(op.read_range_into("ranges/object", 99, dst, dst.len()), "range into past EOF")), 0)
+    let empty = test_read_buffer([])
+    defer empty.destroy()
+    assert_eq(builtin.lossy_to[i64](need(op.read_range_into("ranges/object", 0, empty, empty.len()), "empty range into")), 0)
 
     let range = need(op.read_range("ranges/object", 2, 2), "bounded range")
     defer range.destroy()
@@ -101,9 +114,9 @@ fn check_range_boundaries(op: dyn BlobOperator, expected: BlobCapability) -> voi
                  "negative range offset")
     expect_error(op.read_range("ranges/object", 0, -1), BlobErr.Corrupt,
                  "negative range length")
-    expect_error(op.read_range_into("ranges/object", -1, dst), BlobErr.Corrupt,
+    expect_error(op.read_range_into("ranges/object", -1, dst, dst.len()), BlobErr.Corrupt,
                  "negative range-into offset")
-    expect_error(op.read_range_into("ranges/missing", 0, dst), BlobErr.NotFound,
+    expect_error(op.read_range_into("ranges/missing", 0, dst, dst.len()), BlobErr.NotFound,
                  "missing range object")
     if expected.delete { need(op.delete("ranges/object"), "range fixture delete") }
 }
@@ -286,12 +299,13 @@ fn canceled_range_reads(op: dyn BlobOperator, ready: Completion, stop: Completio
     ready.complete()
     stop.wait() catch {}
     assert_msg(is_canceled(), "range read task was canceled")
-    let dst: []mut u8 = [9, 9, 9]
-    expect_error(op.read_range_into("cancellation/object", 0, dst), BlobErr.Canceled,
+    let dst = test_read_buffer([9, 9, 9])
+    defer dst.destroy()
+    expect_error(op.read_range_into("cancellation/object", 0, dst, dst.len()), BlobErr.Canceled,
                  "canceled range-into reports cancellation")
-    assert_eq(dst[0] as i64, 9)
-    assert_eq(dst[1] as i64, 9)
-    assert_eq(dst[2] as i64, 9)
+    assert(dst.at(0) == Some(9))
+    assert(dst.at(1) == Some(9))
+    assert(dst.at(2) == Some(9))
     expect_error(op.read_range("cancellation/object", 0, 3), BlobErr.Canceled,
                  "canceled owned range reports cancellation")
 }
@@ -328,10 +342,11 @@ fn check_blob_operator(op: dyn BlobOperator, expected: BlobCapability) -> void {
         check_range_boundaries(op, expected)
         check_canceled_range_reads(op, expected)
     } else {
-        let dst: []mut u8 = [255]
-        expect_error(op.read_range_into("ranges/object", 0, dst), BlobErr.UnsupportedCapability,
+        let dst = test_read_buffer([255])
+        defer dst.destroy()
+        expect_error(op.read_range_into("ranges/object", 0, dst, dst.len()), BlobErr.UnsupportedCapability,
                      "range-into must be unsupported")
-        assert_eq(dst[0] as i64, 255)
+        assert(dst.at(0) == Some(255))
         expect_error(op.read_range("ranges/object", 0, 1), BlobErr.UnsupportedCapability,
                      "range must be unsupported")
     }

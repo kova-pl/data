@@ -26,6 +26,7 @@ extern void keel_sync_completion_complete(int64_t completion);
 extern int64_t keel_sync_completion_wait(int64_t completion);
 extern void keel_sync_completion_destroy(int64_t completion);
 extern char *keel_bytes_data(int64_t handle);
+extern int64_t keel_bytes_len(int64_t handle);
 extern void keel_bytes_destroy(int64_t handle);
 
 enum {
@@ -80,9 +81,6 @@ typedef struct {
     bool root_only;
     blob_read_slots *slots;
 } blob_file;
-
-// Calls consume this scratch on the same worker before the next suspend point.
-static _Thread_local uint8_t read_chunk[CHUNK_BYTES];
 
 typedef struct {
     int root;
@@ -540,14 +538,19 @@ int64_t keel_blob_fs_read(int64_t handle, int64_t offset, int64_t buffer, int64_
     return await_read_job(job);
 }
 
-// The caller copies at most one chunk into its slice before it may suspend.
-int64_t keel_blob_fs_read_chunk(int64_t handle, int64_t offset, int64_t count) {
-    if (count < 0 || count > CHUNK_BYTES) return BLOB_CORRUPT;
+// The calling task retains the initialized destination for this bounded read.
+int64_t keel_blob_fs_read_chunk_into(int64_t handle, int64_t offset, int64_t buffer,
+                                    int64_t start, int64_t count) {
+    const int64_t length = keel_bytes_len(buffer);
+    if (start < 0 || count < 0 || count > CHUNK_BYTES ||
+        start > length || count > length - start) {
+        return BLOB_CORRUPT;
+    }
+    if (count == 0) return 0;
     const blob_file *file = (const blob_file *)(intptr_t)handle;
-    return read_at((int)file->fd, offset, read_chunk, count, NULL);
+    uint8_t *dst = (uint8_t *)keel_bytes_data(buffer);
+    return read_at((int)file->fd, offset, dst + start, count, NULL);
 }
-
-int64_t keel_blob_fs_chunk_address(void) { return (int64_t)(intptr_t)read_chunk; }
 
 static void dispose_stage(blob_stage *stage) {
     if (stage->name[0] != '\0') unlinkat(stage->root, stage->name, 0);

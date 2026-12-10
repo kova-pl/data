@@ -97,17 +97,17 @@ fn mem_put(self: MemBlob, key: String, data: Bytes, opts: PutOpts) -> Result[Str
 }
 
 fn mem_read_range_into(self: MemBlob, key: String, offset: i64,
-                       dst: []mut u8) -> Result[usize, BlobErr] {
+                       dst: Bytes, max_bytes: i64) -> Result[usize, BlobErr] {
     if !mem_capability().read_range { return Err(BlobErr.UnsupportedCapability) }
     if !blob_valid_key(key) { return Err(BlobErr.PermissionDenied) }
-    if offset < 0 { return Err(BlobErr.Corrupt) }
+    if offset < 0 || max_bytes < 0 || max_bytes > dst.len() { return Err(BlobErr.Corrupt) }
     if is_canceled() { return Err(BlobErr.Canceled) }
     let state = mem_state(self.state)
     state.gate.lock()
     defer state.gate.unlock()
     if is_canceled() { return Err(BlobErr.Canceled) }
     let object = state.objects.get(key) ?? { return Err(BlobErr.NotFound) }
-    return blob_bytes_read_into(object.data, offset, dst)
+    return blob_bytes_read_into(object.data, offset, dst, max_bytes)
 }
 
 fn mem_read_range(self: MemBlob, key: String, offset: i64,
@@ -140,14 +140,17 @@ fn mem_stat(self: MemBlob, key: String) -> Result[BlobStat, BlobErr] {
 struct MemReadSource { object: MemObject }
 
 impl BlobReadSource for MemReadSource {
-    fn read_into(self, offset: i64, dst: []mut u8) -> Result[usize, BlobErr] {
-        return blob_bytes_read_into(self.object.data, offset, dst)
+    @io
+    fn read_into(self, offset: i64, dst: Bytes, max_bytes: i64) -> Result[usize, BlobErr] {
+        return blob_bytes_read_into(self.object.data, offset, dst, max_bytes)
     }
 
+    @io
     fn read_bytes(self, offset: i64, count: i64) -> Result[Bytes, BlobErr] {
         return blob_bytes_read_range(self.object.data, offset, count)
     }
 
+    @io
     fn close(self) -> void { mem_release(self.object) }
 }
 
@@ -177,11 +180,13 @@ struct MemUpload {
 }
 
 impl BlobUploadStage for MemUpload {
+    @io
     fn append(self, part: Bytes) -> Result[void, BlobErr] {
         self.pending.index_get(0).append_bytes(part) catch { return Err(BlobErr.Corrupt) }
         return Ok(void)
     }
 
+    @io
     fn commit(self) -> Result[String, BlobErr] {
         let data = self.pending.index_get(0)
         let tag = try mem_publish(self.sink, self.key, data, self.opts)
@@ -189,6 +194,7 @@ impl BlobUploadStage for MemUpload {
         return Ok(tag)
     }
 
+    @io
     fn abort(self) -> void {
         let pending = self.pending
         if let Some(data) = pending.pop() { data.destroy() }
@@ -251,6 +257,7 @@ pub struct MemBlob {
 }
 
 impl MemBlob {
+    @io
     pub fn create() -> MemBlob {
         let address = __alloc_state(sizeof[MemState]())
         assert_msg(address != 0, "cannot allocate MemBlob state")
@@ -263,10 +270,12 @@ impl MemBlob {
         return MemBlob { state: address }
     }
 
+    @io
     pub fn new() -> MemBlob { return MemBlob.create() }
 
     pub fn capability(self) -> BlobCapability { return mem_capability() }
 
+    @io
     pub fn object_count(self) -> i64 {
         let state = mem_state(self.state)
         state.gate.lock()
@@ -274,6 +283,7 @@ impl MemBlob {
         return state.objects.len()
     }
 
+    @io
     pub fn destroy(self) -> void {
         let state = mem_state(self.state)
         let gate = state.gate
@@ -298,57 +308,70 @@ impl MemBlob {
 impl BlobOperator for MemBlob {
     pub fn capability(self) -> BlobCapability { return mem_capability() }
 
+    @io
     pub fn read_range_into(self, key: String, offset: i64,
-                           dst: []mut u8) -> Result[usize, BlobErr] {
-        return mem_read_range_into(self, key, offset, dst)
+                           dst: Bytes, max_bytes: i64) -> Result[usize, BlobErr] {
+        return mem_read_range_into(self, key, offset, dst, max_bytes)
     }
 
+    @io
     pub fn read_range(self, key: String, offset: i64, max_bytes: i64) -> Result[Bytes, BlobErr] {
         return mem_read_range(self, key, offset, max_bytes)
     }
 
+    @io
     pub fn stat(self, key: String) -> Result[BlobStat, BlobErr] {
         return mem_stat(self, key)
     }
 
+    @io
     pub fn get_reader(self, key: String) -> Result[BlobReader, BlobErr] {
         return mem_get_reader(self, key, 9223372036854775807)
     }
 
+    @io
     pub fn get_reader_bounded(self, key: String, max_bytes: i64) -> Result[BlobReader, BlobErr] {
         return mem_get_reader(self, key, max_bytes)
     }
 
+    @io
     pub fn read(self, key: String, max_bytes: i64) -> Result[Bytes, BlobErr] {
         return mem_read(self, key, max_bytes)
     }
 
+    @io
     pub fn put(self, key: String, data: Bytes) -> Result[String, BlobErr] {
         return mem_put(self, key, data, PutOpts.plain())
     }
 
+    @io
     pub fn put_with(self, key: String, data: Bytes, opts: PutOpts) -> Result[String, BlobErr] {
         return mem_put(self, key, data, opts)
     }
 
+    @io
     pub fn open_multipart_writer(self, key: String,
                                  content_type: String) -> Result[MultipartWriter, BlobErr] {
         return mem_open_writer(self, key, content_type, PutOpts.create(content_type, false, None))
     }
 
+    @io
     pub fn open_multipart_writer_with(self, key: String, content_type: String,
                                       opts: PutOpts) -> Result[MultipartWriter, BlobErr] {
         return mem_open_writer(self, key, content_type, opts)
     }
 
+    @io
     pub fn delete(self, key: String) -> Result[void, BlobErr] {
         return mem_delete(self, key)
     }
 
+    @io
     pub fn list_prefix(self, prefix: String) -> Result[Vec[BlobEntry], BlobErr] {
         return mem_list_prefix(self, prefix)
     }
 
+    @io
     pub fn presign(self, key: String, ttl_seconds: i64) -> Result[String, BlobErr] {
         return Err(BlobErr.UnsupportedCapability)
     }
