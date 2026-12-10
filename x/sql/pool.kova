@@ -19,10 +19,14 @@ pub trait ConnManager {
     type Connection
     type Error
 
+    @io
     fn connect(self) -> Result[Self.Connection, Self.Error]
+    @io
     fn is_broken(self, conn: Self.Connection) -> bool
+    @io
     fn recycle(self, conn: Self.Connection) -> RecycleAction
     // Close must also retire a connection with an incomplete exchange.
+    @io
     fn close(self, conn: Self.Connection) -> void
 }
 
@@ -141,6 +145,7 @@ fn manager_close[C, M](address: i64, conn: C) -> void {
 
 // Resources referenced by the manager must remain valid until destroy.
 // The callbacks can run concurrently on different connections.
+@io
 pub fn sql_pool_open[C, E, M: ConnManager](manager: M, config: PoolConfig) -> Result[SqlConnPool[C, E], PoolErr[E]] {
     return open_sql_pool[C, E, M](manager, config)
 }
@@ -153,7 +158,7 @@ fn open_sql_pool[C, E, M](manager: M, config: PoolConfig) -> Result[SqlConnPool[
         arena.destroy()
         return Err(PoolErr[E].OutOfMemory)
     }
-    let address = stored.address() as i64
+    let address = builtin.lossy_to[i64](stored.address())
     unsafe { ptr_store[M](address, 0, manager) }
 
     let ops = ManagerOps[C, E] {
@@ -167,6 +172,7 @@ fn open_sql_pool[C, E, M](manager: M, config: PoolConfig) -> Result[SqlConnPool[
 }
 
 impl[C, E] SqlConnPool[C, E] {
+    @io
     pub fn open[M: ConnManager](manager: M, config: PoolConfig) -> Result[SqlConnPool[C, E], PoolErr[E]] {
         return sql_pool_open[C, E, M](manager, config)
     }
@@ -207,7 +213,7 @@ impl[C, E] SqlConnPool[C, E] {
             })
         }
         let state = SqlPoolState[C, E] {
-            identity: identity, arena: arena, gate: gate, counters_address: counters.address() as i64,
+            identity: identity, arena: arena, gate: gate, counters_address: builtin.lossy_to[i64](counters.address()),
             config: config, manager: ops,
             opened_at_ns: if config.observed() { monotonic_now_ns() } else { 0 },
             slots: slots, waiters: waiters,
@@ -216,9 +222,9 @@ impl[C, E] SqlConnPool[C, E] {
             phase: PoolPhase.Open, active: 0, idle: 0, waiting: 0, next_waiter_id: 0,
             free_head: 0, idle_head: NO_SLOT, revision: 0,
         })
-        let address = reference.address() as i64
+        let address = builtin.lossy_to[i64](reference.address())
         unsafe {
-            ptr_store[i64](identity.address() as i64, 0, 0)
+            ptr_store[i64](builtin.lossy_to[i64](identity.address()), 0, 0)
             ptr_store[SqlPoolState[C, E]](address, 0, state)
         }
         let pool = SqlConnPool[C, E] { identity: identity, state: address, max_size: config.max_size }
@@ -245,6 +251,7 @@ impl[C, E] SqlConnPool[C, E] {
         return Ok(unsafe { ptr_load[SqlPoolState[C, E]](self.state, 0) })
     }
 
+    @io
     pub fn acquire(self) -> Result[Pooled[C, E], PoolErr[E]] {
         let state = try self.enter()
         defer state.leave()
@@ -252,15 +259,18 @@ impl[C, E] SqlConnPool[C, E] {
     }
 
     // Use the connection only for the duration of the callback.
+    @io
     pub fn with_conn[R](self, lease: Pooled[C, E], use_conn: fn(C) -> R) -> Result[R, PoolErr[E]] {
         return sql_pool_with_conn[C, E, R](self, lease, use_conn)
     }
 
     // Run one wire exchange and report whether it reached the terminal frame.
+    @io
     pub fn with_wire[R](self, lease: Pooled[C, E], exchange: fn(C) -> SqlWireResult[R]) -> Result[R, PoolErr[E]] {
         return sql_pool_with_wire[C, E, R](self, lease, exchange)
     }
 
+    @io
     pub fn release(self, lease: Pooled[C, E]) -> Result[void, PoolErr[E]] {
         let state = try self.enter()
         defer state.leave()
@@ -273,6 +283,7 @@ impl[C, E] SqlConnPool[C, E] {
         return Ok(void)
     }
 
+    @io
     pub fn discard(self, lease: Pooled[C, E]) -> Result[void, PoolErr[E]] {
         let state = try self.enter()
         defer state.leave()
@@ -285,6 +296,7 @@ impl[C, E] SqlConnPool[C, E] {
         return Ok(void)
     }
 
+    @io
     pub fn stats(self) -> PoolStats {
         let state = self.enter() catch {
             return PoolStats { active: 0, idle: 0, max_size: self.max_size, waiting: 0 }
@@ -300,6 +312,7 @@ impl[C, E] SqlConnPool[C, E] {
 
     // Evict expired idle connections and refill the configured idle target
     // when there is room. Call periodically to maintain min_idle.
+    @io
     pub fn evict_idle(self) -> Result[i64, PoolErr[E]] {
         let state = try self.enter()
         defer state.leave()
@@ -326,6 +339,7 @@ impl[C, E] SqlConnPool[C, E] {
         return Ok(count)
     }
 
+    @io
     pub fn close(self) -> Result[void, PoolErr[E]] {
         let state = self.enter() catch error {
             return match error {
@@ -350,6 +364,7 @@ impl[C, E] SqlConnPool[C, E] {
 
     // Destruction requires all outstanding pool calls to have returned.
     // Stale pool and lease copies remain safe to check.
+    @io
     pub fn destroy(self) -> Result[void, PoolErr[E]] {
         try self.close()
         if !self.identity.try_borrow_write() {
@@ -373,6 +388,7 @@ impl[C, E] SqlConnPool[C, E] {
 }
 
 // The lease cannot be released, discarded, or used concurrently during the call.
+@io
 pub fn sql_pool_with_conn[C, E, R](pool: SqlConnPool[C, E], lease: Pooled[C, E],
                                   use_conn: fn(C) -> R) -> Result[R, PoolErr[E]] {
     let state = try pool.enter()

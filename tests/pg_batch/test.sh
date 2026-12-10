@@ -27,10 +27,12 @@ mkdir "$scratch/project" "$scratch/tmp"
 ) | tar -x -f - -C "$scratch/project"
 cd "$scratch/project"
 export TMPDIR="$scratch/tmp"
-while IFS= read -r -d '' s; do cp "$s" "${s%.kova}.keel"; done < <(find "$scratch" -type f -name '*.kova' ! -name 'mod.kova' -print0)
-export KEEL_CACHE_DIR="$scratch/cache"
-export KEEL_LOCAL_CACHE_DIR="$scratch/local-cache"
-export KEEL_GLOBAL_CACHE_DIR="$scratch/global-cache"
+export KOVA_CACHE_DIR="$scratch/cache"
+export KOVA_MAX_JOBS="${KOVA_MAX_JOBS:-4}"
+flags=()
+if [[ $(uname -s) == Linux ]]; then
+    flags+=(--libc=gnu)
+fi
 KDATA_PG_BATCH_PORT=$(python3 - <<'PY'
 import socket
 with socket.socket() as server:
@@ -46,7 +48,7 @@ export KDATA_PG_BATCH_PORT
     -U postgres -d postgres -f "$fixture/input.sql"
 
 for file in "$fixture"/*.kova; do
-    "$compiler" check "$file"
+    "$compiler" check "${flags[@]}" "$file"
 done
 
 c_flags=(-std=c11 -g -O2 -Wall -Wextra -Werror)
@@ -61,14 +63,14 @@ run_suite() {
     local label=$1
     shift
     printf '\n%s\n' "$label"
-    "$compiler" run "$fixture/sqlite_bridge.kova" -O2 "$@"
-    "$compiler" run "$fixture/sqlite_batch_field_name.kova" -O2 "$@"
-    "$compiler" run "$fixture/edge_cases.kova" -O2 "$@"
-    "$compiler" run "$fixture/copy_out_16m_bytea.kova" -O2 "$@"
+    "$compiler" run "${flags[@]}" "$fixture/sqlite_bridge.kova" -O2 "$@"
+    "$compiler" run "${flags[@]}" "$fixture/sqlite_batch_field_name.kova" -O2 "$@"
+    "$compiler" run "${flags[@]}" "$fixture/edge_cases.kova" -O2 "$@"
+    "$compiler" run "${flags[@]}" "$fixture/copy_out_16m_bytea.kova" -O2 "$@"
     local output="$scratch/$label.tsv"
     local mode
     for mode in rows copy rows copy rows copy roundtrip; do
-        KDATA_PG_BATCH_MODE=$mode "$compiler" run "$fixture/postgres.kova" -O2 "$@" |
+        KDATA_PG_BATCH_MODE=$mode "$compiler" run "${flags[@]}" "$fixture/postgres.kova" -O2 "$@" |
             tee -a "$output"
     done
 

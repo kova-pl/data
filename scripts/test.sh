@@ -56,41 +56,31 @@ mkdir "$scratch/project" "$scratch/tmp"
 cd -- "$scratch/project"
 export TMPDIR="$scratch/tmp"
 export KOVA_CACHE_DIR="$scratch/cache"
-export KOVA_LOCAL_CACHE_DIR="$scratch/local-cache"
-export KOVA_GLOBAL_CACHE_DIR="$scratch/global-cache"
-export KEEL_CACHE_DIR="$scratch/cache"
-export KEEL_LOCAL_CACHE_DIR="$scratch/local-cache"
-export KEEL_GLOBAL_CACHE_DIR="$scratch/global-cache"
+export KOVA_MAX_JOBS="${KOVA_MAX_JOBS:-4}"
 export KEEL_CGU_COUNT=1
 
-# Stage .keel module aliases in temporary scratch until Stage-1 loader resolves .kova imports directly.
-while IFS= read -r -d '' src; do
-    compat="${src%.kova}.keel"
-    [[ -e "$compat" ]] || cp "$src" "$compat"
-done < <(find "$scratch/project" -type f -name '*.kova' ! -name 'mod.kova' -print0)
-
-for model_source in "$issue_dir"/*.kova.in; do
-    printf 'Deriving SQL row models from %s\n' "$model_source"
-    derived="${model_source%.in}"
-    python3 x/sql/derive_sql_row.py "$model_source" "$derived" --kova "$kova_bin"
-    cp "$derived" "${derived%.kova}.keel"
-done
-
-printf 'Building x/sql with mod.kova\n'
-"$kova_bin" build x/sql -o "$scratch/libsql.a"
-printf 'PASS x/sql native build\n'
-
-printf 'Building x/sqlite with mod.kova\n'
-"$kova_bin" build x/sqlite -o "$scratch/libsqlite.a"
-printf 'PASS x/sqlite native build\n'
-
-printf '\nBuilding tests/test_rt_sqlite.cpp\n'
 native_libs=(-pthread)
 kova_libc_flags=()
 if [[ $(uname -s) == Linux ]]; then
     native_libs+=(-ldl -lm)
     kova_libc_flags+=(--libc=gnu)
 fi
+
+for model_source in "$issue_dir"/*.kova.in; do
+    printf 'Deriving SQL row models from %s\n' "$model_source"
+    derived="${model_source%.in}"
+    python3 x/sql/derive_sql_row.py "$model_source" "$derived" --kova "$kova_bin"
+done
+
+printf 'Building x/sql with mod.kova\n'
+"$kova_bin" build "${kova_libc_flags[@]}" x/sql -o "$scratch/libsql.a"
+printf 'PASS x/sql native build\n'
+
+printf 'Building x/sqlite with mod.kova\n'
+"$kova_bin" build "${kova_libc_flags[@]}" x/sqlite -o "$scratch/libsqlite.a"
+printf 'PASS x/sqlite native build\n'
+
+printf '\nBuilding tests/test_rt_sqlite.cpp\n'
 runtime_extra=()
 if [[ -f "$(dirname "$runtime_lib")/libkova_rt_core.a" ]]; then
     runtime_extra+=("$(dirname "$runtime_lib")/libkova_rt_core.a" "$runtime_lib")

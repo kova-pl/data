@@ -89,15 +89,11 @@ try {
     $fixturePath = Join-Path $project 'tests/dwu/031'
     New-Item -ItemType Directory -Path $fixturePath -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'windows_runtime.kova') -Destination $fixturePath
-    Get-ChildItem -LiteralPath $project -Recurse -Filter '*.kova' | Where-Object { $_.Name -ne 'mod.kova' } | ForEach-Object {
-        Copy-Item -LiteralPath $_.FullName -Destination ([System.IO.Path]::ChangeExtension($_.FullName, '.keel'))
-    }
 
     $env:TMP = $scratch
     $env:TEMP = $scratch
-    $env:KOVA_CACHE_DIR = $env:KEEL_CACHE_DIR = Join-Path $Work 'cache'
-    $env:KOVA_LOCAL_CACHE_DIR = $env:KEEL_LOCAL_CACHE_DIR = Join-Path $Work 'local-cache'
-    $env:KOVA_GLOBAL_CACHE_DIR = $env:KEEL_GLOBAL_CACHE_DIR = Join-Path $Work 'global-cache'
+    $env:KOVA_CACHE_DIR = Join-Path $Work 'cache'
+    if (-not $env:KOVA_MAX_JOBS) { $env:KOVA_MAX_JOBS = '4' }
     $env:KEEL_CGU_COUNT = '1'
 
     $shim = Join-Path $build 'dlopen_shim.dll'

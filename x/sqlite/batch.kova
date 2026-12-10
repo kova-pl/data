@@ -32,6 +32,7 @@ impl SqliteStmt {
     // TimestampNs, REAL to Float64, TEXT to Utf8View and BLOB to BinaryView.
     // Decimal128 uses a 16-byte little-endian signed coefficient stored as BLOB.
     // Scale and precision come from the schema.
+    @io
     pub fn scan_batches(self, schema: Schema, batch_rows: i64, sink: SqliteBatchSink) -> Result[void, SqliteError] {
         if batch_rows < 1 || batch_rows > 65536 {
             return Err(sqlite_error(SqliteErrorKind.Misuse, 21, "SQLite batch size must be 1..65536"))
@@ -39,7 +40,7 @@ impl SqliteStmt {
         let stmt = try self.require_open()
         let pair = ArrowPair.create() catch error { return Err(sqlite_columnar_error(error)) }
         defer pair.destroy()
-        try self.db.check(unsafe { keel_sqlite_start_batch_scan(stmt, schema.fields.len) })
+        try self.db.check(unsafe { keel_sqlite_start_batch_scan(stmt, schema.fields.len()) })
         self.scan_batch_stream(stmt, schema, batch_rows, pair, sink) catch error {
             SqliteCursor { db: self.db, stmt: stmt }.abort_rows()
             self.reset() catch {}
@@ -56,7 +57,7 @@ impl SqliteStmt {
 
     fn scan_next_batch(self, stmt: i64, schema: Schema, capacity: i64,
         pair: ArrowPair, sink: SqliteBatchSink) -> Result[bool, SqliteError] {
-        let native = unsafe { keel_sqlite_batch_create(schema.fields.len, capacity) }
+        let native = unsafe { keel_sqlite_batch_create(schema.fields.len(), capacity) }
         if native == 0 { return Err(self.db.memory()) }
         let mut published = false
         defer { if !published { unsafe { keel_sqlite_batch_destroy(native) } } }
@@ -76,6 +77,7 @@ impl SqliteStmt {
     // Bind one batch row to all parameters by position. SQLite copies text and
     // blobs. Partial binding failures clear all parameters before returning.
     // Use reset() between executions, as with the other bind methods.
+    @io
     pub fn bind_batch_row(self, batch: RecordBatch, row: i64) -> Result[void, SqliteError] {
         let stmt = try self.require_open()
         let count = unsafe { keel_sqlite_bind_parameter_count(stmt) } as i64
@@ -114,9 +116,9 @@ impl SqliteStmt {
     fn bind_batch_decimal(self, index: i64, value: Decimal128) -> Result[void, SqliteError] {
         let bytes = Bytes.owned_with_capacity(16) catch { return Err(self.db.memory()) }
         defer bytes.destroy()
-        for word in [value.lo, value.hi as u64] {
+        for word in [value.lo, builtin.bitcast[u64](value.hi)] {
             for i in 0..8 {
-                let byte = (word >> (i * 8) as u64) as u8
+                let byte = builtin.truncate[u8](word >> builtin.bitcast[u64](i * 8))
                 bytes.push_byte(byte) catch { return Err(self.db.memory()) }
             }
         }
@@ -138,8 +140,8 @@ impl SqliteStmt {
 }
 
 fn sqlite_batch_configure(batch: i64, schema: Schema) -> Result[void, SqliteError] {
-    for i in 0..schema.fields.len {
-        let field = schema.fields[i]
+    for i in 0..schema.fields.len() {
+        let field = schema.fields.index_get(i)
         let kind: i32 = match field.data_type {
             ColumnType.Bool => 0,
             ColumnType.Int64 => 1,

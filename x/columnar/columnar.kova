@@ -45,9 +45,21 @@ pub struct FieldSpec {
     pub nullable: bool,
 }
 
-@view
 pub struct Schema {
-    pub fields: []FieldSpec,
+    pub fields: Vec[FieldSpec],
+}
+
+impl Schema {
+    // Copy field descriptors. Field names retain their original lifetimes.
+    pub fn from_fields(fields: []FieldSpec) -> Schema {
+        let descriptors = Vec[FieldSpec].with_capacity(fields.len)
+        for field in fields {
+            descriptors.push(field)
+        }
+        return Schema { fields: descriptors }
+    }
+
+    pub fn destroy(self) -> void { self.fields.destroy() }
 }
 
 // Arrow's 16-byte descriptor. The last 12 bytes are either the value (with
@@ -61,17 +73,18 @@ pub struct View {
 impl View {
     pub fn inline(bytes: []u8) -> Result[View, ColumnarError] {
         if bytes.len > 12 { return Err(ColumnarError.InvalidView) }
-        let mut payload: [12]u8 = [0 as u8; 12]
+        let mut payload: [12]u8 = [builtin.truncate[u8](0); 12]
         let mut i = 0
         while i < bytes.len {
             payload[i] = bytes[i]
             i += 1
         }
-        return Ok(View { len: bytes.len as u32, payload: payload })
+        return Ok(View { len: builtin.truncate[u32](bytes.len), payload: payload })
     }
 
     // Short values are inlined. Long values refer to this range of the
     // buffer at buffer_index in ViewData.buffers.
+    @io
     pub fn from_buffer(bytes: []u8, buffer_index: u32, offset: u32, len: u32) -> Result[View, ColumnarError] {
         let start = offset as i64
         let end = start + len as i64
@@ -80,14 +93,14 @@ impl View {
         if len > 2147483647 || buffer_index > 2147483647 || offset > 2147483647 {
             return Err(ColumnarError.InvalidView)
         }
-        let mut payload: [12]u8 = [0 as u8; 12]
+        let mut payload: [12]u8 = [builtin.truncate[u8](0); 12]
         let little_endian = unsafe { keel_col_little_endian() } != 0
         let mut i = 0
         while i < 4 {
             payload[i] = bytes[start + i]
-            let shift = (if little_endian { i * 8 } else { (3 - i) * 8 }) as u32
-            payload[4 + i] = (buffer_index >> shift) as u8
-            payload[8 + i] = (offset >> shift) as u8
+            let shift = builtin.truncate[u32](if little_endian { i * 8 } else { (3 - i) * 8 })
+            payload[4 + i] = builtin.truncate[u8](buffer_index >> shift)
+            payload[8 + i] = builtin.truncate[u8](offset >> shift)
             i += 1
         }
         return Ok(View { len: len, payload: payload })
@@ -214,7 +227,7 @@ fn col_pack_bool(address: i64, values: Vec[bool]) -> void {
     let mut i = 0
     let mut byte: u8 = 0
     while i < values.len() {
-        if values.index_get(i) { byte = byte | ((1 as u8) << ((i % 8) as u8)) }
+        if values.index_get(i) { byte = byte | ((builtin.truncate[u8](1)) << (builtin.truncate[u8](i % 8))) }
         if i % 8 == 7 || i == values.len() - 1 {
             unsafe { ptr_store[u8](address, i / 8, byte) }
             byte = 0
@@ -294,12 +307,13 @@ fn col_init(batch: RecordBatch, index: i64, rows: i64, field: FieldSpec, input: 
 
 impl RecordBatch {
     // Copy constructor inputs into immutable owned buffers.
+    @io
     pub fn new(schema: Schema, columns: []ColumnInput, num_rows: i64) -> Result[RecordBatch, ColumnarError] {
-        if columns.len != schema.fields.len { return Err(ColumnarError.InvalidShape) }
+        if columns.len != schema.fields.len() { return Err(ColumnarError.InvalidShape) }
         let batch = try col_batch(unsafe { keel_col_create(num_rows, columns.len) })
         let mut index = 0
         while index < columns.len {
-            col_init(batch, index, num_rows, schema.fields[index], columns[index]) catch error {
+            col_init(batch, index, num_rows, schema.fields.index_get(index), columns[index]) catch error {
                 batch.destroy()
                 return Err(error)
             }
@@ -308,15 +322,20 @@ impl RecordBatch {
         return Ok(batch)
     }
 
+    @io
     pub fn destroy(self) -> void { unsafe { keel_col_destroy(self.handle) } }
+    @io
     pub fn num_rows(self) -> i64 { return unsafe { keel_col_rows(self.handle) } }
+    @io
     pub fn num_columns(self) -> i64 { return unsafe { keel_col_count(self.handle) } }
 
+    @io
     pub fn column(self, index: i64) -> Option[Column] {
         if index < 0 || index >= self.num_columns() { return None }
         return Some(Column { handle: self.handle, index: index })
     }
 
+    @io
     pub fn slice(self, start: i64, length: i64) -> Result[RecordBatch, ColumnarError] {
         if start < 0 || length < 0 || start > self.num_rows() || length > self.num_rows() - start {
             return Err(ColumnarError.OutOfBounds)
@@ -325,6 +344,7 @@ impl RecordBatch {
     }
 
     // Preserve order and duplicates. Only the row selection is allocated.
+    @io
     pub fn take(self, indices: []i64) -> Result[RecordBatch, ColumnarError] {
         let out = try col_batch(unsafe { keel_col_select(self.handle, indices.len) })
         let mut i = 0
@@ -340,6 +360,7 @@ impl RecordBatch {
         return Ok(out)
     }
 
+    @io
     pub fn filter(self, keep: []bool) -> Result[RecordBatch, ColumnarError] {
         if keep.len != self.num_rows() { return Err(ColumnarError.InvalidShape) }
         let mut i = 0
@@ -364,6 +385,7 @@ impl RecordBatch {
 }
 
 impl Column {
+    @io
     pub fn field(self) -> FieldSpec {
         let kind = unsafe { keel_col_property(self.handle, self.index, 0) }
         let data_type = match kind {
@@ -385,10 +407,12 @@ impl Column {
         }
     }
 
+    @io
     pub fn is_valid(self, row: i64) -> bool {
         return unsafe { keel_col_cell(self.handle, self.index, row) } >= 0
     }
 
+    @io
     pub fn value(self, row: i64) -> Option[ColumnValue] {
         let physical = unsafe { keel_col_cell(self.handle, self.index, row) }
         if physical < 0 { return None }
@@ -396,7 +420,7 @@ impl Column {
         let kind = unsafe { keel_col_property(self.handle, self.index, 0) }
         let value = unsafe {
             match kind {
-                0 => ColumnValue.Bool(((ptr_load[u8](address, physical / 8) >> ((physical % 8) as u8)) & 1) != 0),
+                0 => ColumnValue.Bool(((ptr_load[u8](address, physical / 8) >> (builtin.truncate[u8](physical % 8))) & 1) != 0),
                 1 => ColumnValue.Int64(ptr_load[i64](address, physical)),
                 2 => ColumnValue.Float64(ptr_load[f64](address, physical)),
                 3 => ColumnValue.Decimal128(ptr_load[Decimal128](address, physical)),
@@ -456,6 +480,7 @@ extern "c" fn keel_col_pair_destroy(handle: i64) -> void
 // Populate two caller-owned descriptors with NULL release slots. The caller
 // releases each resulting descriptor independently. Both remain valid after
 // the source batch is destroyed.
+@io
 pub fn export_batch(batch: RecordBatch, schema: *mut ArrowSchema, array: *mut ArrowArray) -> Result[void, ColumnarError] {
     let status = unsafe { keel_col_export(batch.handle, schema, array) }
     if status < 0 { return Err(col_error(status)) }
@@ -469,12 +494,14 @@ pub fn export_batch(batch: RecordBatch, schema: *mut ArrowSchema, array: *mut Ar
 // bytes (zero for NULL), starting with root validity and then each child's
 // buffers in order, including the variadic lengths buffer. Supply the actual
 // slot counts of the root schema and array child tables independently.
+@io
 pub fn import_batch(schema: *mut ArrowSchema, array: *mut ArrowArray, sizes: *mut i64,
     n_sizes: i64, schema_children_len: i64, array_children_len: i64) -> Result[RecordBatch, ColumnarError] {
     return col_batch(unsafe { keel_col_import(schema, array, sizes, n_sizes, schema_children_len, array_children_len) })
 }
 
 // Equivalent to import_batch.
+@io
 pub fn import_batch_checked(schema: *mut ArrowSchema, array: *mut ArrowArray, sizes: *mut i64,
     n_sizes: i64, schema_children_len: i64, array_children_len: i64) -> Result[RecordBatch, ColumnarError] {
     return import_batch(schema, array, sizes, n_sizes, schema_children_len, array_children_len)
@@ -482,6 +509,7 @@ pub fn import_batch_checked(schema: *mut ArrowSchema, array: *mut ArrowArray, si
 
 // Same ownership as import_batch. The producer must guarantee readable
 // descriptors, pointer tables, strings and buffers of the declared sizes.
+@io
 pub fn import_batch_trusted(schema: *mut ArrowSchema, array: *mut ArrowArray) -> Result[RecordBatch, ColumnarError] {
     return col_batch(unsafe { keel_col_import_trusted(schema, array) })
 }
@@ -493,13 +521,17 @@ pub struct ArrowPair {
 }
 
 impl ArrowPair {
+    @io
     pub fn create() -> Result[ArrowPair, ColumnarError] {
         let handle = unsafe { keel_col_pair_create() }
         if handle == 0 { return Err(ColumnarError.OutOfMemory) }
         return Ok(ArrowPair { handle: handle })
     }
 
+    @io
     pub fn schema(self) -> *mut ArrowSchema { return unsafe { keel_col_pair_schema(self.handle) } }
+    @io
     pub fn array(self) -> *mut ArrowArray { return unsafe { keel_col_pair_array(self.handle) } }
+    @io
     pub fn destroy(self) -> void { unsafe { keel_col_pair_destroy(self.handle) } }
 }

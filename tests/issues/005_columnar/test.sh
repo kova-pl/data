@@ -19,14 +19,17 @@ cp -R "$repo/x/columnar" "$scratch/project/x/"
 cp -R "$repo/$issue" "$scratch/project/tests/issues/"
 cd "$scratch/project"
 export TMPDIR="$scratch/tmp"
-while IFS= read -r -d '' s; do cp "$s" "${s%.kova}.keel"; done < <(find "$scratch" -type f -name '*.kova' ! -name 'mod.kova' -print0)
-export KEEL_CACHE_DIR="$scratch/cache"
-export KEEL_GLOBAL_CACHE_DIR="$scratch/global-cache"
+export KOVA_CACHE_DIR="$scratch/cache"
+export KOVA_MAX_JOBS="${KOVA_MAX_JOBS:-4}"
+flags=()
+if [[ $(uname -s) == Linux ]]; then
+    flags+=(--libc=gnu)
+fi
 
-"$compiler" check x/columnar/columnar.kova
-"$compiler" check "$issue/columnar.kova"
-"$compiler" build x/columnar -o "$scratch/libcolumnar.a"
-"$compiler" run "$issue/columnar.kova" --sanitize=mem
+"$compiler" check "${flags[@]}" x/columnar/columnar.kova
+"$compiler" check "${flags[@]}" "$issue/columnar.kova"
+"$compiler" build "${flags[@]}" x/columnar -o "$scratch/libcolumnar.a"
+"$compiler" run "${flags[@]}" "$issue/columnar.kova" --sanitize=mem
 
 "${CC:-clang}" -std=c11 -g -O1 -Wall -Wextra -Werror \
     -fsanitize=address,undefined -fno-sanitize-recover=all -I x/columnar/native \

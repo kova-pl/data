@@ -84,6 +84,7 @@ pub struct SqlErrorEvent {
 // concurrently. Copy event strings owned by a caller arena before retaining
 // them. Observer state must outlive the observed pool and client handles.
 pub trait SqlHook {
+    @no_suspend
     fn before_exec(self, event: SqlExecStart) -> void
     fn after_exec(self, event: SqlExecEnd) -> void
     fn on_pool_acquire(self, event: SqlPoolAcquire) -> void
@@ -104,6 +105,7 @@ impl SqlHookChain {
 }
 
 impl SqlHook for SqlHookChain {
+    @no_suspend
     pub fn before_exec(self, event: SqlExecStart) -> void {
         self.first.before_exec(event)
         self.second.before_exec(event)
@@ -141,7 +143,7 @@ pub struct SqlObserver {
     hook: dyn SqlHook,
     redact_numbers: bool,
     parent: Option[SqlTraceContext],
-    trace_factory: Option[fn(Option[SqlTraceContext]) -> Option[SqlTraceContext]],
+    trace_factory: Option[@no_suspend fn(Option[SqlTraceContext]) -> Option[SqlTraceContext]],
 }
 
 impl SqlObserver {
@@ -161,13 +163,14 @@ impl SqlObserver {
         return observer
     }
 
-    pub fn with_trace_factory(self, make_trace: fn(Option[SqlTraceContext]) -> Option[SqlTraceContext]) -> SqlObserver {
+    pub fn with_trace_factory(self, make_trace: @no_suspend fn(Option[SqlTraceContext]) -> Option[SqlTraceContext]) -> SqlObserver {
         let mut observer = self
         observer.trace_factory = Some(make_trace)
         return observer
     }
 
     // statement may contain literals. Bind values never enter this API.
+    @io
     pub fn start(self, driver: String, operation: String, statement: String, param_count: i64,
                  pool_wait_ns: Option[i64]) -> SqlExecObservation {
         let budget = statement.len.saturating_add(4096)
@@ -193,6 +196,7 @@ impl SqlObserver {
         return SqlExecObservation { event: event, scratch: scratch }
     }
 
+    @io
     pub fn finish(self, observation: SqlExecObservation, rows_affected: Option[i64], error: Option[SqlHookError]) -> void {
         let start = observation.event
         defer {
@@ -212,6 +216,7 @@ impl SqlObserver {
 }
 
 // Finish exactly once while preserving the driver's result and ownership.
+@io
 pub fn sql_finish_exec[T, E](observer: SqlObserver, start: SqlExecObservation, result: Result[T, E],
                              affected: fn(T) -> Option[i64], describe: fn(E) -> SqlHookError) -> Result[T, E] {
     match result {
@@ -221,6 +226,7 @@ pub fn sql_finish_exec[T, E](observer: SqlObserver, start: SqlExecObservation, r
     return result
 }
 
+@io
 pub fn sql_finish_exec_status[E](observer: SqlObserver, start: SqlExecObservation, result: Result[void, E],
                                  describe: fn(E) -> SqlHookError) -> Result[void, E] {
     result catch error {
