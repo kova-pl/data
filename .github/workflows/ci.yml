@@ -39,6 +39,9 @@ jobs:
             arch: arm64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: '4'
+      KOVA_MAX_JOBS: '4'
     defaults:
       run:
         shell: bash
@@ -91,7 +94,6 @@ jobs:
       - name: Verify KV pages, recovery, and latency histograms
         env:
           KOVA_BIN: ${{ steps.setup-kova.outputs.kova-path }}
-          KOVA_MAX_JOBS: '4'
         run: |
           flags=()
           if [[ "$RUNNER_OS" == Linux ]]; then
@@ -105,6 +107,83 @@ jobs:
         env:
           KOVA_BIN: ${{ steps.setup-kova.outputs.kova-path }}
         run: ./scripts/test.sh
+
+      - name: Verify native Blob storage and range reads
+        env:
+          KOVA_BIN: ${{ steps.setup-kova.outputs.kova-path }}
+          KEEL_CGU_COUNT: '1'
+        run: |
+          flags=()
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            flags+=(--libc=gnu)
+          fi
+          log=$(mktemp "$RUNNER_TEMP/blob.XXXXXX")
+          for fixture in tests/blob/*.kova tests/issues/003_blob/*.kova; do
+            if ! "$KOVA_BIN" test "${flags[@]}" "$fixture" >"$log" 2>&1; then
+              tail -n 80 "$log"
+              exit 1
+            fi
+            printf 'PASS %s\n' "$fixture"
+          done
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tck/runners/go/go.mod
+          cache-dependency-path: tck/runners/go/go.sum
+
+      - name: Verify the TCK catalog, harness, and Go oracles
+        working-directory: tck
+        run: |
+          log=$(mktemp "$RUNNER_TEMP/tck-tests.XXXXXX")
+          if ! (
+            python3 -m pip install PyYAML &&
+            ./bin/tck validate &&
+            python3 -m unittest discover -s tests &&
+            python3 -m unittest wire_twins.test_twins &&
+            cd runners/go &&
+            go test -mod=readonly -p 4 ./...
+          ) >"$log" 2>&1; then
+            tail -n 80 "$log"
+            exit 1
+          fi
+
+      - name: Exercise each native TCK runner against its Go oracle
+        working-directory: tck
+        env:
+          KOVA_BIN: ${{ steps.setup-kova.outputs.kova-path }}
+        run: |
+          scratch=$(mktemp -d "$RUNNER_TEMP/tck.XXXXXX")
+          for scenario in \
+            pg.scram_auth_and_query.01 \
+            redis.server_error_sync.01 \
+            mysql.handshake_and_query.01 \
+            kafka.api_versions_and_metadata.01 \
+            sqlite.memory_crud_and_sentinel.01; do
+            artifacts="$scratch/$scenario"
+            if ! ./bin/tck run --scenario "$scenario" --runner both --strict-runtime-audit \
+                --artifacts-dir "$artifacts" >"$artifacts.log" 2>&1; then
+              tail -n 80 "$artifacts.log"
+              exit 1
+            fi
+            python3 - "$artifacts/report.json" "${scenario%%.*}" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+
+          report = json.loads(Path(sys.argv[1]).read_text())
+          expected_runners = [
+              {"protocol": sys.argv[2], "runner": runner, "count": 1}
+              for runner in ("go", "kova")
+          ]
+          if report["summary"] != {"passed": 1, "failed": 0, "skipped": 0} or report["runner"] != expected_runners:
+              raise SystemExit(f"Expected one passed scenario with both runners, got {report['summary']} {report['runner']}")
+          PY
+            printf 'PASS %s (Kova and Go)\n' "$scenario"
+          done
 
   windows-x64:
     name: Windows clean runtime
