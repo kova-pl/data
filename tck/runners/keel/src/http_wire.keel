@@ -1,0 +1,188 @@
+// Stage-1 uses package visibility for the native client's wire helpers.
+// This extension lives in the runner and is compiled alongside std.http.
+package std.http
+
+import std.http
+import http_ws
+import std.fmt.{StringWriter, FormatWriter, fmt_hex_lower}
+import std.json.{JsonCursor}
+import std.net.{TcpStream}
+import std.text.{byte_len, find_byte_offset, to_lower, trim}
+import std.tls.{TlsClientConfig, TlsServerConfig, TlsStream}
+
+pub struct TckHttpClient {
+    pub http: HttpClientConn,
+    transport: TckWsTransport,
+}
+
+pub fn tck_http_connect(host: String, port: i64, config: Option[TlsClientConfig]) -> Result[TckHttpClient, HttpErr] {
+    if port <= 0 || port > 65535 { return Err(HttpErr.InvalidPort) }
+    if !is_field_value(host) { return Err(HttpErr.Malformed) }
+    let mut tcp = TcpStream.connect(host, port) catch |error| { return Err(HttpErr.Network(error)) }
+    if let Some(tls_config) = config {
+        let tls = TlsStream.connect(tcp, tls_config) catch |error| {
+            tcp.close()
+            return Err(http_tls_error(error))
+        }
+        return Ok(TckHttpClient {
+            http: try HttpClientConn.open(tcp, tls.runtime_handle(), host, port),
+            transport: TckWsTransport.Tls(tls),
+        })
+    }
+    return Ok(TckHttpClient {
+        http: try HttpClientConn.open(tcp, 0, host, port),
+        transport: TckWsTransport.Tcp(tcp),
+    })
+}
+
+pub struct HttpInput {
+    pub method: String,
+    pub path: String,
+    pub headers: String,
+    pub content_type: String,
+    pub body: String,
+    pub chunks: String,
+    pub keep: bool,
+}
+
+pub fn tck_http_alive(client: HttpClientConn) -> bool {
+    return client.socket.is_open()
+}
+
+fn tck_http_receive(client: HttpClientConn, method: String, pending_body: String) -> Result[HttpResponseWithHeaders, HttpErr] {
+    let head_only = method == "HEAD"
+    let mut body_to_send = pending_body
+    while true {
+        let raw = try client.socket.receive(if head_only { 2 } else { 1 })
+        if raw == "" { return Err(HttpErr.Incomplete) }
+        let head = try split_head(raw)
+        let status = try status_from_line(head.line)
+        if status == 100 && body_to_send != "" {
+            try client.socket.send(body_to_send)
+            body_to_send = ""
+        }
+        let mut body = try response_body(raw, head, status, head_only)
+        if status >= 200 || status == 101 {
+            if !head_only && !no_content(status) && !head.fields.chunked && head.fields.content_length < 0 {
+                if !head.fields.close_connection { return Err(HttpErr.Incomplete) }
+                body = try client.socket.receive_to_close()
+            }
+            if head.fields.close_connection || status == 101 { client.socket.disconnect() }
+            return Ok(HttpResponseWithHeaders {
+                response: HttpResponse { status: status, content_type: head.fields.content_type, body: body },
+                extra_headers: head.headers,
+            })
+        }
+    }
+    return Err(HttpErr.Incomplete)
+}
+
+fn tck_http_chunks(head: String, document: String) -> Result[String, HttpErr] {
+    let mut writer = StringWriter.create()
+    defer writer.close()
+    writer.write_str(head) catch |_| { return Err(HttpErr.MessageTooLarge) }
+    let cursor = JsonCursor.create(document)
+    cursor.expect_array_start() catch |_| { return Err(HttpErr.Malformed) }
+    let mut body_bytes = 0
+    let mut wire_bytes = byte_len(head) + 5
+    while cursor.next_array_elem() catch |_| { return Err(HttpErr.Malformed) } {
+        let chunk = cursor.read_string() catch |_| { return Err(HttpErr.Malformed) }
+        let size = byte_len(chunk)
+        if size == 0 { continue }
+        let hex = fmt_hex_lower(size)
+        body_bytes += size
+        wire_bytes += byte_len(hex) + size + 4
+        if body_bytes > max_body_bytes() || wire_bytes > max_message_bytes() {
+            return Err(HttpErr.MessageTooLarge)
+        }
+        writer.write_str(hex ++ "\r\n") catch |_| { return Err(HttpErr.MessageTooLarge) }
+        writer.write_str(chunk) catch |_| { return Err(HttpErr.MessageTooLarge) }
+        writer.write_str("\r\n") catch |_| { return Err(HttpErr.MessageTooLarge) }
+    }
+    writer.write_str("0\r\n\r\n") catch |_| { return Err(HttpErr.MessageTooLarge) }
+    return Ok(writer.finish())
+}
+
+pub fn tck_http_request(client: HttpClientConn, input: HttpInput, capture_headers: bool) -> Result[HttpResponseWithHeaders, HttpErr] {
+    try client.socket.check()
+    let mut headers = input.headers
+    if header_value(headers, "Host") == None {
+        let host = try client.request_head("")
+        headers = if headers == "" { host } else { host ++ "\r\n" ++ headers }
+    }
+    if input.content_type != "" && header_value(headers, "Content-Type") == None {
+        if !is_field_value(input.content_type) { return Err(HttpErr.Malformed) }
+        headers = headers ++ "\r\nContent-Type: " ++ input.content_type
+    }
+    if input.chunks != "" { headers = headers ++ "\r\nTransfer-Encoding: chunked" }
+
+    let parts = split_target(input.path)
+    let empty_body = input.chunks != ""
+    let raw = try format_http_request_with_connection(HttpRequest {
+        method: input.method, path: parts.path, query: parts.query, headers: headers,
+        body: if empty_body { "" } else { input.body },
+    }, input.keep)
+    let wire = if empty_body {
+        try tck_http_chunks(http_slice(raw, 0, byte_len(raw) - 5), input.chunks)
+    } else { raw }
+    let fields = try inspect_headers(headers)
+    let expect = to_lower(trim(header_value(headers, "Expect") orelse "")) == "100-continue"
+    let response = if capture_headers || expect {
+        let head_end = if expect {
+            (find_byte_offset(wire, "\r\n\r\n", 0) orelse { return Err(HttpErr.Malformed) }) + 4
+        } else { byte_len(wire) }
+        try client.socket.send(http_slice(wire, 0, head_end))
+        tck_http_receive(client, input.method, http_slice(wire, head_end, byte_len(wire))) catch |error| {
+            client.socket.disconnect()
+            return Err(error)
+        }
+    } else {
+        HttpResponseWithHeaders { response: try client.exchange(wire, input.method), extra_headers: "" }
+    }
+    if !input.keep || fields.close_connection { client.socket.disconnect() }
+    if !capture_headers {
+        return Ok(HttpResponseWithHeaders { response: response.response, extra_headers: "" })
+    }
+    return Ok(response)
+}
+
+pub struct TckHttpListener {
+    pub server: HttpServer,
+    pub tls: Option[TlsServerConfig],
+}
+
+pub struct TckHttpPeer {
+    pub http: HttpKeepAliveConn,
+    transport: TckWsTransport,
+}
+
+pub fn tck_http_bind(port: i64, cert: String, key: String) -> Result[TckHttpListener, HttpErr] {
+    if cert != "" {
+        let https = try HttpsServer.bind("127.0.0.1", port, TlsServerConfig.create(cert, key))
+        return Ok(TckHttpListener { server: https.server, tls: Some(https.config) })
+    }
+    return Ok(TckHttpListener { server: try HttpServer.bind("127.0.0.1", port), tls: None })
+}
+
+pub fn tck_http_accept(listener: TckHttpListener, shutdown: ServerShutdown) -> Result[i64, HttpErr] {
+    return shutdown.accept_peer(listener.server.listener.fd)
+}
+
+pub fn tck_http_drop_peer(peer: i64) -> void {
+    unsafe { keel_http_peer_close(peer) }
+}
+
+pub fn tck_http_open_peer(peer: i64, listener: TckHttpListener, timeout_ns: u64) -> Result[TckHttpPeer, HttpErr] {
+    let tcp = TcpStream { fd: unsafe { keel_http_peer_fd(peer) } }
+    if let Some(config) = listener.tls {
+        let tls = TlsStream.accept(tcp, http_handshake_config(config, timeout_ns)) catch |error| {
+            tck_http_drop_peer(peer)
+            return Err(http_tls_error(error))
+        }
+        return Ok(TckHttpPeer {
+            http: try HttpSocket.open_peer(peer, tls.runtime_handle()),
+            transport: TckWsTransport.Tls(tls),
+        })
+    }
+    return Ok(TckHttpPeer { http: try HttpSocket.open_peer(peer, 0), transport: TckWsTransport.Tcp(tcp) })
+}

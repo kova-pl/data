@@ -1,0 +1,238 @@
+package keel_tck_runner
+
+import audit
+import http_wire
+import http_ws
+import request
+import std.collections.{Vec}
+import std.http.{HttpErr, HttpResponse, HttpTimeouts, ServerShutdown, SseEvent, header_value}
+import std.io.{Reactor}
+import std.json.{JsonBuilder}
+import std.mem.{ArenaMgr}
+import std.sync.{Channel, Mutex}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.text.{parse_i64}
+
+struct ServerOptions {
+    port: i64,
+    ready_file: String,
+    audit_file: String,
+    max_requests: i64,
+    timeout_ns: i64,
+    tls_cert: String,
+    tls_key: String,
+}
+
+fn parse_server_options(argv: Vec[String]) -> Option[ServerOptions] {
+    let mut options = ServerOptions {
+        port: -1, ready_file: "", audit_file: "", max_requests: 0, timeout_ns: 0, tls_cert: "", tls_key: "",
+    }
+    let mut i = 2
+    while i < argv.len() {
+        let flag = argv.get(i) orelse { return None }
+        let value = argv.get(i + 1) orelse { return None }
+        if flag == "--port" && options.port == -1 {
+            options.port = parse_i64(value) orelse { return None }
+            if options.port < 0 || options.port > 65535 { return None }
+        } else if flag == "--ready-file" && options.ready_file == "" && value != "" {
+            options.ready_file = value
+        } else if flag == "--audit-file" && options.audit_file == "" && value != "" {
+            options.audit_file = value
+        } else if flag == "--max-requests" {
+            options.max_requests = parse_i64(value) orelse { return None }
+            if options.max_requests < 0 { return None }
+        } else if flag == "--timeout-ms" {
+            let timeout = parse_i64(value) orelse { return None }
+            if timeout < 0 || timeout > 2147483647 { return None }
+            options.timeout_ns = timeout * 1000000
+        } else if flag == "--tls-cert" && options.tls_cert == "" && value != "" {
+            options.tls_cert = value
+        } else if flag == "--tls-key" && options.tls_key == "" && value != "" {
+            options.tls_key = value
+        } else {
+            return None
+        }
+        i += 2
+    }
+    if options.port < 0 || options.ready_file == "" || (options.tls_cert == "") != (options.tls_key == "") { return None }
+    return Some(options)
+}
+
+fn ready_json(port: i64) -> String {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_str("host", "127.0.0.1")
+    json.field_i64("port", port)
+    json.field_str("runner", "keel")
+    json.end_object()
+    return json.finish()
+}
+
+struct FixtureServer {
+    listener: TckHttpListener,
+    shutdown: ServerShutdown,
+    reactor: Reactor,
+    request_count: Mutex[i64],
+    max_requests: i64,
+    io_timeout: i64,
+}
+
+fn plain_response(body: String) -> HttpResponse {
+    return HttpResponse { status: 200, content_type: "text/plain", body: body }
+}
+
+fn serve_request(server: FixtureServer, peer: TckHttpPeer) -> Result[bool, HttpErr] {
+    let conn = peer.http
+    let req = (try conn.next_request()) orelse { return Ok(false) }
+    let shutdown = req.method == "POST" && req.path == "/shutdown"
+    let mut at_limit = false
+    if server.max_requests > 0 {
+        let count = server.request_count.update(|current| { current + 1 })
+        at_limit = count >= server.max_requests
+    }
+    if shutdown || at_limit {
+        server.shutdown.signal(monotonic_now_ns() + server.io_timeout)
+    }
+    let close_route = req.method == "GET" && req.path == "/close"
+    let keep = !shutdown && !at_limit && !close_route
+    if req.method == "GET" && req.path == "/ws" {
+        try tck_http_ws_echo(peer, req)
+        return Ok(false)
+    }
+    if req.method == "GET" && req.path == "/sse" {
+        let events: []String = [
+            SseEvent.named("greeting", "你好").with_id("1").with_retry_ms(1000).format(),
+            SseEvent.named("update", "première ligne\ndeuxième ligne").with_id("2").format(),
+            SseEvent.named("done", "完了").with_id("3").format(),
+        ]
+        try conn.respond_chunked(200, "text/event-stream", events, keep)
+    } else if req.method == "GET" && req.path == "/multi-cookie" {
+        let reply = plain_response("cookies").with_header("Set-Cookie", "a=1; Path=/").header("Set-Cookie", "b=2; Path=/")
+        try conn.respond_with_headers(reply, keep)
+    } else if req.method == "GET" && req.path == "/chunked" {
+        let chunks: []String = ["alpha", "beta", "gamma"]
+        try conn.respond_chunked(200, "text/plain", chunks, keep)
+    } else {
+        let reply = if req.method == "GET" && req.path == "/healthz" {
+            plain_response("ok")
+        } else if req.method == "GET" && req.path == "/echo" {
+            let target = if req.query == "" { req.path } else { req.path ++ "?" ++ req.query }
+            let echo = header_value(req.headers, "X-TCK-Echo") orelse ""
+            plain_response(req.method ++ " " ++ target ++ "|" ++ echo)
+        } else if req.method == "POST" && req.path == "/echo-body" {
+            let content_type = header_value(req.headers, "Content-Type") orelse "text/plain"
+            HttpResponse { status: 200, content_type: content_type, body: req.body }
+        } else if req.method == "HEAD" && req.path == "/head-check" {
+            HttpResponse.ok("head-check")
+        } else if req.method == "GET" && req.path == "/status/204" {
+            HttpResponse.no_content()
+        } else if req.method == "GET" && req.path == "/status/304" {
+            HttpResponse { status: 304, content_type: "", body: "" }
+        } else if req.method == "GET" && req.path == "/slow-drain" {
+            server.reactor.sleep_ns(150000000) catch |_| { return Err(HttpErr.TimedOut) }
+            plain_response("drained")
+        } else if close_route {
+            HttpResponse.ok("bye")
+        } else if shutdown {
+            HttpResponse.ok("stopping")
+        } else {
+            HttpResponse.not_found("not_found")
+        }
+        try conn.respond(reply, keep)
+    }
+    return Ok(keep)
+}
+
+fn serve_peer(handle: i64, server: FixtureServer) -> void {
+    let timeout = server.io_timeout as u64
+    let peer = tck_http_open_peer(handle, server.listener, timeout) catch |_| { return }
+    defer peer.http.close()
+    peer.http.set_timeouts(HttpTimeouts { read_header_ns: timeout, idle_ns: timeout })
+    while true {
+        let arena = ArenaMgr.create(8388608)
+        defer arena.destroy()
+        let keep = with (mem: arena) { serve_request(server, peer) catch |_| { false } }
+        if !keep { return }
+    }
+}
+
+fn admit_peers(server: FixtureServer, workers: TaskMgr) -> Result[void, HttpErr] {
+    while true {
+        let handle = try tck_http_accept(server.listener, server.shutdown)
+        if handle == 0 { return Ok(void) }
+        workers.spawn(move || { serve_peer(handle, server) }) catch |_| {
+            tck_http_drop_peer(handle)
+            return Err(HttpErr.Incomplete)
+        }
+    }
+    return Ok(void)
+}
+
+fn serve(server: FixtureServer, timeout_ns: i64) -> i64 {
+    let workers = TaskMgr.isolated(2, 128)
+    defer workers.destroy()
+    let accepts = TaskMgr.isolated(1, 1)
+    defer accepts.destroy()
+    let deadline = if timeout_ns == 0 { 0 } else { monotonic_now_ns() + timeout_ns }
+    let scope = TaskScope.create(accepts, deadline)
+    defer scope.destroy()
+    let done = Channel.create(1)
+    defer done.destroy()
+    scope.spawn(move || {
+        let mut status = 0
+        admit_peers(server, workers) catch |_| { status = 1 }
+        done.send(status) catch |_| {}
+    }) catch |_| { return 1 }
+    let joined = scope.join()
+    let expired = deadline > 0 && monotonic_now_ns() >= deadline
+    server.shutdown.signal(monotonic_now_ns() + server.io_timeout)
+    server.shutdown.wait_drained() catch |_| {}
+    workers.join(0)
+    if expired { return 0 }
+    if joined != 0 { return 1 }
+    return done.recv() catch |_| { 1 }
+}
+
+fn serve_http(options: ServerOptions) -> i64 {
+    let listener = tck_http_bind(options.port, options.tls_cert, options.tls_key) catch |_| {
+        println("cannot bind HTTP listener")
+        return 1
+    }
+    let mut native = listener.server
+    defer native.close()
+    let shutdown = ServerShutdown.create() catch |_| { return 1 }
+    defer shutdown.close()
+    let reactor = Reactor.create()
+    defer reactor.destroy()
+    let requests = Mutex[i64].create(0)
+    defer requests.destroy()
+    write_file(options.ready_file, ready_json(native.port())) catch |_| {
+        println("cannot write HTTP ready file")
+        return 1
+    }
+    let server = FixtureServer {
+        listener: listener, shutdown: shutdown, reactor: reactor, request_count: requests,
+        max_requests: options.max_requests,
+        io_timeout: if options.timeout_ns > 0 { options.timeout_ns } else { 5000000000 },
+    }
+    return serve(server, options.timeout_ns)
+}
+
+pub fn http_server_cli(argv: Vec[String]) -> i64 {
+    let options = parse_server_options(argv) orelse {
+        println("invalid --http-server arguments")
+        return 2
+    }
+    if options.audit_file == "" { return serve_http(options) }
+    initialize_audit_reactor()
+    let fd_before = open_fds()
+    let runtime_before = runtime_audit_snapshot()
+    let status = serve_http(options)
+    let audit = audit_value(fd_before, open_fds(), 0, runtime_before)
+    write_file(options.audit_file, audit) catch |_| {
+        println("cannot write HTTP server audit file")
+        return 1
+    }
+    return status
+}

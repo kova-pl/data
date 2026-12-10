@@ -1,0 +1,257 @@
+package keel_tck_runner
+
+import audit
+import observation
+import request
+import std.collections.{Vec}
+import std.json.{JsonBuilder}
+import x.pg.{PgBatch, PgBatchItem, PgClient, PgConfig, PgError, PgErrorKind, PgNotification, PgRows, PgTxStatus}
+import std.text.{byte_len, byte_slice, find_byte_offset, parse_i64, replace_all, starts_with}
+
+pub fn open_pg(target: Target) -> Result[PgClient, PgError] {
+    let config = PgConfig.create_with_system_entropy(target.user, target.database, target.password)
+    if target.tls { return PgClient.connect_tls(target.host, target.port, config, tls_config(target)) }
+    return PgClient.connect(target.host, target.port, config)
+}
+
+pub fn pg_observed(client: PgClient, value: String) -> Observation {
+    let mut obs = observed(value)
+    obs.alive = client.is_open()
+    if !obs.alive { return obs }
+    obs.tx = match client.transaction_status() {
+        PgTxStatus.Idle => "idle",
+        PgTxStatus.InTransaction => "in_tx",
+        PgTxStatus.FailedTransaction => "failed_tx",
+    }
+    return obs
+}
+
+pub fn pg_failure(error: PgError) -> Observation {
+    let category = match error.kind {
+        PgErrorKind.Network(net) => net_category(net),
+        PgErrorKind.Tls(tls) => tls_category(tls),
+        PgErrorKind.TlsRefused => "tls_error",
+        PgErrorKind.Protocol => "protocol_violation",
+        PgErrorKind.Server => {
+            let state = error.sqlstate
+            if starts_with(state, "28") { "auth_failed" }
+            else if state == "08P01" { "protocol_violation" }
+            else if state == "53200" { "oom" }
+            else if state == "08003" || state == "57P01" { "closed" }
+            else if starts_with(state, "08") { "transport_error" }
+            else { "server_rejected" }
+        },
+        PgErrorKind.Authentication => "auth_failed",
+        PgErrorKind.UnsupportedAuth => "auth_failed",
+        PgErrorKind.Entropy => "auth_failed",
+        PgErrorKind.FrameTooLarge => "frame_too_large",
+        PgErrorKind.OutOfMemory => "oom",
+        PgErrorKind.Closed => "closed",
+    }
+    let message = if error.kind == PgErrorKind.TlsRefused { "PostgreSQL server refused TLS" } else { error.message }
+    let mut obs = failed(category, message)
+    obs.code = error.sqlstate
+    return obs
+}
+
+pub fn affected_rows(tag: String) -> i64 {
+    let first_space = find_byte_offset(tag, " ", 0) orelse { return 0 }
+    let command = byte_slice(tag, 0, first_space)
+    if command != "INSERT" && command != "UPDATE" && command != "DELETE" &&
+        command != "MERGE" && command != "COPY" && command != "MOVE" && command != "FETCH" {
+        return 0
+    }
+    let mut start = first_space + 1
+    while true {
+        let separator = find_byte_offset(tag, " ", start) orelse { break }
+        start = separator + 1
+    }
+    return parse_i64(byte_slice(tag, start, byte_len(tag))) orelse 0
+}
+
+fn rows_value(rows: PgRows, include_data: bool) -> String {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    let tag = rows.command_tag()
+    json.field_str("kind", "rows")
+    json.field_str("command_tag", tag)
+    json.field_i64("affected_rows", affected_rows(tag))
+    let mut columns = JsonBuilder.create()
+    defer columns.close()
+    columns.begin_array()
+    let mut col = 0
+    while include_data && col < rows.col_count() {
+        columns.elem_str(rows.col_name(col) orelse "")
+        col += 1
+    }
+    columns.end_array()
+    json.field_raw("columns", columns.finish())
+    let mut values = JsonBuilder.create()
+    defer values.close()
+    values.begin_array()
+    let mut row = 0
+    while include_data && row < rows.row_count() {
+        values.begin_array()
+        col = 0
+        while col < rows.col_count() {
+            values.elem_raw(optional_text(rows.get_str(row, col)))
+            col += 1
+        }
+        values.end_array()
+        row += 1
+    }
+    values.end_array()
+    json.field_raw("rows", values.finish())
+    json.end_object()
+    return json.finish()
+}
+
+fn read_pg_params(step: String, params: Vec[Option[String]]) -> Result[void, PgError] {
+    let bad_param = PgError { kind: PgErrorKind.Protocol, sqlstate: "", message: "invalid PostgreSQL parameter" }
+    let values = get_raw(step, "params") orelse "[]"
+    let cursor = open_json_array(values) catch |_| { return Err(bad_param) }
+    while true {
+        let param = (next_json_array_elem(cursor, values) catch |_| { return Err(bad_param) }) orelse { break }
+        let kind = get_text(param, "kind") orelse ""
+        if kind == "text" {
+            params.push(Some(get_text(param, "val") orelse ""))
+        } else if kind == "null" {
+            params.push(None)
+        } else {
+            return Err(bad_param)
+        }
+    }
+    return Ok(void)
+}
+
+fn pg_sql(client: PgClient, op: String, step: String) -> Result[String, PgError] {
+    if op == "pg.begin" { return Ok("BEGIN") }
+    if op == "pg.commit" { return Ok("COMMIT") }
+    if op == "pg.rollback" { return Ok("ROLLBACK") }
+    if op == "pg.sentinel" {
+        let mut token = get_text(step, "token") orelse "keel_sync_ok"
+        if client.parameter("standard_conforming_strings") == Some("off") {
+            token = replace_all(token, "\\", "\\\\")
+        }
+        return Ok("SELECT '" ++ replace_all(token, "'", "''") ++ "' AS sentinel")
+    }
+    let prefix = if op == "pg.savepoint" { "SAVEPOINT " }
+        else if op == "pg.rollback_to" { "ROLLBACK TO SAVEPOINT " }
+        else if op == "pg.release_savepoint" { "RELEASE SAVEPOINT " }
+        else if op == "pg.listen" { "LISTEN " }
+        else if op == "pg.notify" { "NOTIFY " }
+        else { return Ok(get_text(step, "sql") orelse "") }
+    let channel_op = op == "pg.listen" || op == "pg.notify"
+    let name = get_text(step, if channel_op { "channel" } else { "name" }) orelse ""
+    if name == "" {
+        return Err(PgError { kind: PgErrorKind.Protocol, sqlstate: "", message: "missing PostgreSQL identifier" })
+    }
+    let identifier = "\"" ++ replace_all(name, "\"", "\"\"") ++ "\""
+    let suffix = if op == "pg.notify" {
+        let payload = get_text(step, "payload") orelse ""
+        ", E'" ++ replace_all(replace_all(payload, "\\", "\\\\"), "'", "''") ++ "'"
+    } else { "" }
+    return Ok(prefix ++ identifier ++ suffix)
+}
+
+fn pg_pipeline(client: PgClient, step: String, resources: ResourceAudit) -> Result[String, PgError] {
+    let queries = get_raw(step, "queries") orelse "[]"
+    let invalid = PgError { kind: PgErrorKind.Protocol, sqlstate: "", message: "invalid PostgreSQL queries" }
+    let cursor = open_json_array(queries) catch |_| { return Err(invalid) }
+    let batch = try PgBatch.create()
+    resources.acquire()
+    defer { batch.destroy(); resources.release() }
+    while true {
+        let query = (next_json_array_elem(cursor, queries) catch |_| { return Err(invalid) }) orelse { break }
+        let sql = get_text(query, "sql") orelse { return Err(invalid) }
+        let params = Vec[Option[String]].create()
+        resources.acquire()
+        defer { params.destroy(); resources.release() }
+        try read_pg_params(query, params)
+        try batch.queue_params(sql, params)
+    }
+    let results = try client.send_batch(batch)
+    resources.acquire()
+    defer { results.destroy(); resources.release() }
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_array()
+    let mut i = 0
+    while i < results.len() {
+        let item = results.get(i)
+        if let Some(result) = item {
+            match result {
+                PgBatchItem.Rows(rows) => { json.elem_raw(pipeline_item_value("none", rows_value(rows, true))) },
+                PgBatchItem.Rejected(error) => { json.elem_raw(pipeline_item_value(pg_failure(error).category, scalar("error", error.message))) },
+                PgBatchItem.Skipped => {
+                    json.elem_raw(pipeline_item_value("server_rejected", scalar("error", "pipeline query skipped after previous error")))
+                },
+            }
+        }
+        i += 1
+    }
+    json.end_array()
+    return Ok("{\"kind\":\"pipeline\",\"items\":" ++ json.finish() ++ "}")
+}
+
+fn pg_value(client: PgClient, op: String, step: String, resources: ResourceAudit) -> Result[String, PgError] {
+    if op == "pg.pipeline" { return pg_pipeline(client, step, resources) }
+    let sql = try pg_sql(client, op, step)
+    let extended = op == "pg.query_params" || op == "pg.exec_params"
+    let params = Vec[Option[String]].create()
+    resources.acquire()
+    defer { params.destroy(); resources.release() }
+    if extended { try read_pg_params(step, params) }
+    let rows = if extended { try client.query_params(sql, params) } else { try client.query(sql) }
+    resources.acquire()
+    defer { rows.destroy(); resources.release() }
+    if op == "pg.query" || op == "pg.query_params" || op == "pg.sentinel" { return Ok(rows_value(rows, true)) }
+    if op == "pg.exec" || op == "pg.exec_params" { return Ok(rows_value(rows, false)) }
+    return Ok(void_value())
+}
+
+pub fn pg_pushes(client: PgClient) -> String {
+    let notices = client.drain_notifications()
+    defer {
+        while let Some(notice) = notices.pop() { notice.destroy() }
+        notices.destroy()
+    }
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_array()
+    let mut i = 0
+    while i < notices.len() {
+        let notice = notices.get(i) orelse { break }
+        json.elem_raw("{\"kind\":\"array\",\"items\":[" ++ scalar("text", notice.channel) ++
+            "," ++ scalar("text", notice.payload) ++ "]}")
+        i += 1
+    }
+    json.end_array()
+    return json.finish()
+}
+
+pub fn pg_step(client: PgClient, op: String, step: String, resources: ResourceAudit) -> Observation {
+    if op != "pg.query" && op != "pg.exec" && op != "pg.query_params" && op != "pg.exec_params" &&
+        op != "pg.begin" && op != "pg.commit" && op != "pg.rollback" && op != "pg.sentinel" &&
+        op != "pg.savepoint" && op != "pg.rollback_to" && op != "pg.release_savepoint" &&
+        op != "pg.listen" && op != "pg.notify" && op != "pg.pipeline" {
+        let mut obs = pg_observed(client, void_value())
+        obs.category = "not_implemented"
+        obs.message = "unknown PostgreSQL operation"
+        return obs
+    }
+    let value = pg_value(client, op, step, resources) catch |error| {
+        let mut obs = pg_failure(error)
+        if client.is_open() {
+            let state = pg_observed(client, void_value())
+            obs.tx = state.tx
+            obs.alive = true
+        }
+        obs.pushes = pg_pushes(client)
+        return obs
+    }
+    let mut obs = pg_observed(client, value)
+    obs.pushes = pg_pushes(client)
+    return obs
+}
