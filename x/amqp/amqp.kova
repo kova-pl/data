@@ -76,15 +76,16 @@ fn amqp_negotiate_limit(first: i64, second: i64) -> i64 {
 
 fn amqp_broker_error(frame: AmqpFrame) -> Result[AmqpError, AmqpError] {
     let mut fields = frame.fields()
-    let code = (try fields.number(2)) as u16
+    let code = builtin.truncate[u16](try fields.number(2))
     let message = try fields.string(1)
-    let class_id = (try fields.number(2)) as u16
-    let method_id = (try fields.number(2)) as u16
+    let class_id = builtin.truncate[u16](try fields.number(2))
+    let method_id = builtin.truncate[u16](try fields.number(2))
     try fields.done()
     return Ok(AmqpError.Broker(frame.channel, code, message, class_id, method_id))
 }
 
 impl AmqpClient {
+    @io
     pub fn connect(host: String, port: i64, config: AmqpConfig) -> Result[AmqpClient, AmqpError] {
         if host == "" || port < 1 || port > 65535 || config.user == "" || config.vhost == "" ||
             byte_len(config.vhost) > 255 || amqp_has_zero(config.user) || amqp_has_zero(config.password) ||
@@ -168,15 +169,15 @@ impl AmqpClient {
         let capabilities = "capabilities"
         let cancel_notify = "consumer_cancel_notify"
         let capabilities_size = 1 + byte_len(cancel_notify) + 2
-        try amqp_write(reply, (1 + byte_len(capabilities) + 1 + 4 + capabilities_size) as u64, 4)
+        try amqp_write(reply, builtin.bitcast[u64](1 + byte_len(capabilities) + 1 + 4 + capabilities_size), 4)
         try amqp_shortstr(reply, capabilities)
         try amqp_write(reply, 70, 1) // 'F': field table
-        try amqp_write(reply, capabilities_size as u64, 4)
+        try amqp_write(reply, builtin.bitcast[u64](capabilities_size), 4)
         try amqp_shortstr(reply, cancel_notify)
         try amqp_write(reply, 116, 1) // 't': boolean
         try amqp_write(reply, 1, 1)
         try amqp_shortstr(reply, "PLAIN")
-        try amqp_write(reply, (2 + byte_len(config.user) + byte_len(config.password)) as u64, 4)
+        try amqp_write(reply, builtin.bitcast[u64](2 + byte_len(config.user) + byte_len(config.password)), 4)
         try amqp_write(reply, 0, 1)
         try amqp_text(reply, config.user)
         try amqp_write(reply, 0, 1)
@@ -190,9 +191,9 @@ impl AmqpClient {
         let frame = try self.connection_frame(30)
         defer frame.destroy()
         let mut fields = frame.fields()
-        let offered_channels = (try fields.number(2)) as i64
-        let offered_frame = (try fields.number(4)) as i64
-        let offered_heartbeat = (try fields.number(2)) as i64
+        let offered_channels = builtin.bitcast[i64](try fields.number(2))
+        let offered_frame = builtin.bitcast[i64](try fields.number(4))
+        let offered_heartbeat = builtin.bitcast[i64](try fields.number(2))
         try fields.done()
         if offered_frame != 0 && offered_frame < 4096 { return Err(AmqpError.Protocol("broker frame_max is below 4096")) }
         let channel_max = amqp_negotiate_limit(config.channel_max as i64, offered_channels)
@@ -200,11 +201,11 @@ impl AmqpClient {
         let heartbeat = amqp_negotiate_limit(config.heartbeat_secs as i64, offered_heartbeat)
         let reply = try amqp_method(10, 31)
         defer reply.destroy()
-        try amqp_write(reply, channel_max as u64, 2)
-        try amqp_write(reply, frame_max as u64, 4)
-        try amqp_write(reply, heartbeat as u64, 2)
+        try amqp_write(reply, builtin.bitcast[u64](channel_max), 2)
+        try amqp_write(reply, builtin.bitcast[u64](frame_max), 4)
+        try amqp_write(reply, builtin.bitcast[u64](heartbeat), 2)
         try self.wire.send_frame(1, 0, reply)
-        self.channel_max = if channel_max == 0 { 65535 as u16 } else { channel_max as u16 }
+        self.channel_max = if channel_max == 0 { builtin.truncate[u16](65535) } else { builtin.truncate[u16](channel_max) }
         self.wire.frame_max = frame_max
         self.wire.heartbeat_secs = heartbeat
         return Ok(void)
@@ -229,6 +230,7 @@ impl AmqpClient {
 
     // Reads service peer heartbeats. When idle, send at half the negotiated
     // interval from the owning application's poll loop.
+    @io
     pub fn heartbeat(mut self) -> Result[void, AmqpError] {
         if !self.is_open() { return Err(AmqpError.Closed) }
         return Ok(self.wire.heartbeat() catch e { self.destroy(); return Err(e) })
@@ -246,6 +248,7 @@ impl AmqpClient {
         return frame.fields().done()
     }
 
+    @io
     pub fn close(mut self) -> Result[void, AmqpError] {
         if !self.is_open() { return Ok(void) }
         defer self.destroy()
@@ -253,6 +256,7 @@ impl AmqpClient {
     }
 
     // Release the socket immediately, including after an application error.
+    @io
     pub fn destroy(mut self) -> void {
         if !self.is_open() { return }
         if let Some(buffered_input) = self.wire.buffered_input {

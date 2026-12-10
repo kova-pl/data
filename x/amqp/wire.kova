@@ -63,7 +63,7 @@ fn amqp_write(out: ByteBuffer, value: u64, width: i64) -> Result[void, AmqpError
     let mut i = width
     while i > 0 {
         i -= 1
-        out.push_byte((value >> ((i * 8) as u64)) as u8) catch e { return Err(AmqpError.Bytes(e)) }
+        out.push_byte(builtin.truncate[u8](value >> (builtin.bitcast[u64](i * 8)))) catch e { return Err(AmqpError.Bytes(e)) }
     }
     return Ok(void)
 }
@@ -72,7 +72,7 @@ fn amqp_shortstr(out: ByteBuffer, value: String) -> Result[void, AmqpError] {
     if byte_len(value) > 255 || amqp_has_zero(value) {
         return Err(AmqpError.Invalid("AMQP short string contains NUL or exceeds 255 bytes"))
     }
-    try amqp_write(out, byte_len(value) as u64, 1)
+    try amqp_write(out, builtin.bitcast[u64](byte_len(value)), 1)
     return amqp_text(out, value)
 }
 
@@ -106,7 +106,7 @@ impl AmqpFields {
     }
 
     fn string(mut self, size_width: i64) -> Result[String, AmqpError] {
-        let len = (try self.number(size_width)) as i64
+        let len = builtin.bitcast[i64](try self.number(size_width))
         let first = self.pos
         try self.skip(len)
         let data = self.data.slice_owned(first, self.pos) catch e { return Err(AmqpError.Bytes(e)) }
@@ -115,7 +115,7 @@ impl AmqpFields {
     }
 
     fn skip_string(mut self, size_width: i64) -> Result[void, AmqpError] {
-        let len = (try self.number(size_width)) as i64
+        let len = builtin.bitcast[i64](try self.number(size_width))
         return self.skip(len)
     }
 
@@ -150,9 +150,9 @@ impl AmqpWire {
         if size > self.frame_max - 8 { return Err(AmqpError.FrameTooLarge) }
         let out = try amqp_buffer(size + 8)
         defer out.destroy()
-        try amqp_write(out, kind as u64, 1)
+        try amqp_write(out, builtin.bitcast[u64](kind), 1)
         try amqp_write(out, channel as u64, 2)
-        try amqp_write(out, size as u64, 4)
+        try amqp_write(out, builtin.bitcast[u64](size), 4)
         try amqp_append(out, payload)
         try amqp_write(out, 206, 1)
         return self.send(out)
@@ -182,7 +182,7 @@ impl AmqpWire {
             let remaining = limit - input.len()
             let size = if remaining < 4096 { remaining } else { 4096 }
             // TcpStream sockets are nonblocking, so this drains only ready bytes.
-            let count = unsafe { recv(self.stream.fd as i32, chunk.as_mut_ptr(), size as usize, 0) }
+            let count = unsafe { recv(builtin.truncate[i32](self.stream.fd), chunk.as_mut_ptr(), builtin.lossy_to[usize](size), 0) }
             if count <= 0 {
                 if input.len() > start { break }
                 if count == 0 { return Err(AmqpError.Closed) }
@@ -224,7 +224,7 @@ impl AmqpWire {
             let reactor = unsafe { keel_default_reactor() }
             if reactor == 0 { return Err(AmqpError.Network(NetErr.IoFailed)) }
             let ready = unsafe {
-                keel_reactor_wait_fd(reactor, self.stream.fd, 1, keel_cancel_current(), deadline as u64)
+                keel_reactor_wait_fd(reactor, self.stream.fd, 1, keel_cancel_current(), builtin.bitcast[u64](deadline))
             }
             if ready == 0 { return Ok(false) }
             if ready != 9 { return Err(AmqpError.Network(NetErr.IoFailed)) }
@@ -277,16 +277,16 @@ impl AmqpWire {
     fn read_frame(mut self) -> Result[AmqpFrame, AmqpError] {
         let prefix = try self.recv(7)
         defer prefix.destroy()
-        let kind = amqp_word(prefix, 0, 1) as i64
-        let channel = amqp_word(prefix, 1, 2) as u16
-        let size = amqp_word(prefix, 3, 4) as i64
+        let kind = builtin.bitcast[i64](amqp_word(prefix, 0, 1))
+        let channel = builtin.truncate[u16](amqp_word(prefix, 1, 2))
+        let size = builtin.bitcast[i64](amqp_word(prefix, 3, 4))
         if size > self.frame_max - 8 { return Err(AmqpError.FrameTooLarge) }
         if (kind != 1 && kind != 2 && kind != 3 && kind != 8) ||
             (kind == 8 && (channel != 0 || size != 0)) || (kind == 1 && size < 4) {
             return Err(AmqpError.Protocol("invalid AMQP frame header"))
         }
         let data = try self.recv(size + 1)
-        if data.at(size) != Some(206 as u8) {
+        if data.at(size) != Some(builtin.truncate[u8](206)) {
             data.destroy()
             return Err(AmqpError.Protocol("invalid AMQP frame end"))
         }
