@@ -115,6 +115,7 @@ def emit_model(model, structs):
         "    pub fn sql_fields(fields: Vec[SqlRowField]) -> void {",
         *fields,
         "    }",
+        "    @io",
         "    pub fn sql_decode(columns: Vec[i64], "
         f"read: fn(i64) -> Result[SqlValue, ScanErr]) -> Result[{name}, ScanErr] {{",
         *decodes,
