@@ -48,7 +48,7 @@ export KDATA_PG_BATCH_PORT
     -U postgres -d postgres -f "$fixture/input.sql"
 
 for file in "$fixture"/*.kova; do
-    "$compiler" check "${flags[@]}" "$file"
+    "$compiler" check ${flags[@]+"${flags[@]}"} "$file"
 done
 
 c_flags=(-std=c11 -g -O2 -Wall -Wextra -Werror)
@@ -63,14 +63,14 @@ run_suite() {
     local label=$1
     shift
     printf '\n%s\n' "$label"
-    "$compiler" run "${flags[@]}" "$fixture/sqlite_bridge.kova" -O2 "$@"
-    "$compiler" run "${flags[@]}" "$fixture/sqlite_batch_field_name.kova" -O2 "$@"
-    "$compiler" run "${flags[@]}" "$fixture/edge_cases.kova" -O2 "$@"
-    "$compiler" run "${flags[@]}" "$fixture/copy_out_16m_bytea.kova" -O2 "$@"
+    "$compiler" run ${flags[@]+"${flags[@]}"} "$fixture/sqlite_bridge.kova" -O2 "$@"
+    "$compiler" run ${flags[@]+"${flags[@]}"} "$fixture/sqlite_batch_field_name.kova" -O2 "$@"
+    "$compiler" run ${flags[@]+"${flags[@]}"} "$fixture/edge_cases.kova" -O2 "$@"
+    "$compiler" run ${flags[@]+"${flags[@]}"} "$fixture/copy_out_16m_bytea.kova" -O2 "$@"
     local output="$scratch/$label.tsv"
     local mode
     for mode in rows copy rows copy rows copy roundtrip; do
-        KDATA_PG_BATCH_MODE=$mode "$compiler" run "${flags[@]}" "$fixture/postgres.kova" -O2 "$@" |
+        KDATA_PG_BATCH_MODE=$mode "$compiler" run ${flags[@]+"${flags[@]}"} "$fixture/postgres.kova" -O2 "$@" |
             tee -a "$output"
     done
 

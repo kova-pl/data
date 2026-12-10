@@ -2,19 +2,11 @@
 
 from dataclasses import dataclass
 import json
-import re
 
 from .models import replace_strings
 from .validator import equal
 
 PACKET_LIMIT = 4096
-CONTENT_TYPE_LIMIT = 4096
-# HTTP media types use tokens and optional token or quoted-string parameters.
-_TOKEN = r"[!#$%&'*+.^_`|~0-9A-Za-z-]+"
-_QUOTED = r'"(?:[\t !#-\[\]-~\x80-\xff]|\\[\t -~\x80-\xff])*"'
-_MEDIA_TYPE = re.compile(
-    rf"(?P<name>{_TOKEN}/{_TOKEN})(?:[ \t]*;[ \t]*(?:{_TOKEN}=(?:{_TOKEN}|{_QUOTED}))?)*"
-)
 FIELDS = (
     "outcome", "value", "error_category", "protocol_code", "tx_status",
     "conn_alive_after", "pushes",
@@ -81,18 +73,6 @@ def _step_failure(step, detail):
     )
 
 
-def _http_route_difference(expected, value):
-    wanted = {"kind": "http_response", **expected}
-    actual = {key: value.get(key, MISSING) for key in wanted}
-    if "media_type" in wanted and "content_type" in value:
-        content_type = value["content_type"]
-        if len(content_type) <= CONTENT_TYPE_LIMIT:
-            match = _MEDIA_TYPE.fullmatch(content_type.strip(" \t"))
-            if match:
-                actual["media_type"] = match["name"].lower()
-    return _difference(wanted, actual, "value")
-
-
 def check_audit(audit, *, require_runtime=False, managed_heap=False):
     fields = ("fd_delta",)
     if not managed_heap:
@@ -137,10 +117,6 @@ def compare(request, observations, expected=(), *, expected_by_runner=None, name
                     "runner": runner, "path": "outcome", "expected": "ok", "actual": actual["outcome"],
                 })
             if projection := runner_projections.get(runner, projections).get(step["id"]):
-                if "http_response" in projection:
-                    diff = _http_route_difference(projection["http_response"], actual["value"])
-                    if diff:
-                        return _step_failure(step, {"runner": runner, "reference": "fixture", **diff})
                 for field in FIELDS:
                     if field in projection:
                         diff = _difference(projection[field], actual[field], field)

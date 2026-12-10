@@ -61,13 +61,7 @@ func (t Target) Timeout() time.Duration {
 type Step struct {
 	ID                 string      `json:"id"`
 	Op                 string      `json:"op"`
-	Method             string      `json:"method"`
-	Path               string      `json:"path"`
-	ContentType        string      `json:"content_type"`
-	Body               string      `json:"body"`
-	Headers            []Header    `json:"headers"`
 	Chunks             []string    `json:"chunks"`
-	KeepAlive          *bool       `json:"keep_alive"`
 	SQL                string      `json:"sql"`
 	Params             []Input     `json:"params"`
 	Token              *string     `json:"token"`
@@ -101,12 +95,7 @@ type Step struct {
 	AcquireTimeoutMS   int         `json:"acquire_timeout_ms"`
 	CancelWaiter       bool        `json:"cancel_waiter"`
 	CancelAfterMS      int         `json:"cancel_after_ms"`
-	HeadersWanted      []string    `json:"headers_wanted"`
 	Compression        string      `json:"compression"`
-	Messages           []WSMessage `json:"messages"`
-	ExpectPing         bool        `json:"expect_ping"`
-	CloseCode          int         `json:"close_code"`
-	MaxEvents          int         `json:"max_events"`
 	Name               string      `json:"name"`
 	Channel            string      `json:"channel"`
 	Payload            string      `json:"payload"`
@@ -140,11 +129,6 @@ type BlobRead struct {
 	Length int64 `json:"length"`
 }
 
-type Header struct {
-	Name  string `json:"name"`
-	Value string `json:"value"`
-}
-
 type Input struct {
 	Kind string `json:"kind"`
 	Val  string `json:"val"`
@@ -153,19 +137,6 @@ type Input struct {
 type Query struct {
 	SQL    string  `json:"sql"`
 	Params []Input `json:"params"`
-}
-
-type WSMessage struct {
-	Kind      string   `json:"kind"`
-	Val       string   `json:"val"`
-	Fragments []string `json:"fragments,omitempty"`
-}
-
-type SSEEvent struct {
-	Event string `json:"event"`
-	ID    string `json:"id"`
-	Data  string `json:"data"`
-	Retry int64  `json:"retry"`
 }
 
 type Record struct {
@@ -250,38 +221,11 @@ type PipelineItem struct {
 	Value         Value  `json:"value"`
 }
 
-func WSMessages(messages []WSMessage, pongs, closeCode int) Value {
-	if messages == nil {
-		messages = []WSMessage{}
-	}
-	return Value{"kind": "ws_messages", "messages": messages, "pongs": pongs, "close_code": closeCode}
-}
-
-func SSEEvents(events []SSEEvent) Value {
-	if events == nil {
-		events = []SSEEvent{}
-	}
-	return Value{"kind": "sse_events", "events": events}
-}
-
 func ResultSets(sets []Value) Value {
 	if sets == nil {
 		sets = []Value{}
 	}
 	return Value{"kind": "result_sets", "sets": sets}
-}
-
-func HTTPResponse(status int, contentType string, body []byte, headers []Header) Value {
-	text := ""
-	if utf8.Valid(body) && !bytes.ContainsRune(body, 0) {
-		text = string(body)
-	}
-	value := Value{"kind": "http_response", "status": status, "content_type": contentType,
-		"body": text, "body_b64": base64.StdEncoding.EncodeToString(body)}
-	if headers != nil {
-		value["headers"] = headers
-	}
-	return value
 }
 
 type Session interface {

@@ -20,7 +20,6 @@ The Go differential oracle under `runners/go` builds against the following direc
 | `github.com/redis/go-redis/v9` | `v9.24.0` | `BSD-2-Clause` |
 | `github.com/twmb/franz-go` | `v1.22.3` | `BSD-3-Clause` |
 | `github.com/twmb/franz-go/pkg/kmsg` | `v1.15.1` | `BSD-3-Clause` |
-| `github.com/coder/websocket` | `v1.8.14` | `ISC` |
 | `modernc.org/sqlite` | `v1.63.0` | `BSD-3-Clause` |
 | `modernc.org/libc` | `v1.80.1` | `BSD-3-Clause` |
 | `golang.org/x/sys` | `v0.50.0` | `BSD-3-Clause` |
@@ -31,7 +30,6 @@ Transitive Go module dependencies are resolved by Go module tooling from `runner
 
 `docker/docker-compose.yml` pulls external container images strictly as local test services. This repository does not redistribute them. The default images are:
 
-- `nginx:1.28-alpine`
 - `postgres:17-alpine`
 - `redis:7.4-alpine`
 - `ghcr.io/shopify/toxiproxy:2.9.0`

@@ -241,4 +241,5 @@ void keel_sync_completion_complete(int64_t completion) { (void)completion; abort
 int64_t keel_sync_completion_wait(int64_t completion) { (void)completion; abort(); }
 void keel_sync_completion_destroy(int64_t completion) { (void)completion; abort(); }
 char *keel_bytes_data(int64_t handle) { (void)handle; abort(); }
+int64_t keel_bytes_len(int64_t handle) { (void)handle; abort(); }
 void keel_bytes_destroy(int64_t handle) { (void)handle; abort(); }

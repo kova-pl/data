@@ -26,10 +26,10 @@ if [[ $(uname -s) == Linux ]]; then
     flags+=(--libc=gnu)
 fi
 
-"$compiler" check "${flags[@]}" x/columnar/columnar.kova
-"$compiler" check "${flags[@]}" "$issue/columnar.kova"
-"$compiler" build "${flags[@]}" x/columnar -o "$scratch/libcolumnar.a"
-"$compiler" run "${flags[@]}" "$issue/columnar.kova" --sanitize=mem
+"$compiler" check ${flags[@]+"${flags[@]}"} x/columnar/columnar.kova
+"$compiler" check ${flags[@]+"${flags[@]}"} "$issue/columnar.kova"
+"$compiler" build ${flags[@]+"${flags[@]}"} x/columnar -o "$scratch/libcolumnar.a"
+"$compiler" run ${flags[@]+"${flags[@]}"} "$issue/columnar.kova" --sanitize=mem
 
 "${CC:-clang}" -std=c11 -g -O1 -Wall -Wextra -Werror \
     -fsanitize=address,undefined -fno-sanitize-recover=all -I x/columnar/native \

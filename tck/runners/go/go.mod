@@ -3,7 +3,6 @@ module github.com/kova-pl/data/tck/runners/go
 go 1.27
 
 require (
-	github.com/coder/websocket v1.8.14
 	github.com/go-sql-driver/mysql v1.10.2
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/redis/go-redis/v9 v9.24.0

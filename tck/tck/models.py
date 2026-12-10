@@ -7,8 +7,8 @@ from pathlib import Path
 from .validator import SchemaError, require_json, validate
 
 ROOT = Path(__file__).resolve().parents[1]
-PROTOCOLS = ("http", "pg", "redis", "mysql", "kafka", "sqlite")
-TIERS = ("l1", "l2", "crosstalk", "soak")
+PROTOCOLS = ("pg", "redis", "mysql", "kafka", "sqlite")
+TIERS = ("l1", "l2", "soak")
 PROFILES = ("core", "all", "ha")
 TARGET_DEFAULTS = {
     "host": "127.0.0.1", "port": 0, "user": "tck", "password": "tck", "database": "tck",
@@ -55,7 +55,7 @@ class Scenario:
         defaults = TARGET_DEFAULTS | {
             "protocol_version": 2 if self.protocol == "redis" else 3,
         }
-        if self.protocol in {"http", "kafka", "redis"}:
+        if self.protocol in {"kafka", "redis"}:
             defaults.update(user="", password="", database="")
         compose = self.fixture["kind"] == "compose"
         if self.protocol == "redis" and compose:
@@ -171,23 +171,18 @@ def _check_steps(steps, protocol, path):
             raise SchemaError(f"{path}: redis.set requires exactly one of value or value_b64")
 
 
-def _check_session(steps, expected, protocol, kind, path):
+def _check_session(steps, expected, protocol, path):
     if steps[0]["op"] != "connect" or steps[-1]["op"] != "close" or len(steps) < 2:
         raise SchemaError(f"{path}: session must start with connect and end with close")
-    operations = {step["id"]: step["op"] for step in steps}
-    if len(operations) != len(steps):
+    step_ids = {step["id"] for step in steps}
+    if len(step_ids) != len(steps):
         raise SchemaError(f"{path}: step IDs must be unique")
     if any(step["op"] in {"connect", "close"} for step in steps[1:-1]):
         raise SchemaError(f"{path}: only one physical session is allowed")
     _check_steps(steps[1:-1], protocol, path)
     expected_ids = {entry["id"] for entry in expected}
-    if len(expected_ids) != len(expected) or expected_ids - operations.keys():
+    if len(expected_ids) != len(expected) or expected_ids - step_ids:
         raise SchemaError(f"{path}: expectation IDs must be unique and refer to session steps")
-    for entry in expected:
-        if "http_response" in entry and (
-            kind != "http_server" or "value" in entry or not operations[entry["id"]].startswith("http.")
-        ):
-            raise SchemaError(f"{path}: http_response is a cross-talk HTTP route assertion")
 
 
 def _semantic_check(data):
@@ -205,26 +200,22 @@ def _semantic_check(data):
                 raise SchemaError("$.fixture.setup: read-only setup requires a file")
         if "sweep_points" in fixture and "sweep" not in fixture:
             raise SchemaError("$.fixture.sweep_points: requires a sweep")
-    elif tier != "soak" and kind != {"l1": "twin", "l2": "compose", "crosstalk": "http_server"}[tier]:
+    elif tier != "soak" and kind != {"l1": "twin", "l2": "compose"}[tier]:
         raise SchemaError("$.fixture.kind: fixture does not match tier")
     if kind == "compose" and fixture["service"] != protocol:
         raise SchemaError("$.fixture.service: service must match protocol")
     if kind == "compose" and fixture.get("profile") == "core" and protocol in {"mysql", "kafka"}:
         raise SchemaError("$.fixture.profile: service requires all or ha")
-    if kind == "http_server" and (protocol != "http" or len(data["runners"]) != 1
-                                 or fixture["runner"] in data["runners"]):
-        raise SchemaError("$.fixture: cross-talk requires one HTTP runner on each side")
-
     expected = data.get("expected", [])
-    _check_session(data["steps"], expected, protocol, kind, "$.steps")
+    _check_session(data["steps"], expected, protocol, "$.steps")
     if setup := fixture.get("setup"):
-        _check_session(_wrap_session(setup, "setup"), [], protocol, kind, "$.fixture.setup")
+        _check_session(_wrap_session(setup, "setup"), [], protocol, "$.fixture.setup")
         if fixture.get("mode") == "memory":
-            _check_session(_sqlite_session(data["steps"], fixture), expected, protocol, kind, "$.steps")
+            _check_session(_sqlite_session(data["steps"], fixture), expected, protocol, "$.steps")
     if ("post_check" in fixture) != ("post_check_expected" in fixture):
         raise SchemaError("$.fixture: post_check and post_check_expected must be provided together")
     if "post_check" in fixture:
-        _check_session(_observer_steps(fixture), fixture["post_check_expected"], protocol, kind,
+        _check_session(_observer_steps(fixture), fixture["post_check_expected"], protocol,
                        "$.fixture.post_check")
     if "fault_after_step" in fixture and not fixture.get("fault"):
         raise SchemaError("$.fixture.fault_after_step: requires a fault")
@@ -233,7 +224,7 @@ def _semantic_check(data):
         if len(roles) != data["concurrency"]["workers"] or len({role["name"] for role in roles}) != len(roles):
             raise SchemaError("$.concurrency.roles: require one uniquely named role per worker")
         for index, role in enumerate(roles):
-            _check_session(role["steps"], role["expected"], protocol, kind, f"$.concurrency.roles[{index}]")
+            _check_session(role["steps"], role["expected"], protocol, f"$.concurrency.roles[{index}]")
         _check_role_sync(data, roles)
     if (kind != "compose" or len(data["runners"]) == 1) and not (expected or roles):
         raise SchemaError("$.expected: fixture requires a reviewed step expectation")

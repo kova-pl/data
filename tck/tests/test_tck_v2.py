@@ -30,7 +30,7 @@ def session(*operations):
     return [step("connect", "connect"), *operations, step("close", "close")]
 
 
-def scenario(protocol="http", *, tier="l1", fixture=None, operations=None, **fields):
+def scenario(protocol="redis", *, tier="l1", fixture=None, operations=None, **fields):
     if fixture is None:
         if tier in {"l2", "soak"}:
             fixture = {"kind": "compose", "service": protocol}
@@ -56,11 +56,6 @@ def scenario(protocol="http", *, tier="l1", fixture=None, operations=None, **fie
 def check_scenario(candidate):
     validate(candidate.data, "scenario")
     _semantic_check(candidate.data)
-
-
-def http_response(body="", **fields):
-    return {"kind": "http_response", "status": 200, "content_type": "text/plain",
-            "body": body, "body_b64": "", **fields}
 
 
 def v2_audit(result, **fields):
@@ -96,25 +91,7 @@ class SchemaV2Tests(unittest.TestCase):
 
     def test_all_v2_operations_and_fixture_fields(self):
         rows = {"kind": "rows", "command_tag": "SELECT", "affected_rows": 0, "columns": [], "rows": []}
-        messages = [{"kind": "text", "val": "猫"}, {"kind": "binary", "val": "AA=="}]
-        headers = [{"name": "set-cookie", "value": "a=1"}, {"name": "set-cookie", "value": "b=2"}]
         record = {"key_b64": "", "val_b64": None, "headers": []}
-        check_scenario(scenario(
-            fixture={"kind": "twin", "twin_id": "http.test", "sweep": "prefix_truncation",
-                     "sweep_points": 12, "tls": True, "bad_cert": True},
-            operations=[
-                step("http", "http.request", method="GET", path="/", headers_wanted=["set-cookie"]),
-                step("ws", "http.ws_exchange", path="/ws", messages=messages, expect_ping=True, close_code=1000),
-                step("sse", "http.sse_stream", path="/sse", max_events=3, cancel_after_ms=10),
-            ],
-            expected=[
-                {"id": "http", "value": http_response(headers=headers)},
-                {"id": "ws", "value": {"kind": "ws_messages", "messages": messages, "pongs": 1, "close_code": 1000}},
-                {"id": "sse", "value": {"kind": "sse_events", "events": [
-                    {"event": "update", "id": "1", "data": "two\nlines", "retry": -1},
-                ]}},
-            ],
-        ))
         check_scenario(scenario(
             "pg", tier="soak", soak_rounds=20, concurrency={"workers": 4, "mode": "identical"},
             fixture={"kind": "compose", "service": "pg", "profile": "ha", "tls": True,
@@ -157,8 +134,6 @@ class SchemaV2Tests(unittest.TestCase):
             expected=[{"id": "produce", "value": {"kind": "kafka_records",
                                                  "records": [record | {"partition": 0, "offset_rel": 0}]}}],
         ))
-        check_scenario(scenario(tier="crosstalk",
-                                fixture={"kind": "http_server", "runner": "go", "tls": True, "graceful_drain": True}))
 
     def test_invalid_v2_fields_are_rejected(self):
         for fields in (
@@ -166,11 +141,10 @@ class SchemaV2Tests(unittest.TestCase):
             {"concurrency": {"workers": 1, "mode": "identical"}},
             {"concurrency": {"workers": 17, "mode": "identical"}},
             {"concurrency": {"workers": 2, "mode": "roles"}},
-            {"fixture": {"kind": "twin", "twin_id": "http.test", "sweep_points": 0}},
-            {"tier": "l2", "fixture": {"kind": "compose", "service": "http",
-                                       "post_check": [step("x", "http.sentinel")]}},
-            {"operations": [step("rq", "http.request", method="GET", path="/", headers_wanted=["Set-Cookie"])]},
-            {"operations": [step("rq", "http.request", method="GET", path="/", cancel_after_ms=0)]},
+            {"fixture": {"kind": "twin", "twin_id": "redis.test", "sweep_points": 0}},
+            {"tier": "l2", "fixture": {"kind": "compose", "service": "redis",
+                                       "post_check": [step("x", "redis.sentinel")]}},
+            {"operations": [step("block", "redis.blpop", keys=["key"], timeout_sec=1, cancel_after_ms=0)]},
             {"expected": [{"id": "query", "value": {"kind": "result_sets", "sets": [{"kind": "void"}]}}]},
         ):
             with self.subTest(fields=fields), self.assertRaises(SchemaError):
@@ -196,9 +170,9 @@ class SchemaV2Tests(unittest.TestCase):
         validate(valid, "observation")
 
     def test_spec_ready_twin_can_declare_an_unavailable_oracle(self):
-        twins = {"http.test": {"status": "active", "protocol": "http", "supports_go_oracle": False}}
+        twins = {"redis.test": {"status": "active", "protocol": "redis", "supports_go_oracle": False}}
         pending = scenario(driver_maturity="spec_ready", runners=["kova", "go"])
-        self.assertEqual(check_twin_metadata(pending, twins), twins["http.test"])
+        self.assertEqual(check_twin_metadata(pending, twins), twins["redis.test"])
         active = scenario(runners=["kova", "go"])
         with self.assertRaisesRegex(SchemaError, "does not support the Go oracle"):
             check_twin_metadata(active, twins)
@@ -313,7 +287,7 @@ class SuiteV2Tests(unittest.TestCase):
         self.suite.binaries = {"go": Path("go-runner")}
         self.suite.binaries.update(
             (f"kova-{protocol}", Path("kova-runner"))
-            for protocol in ("pg", "redis", "mysql", "kafka", "sqlite", "http")
+            for protocol in ("pg", "redis", "mysql", "kafka", "sqlite")
         )
         self.capabilities = patch.object(self.suite, "check_capabilities", return_value=True)
         self.capabilities.start()
@@ -460,9 +434,9 @@ class SuiteV2Tests(unittest.TestCase):
                 self.assertEqual(events, ["proxy on", "primary", "proxy off", "observer"])
 
     def test_prefix_sweep_probes_and_checks_deterministic_offsets(self):
-        candidate = scenario(fixture={"kind": "twin", "twin_id": "http.test",
+        candidate = scenario(fixture={"kind": "twin", "twin_id": "redis.test",
                                       "sweep": "prefix_truncation", "sweep_points": 12})
-        self.suite.twins = {"http.test": {"status": "active", "protocol": "http", "supports_go_oracle": True}}
+        self.suite.twins = {"redis.test": {"status": "active", "protocol": "redis", "supports_go_oracle": True}}
         called = []
 
         def twin(worker, runner, namespace, directory, *, truncate_at=None, truncate_step=None):
@@ -495,11 +469,11 @@ class SuiteV2Tests(unittest.TestCase):
         self.assertEqual(_sweep_offsets(5, 12), [1, 2, 3, 4])
 
     def test_prefix_sweep_rejects_success_at_cut_and_changed_earlier_response(self):
-        candidate = scenario(fixture={"kind": "twin", "twin_id": "http.test", "sweep": "prefix_truncation"},
-                             operations=[step("first", "http.request"), step("cut", "http.request"),
-                                         step("sentinel", "http.sentinel")])
+        candidate = scenario(fixture={"kind": "twin", "twin_id": "redis.test", "sweep": "prefix_truncation"},
+                             operations=[step("first", "redis.get", key="first"), step("cut", "redis.get", key="cut"),
+                                         step("sentinel", "redis.sentinel")])
         request = candidate.request({}, "ns")
-        baseline = observation("go", request, [{"id": "first", "value": http_response("complete")}])
+        baseline = observation("go", request, [{"id": "first", "value": {"kind": "text", "val": "complete"}}])
         result = deepcopy(baseline)
         result["steps"][3].update(outcome="err", error_category="transport_error")
         failure, _ = self.suite._check_sweep(candidate, "go", request, result, None, baseline, affected=2)
@@ -507,14 +481,14 @@ class SuiteV2Tests(unittest.TestCase):
         result["steps"][2].update(outcome="err", error_category="transport_error")
         self.assertEqual(self.suite._check_sweep(candidate, "go", request, result, None, baseline, affected=2),
                          (None, None))
-        result["steps"][1]["value"] = http_response("partial")
+        result["steps"][1]["value"] = {"kind": "text", "val": "partial"}
         failure, _ = self.suite._check_sweep(candidate, "go", request, result, None, baseline, affected=2)
         self.assertEqual(failure.detail["step"], "first")
 
     def test_twin_command_passes_cut_and_oom_flags(self):
         candidate = scenario()
-        self.suite.twins = {"http.test": {"twin_id": "http.test", "tls": False}}
-        endpoint = {"twin_id": "http.test", "host": "127.0.0.1", "port": 8443, "tls": False, "ca_file": ""}
+        self.suite.twins = {"redis.test": {"twin_id": "redis.test", "tls": False}}
+        endpoint = {"twin_id": "redis.test", "host": "127.0.0.1", "port": 16379, "tls": False, "ca_file": ""}
 
         @contextmanager
         def background(command, *_):
@@ -526,10 +500,10 @@ class SuiteV2Tests(unittest.TestCase):
             return observation(runner, payload)
 
         for options, trace in (({"truncate_at": 3}, {
-            "twin_id": "http.test", "ok": True, "bytes_rx": 1, "bytes_tx": 3,
+            "twin_id": "redis.test", "ok": True, "bytes_rx": 1, "bytes_tx": 3,
             "assertions": [{"ok": True, "name": "prefix_truncated", "detail": "confirmed"}],
         }), ({"oom_after": 0}, {
-            "twin_id": "http.test", "ok": True, "bytes_rx": 1, "bytes_tx": 3, "assertions": [],
+            "twin_id": "redis.test", "ok": True, "bytes_rx": 1, "bytes_tx": 3, "assertions": [],
         })):
             with self.subTest(options=options), TemporaryDirectory(dir=self.path) as directory:
                 captured, flags = [], []
@@ -547,7 +521,7 @@ class SuiteV2Tests(unittest.TestCase):
                         self.assertEqual(flags, ["--oom-fail-after", "0"])
 
     def test_oom_sweep_success_missing_audit_leak_and_crash(self):
-        candidate = scenario(fixture={"kind": "twin", "twin_id": "http.test",
+        candidate = scenario(fixture={"kind": "twin", "twin_id": "redis.test",
                                       "sweep": "oom_alloc", "sweep_points": 4})
         payload = candidate.request({}, "ns")
         baseline = observation("kova", payload)
@@ -582,7 +556,7 @@ class SuiteV2Tests(unittest.TestCase):
                 self.assertEqual(calls, list(range(attempts)))
 
     def test_oom_sweep_requires_closed_session_through_explicit_close(self):
-        candidate = scenario(fixture={"kind": "twin", "twin_id": "http.test", "sweep": "oom_alloc"})
+        candidate = scenario(fixture={"kind": "twin", "twin_id": "redis.test", "sweep": "oom_alloc"})
         request = candidate.request({}, "ns")
         baseline = observation("kova", request)
         result = v2_audit(observation("kova", request, [
@@ -628,7 +602,7 @@ class SuiteV2Tests(unittest.TestCase):
                 calls.clear()
                 starts.clear()
                 with (patch.object(self.suite, "_prepare_compose",
-                                   return_value=("http", {"host": "127.0.0.1", "port": 18080})),
+                                   return_value=("redis", {"host": "127.0.0.1", "port": 16379})),
                       patch("tck.runner_bridge.SoakRunner.start", start),
                       patch.object(self.suite, "_request", side_effect=request)):
                     failure, skipped = self.suite._scenario(candidate, ["kova"], Path(directory))
@@ -673,7 +647,7 @@ for _ in range(rounds):
         self.suite.binaries[f"kova-{candidate.protocol}"] = runner
         with (TemporaryDirectory(dir=self.path) as directory,
               patch.object(self.suite, "_prepare_compose",
-                           return_value=("http", {"host": "127.0.0.1", "port": 18080}))):
+                           return_value=("redis", {"host": "127.0.0.1", "port": 16379}))):
             directory = Path(directory)
             failure, skipped = self.suite._scenario(candidate, ["kova"], directory)
             self.assertIsNone(skipped)
@@ -712,91 +686,6 @@ for _ in range(rounds):
         self.assertEqual(len({payload["target"]["group_id"] for payload in requests}), 1)
         self.assertEqual(len({payload["target"]["topic"] for payload in requests}), 1)
 
-    def test_https_cross_talk_passes_trust_and_waits_for_graceful_exit(self):
-        candidate = scenario(tier="crosstalk", fixture={
-            "kind": "http_server", "runner": "go", "tls": True, "graceful_drain": True,
-        }, operations=[step("drain", "http.request", method="GET", path="/slow-drain")])
-        events = []
-
-        @contextmanager
-        def background(command, *_):
-            self.assertEqual(command[-4:], ["--tls-cert", str(self.path / "server.crt"),
-                                            "--tls-key", str(self.path / "server.key")])
-
-            def wait(**_):
-                events.append("server exited")
-                return 0
-            yield SimpleNamespace(wait=wait)
-
-        def request(_binary, runner, payload, _directory):
-            self.assertTrue(payload["target"]["tls"])
-            self.assertEqual(payload["target"]["ca_file"], str(self.path / "ca.pem"))
-            events.append("drained")
-            return observation(runner, payload, [{"id": "drain", "value": http_response(body="drained")}])
-
-        with (patch("tck.runner_bridge._certificates", return_value=self.path),
-              patch("tck.runner_bridge._ready", return_value={"host": "127.0.0.1", "port": 8443, "runner": "go"}),
-              patch("tck.runner_bridge._background", background),
-              patch.object(self.suite, "_request", side_effect=request)):
-            _, _, failure = self.suite._run_http(candidate, "kova", "ns", self.path)
-        self.assertIsNone(failure)
-        self.assertEqual(events, ["drained", "server exited"])
-
-    def test_https_fixture_keeps_the_final_response_alive_before_shutdown(self):
-        candidate = scenario(tier="crosstalk", fixture={"kind": "http_server", "runner": "go", "tls": True},
-                             expected=[{"id": "query", "conn_alive_after": True}])
-        events = []
-
-        @contextmanager
-        def background(command, *_):
-            self.assertEqual(command[command.index("--max-requests") + 1], "2")
-            yield SimpleNamespace(wait=lambda **_: 0)
-
-        def request(_binary, runner, payload, _directory):
-            events.append("client finished")
-            return observation(runner, payload)
-
-        def shutdown(endpoint, _timeout):
-            self.assertTrue(endpoint["tls"])
-            self.assertEqual(endpoint["port"], 8443)
-            events.append("shutdown")
-
-        with (patch("tck.runner_bridge._certificates", return_value=self.path),
-              patch("tck.runner_bridge._ready", return_value={"host": "127.0.0.1", "port": 8443, "runner": "go"}),
-              patch("tck.runner_bridge._background", background),
-              patch("tck.runner_bridge._shutdown_http", side_effect=shutdown),
-              patch.object(self.suite, "_request", side_effect=request)):
-            _, _, failure = self.suite._run_http(candidate, "kova", "ns", self.path)
-        self.assertIsNone(failure)
-        self.assertEqual(events, ["client finished", "shutdown"])
-
-    def test_kova_http_server_audit_vetoes_successful_client(self):
-        candidate = scenario(tier="crosstalk", fixture={"kind": "http_server", "runner": "kova"})
-        self.suite.capabilities["kova-http"] = {"http": {"features": ["server_runtime_audit"]}}
-        audit_path = self.path / "kova-server.audit.json"
-
-        @contextmanager
-        def background(command, *_):
-            self.assertEqual(command[command.index("--audit-file") + 1], str(audit_path))
-
-            def wait(**_):
-                audit_path.write_text(json.dumps({"supported": True, "runtime_audit": True, "fd_delta": 0,
-                                                 "live_alloc_delta": 0, "live_bytes_delta": 0, "live_handles_delta": 1}))
-                return 0
-
-            yield SimpleNamespace(wait=wait)
-
-        def request(_binary, runner, payload, _directory):
-            return observation(runner, payload)
-
-        with (patch("tck.runner_bridge._ready", return_value={"host": "127.0.0.1", "port": 8080, "runner": "kova"}),
-              patch("tck.runner_bridge._background", background),
-              patch.object(self.suite, "_request", side_effect=request)):
-            _, _, failure = self.suite._run_http(candidate, "go", "ns", self.path)
-        self.assertEqual(failure.kind, "audit_leak")
-        self.assertEqual(failure.detail["path"], "audit.live_handles_delta")
-        self.assertEqual(failure.detail["participant"], "server")
-
 
 class CertificatesTests(unittest.TestCase):
     def test_gen_certs_trusted_sans_permissions_and_reuse(self):
@@ -811,7 +700,7 @@ class CertificatesTests(unittest.TestCase):
             self.assertTrue(verified.stdout.rstrip().endswith(": OK"))
             spec = subprocess.run(["openssl", "x509", "-in", str(cert), "-noout", "-text"],
                                   check=True, capture_output=True, text=True, timeout=10).stdout
-            for name in ("localhost", "http", "pg", "redis", "mysql", "kafka", "kafka2"):
+            for name in ("localhost", "pg", "redis", "mysql", "kafka", "kafka2"):
                 self.assertRegex(spec, rf"DNS:{name}(?:,|\s)")
             self.assertIn("IP Address:127.0.0.1", spec)
             self.assertEqual(stat.S_IMODE(key.stat().st_mode), 0o600)

@@ -10,10 +10,8 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
-	"time"
 
 	"github.com/kova-pl/data/tck/runners/go/internal/contract"
-	"github.com/kova-pl/data/tck/runners/go/internal/http_oracle"
 	"github.com/kova-pl/data/tck/runners/go/internal/kafka_oracle"
 	"github.com/kova-pl/data/tck/runners/go/internal/mysql_oracle"
 	"github.com/kova-pl/data/tck/runners/go/internal/pg_oracle"
@@ -37,7 +35,6 @@ func describe() capabilities {
 	return capabilities{
 		SchemaVersion: contract.SchemaVersion, Runner: "go", Version: "0.1.0",
 		Protocols: map[string]capability{
-			"http":   {"active", []string{"http1", "keep_alive", "chunked", "head", "tls", "server_crosstalk", "ws", "sse", "tls_server"}},
 			"pg":     {"active", []string{"simple", "extended", "tx", "scram_sha256", "tls", "sentinel", "savepoint", "pipeline", "listen_notify"}},
 			"redis":  {"active", []string{"resp2", "resp3", "pipeline", "push", "binary", "tls", "sentinel", "multi_exec", "blpop", "eval", "subscribe"}},
 			"mysql":  {"active", []string{"text_protocol", "prepared_statements", "tx", "tls", "sentinel", "caching_sha2", "multi_result_set", "prepare_loop"}},
@@ -64,13 +61,6 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 	soakRounds := flags.Int("soak-rounds", 1, "sessions to execute in this process")
 	soakControl := flags.String("soak-control", "", "wait for one stdin byte before each harness-controlled round")
 	caps := flags.Bool("capabilities", false, "write runner capabilities")
-	server := flags.Bool("http-server", false, "serve the HTTP Cross-Talk routes")
-	port := flags.Int("port", 0, "listen port")
-	readyFile := flags.String("ready-file", "", "path to write the server address")
-	maxRequests := flags.Int("max-requests", 0, "exit after serving this many requests")
-	timeoutMS := flags.Int64("timeout-ms", 0, "maximum server duration in milliseconds")
-	tlsCert := flags.String("tls-cert", "", "HTTPS server certificate PEM")
-	tlsKey := flags.String("tls-key", "", "HTTPS server key PEM")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -94,18 +84,8 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 			return errors.New("invalid soak options")
 		}
 		return executeRounds(ctx, *executeFile, *outputFile, *soakRounds, *soakControl == "stdin")
-	case *server && !set["execute"] && !set["output"] && !set["capabilities"] &&
-		!set["soak-rounds"] && !set["soak-control"] && *readyFile != "" && set["port"]:
-		const maxTimeoutMS = int64((1<<63 - 1) / time.Millisecond)
-		if *port < 0 || *port > 65535 || *maxRequests < 0 || *timeoutMS < 0 || *timeoutMS > maxTimeoutMS {
-			return errors.New("invalid HTTP server port, request limit, or timeout")
-		}
-		if (*tlsCert == "") != (*tlsKey == "") {
-			return errors.New("HTTP server TLS requires both --tls-cert and --tls-key")
-		}
-		return http_oracle.Serve(ctx, *port, *readyFile, *maxRequests, time.Duration(*timeoutMS)*time.Millisecond, *tlsCert, *tlsKey)
 	default:
-		return errors.New("use --capabilities, --execute <request.json> --output <result.json> [--soak-rounds N], or --http-server --port <port> --ready-file <ready.json>")
+		return errors.New("use --capabilities, --execute <request.json> --output <result.json> [--soak-rounds N]")
 	}
 }
 
@@ -138,8 +118,6 @@ func executeSession(ctx context.Context, requestPath, outputPath string) error {
 	}
 	var session contract.Session
 	switch req.Protocol {
-	case "http":
-		session = http_oracle.New(req.Target)
 	case "pg":
 		session = pg_oracle.New(req.Target)
 	case "redis":

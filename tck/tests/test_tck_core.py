@@ -108,7 +108,6 @@ class CatalogTests(unittest.TestCase):
             self.assertTrue((sources / "runtime_abi.kova").is_file())
             for protocol in default.driver_packages:
                 self.assertIn(f"import x.{protocol}.", (sources / f"{protocol}_runner.kova").read_text())
-            self.assertFalse((sources / "http_runner.kova").exists())
             self.assertEqual((stage / "x").readlink(), ROOT.parent / "x")
 
     def test_bad_scenario_is_schema_error(self):
@@ -439,34 +438,6 @@ class DiffTests(unittest.TestCase):
         self.assertIn("c", failure.detail["expected"]["preview"])
         self.assertIn("b", failure.detail["actual"]["preview"])
 
-    def test_cross_talk_media_type_preserves_exact_differential_values(self):
-        request = {"scenario_id": "http.test.01", "protocol": "http",
-                   "steps": [{"id": "health", "op": "http.sentinel"}]}
-        value = {"kind": "http_response", "status": 200, "body": "ok", "body_b64": "b2s="}
-        expectation = [{"id": "health", "http_response": {
-            "status": 200, "body": "ok", "body_b64": "b2s=", "media_type": "text/plain",
-        }}]
-        kova, go = (observation(runner, request) for runner in ("kova", "go"))
-        kova["steps"][0]["value"] = value | {"content_type": "text/plain"}
-        go["steps"][0]["value"] = value | {"content_type": ' Text/Plain ; charset="utf-8" '}
-        for report in (kova, go):
-            self.assertIsNone(compare(request, {report["runner"]: report}, expectation))
-        failure = compare(request, {"kova": kova, "go": go}, expectation)
-        self.assertEqual(failure.detail["path"], "value.content_type")
-        invalid = {
-            "empty": "",
-            "missing parameter": "text/plain; charset=",
-            "different type": "text/html",
-            "oversized continuation": "text/plain; charset*" + "9" * 5000 + "=utf-8",
-            "nested comments": "text/plain" + "(" * 1200 + ")" * 1200,
-        }
-        for case, content_type in invalid.items():
-            with self.subTest(case=case):
-                go["steps"][0]["value"]["content_type"] = content_type
-                failure = compare(request, {"go": go}, expectation)
-                self.assertEqual(failure.detail["path"], "value.media_type")
-
-
 class FixtureTests(unittest.TestCase):
     def test_tls_twin_cleans_bridge_owned_directory_on_runner_failure(self):
         def build_stub(suite, runner, protocol):
@@ -549,7 +520,8 @@ class ExitCodeTests(unittest.TestCase):
                     self.assertLessEqual(len(compact_json(report["scenarios"][0]).encode()), PACKET_LIMIT)
 
     def test_invalid_cli_exit_three(self):
-        for arguments in (("run", "--tier", "invalid"), ("run", "--scenario", "does-not-match"),
+        for arguments in (("run", "--tier", "invalid"), ("run", "--tier", "crosstalk"),
+                          ("discover", "--protocol", "http"), ("run", "--scenario", "does-not-match"),
                           ("run", "--driver-target", "unknown")):
             with self.subTest(arguments=arguments):
                 result = cli(*arguments, "--format", "json")

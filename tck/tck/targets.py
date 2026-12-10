@@ -107,8 +107,7 @@ def resolve_target(name=None, kova=None):
         compiler = compiler_override or binding["kova"].replace("${kova_root}", str(root))
         packages = binding.get("driver_packages", {})
         if not isinstance(packages, dict) or any(
-            protocol not in PROTOCOLS
-            or protocol == "http" or package != f"x.{protocol}"
+            protocol not in PROTOCOLS or package != f"x.{protocol}"
             for protocol, package in packages.items()
         ):
             raise ValueError("invalid driver_packages binding")

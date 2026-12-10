@@ -6,7 +6,6 @@ from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import replace
 from datetime import datetime, timezone
 import fcntl
-import http.client
 import json
 import os
 from pathlib import Path
@@ -14,7 +13,6 @@ import re
 import shlex
 import shutil
 import signal
-import ssl
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -31,9 +29,9 @@ from .step_fault import KafkaProduce, MySQLCommit, PostgresCommit, RedisBLPop, r
 from .validator import SchemaError, require_json, validate
 
 COMPOSE = ["docker", "compose", "-f", str(ROOT / "docker/docker-compose.yml")]
-PORTS = {"http": 18080, "https": 18443, "pg": 15432, "redis": 16379, "redis_tls": 16380,
+PORTS = {"pg": 15432, "redis": 16379, "redis_tls": 16380,
          "mysql": 13306, "kafka": 19092}
-PROXY_PORTS = {"http": 28080, "https": 28443, "pg": 25432, "redis": 26379, "redis_tls": 26380,
+PROXY_PORTS = {"pg": 25432, "redis": 26379, "redis_tls": 26380,
                "mysql": 23306, "kafka": 29092, "kafka_fault": 39192, "kafka2_fault": 39193}
 TOXIPROXY = "http://127.0.0.1:8474"
 TLS_DIR = ROOT / "docker/tls"
@@ -204,24 +202,6 @@ def _wait(process, name, timeout=5):
         return process.wait(timeout=timeout)
     except subprocess.TimeoutExpired as exc:
         raise InfraError(f"{name} did not finish within {timeout:g} seconds") from exc
-
-
-def _shutdown_http(endpoint, timeout):
-    address = (endpoint["host"], endpoint["port"])
-    if endpoint["tls"]:
-        trust = ssl.create_default_context(cafile=endpoint["ca_file"])
-        connection = http.client.HTTPSConnection(*address, timeout=timeout, context=trust)
-    else:
-        connection = http.client.HTTPConnection(*address, timeout=timeout)
-    try:
-        connection.request("POST", "/shutdown", body=b"")
-        response = connection.getresponse()
-        if response.status != 200 or response.read(64) != b"stopping":
-            raise InfraError("HTTP server did not acknowledge shutdown")
-    except (OSError, http.client.HTTPException) as exc:
-        raise InfraError(f"HTTP server shutdown: {exc}") from exc
-    finally:
-        connection.close()
 
 
 def _toxiproxy(method, path, data=None):
@@ -643,76 +623,13 @@ class Suite:
                 raise InfraError(f"wire twin did not confirm truncation at {truncate_at} bytes")
         return request, observation, assertion
 
-    def _run_http(self, scenario, runner, namespace, directory):
-        fixture = scenario.fixture
-        server = fixture["runner"]
-        ready = directory / "ready.json"
-        timeout_ms = scenario.data.get("target", {}).get("timeout_ms", 5000)
-        operations = scenario.steps[1:-1]
-        count = len(operations)
-        drain_index = None
-        keep_alive = bool(operations) and any(
-            item["id"] == operations[-1]["id"] and item.get("conn_alive_after") is True
-            for item in scenario.expectations(namespace)
-        )
-        if fixture.get("graceful_drain"):
-            drain_index = next((index for index, step in enumerate(operations, 1)
-                                if step.get("path") == "/slow-drain"), None)
-            if drain_index is None:
-                raise InfraError("graceful drain requires a /slow-drain request")
-            # The server's request limit initiates shutdown on the slow request.
-            count = drain_index
-        elif keep_alive:
-            # Leave the final observed response untouched by the request limit.
-            count += 1
-        command = [
-            str(self.build(server, scenario.protocol)), "--http-server", "--port", "0", "--ready-file", str(ready),
-            "--max-requests", str(count), "--timeout-ms", str(timeout_ms * max(2, count)),
-        ]
-        features = self.capabilities.get(self._build_name(server, scenario.protocol), {}).get("http", {}).get("features", ())
-        audit_path = directory / f"{server}-server.audit.json" if "server_runtime_audit" in features else None
-        if audit_path is not None:
-            command += ["--audit-file", str(audit_path)]
-        tls = {}
-        if fixture.get("tls"):
-            certificates = _certificates()
-            command += ["--tls-cert", str(certificates / "server.crt"), "--tls-key", str(certificates / "server.key")]
-            tls = {"tls": True, "ca_file": str(certificates / "ca.pem")}
-        with _background(command, directory, f"{server}-server") as process:
-            endpoint = _ready(process, ready)
-            if endpoint.get("runner") != server:
-                raise InfraError("HTTP ready file reports the wrong runner")
-            request = scenario.request({key: endpoint[key] for key in ("host", "port")} | tls, namespace)
-            obs = self._request(self.build(runner, scenario.protocol), runner, request, directory)
-            assertion = None
-            if obs["status"] == "completed" and (
-                drain_index is not None or all(step["outcome"] == "ok" for step in obs["steps"])
-            ):
-                if drain_index is None and keep_alive:
-                    _shutdown_http(request["target"], timeout_ms / 1000)
-                if _wait(process, "HTTP server") != 0:
-                    raise InfraError("HTTP fixture exited unsuccessfully")
-                if drain_index is not None:
-                    drain = request["steps"][drain_index]
-                    expected = [{"id": drain["id"], "outcome": "ok", "http_response": {"status": 200, "body": "drained"}}]
-                    assertion = compare(request, {runner: obs}, expected)
-                if audit_path is not None:
-                    audit = _json_file(audit_path)
-                    if not isinstance(audit, dict):
-                        raise InfraError(f"invalid {server} HTTP server audit")
-                    if failure := check_audit(audit, require_runtime=True):
-                        assertion = replace(failure, detail={**failure.detail, "runner": server, "participant": "server"})
-            elif process.poll() not in (0, None):
-                raise InfraError(f"{server} HTTP fixture exited {process.returncode}")
-        return request, obs, assertion
-
     def _prepare_compose(self, scenario, namespace, directory):
         fixture = scenario.fixture
         service = fixture["service"]
         profile = fixture.get("profile", "all" if service in {"kafka", "mysql"} else "core")
         self._start_service(service, fixture.get("fault"), profile)
         tls = fixture.get("tls", scenario.data.get("target", {}).get("tls", False))
-        listener = {"http": "https", "redis": "redis_tls"}.get(service, service) if tls else service
+        listener = "redis_tls" if service == "redis" and tls else service
         endpoint = {"host": "127.0.0.1", "port": PORTS[listener], "tls": tls}
         if tls and not scenario.data.get("target", {}).get("ca_file"):
             endpoint["ca_file"] = str(_certificates() / "ca.pem")
@@ -868,7 +785,6 @@ class Suite:
             for name, filename in ((f"{runner}_request", "request.json"),
                                    (f"{runner}_result", f"{runner}.result.json"),
                                    (f"{runner}_trace", "twin.trace.json"),
-                                   ("kova_server_audit", "kova-server.audit.json"),
                                    (f"{runner}_observer", "go.result.post_check.json")):
                 path = runner_dir / filename
                 if path.is_file():
@@ -885,10 +801,7 @@ class Suite:
         if info and info.get("status") != "spec_ready" and "go" in runners and not info["supports_go_oracle"]:
             message = f"wire twin {scenario.fixture['twin_id']} does not support the Go oracle"
             return Failure("not_implemented", "wire_twin", {"runner": "go", "message": message}), None
-        participating = list(runners)
-        if kind == "http_server":
-            participating.append(scenario.fixture["runner"])
-        for runner in participating:
+        for runner in runners:
             if not self.check_capabilities(runner, scenario.protocol):
                 return self._unsupported(scenario, runner)
         if info and info.get("status") == "spec_ready":
@@ -975,7 +888,7 @@ class Suite:
                 runs, observer_failure = self._run_sqlite_group(scenario, runner, namespace, runner_dir, workers)
                 auxiliary = auxiliary or observer_failure
             else:
-                method = {"twin": self._run_twin, "compose": self._run_compose, "http_server": self._run_http}[kind]
+                method = {"twin": self._run_twin, "compose": self._run_compose}[kind]
                 runs = _parallel(workers, lambda worker, path: method(worker, runner, namespace, path))
             results[runner] = []
             for (worker, worker_dir), (request, observation, assertion) in zip(workers, runs):

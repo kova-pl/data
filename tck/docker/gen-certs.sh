@@ -24,7 +24,7 @@ keyUsage = critical,digitalSignature,keyEncipherment
 extendedKeyUsage = serverAuth
 subjectKeyIdentifier = hash
 authorityKeyIdentifier = keyid:always
-subjectAltName = DNS:localhost,DNS:http,DNS:pg,DNS:redis,DNS:mysql,DNS:kafka,DNS:kafka2,IP:127.0.0.1
+subjectAltName = DNS:localhost,DNS:pg,DNS:redis,DNS:mysql,DNS:kafka,DNS:kafka2,IP:127.0.0.1
 CONFIG
 
 # Keep the fixture identity and SANs stable, and generate private keys locally.

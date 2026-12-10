@@ -51,9 +51,9 @@ def truncate_at(value):
 
 
 def registry():
-    from . import http_twin, kafka_twin, mysql_twin, pg_twin, redis_twin
+    from . import kafka_twin, mysql_twin, pg_twin, redis_twin
 
-    modules = (http_twin, pg_twin, redis_twin, mysql_twin, kafka_twin)
+    modules = (pg_twin, redis_twin, mysql_twin, kafka_twin)
     return {twin.twin_id: twin for module in modules for twin in module.TWINS}
 
 
