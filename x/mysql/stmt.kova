@@ -19,6 +19,7 @@ pub struct MysqlStmt {
 impl MysqlStmt {
     pub fn param_count(self) -> i64 { return self.params }
 
+    @io
     pub fn query(self, params: Vec[MysqlParam]) -> Result[MysqlRows, MysqlError] {
         let slot = self.slot ?? { return Err(mysql_closed()) }
         let conn = try slot.acquire()
@@ -33,12 +34,14 @@ impl MysqlStmt {
         return Ok(rows)
     }
 
+    @io
     pub fn exec(self, params: Vec[MysqlParam]) -> Result[MysqlExecResult, MysqlError] {
         let rows = try self.query(params)
         defer rows.destroy()
         return Ok(rows.result)
     }
 
+    @io
     pub fn close(mut self) -> Result[void, MysqlError] {
         let slot = self.slot ?? { return Err(mysql_closed()) }
         let conn = try slot.acquire()
@@ -53,6 +56,7 @@ impl MysqlStmt {
         return Ok(void)
     }
 
+    @io
     pub fn reset(self) -> Result[void, MysqlError] {
         let slot = self.slot ?? { return Err(mysql_closed()) }
         let conn = try slot.acquire()
@@ -69,6 +73,7 @@ impl MysqlStmt {
 
     // Multiple calls append to one parameter. Its execute argument is a
     // placeholder until execution or reset consumes the uploaded bytes.
+    @io
     pub fn send_long_data(self, param_index: u16, chunk: ByteBuffer) -> Result[void, MysqlError] {
         let slot = self.slot ?? { return Err(mysql_closed()) }
         let conn = try slot.acquire()
@@ -87,7 +92,7 @@ impl MysqlStmt {
             return Err(error)
         }
         let offset = param_index as i64 / 8
-        let mask = (bits.at(offset) ?? 0) | (1 as u8 << (param_index % 8) as u8)
+        let mask = (bits.at(offset) ?? 0) | (builtin.truncate[u8](1) << builtin.truncate[u8](param_index % 8))
         bits.set(offset, mask) catch {
             conn.disconnect(false)
             return Err(mysql_protocol("invalid MySQL long data bitmap"))
@@ -152,7 +157,7 @@ fn mysql_long_data_bitmap(params: i64) -> Result[ByteBuffer, MysqlError] {
 
 fn mysql_has_long_data(bitmap: Option[ByteBuffer], param: i64) -> bool {
     let bits = bitmap ?? { return false }
-    return ((bits.at(param / 8) ?? 0) & (1 as u8 << (param % 8) as u8)) != 0
+    return ((bits.at(param / 8) ?? 0) & (builtin.truncate[u8](1) << builtin.truncate[u8](param % 8))) != 0
 }
 
 fn mysql_send_long_data(conn: MysqlConn, wire: MysqlWire, id: u32, param: u16,
@@ -185,12 +190,12 @@ fn mysql_prepare(slot: MysqlSessionSlot, conn: MysqlConn, wire: MysqlWire, sql: 
     try conn.sql(wire, 22, sql)
     let body = try conn.reply(wire)
     defer body.destroy()
-    if body.len() != 12 || body.at(0) != Some(0 as u8) || body.at(9) != Some(0 as u8) {
+    if body.len() != 12 || body.at(0) != Some(builtin.truncate[u8](0)) || body.at(9) != Some(builtin.truncate[u8](0)) {
         return Err(mysql_protocol("invalid MySQL prepare OK"))
     }
-    let id = (try mysql_uint_at(body, 1, 4)) as u32
-    let columns = (try mysql_uint_at(body, 5, 2)) as i64
-    let params = (try mysql_uint_at(body, 7, 2)) as i64
+    let id = builtin.truncate[u32](try mysql_uint_at(body, 1, 4))
+    let columns = builtin.bitcast[i64](try mysql_uint_at(body, 5, 2))
+    let params = builtin.bitcast[i64](try mysql_uint_at(body, 7, 2))
     try conn.definitions(wire, params, None)
     try conn.definitions(wire, columns, None)
     return conn.register_statement(slot, id, params, key)
@@ -212,7 +217,7 @@ fn mysql_bind(out: ByteBuffer, params: Vec[MysqlParam], long_data: Option[ByteBu
         let kind: u64 = if mysql_has_long_data(long_data, i) { 252 } else { match param {
             MysqlParam.Null => {
                 let offset = bitmap + i / 8
-                let bits = (out.at(offset) ?? 0) | (1 as u8 << (i % 8) as u8)
+                let bits = (out.at(offset) ?? 0) | (builtin.truncate[u8](1) << builtin.truncate[u8](i % 8))
                 out.set(offset, bits) catch { return Err(mysql_protocol("invalid MySQL parameter bitmap")) }
                 6
             },
@@ -244,7 +249,7 @@ fn mysql_bind_value(out: ByteBuffer, param: MysqlParam, limit: i64) -> Result[vo
     if size > limit - out.len() { return Err(mysql_limit()) }
     match param {
         MysqlParam.Null => {},
-        MysqlParam.Int(value) => { try mysql_uint(out, value as u64, 8) },
+        MysqlParam.Int(value) => { try mysql_uint(out, builtin.bitcast[u64](value), 8) },
         MysqlParam.Uint(value) => { try mysql_uint(out, value, 8) },
         MysqlParam.Float(value) => {
             let scratch = try MysqlList[u64].create(1)
@@ -257,12 +262,12 @@ fn mysql_bind_value(out: ByteBuffer, param: MysqlParam, limit: i64) -> Result[vo
             try mysql_uint(out, bits, 8)
         },
         MysqlParam.Text(text) => {
-            try mysql_lenenc(out, size as u64)
+            try mysql_lenenc(out, builtin.bitcast[u64](size))
             if size > limit - out.len() { return Err(mysql_limit()) }
             try mysql_append_text(out, text)
         },
         MysqlParam.Blob(bytes) => {
-            try mysql_lenenc(out, size as u64)
+            try mysql_lenenc(out, builtin.bitcast[u64](size))
             if size > limit - out.len() { return Err(mysql_limit()) }
             try mysql_append(out, bytes)
         },

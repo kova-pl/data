@@ -43,10 +43,10 @@ fn mysql_greeting(input: ByteBuffer) -> Result[MysqlGreeting, MysqlError] {
     let salt_start = cursor.offset
     try cursor.skip(8)
     if (try cursor.uint(1)) != 0 { return Err(mysql_protocol("invalid handshake filler")) }
-    let lower = (try cursor.uint(2)) as u32
+    let lower = builtin.truncate[u32](try cursor.uint(2))
     try cursor.skip(3) // Character set and status.
-    let capabilities = lower | (((try cursor.uint(2)) as u32) << 16)
-    let auth_size = (try cursor.uint(1)) as i64
+    let capabilities = lower | ((builtin.truncate[u32](try cursor.uint(2))) << 16)
+    let auth_size = builtin.bitcast[i64](try cursor.uint(1))
     try cursor.skip(10)
     if (capabilities & (MYSQL_PROTOCOL_41 | MYSQL_SECURE_CONNECTION)) != (MYSQL_PROTOCOL_41 | MYSQL_SECURE_CONNECTION) {
         return Err(mysql_protocol("server lacks MySQL 4.1 secure authentication"))
@@ -89,14 +89,14 @@ fn mysql_plugin(input: ByteBuffer, offset: i64, size: i64) -> Result[String, Mys
 
 fn mysql_finish_salt(salt: ByteBuffer, input: ByteBuffer, start: i64, size: i64) -> Result[void, MysqlError] {
     let end = start + size
-    let take = if input.at(end - 1) == Some(0 as u8) { end - 1 } else { end }
+    let take = if input.at(end - 1) == Some(builtin.truncate[u8](0)) { end - 1 } else { end }
     let tail = try mysql_slice(input, start, take)
     defer tail.destroy()
     return mysql_append(salt, tail)
 }
 
 fn mysql_caps(greeting: MysqlGreeting, config: MysqlConfig, tls: bool) -> Result[u32, MysqlError] {
-    let mut desired = (1 as u32) | MYSQL_PROTOCOL_41 | MYSQL_SECURE_CONNECTION | MYSQL_PLUGIN_AUTH |
+    let mut desired = (builtin.truncate[u32](1)) | MYSQL_PROTOCOL_41 | MYSQL_SECURE_CONNECTION | MYSQL_PLUGIN_AUTH |
         MYSQL_LENENC_AUTH | MYSQL_MULTI_RESULTS | MYSQL_PS_MULTI_RESULTS
     if config.database != "" {
         if (greeting.capabilities & MYSQL_CONNECT_WITH_DB) == 0 {
@@ -137,7 +137,7 @@ fn mysql_compression_capability(config: MysqlConfig, offered: u32) -> Result[u32
 
 fn mysql_login_header(out: ByteBuffer, capabilities: u32, limit: i64) -> Result[void, MysqlError] {
     try mysql_uint(out, capabilities as u64, 4)
-    try mysql_uint(out, limit as u64, 4)
+    try mysql_uint(out, builtin.bitcast[u64](limit), 4)
     try mysql_put(out, 45) // utf8mb4_general_ci.
     let mut i = 0
     while i < 23 {
@@ -196,15 +196,15 @@ fn mysql_login_body(out: ByteBuffer, greeting: MysqlGreeting, config: MysqlConfi
     defer auth.destroy()
     try mysql_scramble(auth, greeting.plugin, config.password, greeting.salt, tls)
     if (capabilities & MYSQL_LENENC_AUTH) != 0 {
-        try mysql_lenenc(out, auth.len() as u64)
+        try mysql_lenenc(out, builtin.bitcast[u64](auth.len()))
     } else {
         if auth.len() > 255 { return Err(mysql_limit()) }
-        try mysql_put(out, auth.len() as u8)
+        try mysql_put(out, builtin.truncate[u8](auth.len()))
     }
     try mysql_append(out, auth)
     if (capabilities & MYSQL_CONNECT_WITH_DB) != 0 { try mysql_cstring(out, config.database) }
     if (capabilities & MYSQL_PLUGIN_AUTH) != 0 { try mysql_cstring(out, greeting.plugin) }
-    if (capabilities & MYSQL_ZSTD_COMPRESSION) != 0 { try mysql_put(out, config.zstd_level as u8) }
+    if (capabilities & MYSQL_ZSTD_COMPRESSION) != 0 { try mysql_put(out, builtin.truncate[u8](config.zstd_level)) }
     return Ok(void)
 }
 
@@ -215,7 +215,7 @@ fn mysql_auth_switch(reader: MysqlReader, wire: MysqlWire, body: ByteBuffer, pas
     let plugin = try mysql_plugin(body, cursor.offset, size)
     try cursor.skip(size + 1)
     let last = body.len() - 1
-    let end = if cursor.remaining() > 0 && cursor.remaining() != 20 && body.at(last) == Some(0 as u8) { last } else { body.len() }
+    let end = if cursor.remaining() > 0 && cursor.remaining() != 20 && body.at(last) == Some(builtin.truncate[u8](0)) { last } else { body.len() }
     let challenge = try mysql_slice(body, cursor.offset, end)
     defer challenge.destroy()
     salt.clear()
@@ -248,11 +248,11 @@ fn mysql_full_auth(reader: MysqlReader, wire: MysqlWire, config: MysqlConfig, sa
     try reader.send(wire, request)
     let response = try reader.message(wire)
     defer response.destroy()
-    if response.at(0) == Some(255 as u8) { return Err(try mysql_server_error(response)) }
-    if response.at(0) != Some(1 as u8) || response.len() < 2 || response.len() > 4097 {
+    if response.at(0) == Some(builtin.truncate[u8](255)) { return Err(try mysql_server_error(response)) }
+    if response.at(0) != Some(builtin.truncate[u8](1)) || response.len() < 2 || response.len() > 4097 {
         return Err(mysql_auth_error("invalid MySQL RSA public key packet"))
     }
-    let end = response.len() - (if response.at(response.len() - 1) == Some(0 as u8) { 1 } else { 0 })
+    let end = response.len() - (if response.at(response.len() - 1) == Some(builtin.truncate[u8](0)) { 1 } else { 0 })
     let pem = try mysql_slice(response, 1, end)
     defer pem.destroy()
     let text = (try mysql_text_view(pem)) ?? { return Err(mysql_auth_error("invalid MySQL RSA public key text")) }

@@ -49,6 +49,7 @@ fn write_records(out: ByteBuffer, records: Vec[KafkaProduceRecord]) -> Result[vo
 }
 
 // Input records borrow their buffers. The result owns the encoded batch.
+@io
 pub fn encode_kafka_batch(records: Vec[KafkaProduceRecord], codec: KafkaCompression,
                           producer: KafkaProducerId, sequence: i32, timestamp: i64) -> Result[ByteBuffer, KafkaError] {
     return encode_batch_with_attributes(records, codec, producer, sequence, timestamp, 0)
@@ -183,7 +184,7 @@ fn read_batch(r: KafkaWireReader, records: OwnedVec[KafkaRecord], topic: String,
     let batch = try r.sub((try r.i32()) as i64)
     try batch.skip(4)
     if try batch.byte() != 2 { return Err(protocol("unsupported Kafka record batch magic")) }
-    let checksum = (try batch.i32()) as u32
+    let checksum = builtin.bitcast[u32](try batch.i32())
     if checksum != crc32c_range(batch.data, batch.offset(), batch.end) {
         return Err(protocol("Kafka record batch CRC32C mismatch"))
     }
@@ -288,10 +289,11 @@ fn read_batches(r: KafkaWireReader, records: OwnedVec[KafkaRecord], topic: Strin
 
 fn complete_batch(r: KafkaWireReader) -> Result[bool, KafkaError] {
     if r.remaining() < 12 { return Ok(false) }
-    let size = ((try int_at(r.data, r.offset() + 8, 4)) as i32) as i64
+    let size = (builtin.truncate[i32](try int_at(r.data, r.offset() + 8, 4))) as i64
     return Ok(size <= r.remaining() - 12)
 }
 
+@io
 pub fn decode_kafka_batches(input: ByteBuffer, topic: String, partition: i32, first: i64) -> Result[Vec[KafkaRecord], KafkaError] {
     let r = try KafkaWireReader.create(input)
     defer r.destroy()
@@ -400,7 +402,7 @@ fn subscription_ownership(r: KafkaWireReader, owned: OwnedVec[i32], version: i16
             i += 1
         }
     }
-    let generation = if version >= 2 { try r.i32() } else { -1 as i32 }
+    let generation = if version >= 2 { try r.i32() } else { -builtin.truncate[i32](1) }
     if version >= 3 { try r.skip_string(false, true) }
     try r.finish()
     return Ok(generation)
@@ -540,7 +542,7 @@ fn assign_topic(members: Vec[KafkaGroupMember], topic: String, metadata: KafkaMe
             assigned.sort_by(|a, b| a < b)
             try write_topic_assignment(payload, topic, assigned)
             let count = try int_at(payload, 2, 4)
-            try patch32(payload, 2, count as i64 + 1)
+            try patch32(payload, 2, builtin.bitcast[i64](count) + 1)
         }
     }
     return Ok(void)

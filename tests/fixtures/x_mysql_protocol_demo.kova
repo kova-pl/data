@@ -45,7 +45,7 @@ fn put(out: ByteBuffer, value: u8) -> void {
 }
 
 fn integer(out: ByteBuffer, value: u64, width: i64) -> void {
-    for i in 0..width { put(out, (value >> (i * 8) as u64) as u8) }
+    for i in 0..width { put(out, builtin.truncate[u8](value >> builtin.bitcast[u64](i * 8))) }
 }
 
 fn append(out: ByteBuffer, data: ByteBuffer) -> void {
@@ -63,7 +63,7 @@ fn nul(out: ByteBuffer, value: String) -> void {
 
 fn number(data: ByteBuffer, at: i64, width: i64) -> u64 {
     let mut value: u64 = 0
-    for i in 0..width { value |= ((data.at(at + i) ?? 0) as u64) << (i * 8) as u64 }
+    for i in 0..width { value |= ((data.at(at + i) ?? 0) as u64) << builtin.bitcast[u64](i * 8) }
     return value
 }
 
@@ -91,7 +91,7 @@ fn check_password(ciphertext: ByteBuffer, salt: ByteBuffer) -> Result[void, Mysq
     let em = bytes(256)
     defer em.destroy()
     try mysql_rsa_modpow(em, ciphertext, private_key)
-    assert_msg(em.at(0) == Some(0 as u8), "OAEP leading zero")
+    assert_msg(em.at(0) == Some(builtin.truncate[u8](0)), "OAEP leading zero")
     let seed = try mysql_slice(em, 1, 21)
     defer seed.destroy()
     let db = try mysql_slice(em, 21, em.len())
@@ -102,8 +102,8 @@ fn check_password(ciphertext: ByteBuffer, salt: ByteBuffer) -> Result[void, Mysq
     defer label.destroy()
     for i in 0..20 { assert_msg(db.at(i) == label.at(i), "OAEP empty label hash") }
     let delimiter = db.len() - PASSWORD.len - 2
-    for i in 20..delimiter { assert_msg(db.at(i) == Some(0 as u8), "OAEP zero padding") }
-    assert_msg(db.at(delimiter) == Some(1 as u8), "OAEP separator")
+    for i in 20..delimiter { assert_msg(db.at(i) == Some(builtin.truncate[u8](0)), "OAEP zero padding") }
+    assert_msg(db.at(delimiter) == Some(builtin.truncate[u8](1)), "OAEP separator")
     let plain = bytes(PASSWORD.len + 1)
     defer plain.destroy()
     nul(plain, PASSWORD)
@@ -167,7 +167,7 @@ fn send_all(tcp: TcpStream, data: ByteBuffer) -> Result[void, NetErr] {
 }
 
 fn inner(out: ByteBuffer, seq: u8, payload: ByteBuffer) -> void {
-    integer(out, payload.len() as u64, 3)
+    integer(out, builtin.bitcast[u64](payload.len()), 3)
     put(out, seq)
     append(out, payload)
 }
@@ -189,7 +189,7 @@ fn receive(tcp: TcpStream, seq: u8) -> Result[ByteBuffer, NetErr] {
     let header = try read_exact(tcp, 4)
     defer header.destroy()
     assert_msg(header.at(3) == Some(seq), "MySQL inner sequence")
-    return read_exact(tcp, number(header, 0, 3) as i64)
+    return read_exact(tcp, builtin.bitcast[i64](number(header, 0, 3)))
 }
 
 fn greeting(tcp: TcpStream, capabilities: u64) -> Result[void, NetErr] {
@@ -243,7 +243,7 @@ fn rsa_peer(tcp: TcpStream, mode: i64) -> Result[void, NetErr] {
     if mode == 0 {
         let request = try receive(tcp, seq)
         defer request.destroy()
-        assert_msg(request.len() == 1 && request.at(0) == Some(2 as u8), "RSA public key request")
+        assert_msg(request.len() == 1 && request.at(0) == Some(builtin.truncate[u8](2)), "RSA public key request")
         let key_packet = bytes(512)
         defer key_packet.destroy()
         put(key_packet, 1)
@@ -261,7 +261,7 @@ fn rsa_peer(tcp: TcpStream, mode: i64) -> Result[void, NetErr] {
     try send_hex(tcp, seq + 1, "00000002000000")
     let query = try receive(tcp, 0)
     defer query.destroy()
-    assert_msg(query.at(0) == Some(3 as u8), "query after RSA full authentication")
+    assert_msg(query.at(0) == Some(builtin.truncate[u8](3)), "query after RSA full authentication")
     try send_hex(tcp, 1, "01")
     try send_hex(tcp, 2, "03646566000000016e000c2d0001000000fd0000000000")
     try send_hex(tcp, 3, "fe00000200")
@@ -417,9 +417,9 @@ fn zstd_units() -> Result[void, MysqlError] {
 fn send_outer(tcp: TcpStream, seq: u8, payload: ByteBuffer, expanded: i64) -> Result[void, NetErr] {
     let header = bytes(7)
     defer header.destroy()
-    integer(header, payload.len() as u64, 3)
+    integer(header, builtin.bitcast[u64](payload.len()), 3)
     put(header, seq)
-    integer(header, expanded as u64, 3)
+    integer(header, builtin.bitcast[u64](expanded), 3)
     try send_all(tcp, header)
     return send_all(tcp, payload)
 }
@@ -436,14 +436,14 @@ fn send_outer_packet(tcp: TcpStream, outer: u8, seq: u8, value: String) -> Resul
 fn receive_outer(tcp: TcpStream, seq: u8, algorithm: MysqlCompression, compressed: bool) -> Result[ByteBuffer, NetErr] {
     let header = try read_exact(tcp, 7)
     defer header.destroy()
-    let size = number(header, 0, 3) as i64
-    let expanded = number(header, 4, 3) as i64
+    let size = builtin.bitcast[i64](number(header, 0, 3))
+    let expanded = builtin.bitcast[i64](number(header, 4, 3))
     assert_msg(header.at(3) == Some(seq), "client compressed sequence")
     assert_msg(size > 0 && (if compressed { expanded > size } else { expanded == 0 }), "client compressed frame lengths")
     let payload = try read_exact(tcp, size)
     if expanded == 0 { return Ok(payload) }
     defer payload.destroy()
-    assert_msg(if algorithm == MysqlCompression.Zlib { payload.at(0) == Some(0x78 as u8) }
+    assert_msg(if algorithm == MysqlCompression.Zlib { payload.at(0) == Some(builtin.truncate[u8](0x78)) }
         else { number(payload, 0, 4) == 0xfd2fb528 }, "client compression format")
     let inner = mysql_decompress(algorithm, payload, expanded) catch error {
         defer error.destroy()
@@ -454,7 +454,7 @@ fn receive_outer(tcp: TcpStream, seq: u8, algorithm: MysqlCompression, compresse
 }
 
 fn check_command(data: ByteBuffer, opcode: u8) -> void {
-    assert_msg(number(data, 0, 3) as i64 == data.len() - 4 && data.at(3) == Some(0 as u8) && data.at(4) == Some(opcode),
+    assert_msg(builtin.bitcast[i64](number(data, 0, 3)) == data.len() - 4 && data.at(3) == Some(builtin.truncate[u8](0)) && data.at(4) == Some(opcode),
         "compressed command inner header")
 }
 
@@ -523,11 +523,11 @@ fn normal_compressed_peer(tcp: TcpStream, algorithm: MysqlCompression) -> Result
 fn split_command_peer(tcp: TcpStream, algorithm: MysqlCompression) -> Result[void, NetErr] {
     let first = try receive_outer(tcp, 0, algorithm, true)
     defer first.destroy()
-    assert_msg(first.len() == 0xffffff && number(first, 0, 3) == 0xfffffe && first.at(3) == Some(0 as u8) &&
-        first.at(4) == Some(3 as u8), "outgoing inner packet starts in a full frame")
+    assert_msg(first.len() == 0xffffff && number(first, 0, 3) == 0xfffffe && first.at(3) == Some(builtin.truncate[u8](0)) &&
+        first.at(4) == Some(builtin.truncate[u8](3)), "outgoing inner packet starts in a full frame")
     let tail = try receive_outer(tcp, 1, algorithm, false)
     defer tail.destroy()
-    assert_msg(tail.len() == 3 && tail.at(0) == Some(42 as u8), "outgoing inner packet ends in a short frame")
+    assert_msg(tail.len() == 3 && tail.at(0) == Some(builtin.truncate[u8](42)), "outgoing inner packet ends in a short frame")
     // A MySQL 8.0 server starts the inner reply at the next frame sequence.
     return send_outer_packet(tcp, 2, 2, "00000002000000")
 }
@@ -547,8 +547,8 @@ fn grouped_rows_peer(tcp: TcpStream, algorithm: MysqlCompression) -> Result[void
         row.clear()
         put(row, 252)
         integer(row, 2997, 2)
-        for j in 0..2997 { put(row, (65 + i) as u8) }
-        inner(grouped, (4 + i) as u8, row)
+        for j in 0..2997 { put(row, builtin.truncate[u8](65 + i)) }
+        inner(grouped, builtin.truncate[u8](4 + i), row)
     }
     let encoded = mysql_compress(algorithm, grouped) catch error {
         defer error.destroy()
@@ -610,9 +610,9 @@ fn compressed_peer(tcp: TcpStream, mode: i64) -> Result[void, NetErr] {
     let negotiated: u64 = if zlib { 0x20 } else if mode == 8 { 0 } else { 0x04000000 }
     let plugin_end = 32 + 4 + 1 + 32 + 22
     assert_msg(number(login, 0, 4) == (baseline | negotiated), "compressed login capability bits")
-    assert_msg(login.at(plugin_end - 1) == Some(0 as u8), "login plugin terminator")
+    assert_msg(login.at(plugin_end - 1) == Some(builtin.truncate[u8](0)), "login plugin terminator")
     if negotiated == 0x04000000 {
-        assert_msg(login.len() == plugin_end + 1 && login.at(plugin_end) == Some(9 as u8), "zstd compression level byte")
+        assert_msg(login.len() == plugin_end + 1 && login.at(plugin_end) == Some(builtin.truncate[u8](9)), "zstd compression level byte")
     } else {
         assert_msg(login.len() == plugin_end, "login length without a zstd level")
     }
@@ -622,7 +622,7 @@ fn compressed_peer(tcp: TcpStream, mode: i64) -> Result[void, NetErr] {
     if mode == 8 {
         let ping = try receive(tcp, 0)
         defer ping.destroy()
-        assert_msg(ping.len() == 1 && ping.at(0) == Some(14 as u8), "Auto fallback to uncompressed ping")
+        assert_msg(ping.len() == 1 && ping.at(0) == Some(builtin.truncate[u8](14)), "Auto fallback to uncompressed ping")
         return send_hex(tcp, 1, "00000002000000")
     }
     let algorithm = if zlib { MysqlCompression.Zlib } else { MysqlCompression.Zstd }
@@ -659,7 +659,7 @@ fn grouped_rows_trial(client: MysqlClient) -> Result[void, MysqlError] {
         defer row.destroy()
         let data = row.get_bytes(0) ?? { return Err(mysql_protocol("missing grouped compressed cell")) }
         assert_msg(data.len() == 2997, "grouped compressed row length")
-        for j in 0..data.len() { assert_msg(data.at(j) == Some((65 + i) as u8), "grouped compressed row bytes") }
+        for j in 0..data.len() { assert_msg(data.at(j) == Some(builtin.truncate[u8](65 + i)), "grouped compressed row bytes") }
     }
     assert_msg((try stream.next_row()) == None, "grouped compressed stream EOF")
     return Ok(void)

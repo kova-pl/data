@@ -34,7 +34,7 @@ impl MysqlBits {
         for i in 0..19 { try mysql_put(lengths, 0) }
         for i in 0..codes {
             let index = (order.at(i) ?? 0) as i64
-            let width = (try self.take(3)) as u8
+            let width = builtin.truncate[u8](try self.take(3))
             lengths.set(index, width) catch { return Err(mysql_zlib_error()) }
         }
         try lit.build(lengths, 0, 19, true)
@@ -43,11 +43,11 @@ impl MysqlBits {
         while lengths.len() < total {
             let code = try self.huffman(lit)
             if code < 16 {
-                try mysql_put(lengths, code as u8)
+                try mysql_put(lengths, builtin.truncate[u8](code))
             } else {
                 let repeated = if code == 16 {
                     lengths.at(lengths.len() - 1) ?? { return Err(mysql_zlib_error()) }
-                } else { 0 as u8 }
+                } else { builtin.truncate[u8](0) }
                 let count = if code == 16 { (try self.take(2)) as i64 + 3 }
                     else if code == 17 { (try self.take(3)) as i64 + 3 }
                     else { (try self.take(7)) as i64 + 11 }
@@ -55,7 +55,7 @@ impl MysqlBits {
                 for i in 0..count { try mysql_put(lengths, repeated) }
             }
         }
-        if lengths.at(256) == Some(0 as u8) { return Err(mysql_zlib_error()) }
+        if lengths.at(256) == Some(builtin.truncate[u8](0)) { return Err(mysql_zlib_error()) }
         try lit.build(lengths, 0, literals, false)
         return dist.build(lengths, literals, distances, false)
     }
@@ -67,7 +67,7 @@ impl MysqlBits {
             if code == 256 { return Ok(void) }
             if code < 256 {
                 if out.len() == quota { return Err(mysql_limit()) }
-                try mysql_put(out, code as u8)
+                try mysql_put(out, builtin.truncate[u8](code))
             } else {
                 if code > 285 { return Err(mysql_zlib_error()) }
                 let index = code - 257
@@ -86,7 +86,7 @@ impl MysqlBits {
     fn inflate_stored(mut self, out: ByteBuffer, quota: i64) -> Result[void, MysqlError] {
         self.bit = ((self.bit + 7) / 8) * 8
         let size = (try self.take(16)) as i64
-        if (try self.take(16)) != (65535 - size) as u32 || size * 8 > self.end - self.bit { return Err(mysql_zlib_error()) }
+        if (try self.take(16)) != builtin.truncate[u32](65535 - size) || size * 8 > self.end - self.bit { return Err(mysql_zlib_error()) }
         if size > quota - out.len() { return Err(mysql_limit()) }
         try mysql_copy_range(out, self.bytes, self.bit / 8, size)
         self.bit += size * 8
@@ -119,16 +119,16 @@ impl MysqlDeflateTree {
         }
         let mut next = 16
         for bits in 1..16 {
-            if self.table.get(bits) != Some(0 as u16) {
+            if self.table.get(bits) != Some(builtin.truncate[u16](0)) {
                 for symbol in 0..count {
-                    if lengths.at(start + symbol) == Some(bits as u8) {
-                        self.table.replace(next, symbol as u16)
+                    if lengths.at(start + symbol) == Some(builtin.truncate[u8](bits)) {
+                        self.table.replace(next, builtin.truncate[u16](symbol))
                         next += 1
                     }
                 }
             }
         }
-        if unused != 0 && (alphabet || (next != 16 && !(next == 17 && self.table.get(1) == Some(1 as u16)))) {
+        if unused != 0 && (alphabet || (next != 16 && !(next == 17 && self.table.get(1) == Some(builtin.truncate[u16](1))))) {
             return Err(mysql_zlib_error())
         }
         return Ok(void)
@@ -144,7 +144,7 @@ fn mysql_deflate_fixed_bits(symbol: i64) -> i64 {
 }
 
 fn mysql_deflate_fixed(lit: MysqlDeflateTree, dist: MysqlDeflateTree, lengths: ByteBuffer) -> Result[void, MysqlError] {
-    for i in 0..288 { try mysql_put(lengths, mysql_deflate_fixed_bits(i) as u8) }
+    for i in 0..288 { try mysql_put(lengths, builtin.truncate[u8](mysql_deflate_fixed_bits(i))) }
     for i in 0..32 { try mysql_put(lengths, 5) }
     try lit.build(lengths, 0, 288, false)
     return dist.build(lengths, 288, 32, false)
@@ -232,10 +232,10 @@ struct MysqlDeflateWriter {
 
 impl MysqlDeflateWriter {
     fn put(mut self, value: u32, width: i64) -> Result[void, MysqlError] {
-        self.bits |= value << self.count as u32
+        self.bits |= value << builtin.truncate[u32](self.count)
         self.count += width
         while self.count >= 8 {
-            try mysql_put(self.out, self.bits as u8)
+            try mysql_put(self.out, builtin.truncate[u8](self.bits))
             self.bits >>= 8
             self.count -= 8
         }
@@ -256,18 +256,18 @@ impl MysqlDeflateWriter {
             else if symbol < 256 { symbol - 144 + 400 }
             else if symbol < 280 { symbol - 256 }
             else { symbol - 280 + 192 }
-        return self.huffman(code as u32, mysql_deflate_fixed_bits(symbol))
+        return self.huffman(builtin.truncate[u32](code), mysql_deflate_fixed_bits(symbol))
     }
 
     fn match_copy(mut self, length: i64, distance: i64) -> Result[void, MysqlError] {
         let mut code = 0
         while code < 28 && mysql_deflate_length(code + 1) <= length { code += 1 }
         try self.literal(code + 257)
-        try self.put((length - mysql_deflate_length(code)) as u32, mysql_deflate_length_extra(code))
+        try self.put(builtin.truncate[u32](length - mysql_deflate_length(code)), mysql_deflate_length_extra(code))
         let mut dcode = 0
         while dcode < 29 && mysql_deflate_distance(dcode + 1) <= distance { dcode += 1 }
-        try self.huffman(dcode as u32, 5)
-        return self.put((distance - mysql_deflate_distance(dcode)) as u32, mysql_deflate_distance_extra(dcode))
+        try self.huffman(builtin.truncate[u32](dcode), 5)
+        return self.put(builtin.truncate[u32](distance - mysql_deflate_distance(dcode)), mysql_deflate_distance_extra(dcode))
     }
 }
 
@@ -294,7 +294,7 @@ fn mysql_zlib_encode_into(out: ByteBuffer, input: ByteBuffer) -> Result[void, My
         if input.len() - offset >= 3 {
             let index = mysql_deflate_hash(input, offset)
             let previous = (slots.get(index) ?? 0) as i64 - 1
-            slots.replace(index, (offset + 1) as u32)
+            slots.replace(index, builtin.truncate[u32](offset + 1))
             distance = offset - previous
             if previous >= 0 && distance > 0 && distance <= 32768 {
                 while length < 258 && length < input.len() - offset &&
@@ -308,7 +308,7 @@ fn mysql_zlib_encode_into(out: ByteBuffer, input: ByteBuffer) -> Result[void, My
             let end = offset + length
             offset += 1
             while offset < end && input.len() - offset >= 3 {
-                slots.replace(mysql_deflate_hash(input, offset), (offset + 1) as u32)
+                slots.replace(mysql_deflate_hash(input, offset), builtin.truncate[u32](offset + 1))
                 offset += 1
             }
             offset = end
@@ -318,9 +318,9 @@ fn mysql_zlib_encode_into(out: ByteBuffer, input: ByteBuffer) -> Result[void, My
         }
     }
     try writer.literal(256)
-    if writer.count != 0 { try mysql_put(out, writer.bits as u8) }
+    if writer.count != 0 { try mysql_put(out, builtin.truncate[u8](writer.bits)) }
     let adler = mysql_adler32(input)
-    for i in 0..4 { try mysql_put(out, (adler >> ((3 - i) * 8) as u32) as u8) }
+    for i in 0..4 { try mysql_put(out, builtin.truncate[u8](adler >> builtin.truncate[u32]((3 - i) * 8))) }
     return Ok(void)
 }
 

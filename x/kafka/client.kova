@@ -81,7 +81,7 @@ fn parse_broker(address: String) -> Result[KafkaBroker, KafkaError] {
     let bytes = Bytes.owned_from_str(address) catch { return Err(memory()) }
     defer bytes.destroy()
     let mut separator = bytes.len() - 1
-    while separator >= 0 && bytes.at(separator) != Some(58 as u8) { separator -= 1 }
+    while separator >= 0 && bytes.at(separator) != Some(builtin.truncate[u8](58)) { separator -= 1 }
     if separator <= 0 { return Err(protocol("Kafka broker requires host:port")) }
     let mut port = 0
     for index in (separator + 1)..bytes.len() {
@@ -92,22 +92,25 @@ fn parse_broker(address: String) -> Result[KafkaBroker, KafkaError] {
         port = port * 10 + digit
     }
     if port <= 0 { return Err(protocol("invalid Kafka broker port")) }
-    let host = if bytes.at(0) == Some(91 as u8) && bytes.at(separator - 1) == Some(93 as u8) {
+    let host = if bytes.at(0) == Some(builtin.truncate[u8](91)) && bytes.at(separator - 1) == Some(builtin.truncate[u8](93)) {
         try text_at(bytes, 1, separator - 1)
     } else { try text_at(bytes, 0, separator) }
     return Ok(endpoint(host, port))
 }
 
 impl KafkaClient {
+    @io
     pub fn connect(host: String, port: i64, config: KafkaConfig) -> Result[KafkaClient, KafkaError] {
         return KafkaClient.open(host, port, config, None, "PLAIN")
     }
 
+    @io
     pub fn connect_tls(host: String, port: i64, config: KafkaConfig, tls: TlsClientConfig) -> Result[KafkaClient, KafkaError] {
         return KafkaClient.open(host, port, config, Some(tls), "PLAIN")
     }
 
     // Specify SCRAM-SHA-256 or PLAIN explicitly. The ordinary constructors use PLAIN.
+    @io
     pub fn connect_sasl(host: String, port: i64, config: KafkaConfig, tls: Option[TlsClientConfig],
                         mechanism: String) -> Result[KafkaClient, KafkaError] {
         return KafkaClient.open(host, port, config, tls, mechanism)
@@ -139,16 +142,17 @@ impl KafkaClient {
         let session = KafkaSession {
             arena: location.arena, state: state, client_id: config.client_id,
             tls: tls, user: config.sasl_user, password: config.sasl_password,
-            mechanism: mechanism, timeout: config.request_timeout_ms as i32,
+            mechanism: mechanism, timeout: builtin.truncate[i32](config.request_timeout_ms),
             idempotent: config.idempotent, compression: config.compression,
         }
         // Initialization is private until connect returns the token.
         session.refresh(None) catch error { session.destroy(); return Err(error) }
         let address = location.handle.reference.address()
-        unsafe { ptr_store[KafkaSession](address as i64, 0, session) }
+        unsafe { ptr_store[KafkaSession](builtin.lossy_to[i64](address), 0, session) }
         return Ok(KafkaClient { handle: location.handle })
     }
 
+    @io
     pub fn is_open(self) -> bool { return self.handle.valid() }
 
     fn acquire(self) -> Result[KafkaSession, KafkaError] { return self.handle.acquire() }
@@ -156,22 +160,51 @@ impl KafkaClient {
 
     // If an exchange holds the borrow, close returns and can be retried
     // when that exchange finishes.
+    @io
     pub fn close(self) -> void {
         let session = self.acquire() catch { return }
         defer self.release()
         session.destroy()
     }
 
+    @io
     pub fn api_versions(self) -> Result[Vec[KafkaApiVersion], KafkaError] {
         let session = try self.acquire()
         defer self.release()
         return session.guard(session.copy_versions())
     }
 
+    @io
     pub fn metadata(self, topics: Vec[String]) -> Result[KafkaMetadata, KafkaError] {
         let session = try self.acquire()
         defer self.release()
         return session.guard(session.metadata_impl(topics))
+    }
+
+    // Fetch metadata once on the current connection without replacing the
+    // cached broker topology or retrying the exchange.
+    @io
+    pub fn probe_metadata(self, topics: Vec[String]) -> Result[KafkaMetadata, KafkaError] {
+        let session = try self.acquire()
+        defer self.release()
+        return session.guard(session.request_metadata(Some(topics)))
+    }
+
+    // Copy the cached metadata for a known topic, refreshing when absent.
+    @io
+    pub fn metadata_for_topic(self, topic: String) -> Result[KafkaMetadata, KafkaError] {
+        let session = try self.acquire()
+        defer self.release()
+        if let Some(metadata) = session.state.get().metadata {
+            for index in 0..metadata.partitions.len() {
+                if metadata.partitions.iter_get(index).topic == topic {
+                    return session.guard(copy_metadata(metadata))
+                }
+            }
+        }
+        try session.guard(session.refresh_topic(topic))
+        let metadata = session.state.get().metadata ?? { return Err(closed()) }
+        return session.guard(copy_metadata(metadata))
     }
 }
 

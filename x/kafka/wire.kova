@@ -58,7 +58,7 @@ fn integer(out: ByteBuffer, value: i64, width: i64) -> Result[void, KafkaError] 
     let mut left = width
     while left > 0 {
         left -= 1
-        try put(out, ((value as u64) >> ((left * 8) as u64)) as u8)
+        try put(out, builtin.truncate[u8]((builtin.bitcast[u64](value)) >> (builtin.bitcast[u64](left * 8))))
     }
     return Ok(void)
 }
@@ -66,7 +66,7 @@ fn integer(out: ByteBuffer, value: i64, width: i64) -> Result[void, KafkaError] 
 fn patch32(out: ByteBuffer, offset: i64, value: i64) -> Result[void, KafkaError] {
     let mut i = 0
     while i < 4 {
-        out.set(offset + i, ((value as u64) >> ((24 - i * 8) as u64)) as u8) catch {
+        out.set(offset + i, builtin.truncate[u8]((builtin.bitcast[u64](value)) >> (builtin.bitcast[u64](24 - i * 8)))) catch {
             return Err(protocol("invalid Kafka integer patch"))
         }
         i += 1
@@ -76,25 +76,25 @@ fn patch32(out: ByteBuffer, offset: i64, value: i64) -> Result[void, KafkaError]
 
 fn uvar(out: ByteBuffer, mut value: u64) -> Result[void, KafkaError] {
     while value >= 128 {
-        try put(out, ((value & 127) | 128) as u8)
+        try put(out, builtin.truncate[u8]((value & 127) | 128))
         value >>= 7
     }
-    return put(out, value as u8)
+    return put(out, builtin.truncate[u8](value))
 }
 
 fn svar(out: ByteBuffer, value: i64) -> Result[void, KafkaError] {
-    return uvar(out, ((value as u64) << 1) ^ ((value >> 63) as u64))
+    return uvar(out, ((builtin.bitcast[u64](value)) << 1) ^ (builtin.bitcast[u64](value >> 63)))
 }
 
 fn array_size(out: ByteBuffer, size: i64, compact: bool) -> Result[void, KafkaError] {
-    if compact { return uvar(out, (size + 1) as u64) }
+    if compact { return uvar(out, builtin.bitcast[u64](size + 1)) }
     return integer(out, size, 4)
 }
 
 fn string(out: ByteBuffer, value: String, compact: bool) -> Result[void, KafkaError] {
     let size = byte_len(value)
     if size > 32767 { return Err(limit()) }
-    if compact { try uvar(out, (size + 1) as u64) } else { try integer(out, size, 2) }
+    if compact { try uvar(out, builtin.bitcast[u64](size + 1)) } else { try integer(out, size, 2) }
     return append_text(out, value)
 }
 
@@ -147,7 +147,7 @@ fn finish_name(bytes: ByteBuffer) -> Result[String, KafkaError] {
     let first = advance(data(bytes), 8, bytes)
     let length = bytes.len() - 9
     if bytes.index_of_byte(0, 8) != Some(bytes.len() - 1) ||
-       !unsafe { keel_utf8_validate(first, length as usize) } {
+       !unsafe { keel_utf8_validate(first, builtin.lossy_to[usize](length)) } {
         bytes.destroy()
         return Err(protocol("invalid Kafka UTF-8 string"))
     }
@@ -189,7 +189,7 @@ impl KafkaClientHandle {
 
     fn acquire(self) -> Result[KafkaSession, KafkaError] {
         if self.reference.try_borrow_write() {
-            return Ok(unsafe { ptr_load[KafkaSession](self.reference.address() as i64, 0) })
+            return Ok(unsafe { ptr_load[KafkaSession](builtin.lossy_to[i64](self.reference.address()), 0) })
         }
         if self.valid() {
             return Err(kafka_error(KafkaErrorKind.Busy, "Kafka session is busy"))
@@ -283,10 +283,10 @@ impl KafkaWireReader {
         return int_at(self.data, start, width)
     }
 
-    fn byte(self) -> Result[u8, KafkaError] { return Ok((try self.uint(1)) as u8) }
-    fn i16(self) -> Result[i16, KafkaError] { return Ok((try self.uint(2)) as i16) }
-    fn i32(self) -> Result[i32, KafkaError] { return Ok((try self.uint(4)) as i32) }
-    fn i64(self) -> Result[i64, KafkaError] { return Ok((try self.uint(8)) as i64) }
+    fn byte(self) -> Result[u8, KafkaError] { return Ok(builtin.truncate[u8](try self.uint(1))) }
+    fn i16(self) -> Result[i16, KafkaError] { return Ok(builtin.truncate[i16](try self.uint(2))) }
+    fn i32(self) -> Result[i32, KafkaError] { return Ok(builtin.truncate[i32](try self.uint(4))) }
+    fn i64(self) -> Result[i64, KafkaError] { return Ok(builtin.bitcast[i64](try self.uint(8))) }
 
     fn var(self, bits: i64) -> Result[u64, KafkaError] {
         let mut shift = 0
@@ -294,10 +294,10 @@ impl KafkaWireReader {
         while shift < bits {
             let byte = try self.byte()
             let payload = (byte & 127) as u64
-            if bits - shift < 7 && payload >= ((1 as u64) << ((bits - shift) as u64)) {
+            if bits - shift < 7 && payload >= ((builtin.bitcast[u64](1)) << (builtin.bitcast[u64](bits - shift))) {
                 return Err(protocol("Kafka varint overflow"))
             }
-            value |= payload << (shift as u64)
+            value |= payload << (builtin.bitcast[u64](shift))
             if byte < 128 { return Ok(value) }
             shift += 7
         }
@@ -306,11 +306,11 @@ impl KafkaWireReader {
 
     fn signed(self, bits: i64) -> Result[i64, KafkaError] {
         let value = try self.var(bits)
-        return Ok(((value >> 1) as i64) ^ -(value as i64 & 1))
+        return Ok((builtin.bitcast[i64](value >> 1)) ^ -(builtin.bitcast[i64](value) & 1))
     }
 
     fn size(self, compact: bool, width: i64) -> Result[i64, KafkaError] {
-        if compact { return Ok((try self.var(32)) as i64 - 1) }
+        if compact { return Ok(builtin.bitcast[i64](try self.var(32)) - 1) }
         if width == 2 { return Ok((try self.i16()) as i64) }
         return Ok((try self.i32()) as i64)
     }
@@ -352,15 +352,15 @@ impl KafkaWireReader {
 
     fn tags(self, compact: bool) -> Result[void, KafkaError] {
         if !compact { return Ok(void) }
-        let count = (try self.var(32)) as i64
+        let count = builtin.bitcast[i64](try self.var(32))
         if count > self.remaining() / 2 { return Err(protocol("invalid Kafka tag count")) }
         let mut previous = -1
         let mut i = 0
         while i < count {
-            let tag = (try self.var(32)) as i64
+            let tag = builtin.bitcast[i64](try self.var(32))
             if tag <= previous { return Err(protocol("unordered Kafka tags")) }
             previous = tag
-            try self.skip((try self.var(32)) as i64)
+            try self.skip(builtin.bitcast[i64](try self.var(32)))
             i += 1
         }
         return Ok(void)
@@ -465,7 +465,7 @@ impl KafkaWire {
 
     fn response(self, correlation: i32) -> Result[ByteBuffer, KafkaError] {
         let body = try self.response_frame()
-        if ((try int_at(body, 0, 4)) as i32) != correlation {
+        if (builtin.truncate[i32](try int_at(body, 0, 4))) != correlation {
             body.destroy()
             return Err(protocol("Kafka response correlation mismatch"))
         }
@@ -475,7 +475,7 @@ impl KafkaWire {
     fn response_frame(self) -> Result[ByteBuffer, KafkaError] {
         let prefix = try self.exact(4)
         defer prefix.destroy()
-        let size = ((try int_at(prefix, 0, 4)) as i32) as i64
+        let size = (builtin.truncate[i32](try int_at(prefix, 0, 4))) as i64
         if size < 4 { return Err(protocol("invalid Kafka response length")) }
         if size > kafka_max_frame() { return Err(limit()) }
         return self.exact(size)
@@ -523,7 +523,7 @@ fn read_metadata_rest(r: KafkaWireReader, version: i16, brokers: OwnedVec[KafkaB
         i += 1
     }
     if version >= 2 { try r.skip_string(compact, true) }
-    let controller = if version >= 1 { try r.i32() } else { -1 as i32 }
+    let controller = if version >= 1 { try r.i32() } else { -builtin.truncate[i32](1) }
     let partitions = try OwnedVec[KafkaPartition].create(0)
     read_topics(r, version, partitions) catch error {
         destroy_partitions(partitions.items)
@@ -568,7 +568,7 @@ fn read_topics(r: KafkaWireReader, version: i16, partitions: OwnedVec[KafkaParti
             let code = try r.i16()
             let partition = try r.i32()
             let leader = try r.i32()
-            let epoch = if version >= 7 { try r.i32() } else { -1 as i32 }
+            let epoch = if version >= 7 { try r.i32() } else { -builtin.truncate[i32](1) }
             try r.skip(4 * (try r.count(compact, false)))
             try r.skip(4 * (try r.count(compact, false)))
             if version >= 5 { try r.skip(4 * (try r.count(compact, false))) }

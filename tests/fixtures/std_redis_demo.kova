@@ -268,15 +268,16 @@ fn pipeline_test(client: RedisClient) -> Result[void, RedisErr] {
     return Ok(void)
 }
 
-fn scoped_get_bytes(client: RedisClient) -> Option[ByteBuffer] {
+fn check_scoped_get_bytes(client: RedisClient, expected: ByteBuffer) -> Result[void, RedisErr] {
     let arena = ArenaMgr.create(65536)
     defer arena.destroy()
-    return with (mem: arena) {
-        client.get_bytes("bin") catch {
-            fail("scoped binary GET")
-            None
-        }
+    with (mem: arena) {
+        let received = (try client.get_bytes("bin")) ?? { return Err(RedisErr.Protocol) }
+        defer received.destroy()
+        require("binary reply is heap-owned", !received.is_arena_backed())
+        require("binary round trip", received.eq(expected))
     }
+    return Ok(void)
 }
 
 fn reject_pipeline_subscriptions(client: RedisClient) -> Result[void, RedisErr] {
@@ -325,13 +326,7 @@ fn client_test(port: i64) -> Result[void, RedisErr] {
     try client.set_bytes("bin", data)
     let mut reads = 0
     while reads < 2 {
-        let received = scoped_get_bytes(client) ?? {
-            fail("missing binary GET")
-            return Err(RedisErr.Protocol)
-        }
-        require("binary reply is heap-owned", !received.is_arena_backed())
-        require("binary round trip after arena teardown", received.eq(data))
-        received.destroy()
+        try check_scoped_get_bytes(client, data)
         reads += 1
     }
     require("binary value rejected as text", match client.get("bin") {

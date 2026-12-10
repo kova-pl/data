@@ -74,7 +74,7 @@ impl MysqlSessionSlot {
     fn release(self) -> void { self.reference.end_borrow_write() }
 
     // Only the unpublished owner or a caller holding the borrow may load.
-    fn load(self) -> MysqlConn { return unsafe { ptr_load[MysqlConn](self.reference.address() as i64, 0) } }
+    fn load(self) -> MysqlConn { return unsafe { ptr_load[MysqlConn](builtin.lossy_to[i64](self.reference.address()), 0) } }
 }
 
 // Client and statement copies share a generation. Close invalidates all of
@@ -91,7 +91,7 @@ fn mysql_connection(tcp: TcpStream, limit: i64) -> Result[MysqlSessionSlot, Mysq
         arena.destroy()
         return Err(mysql_memory())
     }
-    let address = reference.address() as i64
+    let address = builtin.lossy_to[i64](reference.address())
     with (mem: arena) {
         let session = MysqlSession {
             wire: Some(MysqlWire.Tcp(tcp)), status: 0, statements: None, stmt_clock: 0, stream: None,
@@ -124,10 +124,12 @@ impl MysqlClient {
         return client
     }
 
+    @io
     pub fn connect(host: String, port: i64, config: MysqlConfig) -> Result[MysqlClient, MysqlError] {
         return MysqlClient.open(host, port, config, None)
     }
 
+    @io
     pub fn connect_tls(host: String, port: i64, config: MysqlConfig, tls_cfg: TlsClientConfig) -> Result[MysqlClient, MysqlError] {
         return MysqlClient.open(host, port, config, Some(tls_cfg))
     }
@@ -149,11 +151,13 @@ impl MysqlClient {
         return Ok(MysqlClient { slot: Some(slot), observer: None, observed_wait_ns: None })
     }
 
+    @io
     pub fn is_open(self) -> bool {
         let slot = self.slot ?? { return false }
         return slot.reference.is_valid()
     }
 
+    @io
     pub fn transaction_status(self) -> MysqlTxStatus {
         let slot = self.slot ?? { return MysqlTxStatus.Closed }
         let conn = slot.acquire() catch error {
@@ -164,6 +168,7 @@ impl MysqlClient {
         return if (session.status & MYSQL_IN_TRANS) != 0 { MysqlTxStatus.InTransaction } else { MysqlTxStatus.Idle }
     }
 
+    @io
     pub fn close(mut self) -> Result[void, MysqlError] {
         let slot = self.slot ?? { return Ok(void) }
         let conn = slot.acquire() catch error {
@@ -177,6 +182,7 @@ impl MysqlClient {
         return Ok(void)
     }
 
+    @io
     pub fn query(self, sql: String) -> Result[MysqlRows, MysqlError] {
         if let Some(observer) = self.observer {
             let start = observer.start("mysql", "query", sql, 0, self.observed_wait_ns)
@@ -200,6 +206,7 @@ impl MysqlClient {
 
     // TIMESTAMP values follow the MySQL session time zone. This helper sets
     // the server's offset and records it for typed scans.
+    @io
     pub fn set_time_zone_offset(self, offset_seconds: i32) -> Result[void, MysqlError] {
         if !mysql_valid_time_zone(offset_seconds) {
             return Err(mysql_protocol("MySQL time zone must be a whole-minute offset from -13:59 to +14:00"))
@@ -215,11 +222,13 @@ impl MysqlClient {
         return Ok(void)
     }
 
+    @io
     pub fn with_time_zone_offset(self, offset_seconds: i32) -> Result[MysqlClient, MysqlError] {
         try self.set_time_zone_offset(offset_seconds)
         return Ok(self)
     }
 
+    @io
     pub fn time_zone_offset(self) -> Result[i32, MysqlError] {
         let slot = self.slot ?? { return Err(mysql_closed()) }
         let conn = try slot.acquire()
@@ -230,6 +239,7 @@ impl MysqlClient {
         return Ok(offset)
     }
 
+    @io
     pub fn exec(self, sql: String) -> Result[MysqlExecResult, MysqlError] {
         if let Some(observer) = self.observer {
             let start = observer.start("mysql", "exec", sql, 0, self.observed_wait_ns)
@@ -245,6 +255,7 @@ impl MysqlClient {
         return Ok(rows.result)
     }
 
+    @io
     pub fn multi_query(self, sql: String) -> Result[MysqlMultiResult, MysqlError] {
         if let Some(observer) = self.observer {
             let start = observer.start("mysql", "multi_query", sql, 0, self.observed_wait_ns)
@@ -266,16 +277,19 @@ impl MysqlClient {
         return Ok(sets)
     }
 
+    @io
     pub fn begin(self) -> Result[void, MysqlError] {
         let _result = try self.exec("BEGIN")
         return Ok(void)
     }
 
+    @io
     pub fn commit(self) -> Result[void, MysqlError] {
         let _result = try self.exec("COMMIT")
         return Ok(void)
     }
 
+    @io
     pub fn rollback(self) -> Result[void, MysqlError] {
         let _result = try self.exec("ROLLBACK")
         return Ok(void)
@@ -283,6 +297,7 @@ impl MysqlClient {
 }
 
 impl MysqlClient {
+    @io
     pub fn prepare(self, sql: String) -> Result[MysqlStmt, MysqlError] {
         let slot = self.slot ?? { return Err(mysql_closed()) }
         let conn = try slot.acquire()
@@ -298,7 +313,7 @@ impl MysqlClient {
 
 fn mysql_hook_affected(rows: u64) -> Option[i64] {
     if rows > 9223372036854775807 { return None }
-    return Some(rows as i64)
+    return Some(builtin.bitcast[i64](rows))
 }
 
 fn mysql_hook_error(error: MysqlError) -> SqlHookError {
@@ -427,7 +442,7 @@ impl MysqlConn {
 
     fn reply(self, wire: MysqlWire) -> Result[ByteBuffer, MysqlError] {
         let body = try self.reader.message(wire)
-        if body.at(0) == Some(255 as u8) {
+        if body.at(0) == Some(builtin.truncate[u8](255)) {
             defer body.destroy()
             return Err(try mysql_server_error(body))
         }
@@ -483,7 +498,7 @@ impl MysqlConn {
     fn result_header(self, wire: MysqlWire) -> Result[MysqlResultHeader, MysqlError] {
         let body = try self.reply(wire)
         defer body.destroy()
-        if body.at(0) == Some(0 as u8) {
+        if body.at(0) == Some(builtin.truncate[u8](0)) {
             let ok = try mysql_read_ok(body)
             self.status(ok.status)
             return Ok(MysqlResultHeader.Done(ok.result))
@@ -492,7 +507,7 @@ impl MysqlConn {
         let count = try cursor.lenenc()
         if count == 0 || cursor.remaining() != 0 { return Err(mysql_protocol("invalid MySQL column count")) }
         if count > 4096 { return Err(mysql_limit()) }
-        return Ok(MysqlResultHeader.Columns(count as i64))
+        return Ok(MysqlResultHeader.Columns(builtin.bitcast[i64](count)))
     }
 
     fn result_set(self, wire: MysqlWire, binary: bool) -> Result[MysqlRows, MysqlError] {
@@ -574,11 +589,11 @@ fn mysql_column(body: ByteBuffer) -> Result[MysqlColumn, MysqlError] {
     try cursor.skip(original_size)
     let fixed_size = try cursor.length()
     if fixed_size != 12 { return Err(mysql_protocol("invalid MySQL column definition")) }
-    let charset = (try cursor.uint(2)) as u16
+    let charset = builtin.truncate[u16](try cursor.uint(2))
     try cursor.skip(4)
-    let field_type = (try cursor.uint(1)) as u8
-    let flags = (try cursor.uint(2)) as u16
-    let decimals = (try cursor.uint(1)) as u8
+    let field_type = builtin.truncate[u8](try cursor.uint(1))
+    let flags = builtin.truncate[u16](try cursor.uint(2))
+    let decimals = builtin.truncate[u8](try cursor.uint(1))
     try cursor.skip(2)
     if cursor.remaining() != 0 { return Err(mysql_protocol("trailing bytes in MySQL column definition")) }
     return Ok(MysqlColumn {
@@ -601,7 +616,7 @@ fn mysql_text_row(body: ByteBuffer, count: i64, cells: MysqlList[Option[MysqlVal
     let mut cursor = MysqlCursor.start(body)
     let mut i = 0
     while i < count {
-        let cell: Option[ByteBuffer] = if cursor.peek() == Some(251 as u8) {
+        let cell: Option[ByteBuffer] = if cursor.peek() == Some(builtin.truncate[u8](251)) {
             try cursor.skip(1)
             None
         } else {

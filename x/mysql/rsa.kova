@@ -107,7 +107,7 @@ fn mysql_rsa_der(data: ByteString, spki: bool) -> Result[MysqlRsaKey, MysqlError
         (size == 128 && (data.at(modulus.offset) ?? 0) < 128) ||
         ((data.at(modulus.end - 1) ?? 0) & 1) == 0 ||
         ((data.at(exponent.end - 1) ?? 0) & 1) == 0 ||
-        (e_size == 1 && data.at(exponent.offset) == Some(1 as u8)) || e_size > size {
+        (e_size == 1 && data.at(exponent.offset) == Some(builtin.truncate[u8](1))) || e_size > size {
         return Err(mysql_rsa_key_error())
     }
     if e_size == size {
@@ -130,8 +130,8 @@ fn mysql_rsa_pem(pem: String, base64: ByteBuffer) -> Result[MysqlRsaKey, MysqlEr
     let end = if spki { "-----END PUBLIC KEY-----" } else { "-----END RSA PUBLIC KEY-----" }
     if !mysql_pem_at(raw, pos, begin) { return Err(mysql_rsa_key_error()) }
     pos += begin.len
-    if raw.at(pos) != Some(10 as u8) && raw.at(pos) != Some(13 as u8) { return Err(mysql_rsa_key_error()) }
-    while pos < raw.len() && raw.at(pos) != Some(45 as u8) {
+    if raw.at(pos) != Some(builtin.truncate[u8](10)) && raw.at(pos) != Some(builtin.truncate[u8](13)) { return Err(mysql_rsa_key_error()) }
+    while pos < raw.len() && raw.at(pos) != Some(builtin.truncate[u8](45)) {
         let byte = raw.at(pos) ?? 0
         if !mysql_pem_space(byte) { try mysql_put(base64, byte) }
         pos += 1
@@ -154,7 +154,7 @@ fn mysql_oaep_mask(target: ByteBuffer, source: ByteBuffer) -> Result[void, Mysql
     let mut pos = 0
     while pos < target.len() {
         block.set_len(source.len())
-        try mysql_hash_word(block, (pos / 20) as u32)
+        try mysql_hash_word(block, builtin.truncate[u32](pos / 20))
         let digest = try mysql_digest(block, false)
         defer digest.destroy()
         let count = if target.len() - pos < 20 { target.len() - pos } else { 20 }
@@ -219,7 +219,7 @@ impl MysqlMontgomery {
         for j in 0..self.width {
             let left = number.get(j) as u64
             let right = self.modulus.get(j) as u64 + borrow
-            number.set(j, left.wrapping_sub(right) as u32)
+            number.set(j, builtin.truncate[u32](left.wrapping_sub(right)))
             borrow = if left < right { 1 } else { 0 }
         }
     }
@@ -245,7 +245,7 @@ impl MysqlMontgomery {
             let mut carry: u64 = 0
             for j in 0..width {
                 let sum = limb * right.get(j) as u64 + t.get(j) as u64 + carry
-                t.set(j, sum as u32)
+                t.set(j, builtin.truncate[u32](sum))
                 carry = sum >> 32
             }
             let top = t.get(width) as u64 + carry
@@ -253,12 +253,12 @@ impl MysqlMontgomery {
             carry = (scale * self.modulus.get(0) as u64 + t.get(0) as u64) >> 32
             for j in 1..width {
                 let sum = scale * self.modulus.get(j) as u64 + t.get(j) as u64 + carry
-                t.set(j - 1, sum as u32)
+                t.set(j - 1, builtin.truncate[u32](sum))
                 carry = sum >> 32
             }
             let high = top + carry
-            t.set(width - 1, high as u32)
-            t.set(width, (high >> 32) as u32)
+            t.set(width - 1, builtin.truncate[u32](high))
+            t.set(width, builtin.truncate[u32](high >> 32))
         }
         for i in 0..width { out.set(i, t.get(i)) }
         self.reduce(out, t.get(width))
@@ -287,14 +287,14 @@ fn mysql_rsa_modpow(out: ByteBuffer, input: ByteBuffer, key: MysqlRsaKey) -> Res
     one.set(0, 1)
     power.set(0, 1)
     for i in 0..size {
-        let shift = ((i % 4) * 8) as u32
+        let shift = builtin.truncate[u32]((i % 4) * 8)
         modulus.set(i / 4, modulus.get(i / 4) | ((n.data.at(n.end - i - 1) ?? 0) as u32 << shift))
         base.set(i / 4, base.get(i / 4) | ((input.at(size - i - 1) ?? 0) as u32 << shift))
     }
     let low = modulus.get(0)
     let mut inverse: u32 = 1
-    for i in 0..5 { inverse = inverse.wrapping_mul((2 as u32).wrapping_sub(low.wrapping_mul(inverse))) }
-    let mont = MysqlMontgomery { modulus: modulus, width: width, factor: (0 as u32).wrapping_sub(inverse), scratch: scratch }
+    for i in 0..5 { inverse = inverse.wrapping_mul((builtin.truncate[u32](2)).wrapping_sub(low.wrapping_mul(inverse))) }
+    let mont = MysqlMontgomery { modulus: modulus, width: width, factor: (builtin.truncate[u32](0)).wrapping_sub(inverse), scratch: scratch }
     for i in 0..(width * 32) {
         mont.double(base)
         mont.double(power)
@@ -303,13 +303,13 @@ fn mysql_rsa_modpow(out: ByteBuffer, input: ByteBuffer, key: MysqlRsaKey) -> Res
         let byte = e.data.at(i) ?? 0
         for bit in 0..8 {
             mont.mul(power, power, power)
-            if ((byte >> (7 - bit) as u8) & 1) != 0 { mont.mul(power, power, base) }
+            if ((byte >> builtin.truncate[u8](7 - bit)) & 1) != 0 { mont.mul(power, power, base) }
         }
     }
     mont.mul(power, power, one)
     for i in 0..size {
         let index = size - i - 1
-        try mysql_put(out, (power.get(index / 4) >> ((index % 4) * 8) as u32) as u8)
+        try mysql_put(out, builtin.truncate[u8](power.get(index / 4) >> builtin.truncate[u32]((index % 4) * 8)))
     }
     return Ok(void)
 }

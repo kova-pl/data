@@ -42,12 +42,14 @@ fn send_produce(request: ProduceRequest) -> Result[void, KafkaError] {
 }
 
 impl KafkaClient {
+    @io
     pub fn init_producer_id(self) -> Result[KafkaProducerId, KafkaError] {
         let session = try self.acquire()
         defer self.release()
         return session.guard(session.ensure_producer())
     }
 
+    @io
     pub fn produce(self, records: Vec[KafkaProduceRecord], codec: KafkaCompression) -> Result[Vec[KafkaProduceResult], KafkaError] {
         let session = try self.acquire()
         defer self.release()
@@ -55,18 +57,32 @@ impl KafkaClient {
     }
 
     // Keep producer identity and acknowledgements, with one delivery attempt.
+    @io
     pub fn produce_once(self, records: Vec[KafkaProduceRecord], codec: KafkaCompression) -> Result[Vec[KafkaProduceResult], KafkaError] {
         let session = try self.acquire()
         defer self.release()
         return session.guard(session.produce_impl(records, codec, false))
     }
 
+    // Override delivery options for this batch while keeping the client's
+    // producer identity and partition sequences.
+    @io
+    pub fn produce_with(self, records: Vec[KafkaProduceRecord], codec: KafkaCompression,
+                        idempotent: bool, recover: bool) -> Result[Vec[KafkaProduceResult], KafkaError] {
+        let mut session = try self.acquire()
+        defer self.release()
+        session.idempotent = idempotent
+        return session.guard(session.produce_impl(records, codec, recover))
+    }
+
+    @io
     pub fn produce_default(self, records: Vec[KafkaProduceRecord]) -> Result[Vec[KafkaProduceResult], KafkaError] {
         let session = try self.acquire()
         defer self.release()
         return session.guard(session.produce_impl(records, session.compression, true))
     }
 
+    @io
     pub fn fetch(self, topic: String, partition: i32, offset: i64, max_bytes: i64,
                  max_wait_ms: i64) -> Result[Vec[KafkaRecord], KafkaError] {
         let result = try self.fetch_with_offset(topic, partition, offset, max_bytes, max_wait_ms)
@@ -74,6 +90,7 @@ impl KafkaClient {
     }
 
     // next_offset includes control batches and advances only through complete batches.
+    @io
     pub fn fetch_with_offset(self, topic: String, partition: i32, offset: i64, max_bytes: i64,
                              max_wait_ms: i64) -> Result[KafkaFetchResult, KafkaError] {
         let session = try self.acquire()
@@ -81,6 +98,7 @@ impl KafkaClient {
         return session.guard(session.fetch_retry(topic, partition, offset, max_bytes, max_wait_ms))
     }
 
+    @io
     pub fn list_offsets(self, topic: String, partition: i32, timestamp: i64) -> Result[KafkaOffset, KafkaError] {
         let session = try self.acquire()
         defer self.release()
@@ -157,7 +175,7 @@ impl KafkaSession {
             let entry = seqs.items.iter_get(i)
             if entry.topic == batch.topic && entry.partition == batch.partition {
                 let next = (batch.sequence as i64 + batch.count) % 2147483648
-                let _stored = seqs.items.set(i, PartitionSequence { topic: entry.topic, partition: entry.partition, next: next as i32 })
+                let _stored = seqs.items.set(i, PartitionSequence { topic: entry.topic, partition: entry.partition, next: builtin.truncate[i32](next) })
                 return
             }
             i += 1
@@ -168,7 +186,7 @@ impl KafkaSession {
         let batches = try OwnedVec[PendingBatch].create(0)
         defer destroy_pending(batches.items)
         if records.is_empty() { return Ok((try OwnedVec[KafkaProduceResult].create(0)).items) }
-        let min_version = if codec == KafkaCompression.Zstd { 7 as i16 } else { 3 as i16 }
+        let min_version = if codec == KafkaCompression.Zstd { builtin.truncate[i16](7) } else { builtin.truncate[i16](3) }
         let producer = if self.idempotent { try self.ensure_producer() } else { KafkaProducerId { id: -1, epoch: -1 } }
         try self.make_batches(records, batches, producer, codec)
         let results = try OwnedVec[KafkaProduceResult].create(batches.items.len())
@@ -219,7 +237,7 @@ impl KafkaSession {
             if candidate.topic == record.topic && candidate.partition == record.partition { try group.push(candidate) }
         }
         let leader = try self.leader(record.topic, record.partition)
-        let sequence = if self.idempotent { try self.sequence(record.topic, record.partition) } else { -1 as i32 }
+        let sequence = if self.idempotent { try self.sequence(record.topic, record.partition) } else { -builtin.truncate[i32](1) }
         let batch = try encode_kafka_batch(group.items, codec, producer, sequence, timestamp)
         let target = leader.copy() catch error { batch.destroy(); return Err(error) }
         return Ok(PendingBatch {
@@ -326,7 +344,7 @@ impl KafkaSession {
             let mut batch = batches.iter_get(index)
             let accepted = code == 0 || (self.idempotent && code == 46)
             batch.result = Some(KafkaProduceResult {
-                topic: batch.topic, partition: partition, offset: offset, error_code: if accepted { 0 as i16 } else { code },
+                topic: batch.topic, partition: partition, offset: offset, error_code: if accepted { builtin.truncate[i16](0) } else { code },
             })
             let _stored = batches.set(index, batch)
             if accepted { self.advance_sequence(batch) }
