@@ -230,10 +230,16 @@ fn set_test_db_fault(audit: Vec[TestDbAudit], fault: TestDbFault) {
     let _ = audit.set(0, state)
 }
 
-fn implicit_rollback(pool: DbPool, query: SqlQuery) -> Result[void, DbErr] {
+const ORDER_CUSTOMER: String = "O'Reilly; DROP TABLE orders; --"
+
+fn insert_order(txn: DbTx) -> Result[i64, DbErr] {
+    return txn.exec(sql"INSERT INTO orders VALUES ({ORDER_CUSTOMER}, {7})")
+}
+
+fn implicit_rollback(pool: DbPool) -> Result[void, DbErr] {
     let txn = try DbTx.begin(pool)
     defer txn.close()
-    require("uncommitted operation runs", (try txn.exec(query)) == 1)
+    require("uncommitted operation runs", (try insert_order(txn)) == 1)
     return Ok(void)
 }
 
@@ -315,9 +321,8 @@ fn test_sql() -> Result[void, DbErr] {
         Ok(_) => false,
     })
     try other.destroy()
-    let input = "O'Reilly; DROP TABLE orders; --"
-    let query = sql"INSERT INTO orders VALUES ({input}, {7})"
-    require("a manually leased connection can execute", (try pool.exec(reused, query)) == 1)
+    require("a manually leased connection can execute",
+        (try pool.exec(reused, sql"INSERT INTO orders VALUES ({ORDER_CUSTOMER}, {7})")) == 1)
     try pool.release(reused)
     try pool.release(second)
     require("released leases become idle", pool.active() == 0 && pool.idle() == 2)
@@ -327,27 +332,27 @@ fn test_sql() -> Result[void, DbErr] {
         Err(error) => error == DbErr.InvalidQuery,
         Ok(_) => false,
     })
-    require("transaction exec buffers a change", (try committed.exec(query)) == 1 && audit[0].changed_rows == 1)
+    require("transaction exec buffers a change", (try insert_order(committed)) == 1 && audit[0].changed_rows == 1)
     try committed.commit()
     committed.close()
     require("commit keeps work and releases its lease", audit[0].changed_rows == 2 && audit[0].committed == 1 &&
         audit[0].rollback_attempts == 0 && pool.active() == 0 && pool.idle() == 2)
 
     let rolled_back = try DbTx.begin(pool)
-    try rolled_back.exec(query)
+    try insert_order(rolled_back)
     try rolled_back.rollback()
     rolled_back.close()
     require("explicit rollback runs once", audit[0].rollback_attempts == 1 && audit[0].changed_rows == 2)
-    try implicit_rollback(pool, query)
+    try implicit_rollback(pool)
     require("deferred close rolls back and releases uncommitted work",
         audit[0].rollback_attempts == 2 && audit[0].changed_rows == 2 && pool.active() == 0)
-    require("closed transaction rejects additional work", match rolled_back.exec(query) {
+    require("closed transaction rejects additional work", match insert_order(rolled_back) {
         Err(error) => error == DbErr.TransactionClosed,
         Ok(_) => false,
     })
 
     let dirty = try DbTx.begin(pool)
-    try dirty.exec(query)
+    try insert_order(dirty)
     set_test_db_fault(audit, TestDbFault.Rollback)
     dirty.close()
     dirty.close()
@@ -355,9 +360,9 @@ fn test_sql() -> Result[void, DbErr] {
         audit[0].rollback_attempts == 3 && audit[0].disconnected == 1 && pool.active() == 0 && pool.idle() == 1)
     set_test_db_fault(audit, TestDbFault.Healthy)
     let disconnected = try DbTx.begin(pool)
-    try disconnected.exec(query)
+    try insert_order(disconnected)
     set_test_db_fault(audit, TestDbFault.Execute)
-    require("protocol failure is surfaced", match disconnected.exec(query) {
+    require("protocol failure is surfaced", match insert_order(disconnected) {
         Err(error) => error == DbErr.ConnectionLost,
         Ok(_) => false,
     })
@@ -376,7 +381,7 @@ fn test_sql() -> Result[void, DbErr] {
     })
     set_test_db_fault(audit, TestDbFault.Healthy)
     let uncertain = try DbTx.begin(pool)
-    try uncertain.exec(query)
+    try insert_order(uncertain)
     set_test_db_fault(audit, TestDbFault.Commit)
     require("commit failure discards the connection", match uncertain.commit() {
         Err(error) => error == DbErr.DriverError && audit[0].disconnected == 4 && pool.active() == 0,
