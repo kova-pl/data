@@ -2,6 +2,7 @@
 
 package x.sql
 
+import std.bytes.{Bytes}
 import std.task.{is_canceled}
 
 // Drivers bind query.params through the protocol and discard outstanding
@@ -10,11 +11,17 @@ import std.task.{is_canceled}
 // Success and ordinary driver errors require a synchronized session. Callbacks
 // can run concurrently on different connections.
 pub trait DbDriver {
+    @io
     fn connect(self) -> Result[i64, DbErr]
+    @io
     fn disconnect(self, connection: i64) -> void
+    @io
     fn begin(self, connection: i64) -> Result[void, DbErr]
+    @io
     fn exec(self, connection: i64, query: SqlQuery) -> Result[i64, DbErr]
+    @io
     fn commit(self, connection: i64) -> Result[void, DbErr]
+    @io
     fn rollback(self, connection: i64) -> Result[void, DbErr]
 }
 
@@ -148,24 +155,22 @@ impl DbPool {
     }
 
     fn exec_lease(self, lease: Pooled[i64, DbErr], query: SqlQuery, transaction: bool) -> Result[i64, DbErr] {
-        if let Some(observer) = self.observer {
-            let event = observer.start(self.system, "exec", query.sql, query.params.len, Some(lease.pool_wait_ns()))
-            let result = self.run_exec(lease, query, transaction)
-            return match result {
-                Ok(affected) => {
-                    observer.finish(event, Some(affected), None)
-                    Ok(affected)
-                },
-                Err(error) => {
-                    observer.finish(event, None, Some(db_hook_error(error)))
-                    Err(error)
-                },
-            }
-        }
-        return self.run_exec(lease, query, transaction)
+        let statement = query.sql
+        let param_count = query.params.len
+        // The caller retains its parameter storage until exec returns. Keep
+        // the descriptor local and load it only at the synchronous calls that
+        // use it, so no live query view crosses a pool or observer wait.
+        let pending = Bytes.owned_with_capacity(sizeof[SqlQuery]()) catch { return Err(DbErr.OutOfMemory) }
+        defer pending.destroy()
+        let storage = unsafe { pending.as_mut_ptr() as *mut SqlQuery }
+        unsafe { *storage = query }
+        let observer = self.observer ?? { return self.run_exec(lease, pending, transaction) }
+        let event = observer.start(self.system, "exec", statement, param_count, Some(lease.pool_wait_ns()))
+        return sql_finish_exec[i64, DbErr](
+            observer, event, self.run_exec(lease, pending, transaction), |affected| Some(affected), db_hook_error)
     }
 
-    fn run_exec(self, lease: Pooled[i64, DbErr], query: SqlQuery, transaction: bool) -> Result[i64, DbErr] {
+    fn run_exec(self, lease: Pooled[i64, DbErr], pending: Bytes, transaction: bool) -> Result[i64, DbErr] {
         let state = self.inner.enter() catch error { return Err(db_lease_error(error, transaction)) }
         defer state.leave()
         let slot = state.checkout(lease) catch error { return Err(db_lease_error(error, transaction)) }
@@ -176,11 +181,11 @@ impl DbPool {
             }
         }
         if slot.in_flight_wire { return Err(DbErr.ConnectionLost) }
-        let _count = try sql_validate_query(query)
+        let _count = try sql_validate_query(load_pending_query(pending))
         if is_canceled() { return Err(DbErr.Canceled) }
 
         state.set_wire(lease.slot_index, true)
-        let affected = self.driver.exec(db_slot_handle(slot), query) catch error {
+        let affected = self.driver.exec(db_slot_handle(slot), load_pending_query(pending)) catch error {
             broken = error == DbErr.ConnectionLost
             if !broken && error != DbErr.Canceled && !is_canceled() { state.set_wire(lease.slot_index, false) }
             return Err(error)
@@ -225,6 +230,11 @@ impl DbPool {
 
     @io
     pub fn teardown(self) -> Result[void, DbErr] { return self.destroy() }
+}
+
+fn load_pending_query(pending: Bytes) -> SqlQuery {
+    let storage = unsafe { pending.as_mut_ptr() as *mut SqlQuery }
+    return unsafe { *storage }
 }
 
 fn db_lease_error(error: PoolErr[DbErr], transaction: bool) -> DbErr {

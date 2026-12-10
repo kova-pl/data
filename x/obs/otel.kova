@@ -43,7 +43,7 @@ fn trace_valid(trace: SqlTraceContext) -> bool {
 
 // Parse version 00 strictly. For newer versions, use the fields understood
 // by version 00 and accept an optional extension after the flags delimiter.
-pub fn parse_traceparent(header: String) -> Option[SqlTraceContext] {
+pub fn parse_sql_traceparent(header: String) -> Option[SqlTraceContext] {
     let size = header.len
     if size < 55 || byte_at(header, 2) != 45 || byte_at(header, 35) != 45 || byte_at(header, 52) != 45 {
         return None
@@ -62,13 +62,13 @@ fn trace_read_id(header: String, offset: i64, size: i64) -> Option[String] {
     let out = Bytes.owned_with_capacity(size) catch { return None }
     defer out.destroy()
     for i in offset..offset + size {
-        out.push_byte(byte_at(header, i) as u8) catch { return None }
+        out.push_byte(builtin.truncate[u8](byte_at(header, i))) catch { return None }
     }
     let id = out.to_str() catch { return None }
     return Some(id)
 }
 
-pub fn format_traceparent(trace: SqlTraceContext) -> Option[String] {
+pub fn format_sql_traceparent(trace: SqlTraceContext) -> Option[String] {
     if !trace_valid(trace) { return None }
     let out = Bytes.owned_with_capacity(55) catch { return None }
     defer out.destroy()
@@ -87,6 +87,7 @@ fn trace_write_header(out: ByteBuffer, trace: SqlTraceContext) -> Result[void, B
 }
 
 // Generate a sampled root or a child that inherits its parent's sampled bit.
+@io
 pub fn new_sql_trace(parent: Option[SqlTraceContext]) -> Option[SqlTraceContext] {
     let span_id = random_hex(8) catch { return None }
     if span_id.len != 16 || !trace_valid_id(span_id, 0, 16) { return None }
@@ -118,6 +119,7 @@ pub struct Span {
 // The span borrows strings for the duration of export. Implementations may
 // be called concurrently and must copy strings they intend to retain.
 pub trait SpanExporter {
+    @io
     fn export(self, span: Span) -> void
 }
 
@@ -138,6 +140,7 @@ impl OtelTracer {
 impl SqlHook for OtelTracer {
     @no_suspend
     pub fn before_exec(self, event: SqlExecStart) -> void {}
+    @io
     pub fn after_exec(self, event: SqlExecEnd) -> void {
         let trace = event.start.trace ?? { return }
         if (trace.flags & 1) == 0 { return }
@@ -156,9 +159,13 @@ impl SqlHook for OtelTracer {
             pool_wait_ns: event.start.pool_wait_ns, rows_affected: event.rows_affected,
         })
     }
+    @io
     pub fn on_pool_acquire(self, event: SqlPoolAcquire) -> void {}
+    @io
     pub fn on_pool_wait(self, event: SqlPoolWait) -> void {}
+    @io
     pub fn on_pool_recycle(self, event: SqlPoolRecycle) -> void {}
+    @io
     pub fn on_error(self, event: SqlErrorEvent) -> void {}
 }
 
@@ -168,21 +175,26 @@ pub struct SpanBuffer {
 
 impl SpanBuffer {
     // Retains the most recent capacity spans.
+    @io
     pub fn create(capacity: i64) -> Option[SpanBuffer] {
         let records = ObsBuffer[Span].create(capacity) ?? { return None }
         return Some(SpanBuffer { records: records })
     }
 
+    @io
     pub fn len(self) -> i64 { return self.records.len() }
 
     // Index 0 is the oldest retained span. The result owns copies in the
     // caller's memory scope and survives subsequent writes to the buffer.
+    @io
     pub fn get(self, index: i64) -> Option[Span] { return self.records.get(index, copy_span) }
 
+    @io
     pub fn destroy(self) -> void { self.records.destroy() }
 }
 
 impl SpanExporter for SpanBuffer {
+    @io
     pub fn export(self, span: Span) -> void { self.records.append(span, span_size(span), copy_span) }
 }
 
@@ -216,6 +228,7 @@ impl OtlpJsonExporter {
 }
 
 impl SpanExporter for OtlpJsonExporter {
+    @io
     pub fn export(self, span: Span) -> void {
         let budget = span_size(span).saturating_mul(6).saturating_add(4096)
         let arena = ArenaMgr.try_create(budget) ?? { return }
@@ -303,7 +316,7 @@ fn otlp_wait_ms(out: ByteBuffer, nanos: i64) -> Result[void, BytesErr] {
     try out.push_byte(46)
     let mut place = 100000
     while remainder > 0 {
-        try out.push_byte((remainder / place) as u8 + 48)
+        try out.push_byte(builtin.truncate[u8](remainder / place) + 48)
         remainder %= place
         place /= 10
     }
