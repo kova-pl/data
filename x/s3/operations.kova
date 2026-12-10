@@ -6,7 +6,6 @@ import std.bytes.{ByteBuffer}
 import std.collections.{Vec}
 import std.crypto.{sha256_hex, sha256_hex_bytes_buf}
 import std.fmt.{fmt_i64}
-import std.http.{header_value}
 import std.text.{trim_ascii, replace_all}
 import std.time.{UtcDateTime, unix_now_ms}
 import std.url.{percent_decode}
@@ -65,7 +64,7 @@ fn s3_service_error(status: i64, source: String) -> S3Error {
 }
 
 fn s3_response_etag(response: S3Response) -> Result[String, S3Error] {
-    let etag = header_value(response.headers, "etag") ?? ""
+    let etag = s3_header_value(response.headers, "etag") ?? ""
     if etag == "" { return Err(S3Error.Protocol("missing S3 ETag")) }
     return Ok(etag)
 }
@@ -110,34 +109,38 @@ impl S3Client {
     }
 
     // The caller owns the returned object's body.
+    @io
     pub fn get_object(self, bucket: String, key: String) -> Result[S3Object, S3Error] {
         let response = try self.object_request("GET", bucket, key, [], None, "")
         return Ok(S3Object {
             status: response.status, body: response.body,
-            etag: header_value(response.headers, "etag") ?? "",
-            content_type: header_value(response.headers, "content-type") ?? "",
+            etag: s3_header_value(response.headers, "etag") ?? "",
+            content_type: s3_header_value(response.headers, "content-type") ?? "",
         })
     }
 
+    @io
     pub fn put_object(self, bucket: String, key: String, body: ByteBuffer, content_type: String) -> Result[String, S3Error] {
         let response = try self.object_request("PUT", bucket, key, [], Some(body), content_type)
         defer response.body.destroy()
         return s3_response_etag(response)
     }
 
+    @io
     pub fn head_object(self, bucket: String, key: String) -> Result[S3ObjectHead, S3Error] {
         let response = try self.object_request("HEAD", bucket, key, [], None, "")
         defer response.body.destroy()
-        let length = header_value(response.headers, "content-length") ?? {
+        let length = s3_header_value(response.headers, "content-length") ?? {
             return Err(S3Error.Protocol("missing object Content-Length"))
         }
         return Ok(S3ObjectHead {
             content_length: try s3_unsigned_number(trim_ascii(length), 10),
-            etag: header_value(response.headers, "etag") ?? "",
-            content_type: header_value(response.headers, "content-type") ?? "",
+            etag: s3_header_value(response.headers, "etag") ?? "",
+            content_type: s3_header_value(response.headers, "content-type") ?? "",
         })
     }
 
+    @io
     pub fn delete_object(self, bucket: String, key: String) -> Result[void, S3Error] {
         let response = try self.object_request("DELETE", bucket, key, [], None, "")
         response.body.destroy()
@@ -145,6 +148,7 @@ impl S3Client {
     }
 
     // The caller owns the returned objects vector. Pass None for the first page.
+    @io
     pub fn list_objects_v2(self, bucket: String, prefix: String, continuation_token: Option[String], max_keys: i64) -> Result[S3ObjectList, S3Error] {
         if max_keys < 0 || max_keys > 1000 { return Err(S3Error.Invalid("max_keys must be 0..1000")) }
         let params = [
@@ -164,6 +168,7 @@ impl S3Client {
         return Ok(S3ObjectList { objects: objects, is_truncated: truncated == "true", next_continuation_token: token })
     }
 
+    @io
     pub fn create_multipart_upload(self, bucket: String, key: String, content_type: String) -> Result[String, S3Error] {
         let response = try self.object_request("POST", bucket, key, [s3_param("uploads", "")], None, content_type)
         defer response.body.destroy()
@@ -173,6 +178,7 @@ impl S3Client {
         return Ok(id)
     }
 
+    @io
     pub fn upload_part(self, bucket: String, key: String, upload_id: String, part_number: i64, body: ByteBuffer) -> Result[CompletedPart, S3Error] {
         if upload_id == "" || !s3_valid_part(part_number) { return Err(S3Error.Invalid("invalid upload ID or part number")) }
         let query = [s3_param("uploadId", upload_id), s3_param("partNumber", fmt_i64(part_number))]
@@ -182,6 +188,7 @@ impl S3Client {
     }
 
     // S3 requires the supplied parts in ascending order.
+    @io
     pub fn complete_multipart_upload(self, bucket: String, key: String, upload_id: String, parts: []CompletedPart) -> Result[CompletedUpload, S3Error] {
         if upload_id == "" || parts.len == 0 { return Err(S3Error.Invalid("expected an upload ID and parts")) }
         let body = try s3_buffer(0)
@@ -209,6 +216,7 @@ impl S3Client {
         })
     }
 
+    @io
     pub fn abort_multipart_upload(self, bucket: String, key: String, upload_id: String) -> Result[void, S3Error] {
         if upload_id == "" { return Err(S3Error.Invalid("expected an upload ID")) }
         let response = try self.object_request("DELETE", bucket, key, [s3_param("uploadId", upload_id)], None, "")

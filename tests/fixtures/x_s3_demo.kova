@@ -1,15 +1,15 @@
 //! SigV4 examples and a scripted S3-compatible HTTP endpoint.
 
+// RC2 resolves the monotonic clock extern from the first imported declaration.
+import std.task.{TaskMgr, monotonic_now_ns}
 import x.s3
 import std.crypto.{sha256_hex, sha256_hex_bytes_buf, hmac_sha256_hex_bytes}
 import std.bytes.{Bytes, ByteBuffer}
 import std.encoding.{ByteString, hex_decode}
 import std.fmt.{fmt_i64}
-import std.http.{header_value}
 import std.net.{TcpStream, NetErr, tcp_listen_loopback}
 import std.sync.{Channel}
-import std.task.{TaskMgr, monotonic_now_ns}
-import std.text.{parse_i64, split_once}
+import std.text.{parse_i64, split_once, to_lower, trim_ascii}
 import std.url.{Url}
 import std.time.{UtcDateTime, parse_rfc3339}
 import std.text.scan.{ends_with, starts_with, byte_len, byte_slice, find_byte_offset}
@@ -113,7 +113,18 @@ fn expected_signature(canonical: String, date: String) -> String {
         day + "/us-east-1/s3/aws4_request\n" + sha256_hex(canonical)))
 }
 
-fn field(headers: String, name: String) -> String { return header_value(headers, name) ?? "" }
+fn field(headers: String, name: String) -> String {
+    let mut rest = headers
+    while rest != "" {
+        let (line, next) = split_once(rest, "\r\n") ?? (rest, "")
+        if let Some(field) = split_once(line, ":") {
+            let (key, value) = field
+            if to_lower(key) == name { return trim_ascii(value) }
+        }
+        rest = next
+    }
+    return ""
+}
 
 fn verify_auth(method: String, path: String, query: String, headers: String, payload: ByteBuffer) -> void {
     let host = field(headers, "host")
@@ -188,8 +199,8 @@ fn mock_exchange(stream: TcpStream, index: i64) -> Result[void, NetErr] {
         "partNumber=2&" + id, id, "uploads=", id, id]
     require(method == methods[index] && path == paths[index] && query == queries[index], "unexpected S3 mock request " + fmt_i64(index))
     if index == 0 {
-        require(payload.len() == 3 && payload.at(0) == Some(0 as u8) && payload.at(1) == Some(255 as u8) &&
-            payload.at(2) == Some(10 as u8), "object PUT preserves arbitrary bytes")
+        require(payload.len() == 3 && payload.at(0) == Some(builtin.truncate[u8](0)) && payload.at(1) == Some(builtin.truncate[u8](255)) &&
+            payload.at(2) == Some(builtin.truncate[u8](10)), "object PUT preserves arbitrary bytes")
         require(field(headers, "content-type") == "application/octet-stream", "PUT content type")
         return respond(stream, "200 OK", "ETag: \"object\"\r\n", "")
     }
@@ -222,7 +233,7 @@ fn mock_exchange(stream: TcpStream, index: i64) -> Result[void, NetErr] {
     }
     if index == 7 || index == 8 {
         let number = fmt_i64(index - 6)
-        require(payload.len() == 1 && payload.at(0) == Some((index + 42) as u8), "multipart part bytes")
+        require(payload.len() == 1 && payload.at(0) == Some(builtin.truncate[u8](index + 42)), "multipart part bytes")
         return respond(stream, "200 OK", "ETag: \"part" + number + "&\"\r\n", "")
     }
     if index == 9 {

@@ -3,12 +3,29 @@
 package x.s3
 
 import std.bytes.{Bytes, ByteBuffer}
-import std.http.{header_value}
 import std.net.{TcpStream}
 import std.text.{trim_ascii, to_lower}
 import std.text.scan.{byte_at, byte_len, byte_slice, find_byte_offset, starts_with}
 import std.tls.{TlsStream, TlsClientConfig}
 import std.fmt.{fmt_i64}
+
+fn s3_header_value(headers: String, name: String) -> Option[String] {
+    let size = byte_len(headers)
+    let mut start = 0
+    while start < size {
+        let end = find_byte_offset(headers, "\r\n", start) ?? size
+        let colon = find_byte_offset(headers, ":", start) ?? { return None }
+        if colon < end && to_lower(byte_slice(headers, start, colon)) == name {
+            let mut lo = colon + 1
+            let mut hi = end
+            while lo < hi && (byte_at(headers, lo) == 32 || byte_at(headers, lo) == 9) { lo += 1 }
+            while hi > lo && (byte_at(headers, hi - 1) == 32 || byte_at(headers, hi - 1) == 9) { hi -= 1 }
+            return Some(byte_slice(headers, lo, hi))
+        }
+        start = end + 2
+    }
+    return None
+}
 
 struct S3HttpSocket {
     tcp: TcpStream,
@@ -85,7 +102,7 @@ impl S3HttpReader {
             try s3_append_range(out, chunk, start, end)
             self.offset = if newline == None { end } else { end + 1 }
             if newline != None {
-                if out.at(out.len() - 1) != Some(13 as u8) { return Err(S3Error.Protocol("expected HTTP CRLF")) }
+                if out.at(out.len() - 1) != Some(builtin.truncate[u8](13)) { return Err(S3Error.Protocol("expected HTTP CRLF")) }
                 out.set_len(out.len() - 1)
                 return s3_buffer_text(out)
             }
@@ -123,7 +140,7 @@ impl S3HttpReader {
                 return Err(S3Error.Protocol("invalid or oversized HTTP fields"))
             }
             let name = to_lower(byte_slice(line, 0, colon))
-            if (name == "content-length" || name == "transfer-encoding") && header_value(headers, name) != None {
+            if (name == "content-length" || name == "transfer-encoding") && s3_header_value(headers, name) != None {
                 return Err(S3Error.Protocol("duplicate HTTP framing field"))
             }
             headers = headers + line + "\r\n"
@@ -170,14 +187,14 @@ impl S3HttpReader {
 
     fn response_body(mut self, out: ByteBuffer, headers: String, status: i64, head_only: bool, limit: i64) -> Result[void, S3Error] {
         if head_only || status == 204 || status == 304 { return Ok(void) }
-        if let Some(encoding) = header_value(headers, "transfer-encoding") {
+        if let Some(encoding) = s3_header_value(headers, "transfer-encoding") {
             if to_lower(trim_ascii(encoding)) != "chunked" { return Err(S3Error.Protocol("unsupported HTTP transfer encoding")) }
-            if header_value(headers, "content-length") != None {
+            if s3_header_value(headers, "content-length") != None {
                 return Err(S3Error.Protocol("conflicting HTTP framing fields"))
             }
             return self.chunked(out, limit)
         }
-        let length = match header_value(headers, "content-length") {
+        let length = match s3_header_value(headers, "content-length") {
             Some(value) => { try s3_unsigned_number(trim_ascii(value), 10) },
             None => { -1 },
         }
