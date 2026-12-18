@@ -3,9 +3,10 @@
 package x.mysql
 
 import types
+import packet
 import wire
 
-import std.bytes.{ByteBuffer}
+import std.bytes.{Bytes}
 import std.encoding.{ByteString}
 
 pub struct MysqlConnectSpec {
@@ -138,20 +139,20 @@ impl MysqlConnectSpec {
                     self.config.allow_public_key_retrieval = try mysql_dsn_bool(text)
                 } else if mysql_dsn_key(raw, start, equals, "serverPublicKeyPem") {
                     if decoded.text == None && !bytes.is_empty() { return Err(mysql_dsn_error()) }
-                    self.config.server_public_key_pem = try self.retain(ByteString.from_str(text), 0, text.len, MysqlDsnEscape.Raw)
+                    self.config.server_public_key_pem = try self.retain(ByteString.from_str(text), 0, text.len(), MysqlDsnEscape.Raw)
                 } else if mysql_dsn_key(raw, start, equals, "compression") {
                     self.config.compression = try mysql_dsn_compression(text)
                 } else if mysql_dsn_key(raw, start, equals, "zstdLevel") {
-                    let level = try mysql_dsn_number(ByteString.from_str(text), 0, text.len)
+                    let level = try mysql_dsn_number(ByteString.from_str(text), 0, text.len())
                     try mysql_zstd_level(level)
                     self.config.zstd_level = level
                 } else if mysql_dsn_key(raw, start, equals, "charset") {
                     try mysql_dsn_check_charset(bytes)
-                    self.charset = try self.retain(ByteString.from_str(text), 0, text.len, MysqlDsnEscape.Raw)
+                    self.charset = try self.retain(ByteString.from_str(text), 0, text.len(), MysqlDsnEscape.Raw)
                 } else if mysql_dsn_key(raw, start, equals, "timeout") {
                     self.timeout_ns = try mysql_dsn_timeout(ByteString.from_str(text))
                 } else if mysql_dsn_key(raw, start, equals, "maxAllowedPacket") {
-                    let size = try mysql_dsn_number(ByteString.from_str(text), 0, text.len)
+                    let size = try mysql_dsn_number(ByteString.from_str(text), 0, text.len())
                     if size <= 0 || size > 1073741824 { return Err(mysql_limit()) }
                     self.config.max_packet_bytes = size
                 } else {
@@ -238,7 +239,7 @@ fn mysql_dsn_prefix(raw: ByteString, start: i64, end: i64, expected: String) -> 
 }
 
 fn mysql_dsn_key(raw: ByteString, start: i64, end: i64, key: String) -> bool {
-    return end - start == key.len && mysql_dsn_prefix(raw, start, end, key)
+    return end - start == key.len() && mysql_dsn_prefix(raw, start, end, key)
 }
 
 fn mysql_dsn_hex(byte: u8) -> Result[u8, MysqlError] {
@@ -249,20 +250,17 @@ fn mysql_dsn_hex(byte: u8) -> Result[u8, MysqlError] {
 }
 
 fn mysql_dsn_decode(raw: ByteString, start: i64, end: i64, escape: MysqlDsnEscape) -> Result[MysqlValue, MysqlError] {
-    let bytes = try mysql_bytes(end - start + 1)
-    mysql_dsn_write(bytes, raw, start, end, escape) catch error {
-        bytes.destroy()
-        return Err(error)
-    }
-    let value = try mysql_value(bytes)
+    let mut bytes = try mysql_bytes(end - start + 1)
+    try mysql_dsn_write(mut bytes, raw, start, end, escape)
+    let value = try mysql_value(move bytes)
     if value.text == None {
-        bytes.destroy()
+        value.bytes.destroy()
         return Err(mysql_dsn_error())
     }
     return Ok(value)
 }
 
-fn mysql_dsn_write(out: ByteBuffer, raw: ByteString, mut start: i64, end: i64, escape: MysqlDsnEscape) -> Result[void, MysqlError] {
+fn mysql_dsn_write(mut out: Bytes, raw: ByteString, mut start: i64, end: i64, escape: MysqlDsnEscape) -> Result[void, MysqlError] {
     while start < end {
         let mut byte = raw.at(start) ?? 0
         start += 1
@@ -275,7 +273,7 @@ fn mysql_dsn_write(out: ByteBuffer, raw: ByteString, mut start: i64, end: i64, e
         } else if byte == 43 && escape == MysqlDsnEscape.Query {
             byte = 32
         }
-        try mysql_put(out, byte)
+        try mysql_put(mut out, byte)
     }
     return Ok(void)
 }
@@ -295,7 +293,7 @@ fn mysql_dsn_check_host(host: String, ipv6: bool) -> Result[void, MysqlError] {
     return Ok(void)
 }
 
-fn mysql_dsn_check_charset(bytes: ByteBuffer) -> Result[void, MysqlError] {
+fn mysql_dsn_check_charset(bytes: MysqlBuf) -> Result[void, MysqlError] {
     let mut i = 0
     let mut has_word = false
     while i < bytes.len() {

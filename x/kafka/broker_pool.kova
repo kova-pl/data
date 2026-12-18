@@ -6,10 +6,11 @@ import types
 import wire
 import client
 
-import std.bytes.{ByteBuffer}
+import std.bytes.{Bytes}
 import std.collections.{Vec}
-import std.sync.{Channel, CoMutex, Completion, Semaphore}
+import std.sync.{Channel, Completion, Semaphore}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns, with_cancel_shield, worker_index}
+import std.time.{Deadline, Duration}
 
 pub struct KafkaPoolConfig {
     pub client: KafkaConfig,
@@ -26,18 +27,34 @@ impl KafkaPoolConfig {
         }
     }
 
-    pub fn destroy(self) -> void { self.client.destroy() }
+    pub fn destroy(move self) -> void {}
+}
+
+struct CachedClusterMetadata {
+    data: CachedMetadata,
+    controller: i32,
+}
+
+impl CachedClusterMetadata {
+    fn from_cluster(move cluster: KafkaClusterMetadata) -> Result[CachedClusterMetadata, KafkaError] {
+        let data = try CachedMetadata.from_metadata(move cluster.data)
+        return Ok(CachedClusterMetadata { data: data, controller: cluster.controller })
+    }
+
+    fn destroy(self) -> void {
+        self.data.destroy()
+    }
 }
 
 // Stop dependents and finish outstanding calls before closing the pool.
 pub struct KafkaBrokerPool {
     peers: OwnedVec[KafkaPeerEntry],
     next_peer_id: OwnedSlot[i64],
-    seeds: Vec[KafkaBroker],
-    registry: CoMutex,
-    discovery: CoMutex,
-    refresh_gate: CoMutex,
-    cluster: OwnedSlot[Option[KafkaClusterMetadata]],
+    seeds: OwnedVec[KafkaBroker],
+    registry: Semaphore,
+    discovery: Semaphore,
+    refresh_gate: Semaphore,
+    cluster: OwnedSlot[Option[CachedClusterMetadata]],
     stop: Completion,
     manager: TaskMgr,
     maintenance: TaskMgr,
@@ -63,7 +80,7 @@ struct KafkaPeerEntry {
 struct KafkaPeer {
     broker: KafkaBroker,
     state: OwnedSlot[KafkaPeerState],
-    writer: CoMutex,
+    writer: Semaphore,
     permits: Semaphore,
 }
 
@@ -76,18 +93,18 @@ struct KafkaPeerState {
 
 struct KafkaMultiplex {
     wire: KafkaWire,
-    versions: Vec[KafkaApiVersion],
+    versions: OwnedVec[KafkaApiVersion],
     next_id: OwnedSlot[i32],
     generation: i64,
-    lock: CoMutex,
+    lock: Semaphore,
     pending: OwnedVec[KafkaPendingReply],
     failed: OwnedSlot[Option[KafkaError]],
-    ready: Channel,
+    ready: Channel[i64],
     scope: TaskScope,
 }
 
 struct KafkaReplyOutcome {
-    value: Result[ByteBuffer, KafkaError],
+    value: Result[Bytes, KafkaError],
 }
 
 struct KafkaPendingReply {
@@ -98,7 +115,7 @@ struct KafkaPendingReply {
 
 impl KafkaBrokerPool {
     @io
-    pub fn connect(host: String, port: i64, config: KafkaPoolConfig) -> Result[KafkaBrokerPool, KafkaError] {
+    pub fn connect(host: String, port: i64, mut config: KafkaPoolConfig) -> Result[KafkaBrokerPool, KafkaError] {
         if config.max_in_flight_requests_per_connection < 1 || config.max_in_flight_requests_per_connection > 1024 ||
            config.metadata_max_age_ms < 1 || config.metadata_max_age_ms > 2147483647 ||
            config.reconnect_backoff_ms < 0 || config.reconnect_backoff_ms > 30000 ||
@@ -110,29 +127,29 @@ impl KafkaBrokerPool {
             return Err(auth_error(0, "Kafka broker pool requires a plaintext listener"))
         }
         let name = try own_text(config.client.client_id)
-        let seeds = copy_seeds(host, port, config.client.brokers) catch error { free_text(name); return Err(error) }
+        let seeds = copy_seeds_owned(host, port, config.client.brokers.as_slice()) catch error { free_text(name); return Err(error) }
         let peers = OwnedVec[KafkaPeerEntry].create(0) catch error {
             free_text(name)
-            destroy_brokers(seeds)
+            seeds.destroy()
             return Err(error)
         }
         let next_peer_id = OwnedSlot[i64].create(1) catch error {
-            peers.items.destroy()
+            peers.destroy()
             free_text(name)
-            destroy_brokers(seeds)
+            seeds.destroy()
             return Err(error)
         }
-        let cluster = OwnedSlot[Option[KafkaClusterMetadata]].create(None) catch error {
+        let cluster = OwnedSlot[Option[CachedClusterMetadata]].create(None) catch error {
             next_peer_id.destroy()
-            peers.items.destroy()
+            peers.destroy()
             free_text(name)
-            destroy_brokers(seeds)
+            seeds.destroy()
             return Err(error)
         }
         let pool = KafkaBrokerPool {
             peers: peers, next_peer_id: next_peer_id, seeds: seeds, cluster: cluster,
-            registry: CoMutex.create(), discovery: CoMutex.create(), refresh_gate: CoMutex.create(),
-            stop: Completion.create(),
+            registry: Semaphore.new(1), discovery: Semaphore.new(1), refresh_gate: Semaphore.new(1),
+            stop: Completion.new(),
             manager: TaskMgr.isolated(2, 0), maintenance: TaskMgr.isolated(1, 1),
             client_id: name, request_timeout_ms: config.client.request_timeout_ms,
             metadata_max_age_ms: config.metadata_max_age_ms, reconnect_backoff_ms: config.reconnect_backoff_ms,
@@ -160,51 +177,52 @@ impl KafkaBrokerPool {
         let seeds = self.seeds
         let client_id = self.client_id
         stop.complete()
-        let _done = maintenance.join(0)
+        let _done = maintenance.join(Deadline.at_ns(0))
         maintenance.destroy()
-        for index in 0..peers.items.len() { peers.items.iter_get(index).peer.destroy() }
-        peers.items.destroy()
+        for index in 0..peers.len() { peers.index_get(index).peer.destroy() }
+        peers.destroy()
         next_peer_id.destroy()
-        let _joined = manager.join(0)
+        let _joined = manager.join(Deadline.at_ns(0))
         manager.destroy()
-        if let Some(snapshot) = cluster.get() { snapshot.data.destroy() }
+        if let Some(snapshot) = cluster.get() { snapshot.destroy() }
         cluster.destroy()
         registry.destroy()
         discovery.destroy()
         refresh_gate.destroy()
         stop.destroy()
-        destroy_brokers(seeds)
+        seeds.destroy()
         free_text(client_id)
     }
 
     @io
     pub fn metadata(self) -> Result[KafkaMetadata, KafkaError] {
-        self.discovery.lock()
-        defer self.discovery.unlock()
+        self.discovery.acquire()
+        defer self.discovery.release()
         let cluster = self.cluster.get() ?? { return Err(closed()) }
-        return copy_metadata(cluster.data)
+        return copy_cached_metadata(cluster.data)
     }
 
     @io
     pub fn refresh_metadata(self) -> Result[void, KafkaError] {
         // A single refresher owns the previous snapshot throughout discovery.
         // Readers can continue routing from it while the broker request runs.
-        self.refresh_gate.lock()
-        defer self.refresh_gate.unlock()
-        let next = try self.load_cluster()
-        self.discovery.lock()
+        self.refresh_gate.acquire()
+        defer self.refresh_gate.release()
+        let raw_next = try self.load_cluster()
+        let next = try CachedClusterMetadata.from_cluster(move raw_next)
+        self.discovery.acquire()
         let previous = self.cluster.get()
         self.cluster.set(Some(next))
         self.retire_peers(next.data.brokers)
-        self.discovery.unlock()
-        if let Some(snapshot) = previous { snapshot.data.destroy() }
+        self.discovery.release()
+        if let Some(snapshot) = previous { snapshot.destroy() }
         return Ok(void)
     }
 
     fn refresh_periodically(self) -> void {
         while true {
             let deadline = monotonic_now_ns() + self.metadata_max_age_ms * 1000000
-            if let Ok(_) = self.stop.wait_until(deadline) { return }
+            if let Ok(_) = self.stop.wait_until(Deadline.at_ns(deadline)) { return }
             self.refresh_metadata() catch {}
         }
     }
@@ -219,11 +237,11 @@ impl KafkaBrokerPool {
     }
 
     fn cached_leader(self, topic: String, partition: i32) -> Result[i32, KafkaError] {
-        self.discovery.lock()
-        defer self.discovery.unlock()
+        self.discovery.acquire()
+        defer self.discovery.release()
         let cluster = self.cluster.get() ?? { return Err(closed()) }
         for index in 0..cluster.data.partitions.len() {
-            let row = cluster.data.partitions.iter_get(index)
+            let row = cluster.data.partitions.index_get(index)
             if row.topic == topic && (row.partition == partition || row.partition == -1) {
                 try check_broker(row.error_code)
                 if row.leader >= 0 { return Ok(row.leader) }
@@ -234,22 +252,22 @@ impl KafkaBrokerPool {
     }
 
     fn controller(self) -> Result[KafkaPoolPeer, KafkaError] {
-        self.discovery.lock()
-        defer self.discovery.unlock()
+        self.discovery.acquire()
+        defer self.discovery.release()
         let cluster = self.cluster.get() ?? { return Err(closed()) }
         return self.peer_in_cluster(cluster, cluster.controller)
     }
 
     fn broker(self, id: i32) -> Result[KafkaPoolPeer, KafkaError] {
-        self.discovery.lock()
-        defer self.discovery.unlock()
+        self.discovery.acquire()
+        defer self.discovery.release()
         let cluster = self.cluster.get() ?? { return Err(closed()) }
         return self.peer_in_cluster(cluster, id)
     }
 
-    fn peer_in_cluster(self, cluster: KafkaClusterMetadata, id: i32) -> Result[KafkaPoolPeer, KafkaError] {
+    fn peer_in_cluster(self, cluster: CachedClusterMetadata, id: i32) -> Result[KafkaPoolPeer, KafkaError] {
         for index in 0..cluster.data.brokers.len() {
-            let broker = cluster.data.brokers.iter_get(index)
+            let broker = cluster.data.brokers.index_get(index)
             if broker.id == id { return self.peer(broker) }
         }
         return Err(broker_error(9))
@@ -259,31 +277,34 @@ impl KafkaBrokerPool {
     // correlation ID and belongs to the caller.
     @io
     pub fn request(self, broker_id: i32, key: i16, version: i16, flexible: bool,
-                   body: ByteBuffer) -> Result[ByteBuffer, KafkaError] {
-        return (try self.broker(broker_id)).request(self, key, version, flexible, body)
+                   mut body: Bytes) -> Result[Bytes, KafkaError] {
+        let copy = try copy_bytes(body.as_slice(), 0, body.len())
+        let peer = try self.broker(broker_id)
+        let res = try peer.request(self, key, version, flexible, move copy)
+        return Ok(res)
     }
 
     fn peer(self, broker: KafkaBroker) -> Result[KafkaPoolPeer, KafkaError] {
-        self.registry.lock()
-        defer self.registry.unlock()
+        self.registry.acquire()
+        defer self.registry.release()
         return self.register_peer(broker, false)
     }
 
     // Heartbeats must get a write and response even while a group offset
     // lookup occupies the ordinary connection's request window.
     fn heartbeat_peer(self, route: KafkaPoolPeer) -> Result[KafkaPoolPeer, KafkaError] {
-        self.registry.lock()
-        defer self.registry.unlock()
-        for index in 0..self.peers.items.len() {
-            let entry = self.peers.items.iter_get(index)
+        self.registry.acquire()
+        defer self.registry.release()
+        for index in 0..self.peers.len() {
+            let entry = self.peers.index_get(index)
             if entry.id == route.id && !entry.retired { return self.register_peer(entry.peer.broker, true) }
         }
         return Err(disconnected())
     }
 
     fn register_peer(self, broker: KafkaBroker, heartbeat: bool) -> Result[KafkaPoolPeer, KafkaError] {
-        for index in 0..self.peers.items.len() {
-            let entry = self.peers.items.iter_get(index)
+        for index in 0..self.peers.len() {
+            let entry = self.peers.index_get(index)
             if !entry.retired && entry.heartbeat == heartbeat && matches_peer(entry.peer.broker, broker) {
                 return Ok(KafkaPoolPeer { id: entry.id })
             }
@@ -295,7 +316,7 @@ impl KafkaBrokerPool {
             connection: None, generation: 0, reconnect_at: 0, backoff_ms: self.reconnect_backoff_ms,
         }) catch error { address.destroy(); return Err(error) }
         let peer = KafkaPeer {
-            broker: address, state: state, writer: CoMutex.create(), permits: Semaphore.create(self.max_in_flight),
+            broker: address, state: state, writer: Semaphore.new(1), permits: Semaphore.new(self.max_in_flight),
         }
         self.peers.push(KafkaPeerEntry { id: id, peer: peer, users: 0, retired: false, heartbeat: heartbeat }) catch error {
             peer.destroy()
@@ -305,17 +326,17 @@ impl KafkaBrokerPool {
         return Ok(KafkaPoolPeer { id: id })
     }
 
-    fn retire_peers(self, brokers: Vec[KafkaBroker]) -> void {
-        self.registry.lock()
-        defer self.registry.unlock()
-        let entries = self.peers.items
+    fn retire_peers(self, brokers: OwnedVec[KafkaBroker]) -> void {
+        self.registry.acquire()
+        defer self.registry.release()
+        let entries = self.peers
         let mut index = entries.len()
         while index > 0 {
             index -= 1
-            let mut entry = entries.iter_get(index)
+            let mut entry = entries.index_get(index)
             let address = entry.peer.broker
-            if entry.retired || contains_peer(brokers, address) ||
-               (!entry.heartbeat && contains_peer(self.seeds, address)) { continue }
+            if entry.retired || contains_peer_owned(brokers, address) ||
+               (!entry.heartbeat && contains_peer_owned(self.seeds, address)) { continue }
             if entry.users == 0 {
                 let _removed = entries.swap_remove(index)
                 entry.peer.destroy()
@@ -329,11 +350,11 @@ impl KafkaBrokerPool {
     // A route is a registry ID. Only an active operation holds the peer's
     // resources, including when it is waiting for an in-flight permit.
     fn acquire_peer(self, route: KafkaPoolPeer) -> Result[KafkaPeer, KafkaError] {
-        self.registry.lock()
-        defer self.registry.unlock()
-        let entries = self.peers.items
+        self.registry.acquire()
+        defer self.registry.release()
+        let entries = self.peers
         for index in 0..entries.len() {
-            let mut entry = entries.iter_get(index)
+            let mut entry = entries.index_get(index)
             if entry.id == route.id && !entry.retired {
                 entry.users += 1
                 let _stored = entries.set(index, entry)
@@ -344,11 +365,11 @@ impl KafkaBrokerPool {
     }
 
     fn release_peer(self, route: KafkaPoolPeer) -> void {
-        self.registry.lock()
-        defer self.registry.unlock()
-        let entries = self.peers.items
+        self.registry.acquire()
+        defer self.registry.release()
+        let entries = self.peers
         for index in 0..entries.len() {
-            let mut entry = entries.iter_get(index)
+            let mut entry = entries.index_get(index)
             if entry.id != route.id { continue }
             entry.users -= 1
             if entry.users == 0 && entry.retired {
@@ -365,13 +386,13 @@ impl KafkaBrokerPool {
         let mut failure = disconnected()
         if let Some(cluster) = self.cluster.get() {
             for index in 0..cluster.data.brokers.len() {
-                let peer = try self.peer(cluster.data.brokers.iter_get(index))
+                let peer = try self.peer(cluster.data.brokers.index_get(index))
                 let result = self.metadata_on(peer) catch error { failure = error; continue }
                 return Ok(result)
             }
         }
         for index in 0..self.seeds.len() {
-            let peer = try self.peer(self.seeds.iter_get(index))
+            let peer = try self.peer(self.seeds.index_get(index))
             let result = self.metadata_on(peer) catch error { failure = error; continue }
             return Ok(result)
         }
@@ -380,11 +401,9 @@ impl KafkaBrokerPool {
 
     fn metadata_on(self, peer: KafkaPoolPeer) -> Result[KafkaClusterMetadata, KafkaError] {
         let version = try peer.version(self, 3, 0, 9)
-        let body = try metadata_body(None, version)
-        defer body.destroy()
-        let reply = try peer.request(self, 3, version, version >= 9, body)
-        defer reply.destroy()
-        let r = try kafka_response_body(reply, version >= 9)
+        let body = try metadata_body_owned(None, version)
+        let mut reply = try peer.request(self, 3, version, version >= 9, move body)
+        let r = try kafka_response_body_raw(bytes_addr_mut(mut reply), reply.len(), version >= 9)
         defer r.destroy()
         return read_cluster_metadata(r, version)
     }
@@ -394,9 +413,9 @@ fn matches_peer(left: KafkaBroker, right: KafkaBroker) -> bool {
     return (left.id == right.id || left.id == -1 || right.id == -1) && same_address(left, right)
 }
 
-fn contains_peer(brokers: Vec[KafkaBroker], address: KafkaBroker) -> bool {
+fn contains_peer_owned(brokers: OwnedVec[KafkaBroker], address: KafkaBroker) -> bool {
     for index in 0..brokers.len() {
-        if matches_peer(address, brokers.iter_get(index)) { return true }
+        if matches_peer(address, brokers.index_get(index)) { return true }
     }
     return false
 }
@@ -409,22 +428,22 @@ impl KafkaPoolPeer {
     }
 
     fn request(self, pool: KafkaBrokerPool, key: i16, version: i16, flexible: bool,
-               body: ByteBuffer) -> Result[ByteBuffer, KafkaError] {
-        return self.request_with_timeout(pool, key, version, flexible, body, pool.request_timeout_ms)
+               move body: Bytes) -> Result[Bytes, KafkaError] {
+        return self.request_with_timeout(pool, key, version, flexible, move body, pool.request_timeout_ms)
     }
 
     fn request_with_timeout(self, pool: KafkaBrokerPool, key: i16, version: i16, flexible: bool,
-                            body: ByteBuffer, timeout_ms: i64) -> Result[ByteBuffer, KafkaError] {
+                            move body: Bytes, timeout_ms: i64) -> Result[Bytes, KafkaError] {
         let peer = try pool.acquire_peer(self)
         defer pool.release_peer(self)
-        return peer.request(pool, key, version, flexible, body, timeout_ms)
+        return peer.request(pool, key, version, flexible, move body, timeout_ms)
     }
 
     fn send_unacknowledged(self, pool: KafkaBrokerPool, key: i16, version: i16,
-                           body: ByteBuffer) -> Result[void, KafkaError] {
+                           move body: Bytes) -> Result[void, KafkaError] {
         let peer = try pool.acquire_peer(self)
         defer pool.release_peer(self)
-        return peer.send_unacknowledged(pool, key, version, body)
+        return peer.send_unacknowledged(pool, key, version, move body)
     }
 }
 
@@ -442,27 +461,27 @@ impl KafkaPeer {
     }
 
     fn version(self, pool: KafkaBrokerPool, key: i16, minimum: i16, preferred: i16) -> Result[i16, KafkaError] {
-        self.writer.lock()
-        defer self.writer.unlock()
+        self.writer.acquire()
+        defer self.writer.release()
         let connection = try self.connect(pool)
-        return select_api_version(connection.versions, key, minimum, preferred)
+        return select_api_version_owned(connection.versions, key, minimum, preferred)
     }
 
     // The writer lock serializes frame writes and generation changes. The
     // reader only takes the connection lock to deliver a completed frame.
     fn request(self, pool: KafkaBrokerPool, key: i16, version: i16, flexible: bool,
-               body: ByteBuffer, timeout_ms: i64) -> Result[ByteBuffer, KafkaError] {
+               move body: Bytes, timeout_ms: i64) -> Result[Bytes, KafkaError] {
         self.permits.acquire()
         defer self.permits.release()
-        let completion = Completion.try_create() ?? { return Err(memory()) }
+        let completion = Completion.new()
         defer completion.destroy()
-        let result = try OwnedSlot[KafkaReplyOutcome].create(KafkaReplyOutcome { value: Err(disconnected()) })
+        let result = try OwnedSlot[KafkaReplyOutcome].create_move(KafkaReplyOutcome { value: Err(disconnected()) })
         defer result.destroy()
-        let generation = try self.submit(pool, key, version, flexible, body, completion, result)
+        let generation = try self.submit(pool, key, version, flexible, move body, completion, result)
         let deadline = monotonic_now_ns() + timeout_ms * 1000000
-        completion.wait_until(deadline) catch {
-            self.writer.lock()
-            defer self.writer.unlock()
+        completion.wait_until(Deadline.at_ns(deadline)) catch {
+            self.writer.acquire()
+            defer self.writer.release()
             if let Some(connection) = self.state.get().connection {
                 if connection.generation == generation {
                     connection.fail(kafka_error(KafkaErrorKind.Timeout, "Kafka broker request timed out"))
@@ -470,7 +489,8 @@ impl KafkaPeer {
                 }
             }
         }
-        let reply = result.get().value catch error {
+        let outcome = result.replace(KafkaReplyOutcome { value: Err(disconnected()) })
+        let reply = outcome.value catch error {
             // Once submitted, even a local response failure can hide a Produce append.
             if key == 0 && !retry_transport(error) { return Err(ambiguous_produce()) }
             return Err(error)
@@ -478,20 +498,19 @@ impl KafkaPeer {
         return Ok(reply)
     }
 
-    fn submit(self, pool: KafkaBrokerPool, key: i16, version: i16, flexible: bool, body: ByteBuffer,
+    fn submit(self, pool: KafkaBrokerPool, key: i16, version: i16, flexible: bool, move body: Bytes,
               done: Completion, result: OwnedSlot[KafkaReplyOutcome]) -> Result[i64, KafkaError] {
-        self.writer.lock()
-        defer self.writer.unlock()
+        self.writer.acquire()
+        defer self.writer.release()
         let connection = try self.connect(pool)
-        let _supported = try select_api_version(connection.versions, key, version, version)
+        let _supported = try select_api_version_owned(connection.versions, key, version, version)
         let previous = connection.next_id.get()
         let correlation = if previous == 2147483647 { builtin.truncate[i32](1) } else { previous + 1 }
-        let frame = try kafka_request_frame(pool.client_id, key, version, flexible, correlation, body)
-        defer frame.destroy()
+        let mut frame = try kafka_request_frame(pool.client_id, key, version, flexible, correlation, body.as_slice())
         connection.next_id.set(correlation)
         try connection.register(KafkaPendingReply { correlation: correlation, completion: done, result: result })
         let wire = connection.wire
-        let status = broker_io(pool, || { wire.write_all(frame) })
+        let status = broker_write_io(pool, wire, bytes_addr_mut(mut frame), frame.len())
         status catch error {
             connection.fail(error)
             connection.scope.cancel()
@@ -528,10 +547,9 @@ impl KafkaPeer {
     fn open(self, pool: KafkaBrokerPool, generation: i64) -> Result[KafkaMultiplex, KafkaError] {
         let broker = self.broker
         let client_id = pool.client_id
-        let opened = try broker_io(pool, || { dial_kafka_broker(broker, client_id) })
+        let opened = try broker_dial_io(pool, broker, client_id)
         let connection = start_multiplex(opened.wire, opened.versions, pool, generation) catch error {
-            let versions = opened.versions
-            versions.destroy()
+            opened.versions.destroy()
             opened.wire.close()
             return Err(error)
         }
@@ -547,7 +565,7 @@ fn broker_poll_timeout(pool: KafkaBrokerPool, broker_wait_ms: i64) -> i64 {
 
 struct KafkaOpenedBroker {
     wire: KafkaWire,
-    versions: Vec[KafkaApiVersion],
+    versions: OwnedVec[KafkaApiVersion],
 }
 
 struct KafkaBrokerIoOutcome[T] {
@@ -560,17 +578,34 @@ fn dial_kafka_broker(broker: KafkaBroker, client_id: String) -> Result[KafkaOpen
     return Ok(KafkaOpenedBroker { wire: wire, versions: versions })
 }
 
-fn broker_io[T](pool: KafkaBrokerPool, operation: fn() -> Result[T, KafkaError]) -> Result[T, KafkaError] {
+fn broker_write_io(pool: KafkaBrokerPool, wire: KafkaWire, addr: usize, total_len: i64) -> Result[void, KafkaError] {
     let timeout = pool.request_timeout_ms
-    if worker_index() >= 0 { return timed_broker_io(timeout, operation) }
-    // Socket calls inherit deadlines from a Keel task. Enter one when a
-    // synchronous caller has no scheduler worker of its own.
-    let result = try OwnedSlot[KafkaBrokerIoOutcome[T]].create(KafkaBrokerIoOutcome[T] { result: Err(disconnected()) })
+    if worker_index() >= 0 {
+        return timed_broker_io(timeout, || { wire.write_all_raw(addr, total_len) })
+    }
+    let result = try OwnedSlot[KafkaBrokerIoOutcome[void]].create(KafkaBrokerIoOutcome[void] { result: Err(disconnected()) })
     defer result.destroy()
-    let done = Completion.try_create() ?? { return Err(memory()) }
+    let done = Completion.new()
     defer done.destroy()
     pool.manager.spawn(move || {
-        result.set(KafkaBrokerIoOutcome[T] { result: timed_broker_io(timeout, operation) })
+        result.set(KafkaBrokerIoOutcome[void] { result: timed_broker_io(timeout, || { wire.write_all_raw(addr, total_len) }) })
+        done.complete()
+    }) catch { return Err(memory()) }
+    done.wait() catch { return Err(closed()) }
+    return result.get().result
+}
+
+fn broker_dial_io(pool: KafkaBrokerPool, broker: KafkaBroker, client_id: String) -> Result[KafkaOpenedBroker, KafkaError] {
+    let timeout = pool.request_timeout_ms
+    if worker_index() >= 0 {
+        return timed_broker_io(timeout, || { dial_kafka_broker(broker, client_id) })
+    }
+    let result = try OwnedSlot[KafkaBrokerIoOutcome[KafkaOpenedBroker]].create(KafkaBrokerIoOutcome[KafkaOpenedBroker] { result: Err(disconnected()) })
+    defer result.destroy()
+    let done = Completion.new()
+    defer done.destroy()
+    pool.manager.spawn(move || {
+        result.set(KafkaBrokerIoOutcome[KafkaOpenedBroker] { result: timed_broker_io(timeout, || { dial_kafka_broker(broker, client_id) }) })
         done.complete()
     }) catch { return Err(memory()) }
     done.wait() catch { return Err(closed()) }
@@ -579,7 +614,7 @@ fn broker_io[T](pool: KafkaBrokerPool, operation: fn() -> Result[T, KafkaError])
 
 fn timed_broker_io[T](timeout: i64, operation: fn() -> Result[T, KafkaError]) -> Result[T, KafkaError] {
     let deadline = monotonic_now_ns() + timeout * 1000000
-    return Ok(with_cancel_shield(timeout, operation) catch error {
+    return Ok(with_cancel_shield(Duration.from_ms(timeout), operation) catch error {
         if retry_transport(error) && monotonic_now_ns() >= deadline {
             return Err(kafka_error(KafkaErrorKind.Timeout, "Kafka broker I/O timed out"))
         }
@@ -587,15 +622,12 @@ fn timed_broker_io[T](timeout: i64, operation: fn() -> Result[T, KafkaError]) ->
     })
 }
 
-fn pooled_versions(wire: KafkaWire, client_id: String, version: i16) -> Result[Vec[KafkaApiVersion], KafkaError] {
+fn pooled_versions(wire: KafkaWire, client_id: String, version: i16) -> Result[OwnedVec[KafkaApiVersion], KafkaError] {
     let body = try api_versions_body(version)
-    defer body.destroy()
-    let frame = try kafka_request_frame(client_id, 18, version, version >= 3, 0, body)
-    defer frame.destroy()
-    try wire.write_all(frame)
+    let frame = try kafka_request_frame(client_id, 18, version, version >= 3, 0, body.as_slice())
+    try wire.write_all(move frame)
     let reply = try wire.response(0)
-    defer reply.destroy()
-    let negotiation = try decode_api_versions(reply, version)
+    let negotiation = try decode_api_versions_owned(reply.as_slice(), version)
     if let Some(fallback) = negotiation.fallback { return pooled_versions(wire, client_id, fallback) }
     return Ok(negotiation.versions ?? { return Err(protocol("missing Kafka API versions")) })
 }
@@ -604,26 +636,26 @@ fn pooled_versions(wire: KafkaWire, client_id: String, version: i16) -> Result[V
 // and virtual threads.
 fn kafka_pause_until(deadline: i64) -> void {
     if deadline <= monotonic_now_ns() { return }
-    let timer = Completion.create()
+    let timer = Completion.new()
     defer timer.destroy()
-    timer.wait_until(deadline) catch {}
+    timer.wait_until(Deadline.at_ns(deadline)) catch {}
 }
 
-fn start_multiplex(wire: KafkaWire, versions: Vec[KafkaApiVersion], pool: KafkaBrokerPool,
+fn start_multiplex(wire: KafkaWire, versions: OwnedVec[KafkaApiVersion], pool: KafkaBrokerPool,
                    generation: i64) -> Result[KafkaMultiplex, KafkaError] {
     let pending = try OwnedVec[KafkaPendingReply].create(pool.max_in_flight)
-    let next_id = OwnedSlot[i32].create(0) catch error { pending.items.destroy(); return Err(error) }
+    let next_id = OwnedSlot[i32].create(0) catch error { pending.destroy(); return Err(error) }
     let failed = OwnedSlot[Option[KafkaError]].create(None) catch error {
-        pending.items.destroy()
+        pending.destroy()
         next_id.destroy()
         return Err(error)
     }
     let connection = KafkaMultiplex {
         wire: wire, versions: versions, generation: generation, next_id: next_id,
-        pending: pending, failed: failed, lock: CoMutex.create(), ready: Channel.create(pool.max_in_flight),
+        pending: pending, failed: failed, lock: Semaphore.new(1), ready: Channel[i64].new(pool.max_in_flight),
         // Scope creation consults ambient cancellation. Mask it while creating
         // this scope so its lifetime belongs to the connection.
-        scope: with_cancel_shield(0, || { TaskScope.create(pool.manager, 0) }),
+        scope: with_cancel_shield(Duration.from_ms(2147483647), || { TaskScope.new(pool.manager, Deadline.none()) }),
     }
     connection.scope.spawn(move || { connection.read_replies() }) catch {
         connection.destroy_state()
@@ -643,7 +675,7 @@ impl KafkaMultiplex {
         scope.destroy()
         ready.destroy()
         lock.destroy()
-        pending.items.destroy()
+        pending.destroy()
         failed.destroy()
         next_id.destroy()
     }
@@ -651,35 +683,34 @@ impl KafkaMultiplex {
     fn destroy(self) -> void {
         self.fail(closed())
         self.scope.cancel()
-        let _joined = self.scope.join()
+        self.scope.join() catch {}
         self.wire.close()
-        let versions = self.versions
-        versions.destroy()
+        self.versions.destroy()
         self.destroy_state()
     }
 
     fn failure(self) -> Option[KafkaError] {
-        self.lock.lock()
-        defer self.lock.unlock()
+        self.lock.acquire()
+        defer self.lock.release()
         return self.failed.get()
     }
 
     fn register(self, pending: KafkaPendingReply) -> Result[void, KafkaError] {
-        self.lock.lock()
-        defer self.lock.unlock()
+        self.lock.acquire()
+        defer self.lock.release()
         if let Some(error) = self.failed.get() { return Err(error) }
-        self.pending.items.push(pending)
+        try self.pending.push(pending)
         return Ok(void)
     }
 
     fn fail(self, error: KafkaError) -> void {
-        self.lock.lock()
-        defer self.lock.unlock()
+        self.lock.acquire()
+        defer self.lock.release()
         if self.failed.get() != None { return }
         self.failed.set(Some(error))
         self.ready.close()
-        while let Some(pending) = self.pending.items.pop() {
-            pending.result.set(KafkaReplyOutcome { value: Err(error) })
+        while let Some(pending) = self.pending.pop() {
+            pending.result.set_drop(KafkaReplyOutcome { value: Err(error) })
             pending.completion.complete()
         }
     }
@@ -689,22 +720,21 @@ impl KafkaMultiplex {
         while let Ok(_) = self.ready.recv() {
             if self.failure() != None { return }
             let frame = self.wire.response_frame() catch error { self.fail(error); return }
-            if !self.deliver(frame) {
-                frame.destroy()
+            if !self.deliver(move frame) {
                 self.fail(protocol("unexpected Kafka response correlation ID"))
                 return
             }
         }
     }
 
-    fn deliver(self, frame: ByteBuffer) -> bool {
-        let correlation = builtin.truncate[i32](int_at(frame, 0, 4) catch { return false })
-        self.lock.lock()
-        defer self.lock.unlock()
-        for index in 0..self.pending.items.len() {
-            if self.pending.items.iter_get(index).correlation == correlation {
-                let pending = self.pending.items.swap_remove(index) ?? { return false }
-                pending.result.set(KafkaReplyOutcome { value: Ok(frame) })
+    fn deliver(self, move frame: Bytes) -> bool {
+        let correlation = builtin.truncate[i32](int_at_raw(bytes_addr(frame.as_slice()), frame.len(), 0, 4) catch { return false })
+        self.lock.acquire()
+        defer self.lock.release()
+        for index in 0..self.pending.len() {
+            if self.pending.index_get(index).correlation == correlation {
+                let pending = self.pending.swap_remove(index) ?? { return false }
+                pending.result.set_drop(KafkaReplyOutcome { value: Ok(move frame) })
                 pending.completion.complete()
                 return true
             }
@@ -716,10 +746,9 @@ impl KafkaMultiplex {
 fn pool_discover[C, T](pool: KafkaBrokerPool, input: C,
                        send: fn(KafkaPoolPeer, KafkaBrokerPool, C) -> Result[T, KafkaError]) -> Result[T, KafkaError] {
     let metadata = try pool.metadata()
-    defer metadata.destroy()
     let mut failure = disconnected()
     for index in 0..metadata.brokers.len() {
-        let peer = pool.broker(metadata.brokers.iter_get(index).id) catch error { failure = error; continue }
+        let peer = pool.broker(metadata.brokers.index_get(index).id) catch error { failure = error; continue }
         let response = send(peer, pool, input) catch error {
             if !retry_transport(error) && error.code != 35 { return Err(error) }
             failure = error
@@ -732,20 +761,19 @@ fn pool_discover[C, T](pool: KafkaBrokerPool, input: C,
 
 impl KafkaPeer {
     fn send_unacknowledged(self, pool: KafkaBrokerPool, key: i16, version: i16,
-                           body: ByteBuffer) -> Result[void, KafkaError] {
+                           move body: Bytes) -> Result[void, KafkaError] {
         self.permits.acquire()
         defer self.permits.release()
-        self.writer.lock()
-        defer self.writer.unlock()
+        self.writer.acquire()
+        defer self.writer.release()
         let connection = try self.connect(pool)
-        let _supported = try select_api_version(connection.versions, key, version, version)
+        let _supported = try select_api_version_owned(connection.versions, key, version, version)
         let previous = connection.next_id.get()
         let correlation = if previous == 2147483647 { builtin.truncate[i32](1) } else { previous + 1 }
-        let frame = try kafka_request_frame(pool.client_id, key, version, false, correlation, body)
-        defer frame.destroy()
+        let mut frame = try kafka_request_frame(pool.client_id, key, version, false, correlation, body.as_slice())
         connection.next_id.set(correlation)
         let wire = connection.wire
-        broker_io(pool, || { wire.write_all(frame) }) catch error {
+        broker_write_io(pool, wire, bytes_addr_mut(mut frame), frame.len()) catch error {
             connection.fail(error)
             connection.scope.cancel()
             return Err(error)

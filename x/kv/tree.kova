@@ -5,7 +5,7 @@ package x.kv
 import page
 import pager
 
-import std.bytes.{Bytes, ByteBuffer}
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 
 const NODE_HEADER: i64 = 16
@@ -43,7 +43,6 @@ struct RecordCursor {
     remaining: i64,
 }
 
-@view
 struct SearchKey {
     slice: []u8,
     address: i64,
@@ -66,8 +65,8 @@ struct TreeRead {
 }
 
 pub struct KvEntry {
-    pub key: ByteBuffer,
-    pub value: ByteBuffer,
+    pub key: Bytes,
+    pub value: Bytes,
 }
 
 // Entries are borrowed from the scan result. Destroy the result once all
@@ -77,17 +76,14 @@ pub struct RangeScan { entries: Vec[KvEntry] }
 
 impl RangeScan {
     pub fn len(self) -> i64 { return self.entries.len() }
-    pub fn get(self, index: i64) -> Option[KvEntry] { return self.entries.get(index) }
+    pub fn get(self, index: i64) -> Option[[]KvEntry] { return self.entries.get(index) }
+    pub fn destroy(move self) -> void { drop(move self) }
+}
 
-    pub fn destroy(self) -> void {
-        let entries = self.entries
-        for entry in entries {
-            let key = entry.key
-            let value = entry.value
-            key.destroy()
-            value.destroy()
-        }
-        entries.destroy()
+impl Drop for RangeScan {
+    fn drop(move self) -> void {
+        let mut entries = move self.entries
+        entries.clear()
     }
 }
 
@@ -107,24 +103,24 @@ fn cell_at(page: i64, level: i64, index: i64) -> i64 {
 @no_alloc
 fn child_at(page: i64, index: i64) -> Child {
     let cell = cell_at(page, 1, index)
-    return Child { page_id: load_le(cell, 0, 8) as i64, fence: load_le(cell, 8, 8) as i64 }
+    return Child { page_id: builtin.bitcast[i64](load_le(cell, 0, 8)), fence: builtin.bitcast[i64](load_le(cell, 8, 8)) }
 }
 
 @no_suspend
 @no_alloc
 fn set_child(page: i64, index: i64, child: Child) -> void {
     let cell = cell_at(page, 1, index)
-    store_le(cell, 0, 8, child.page_id as u64)
-    store_le(cell, 8, 8, child.fence as u64)
+    store_le(cell, 0, 8, builtin.bitcast[u64](child.page_id))
+    store_le(cell, 8, 8, builtin.bitcast[u64](child.fence))
 }
 
 @no_suspend
 @no_alloc
 fn record_at(page: i64, index: i64) -> Result[Record, KvErr] {
     let cell = cell_at(page, 0, index)
-    let key_len = load_le(cell, 0, 4) as i64
-    let value_len = load_le(cell, 4, 4) as i64
-    let overflow = load_le(cell, 8, 8) as i64
+    let key_len = builtin.bitcast[i64](load_le(cell, 0, 4))
+    let value_len = builtin.bitcast[i64](load_le(cell, 4, 4))
+    let overflow = builtin.bitcast[i64](load_le(cell, 8, 8))
     let size = key_len + value_len
     if size > MAX_RECORD_SIZE || (size > INLINE_BYTES) != (overflow != 0) {
         return Err(KvErr.Corrupt)
@@ -153,10 +149,10 @@ impl RecordCursor {
         if self.remaining <= 0 { return Err(KvErr.Corrupt) }
         try tree.load(self.next, data)
         let count = min_int(self.remaining, OVERFLOW_BYTES)
-        if load_le(data, 0, 4) != OVERFLOW_KIND || load_le(data, 4, 4) as i64 != count {
+        if load_le(data, 0, 4) != OVERFLOW_KIND || builtin.bitcast[i64](load_le(data, 4, 4)) != count {
             return Err(KvErr.Corrupt)
         }
-        self.next = load_le(data, 8, 8) as i64
+        self.next = builtin.bitcast[i64](load_le(data, 8, 8))
         self.remaining -= count
         if (self.remaining > 0) != (self.next != 0) { return Err(KvErr.Corrupt) }
         self.data = data + NODE_HEADER
@@ -191,8 +187,8 @@ impl TreeRead {
     @no_alloc
     fn load_node(self, id: i64, data: i64) -> Result[Node, KvErr] {
         try self.load(id, data)
-        let level = load_le(data, 0, 4) as i64
-        let count = load_le(data, 4, 4) as i64
+        let level = builtin.bitcast[i64](load_le(data, 0, 4))
+        let count = builtin.bitcast[i64](load_le(data, 4, 4))
         if level > MAX_LEVEL || count < 1 || count > MAX_CELLS || load_le(data, 8, 8) != 0 {
             return Err(KvErr.Corrupt)
         }
@@ -264,29 +260,22 @@ impl TreeRead {
         return Ok(None)
     }
 
-    fn buffer_key_address(self, key: ByteBuffer) -> i64 {
-        // Keel's raw pointers and machine words share the native layout.
-        let storage = self.scratch + 3 * PAGE_SIZE
-        unsafe { ptr_store[*mut u8](storage, 0, key.as_mut_ptr()) }
-        return unsafe { ptr_load[i64](storage, 0) }
-    }
-
-    fn find_buffer(self, id: i64, key: ByteBuffer) -> Result[Option[Record], KvErr] {
-        let search = SearchKey { slice: [], address: self.buffer_key_address(key), length: key.len() }
+    fn find_slice(self, id: i64, key: []u8) -> Result[Option[Record], KvErr] {
+        let search = SearchKey { slice: key, address: 0, length: key.len() }
         return self.find(id, search)
     }
 
-    fn bound_buffer(self, node: Node, data: i64, key: ByteBuffer) -> Result[i64, KvErr] {
-        let search = SearchKey { slice: [], address: self.buffer_key_address(key), length: key.len() }
+    fn bound_slice(self, node: Node, data: i64, key: []u8) -> Result[i64, KvErr] {
+        let search = SearchKey { slice: key, address: 0, length: key.len() }
         return self.lower_bound(node, data, search)
     }
 
     @no_suspend
     @no_alloc
     fn visit_bytes(self, id: i64, key: []u8, out: []mut u8, visit: @no_suspend @no_alloc fn([]mut u8) -> void) -> Result[bool, KvErr] {
-        let search = SearchKey { slice: key, address: 0, length: key.len }
+        let search = SearchKey { slice: key, address: 0, length: key.len() }
         let record = (try self.find(id, search)) ?? { return Ok(false) }
-        if out.len < record.value_len { return Err(KvErr.BufferTooSmall) }
+        if out.len() < record.value_len { return Err(KvErr.BufferTooSmall) }
         let mut cursor = start_record(record)
         let data = self.scratch + 2 * PAGE_SIZE
         try cursor.skip(self, record.key_len, data)
@@ -305,7 +294,7 @@ impl TreeRead {
     }
 
     // The scratch page holding the record remains stable during overflow I/O.
-    fn copy_out(self, record: Record, start: i64, length: i64, out: ByteBuffer) -> Result[void, KvErr] {
+    fn copy_out(self, record: Record, start: i64, length: i64, mut out: Bytes) -> Result[void, KvErr] {
         let mut cursor = start_record(record)
         let data = self.scratch + 2 * PAGE_SIZE
         try cursor.skip(self, start, data)
@@ -323,51 +312,41 @@ impl TreeRead {
         return Ok(void)
     }
 
-    fn read_bytes(self, record: Record, start: i64, length: i64) -> Result[ByteBuffer, KvErr] {
-        let out = try owned_bytes(length)
-        self.copy_out(record, start, length, out) catch err {
-            out.destroy()
-            return Err(err)
-        }
-        return Ok(out)
+    fn read_bytes(self, record: Record, start: i64, length: i64) -> Result[Bytes, KvErr] {
+        let mut out = try owned_bytes(length)
+        try self.copy_out(record, start, length, mut out)
+        return Ok(move out)
     }
 
-    fn get(self, id: i64, key: ByteBuffer) -> Result[Option[ByteBuffer], KvErr] {
-        if let Some(record) = try self.find_buffer(id, key) {
+    fn get(self, id: i64, key: []u8) -> Result[Option[Bytes], KvErr] {
+        if let Some(record) = try self.find_slice(id, key) {
             return Ok(Some(try self.read_bytes(record, record.key_len, record.value_len)))
         }
         return Ok(None)
     }
 
-    fn scan_range(self, id: i64, start: Option[ByteBuffer], end: Option[ByteBuffer]) -> Result[RangeScan, KvErr] {
-        let entries = Vec[KvEntry].try_owned_with_capacity(0) ?? { return Err(KvErr.OutOfMemory) }
-        let scan = RangeScan { entries: entries }
+    fn scan_range(self, id: i64, start: Option[[]u8], end: Option[[]u8]) -> Result[RangeScan, KvErr] {
+        let mut entries = Vec[KvEntry].try_with_capacity(0) catch { return Err(KvErr.OutOfMemory) }
         if id != 0 {
-            self.scan_node(id, MAX_LEVEL + 1, start, end, entries) catch err {
-                scan.destroy()
-                return Err(err)
-            }
+            try self.scan_node(id, MAX_LEVEL + 1, start, end, mut entries)
         }
-        return Ok(move scan)
+        return Ok(RangeScan { entries: move entries })
     }
 
-    fn scan_node(self, id: i64, ceiling: i64, start: Option[ByteBuffer], end: Option[ByteBuffer],
-        entries: Vec[KvEntry]) -> Result[void, KvErr] {
+    fn scan_node(self, id: i64, ceiling: i64, start: Option[[]u8], end: Option[[]u8],
+        mut entries: Vec[KvEntry]) -> Result[void, KvErr] {
         let data = self.scratch
         let node = try self.load_node(id, data)
         if node.level >= ceiling { return Err(KvErr.Corrupt) }
-        let first = match start { Some(key) => try self.bound_buffer(node, data, key), None => 0 }
-        let last = match end { Some(key) => try self.bound_buffer(node, data, key), None => node.count }
+        let first = match start { Some(key) => try self.bound_slice(node, data, key), None => 0 }
+        let last = match end { Some(key) => try self.bound_slice(node, data, key), None => node.count }
         if node.level == 0 {
             for index in first..last {
                 let record = try record_at(data, index)
-                if !entries.try_reserve(entries.len() + 1) { return Err(KvErr.OutOfMemory) }
+                entries.try_reserve(1) catch { return Err(KvErr.OutOfMemory) }
                 let key = try self.read_bytes(record, 0, record.key_len)
-                let value = self.read_bytes(record, record.key_len, record.value_len) catch err {
-                    key.destroy()
-                    return Err(err)
-                }
-                entries.push(KvEntry { key: key, value: value })
+                let value = try self.read_bytes(record, record.key_len, record.value_len)
+                entries.push(KvEntry { key: move key, value: move value })
             }
             return Ok(void)
         }
@@ -378,16 +357,16 @@ impl TreeRead {
         while index < stop {
             if index != first { try self.load(id, data) }
             let child = child_at(data, index)
-            let child_start: Option[ByteBuffer] = if index == first { start } else { None }
-            let child_end: Option[ByteBuffer] = if index == last { end } else { None }
-            try self.scan_node(child.page_id, node.level, child_start, child_end, entries)
+            let child_start: Option[[]u8] = if index == first { start } else { None }
+            let child_end: Option[[]u8] = if index == last { end } else { None }
+            try self.scan_node(child.page_id, node.level, child_start, child_end, mut entries)
             index += 1
         }
         return Ok(void)
     }
 }
 
-fn owned_bytes(capacity: i64) -> Result[ByteBuffer, KvErr] {
-    let buffer = Bytes.owned_with_capacity(capacity) catch { return Err(KvErr.OutOfMemory) }
-    return Ok(buffer)
+fn owned_bytes(capacity: i64) -> Result[Bytes, KvErr] {
+    let buffer = Bytes.try_with_capacity(capacity) catch { return Err(KvErr.OutOfMemory) }
+    return Ok(move buffer)
 }

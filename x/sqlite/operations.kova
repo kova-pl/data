@@ -4,7 +4,7 @@ package x.sqlite
 
 import ffi
 
-import std.bytes.{Bytes, ByteBuffer}
+import std.bytes.{Bytes}
 
 pub enum SqliteTxMode { Deferred, Immediate, Exclusive }
 pub enum SqliteCheckpointMode { Passive, Full, Restart, Truncate }
@@ -46,8 +46,7 @@ impl SqliteDb {
             SqliteCheckpointMode.Restart => 2,
             SqliteCheckpointMode.Truncate => 3,
         }
-        let counts = Bytes.owned_with_capacity(sizeof[SqliteWalFrames]()) catch { return Err(self.memory()) }
-        defer counts.destroy()
+        let mut counts = Bytes.try_with_capacity(sizeof[SqliteWalFrames]()) catch { return Err(self.memory()) }
         let storage = unsafe { counts.as_mut_ptr() as *mut SqliteWalFrames }
         try self.check(unsafe { keel_sqlite_wal_checkpoint(db, code, storage) })
         let frames = unsafe { *storage }
@@ -93,14 +92,24 @@ impl SqliteBlob {
     // Replaces the contents of a heap-owned buffer with size bytes at offset.
     // Reserving enough capacity first lets repeated reads reuse the storage.
     @io
-    pub fn read_into(self, offset: i64, size: i64, buf: ByteBuffer) -> Result[void, SqliteError] {
-        return self.db.check(unsafe { keel_sqlite_blob_read(self.handle, offset, size, buf.runtime_handle()) })
+    pub fn read_into(self, offset: i64, size: i64, mut buf: Bytes) -> Result[void, SqliteError] {
+        if buf.is_arena_backed() {
+            return Err(sqlite_error(SqliteErrorKind.Misuse, 21, "SQLite BLOB reads require owned Bytes"))
+        }
+        let need: usize = if size > 0 { builtin.lossy_to[usize](size) } else { 1 }
+        buf.try_reserve_total(need) catch { return Err(self.db.memory()) }
+        try self.db.check(unsafe { keel_sqlite_blob_read(self.handle, offset, size, buf.runtime_handle()) })
+        buf.set_len(size)
+        return Ok(void)
     }
 
     // Writes exactly buf.len() bytes starting at offset. Arena buffers can be used as input.
     @io
-    pub fn write(self, offset: i64, buf: ByteBuffer) -> Result[void, SqliteError] {
-        return self.db.check(unsafe { keel_sqlite_blob_write(self.handle, offset, buf.runtime_handle()) })
+    pub fn write(self, offset: i64, buf: []u8) -> Result[void, SqliteError] {
+        let cap = if buf.len() > 0 { buf.len() } else { 1 }
+        let mut tmp = Bytes.try_with_capacity(cap) catch { return Err(self.db.memory()) }
+        tmp.append(buf) catch { return Err(self.db.memory()) }
+        return self.db.check(unsafe { keel_sqlite_blob_write(self.handle, offset, tmp.runtime_handle()) })
     }
 
     // Closing a writer can commit its autocommit transaction. Close consumes

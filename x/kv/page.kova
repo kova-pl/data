@@ -2,6 +2,7 @@
 
 package x.kv
 
+import std.bytes.bytesize.{ByteSize}
 import std.mem.{ArenaMgr, ArenaRef}
 
 pub enum KvErr {
@@ -32,12 +33,12 @@ struct Scratch {
 
 impl Scratch {
     fn create() -> Result[Scratch, KvErr] {
-        let arena = ArenaMgr.try_create(65536) ?? { return Err(KvErr.OutOfMemory) }
+        let arena = ArenaMgr.try_create(ByteSize.b(65536)) ?? { return Err(KvErr.OutOfMemory) }
         let storage = ArenaRef[[16384]u8].try_alloc(arena) ?? {
             arena.destroy()
             return Err(KvErr.OutOfMemory)
         }
-        return Ok(Scratch { arena: arena, address: storage.address() as i64 })
+        return Ok(Scratch { arena: arena, address: builtin.lossy_to[i64](storage.address()) })
     }
 
     fn destroy(self) -> void { self.arena.destroy() }
@@ -73,7 +74,7 @@ fn load_le(data: i64, offset: i64, width: i64) -> u64 {
 @no_alloc
 fn store_le(data: i64, offset: i64, width: i64, mut value: u64) -> void {
     for index in 0..width {
-        unsafe { ptr_store[u8](data, offset + index, value as u8) }
+        unsafe { ptr_store[u8](data, offset + index, builtin.truncate[u8](value)) }
         value >>= 8
     }
 }
@@ -121,10 +122,10 @@ fn valid_page(data: i64) -> bool {
 fn encode_root(data: i64, root: Root) -> void {
     store_le(data, 0, 8, SUPER_MAGIC)
     store_le(data, 8, 4, FORMAT_VERSION)
-    store_le(data, 12, 4, (root.tx_id % 2) as u64)
-    store_le(data, 16, 8, root.tx_id as u64)
-    store_le(data, 24, 8, root.page_id as u64)
-    store_le(data, 32, 8, root.page_count as u64)
+    store_le(data, 12, 4, builtin.bitcast[u64](root.tx_id % 2))
+    store_le(data, 16, 8, builtin.bitcast[u64](root.tx_id))
+    store_le(data, 24, 8, builtin.bitcast[u64](root.page_id))
+    store_le(data, 32, 8, builtin.bitcast[u64](root.page_count))
     seal_page(data)
 }
 
@@ -133,13 +134,13 @@ fn decode_root(data: i64, slot: i64, file_pages: i64) -> Result[Root, KvErr] {
         return Err(KvErr.Corrupt)
     }
     if load_le(data, 8, 4) != FORMAT_VERSION { return Err(KvErr.UnsupportedVersion) }
-    let tx_id = load_le(data, 16, 8) as i64
-    let page_id = load_le(data, 24, 8) as i64
-    let page_count = load_le(data, 32, 8) as i64
+    let tx_id = builtin.bitcast[i64](load_le(data, 16, 8))
+    let page_id = builtin.bitcast[i64](load_le(data, 24, 8))
+    let page_count = builtin.bitcast[i64](load_le(data, 32, 8))
     // A torn slot 1 can leave only slot 0 physically complete. An empty
     // database still reserves both header IDs for the next publication.
     let physical_limit = if file_pages < 2 { 2 } else { file_pages }
-    if load_le(data, 12, 4) != slot as u64 || tx_id < 0 || tx_id % 2 != slot ||
+    if load_le(data, 12, 4) != builtin.bitcast[u64](slot) || tx_id < 0 || tx_id % 2 != slot ||
         page_count < 2 || page_count > physical_limit || page_count > MAX_PAGE_COUNT ||
         (page_id != 0 && !in_tree(page_id, page_count)) {
         return Err(KvErr.Corrupt)
@@ -169,9 +170,9 @@ fn __test_x_kv_page_0_3() -> void {
     assert_eq(crc32c(data, 9) as i64, 0xe3069283)
     encode_root(data, Root { tx_id: 5, page_id: 9, page_count: 10 })
     assert(valid_page(data))
-    assert_eq(load_le(data, 12, 4) as i64, 1)
-    assert_eq(load_le(data, 16, 8) as i64, 5)
-    assert_eq(load_le(data, 24, 8) as i64, 9)
+    assert_eq(builtin.bitcast[i64](load_le(data, 12, 4)), 1)
+    assert_eq(builtin.bitcast[i64](load_le(data, 16, 8)), 5)
+    assert_eq(builtin.bitcast[i64](load_le(data, 24, 8)), 9)
     unsafe { ptr_store[u8](data, 4091, 1) }
     assert(!valid_page(data))
 }

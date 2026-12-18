@@ -8,7 +8,7 @@ import headers
 import meta
 import transport
 
-import std.bytes.{Bytes, ByteBuffer}
+import std.bytes.{Bytes}
 import std.fmt.{fmt_i64}
 import std.sync.{Mutex}
 import std.task.{is_canceled, monotonic_now_ns}
@@ -159,6 +159,7 @@ fn pull_idle_deadline(subscription: PullSubscription) -> i64 {
     return subscription.last_activity_ns.saturating_add(idle)
 }
 
+@io
 pub fn pull(mut client: DeliveryClient, stream: String, consumer: String,
     options: PullOptions,
 ) -> Result[PullSubscription, DeliveryError] {
@@ -168,14 +169,13 @@ pub fn pull(mut client: DeliveryClient, stream: String, consumer: String,
     try options.validate()
     let inbox = try client.next_inbox()
     let sid = try client.subscribe(inbox, None)
-    let payload = Bytes.owned_from_str(options.request_json()) catch error {
+    let mut payload = Bytes.from_str(options.request_json()) catch error {
         client.retire(sid)
         return Err(delivery_bytes(error))
     }
-    defer payload.destroy()
     let request_subject = "$JS.API.CONSUMER.MSG.NEXT." + stream + "." + consumer
     let deadline = monotonic_now_ns().saturating_add(client.ack_timeout_ns())
-    client.publish(request_subject, Some(inbox), payload, deadline) catch error {
+    client.publish(request_subject, Some(inbox), mut payload, deadline) catch error {
         client.retire(sid)
         return Err(error)
     }
@@ -192,7 +192,7 @@ pub fn pull(mut client: DeliveryClient, stream: String, consumer: String,
         stream: stream,
         consumer: consumer,
         options: options,
-        control: Mutex[PullControl].create(PullControl {
+        control: Mutex[PullControl].new(PullControl {
             canceled: false, closed: false, terminal: None,
         }),
         request_deadline_ns: request_deadline,
@@ -202,6 +202,7 @@ pub fn pull(mut client: DeliveryClient, stream: String, consumer: String,
 }
 
 impl PullSubscription {
+    @io
     pub fn next(mut self) -> Result[Delivery, DeliveryError] {
         while true {
             let control = pull_control(self)
@@ -256,36 +257,43 @@ impl PullSubscription {
                 }
             }
             self.last_activity_ns = monotonic_now_ns()
-            let status: Result[Option[DeliveryStatus], DeliveryError] = match message.headers {
-                Some(block) => delivery_status(block),
+            let header_text_res: Result[Option[String], DeliveryError] = match message.headers {
+                Some(block) => match block.to_str() {
+                    Ok(t) => Ok(Some(t)),
+                    Err(e) => Err(delivery_bytes(e)),
+                },
+                None => Ok(None),
+            }
+            let header_text_opt = header_text_res catch error {
+                self.finish_failure(error)
+                return Err(error)
+            }
+            let status: Result[Option[DeliveryStatus], DeliveryError] = match header_text_opt {
+                Some(htext) => delivery_status(htext),
                 None => Ok(None),
             }
             let found = status catch error {
-                message.destroy()
                 self.finish_failure(error)
                 return Err(error)
             }
             if let Some(http) = found {
                 if http.code == 100 {
-                    message.destroy()
                     continue
                 }
                 if http.code == 404 {
-                    message.destroy()
                     self.finish_failure(DeliveryError.NoMessages)
                     return Err(DeliveryError.NoMessages)
                 }
                 if http.code == 408 {
-                    message.destroy()
                     self.finish_failure(DeliveryError.RequestTimeout)
                     return Err(DeliveryError.RequestTimeout)
                 }
                 if http.code == 409 {
-                    let description = match message.headers {
-                        Some(block) => delivery_conflict_description(block, message.payload),
-                        None => message.payload.to_str() catch { "" },
+                    let body = message.payload.to_str() catch { "" }
+                    let description = match header_text_opt {
+                        Some(htext) => delivery_conflict_description(htext, body),
+                        None => body,
                     }
-                    message.destroy()
                     let conflict = if delivery_conflict_deleted(description) {
                         DeliveryError.ConsumerDeleted
                     } else if delivery_conflict_leadership(description) {
@@ -297,12 +305,10 @@ impl PullSubscription {
                     return Err(conflict)
                 }
                 if http.code == 503 {
-                    message.destroy()
                     self.finish_failure(DeliveryError.NoResponders)
                     return Err(DeliveryError.NoResponders)
                 }
                 let description = http.description
-                message.destroy()
                 let server_error = DeliveryError.Server(description)
                 self.finish_failure(server_error)
                 return Err(server_error)
@@ -313,19 +319,16 @@ impl PullSubscription {
                 if let Some(reply) = message.reply_to {
                     if starts_with(reply, "$JS.ACK.") {
                         let metadata = parse_delivery_meta(reply) catch error {
-                            message.destroy()
                             self.finish_failure(error)
                             return Err(error)
                         }
                         if metadata.num_delivered > self.options.max_deliveries {
-                            let limit = metadata.num_delivered
-                            message.destroy()
-                            return Err(DeliveryError.DeliveryLimit(limit))
+                            return Err(DeliveryError.DeliveryLimit(metadata.num_delivered))
                         }
                     }
                 }
             }
-            let delivery_value = Delivery.from_message(self.client, message) catch error {
+            let delivery_value = Delivery.from_message(self.client, move message) catch error {
                 self.finish_failure(error)
                 return Err(error)
             }
@@ -334,11 +337,12 @@ impl PullSubscription {
                 stopped.terminal = Some(DeliveryError.NoMessages)
                 pull_set_control(self, stopped)
             }
-            return Ok(delivery_value)
+            return Ok(move delivery_value)
         }
         return Err(DeliveryError.Closed)
     }
 
+    @io
     pub fn cancel(mut self) -> void {
         let mut control = pull_control(self)
         if control.closed || control.canceled { return }
@@ -347,6 +351,7 @@ impl PullSubscription {
         self.client.retire(self.sid)
     }
 
+    @io
     pub fn close(mut self) -> void {
         let mut control = pull_control(self)
         control.closed = true
@@ -354,12 +359,14 @@ impl PullSubscription {
         self.client.retire(self.sid)
     }
 
+    @io
     pub fn destroy(mut self) -> void {
         self.close()
         let control = self.control
         control.destroy()
     }
 
+    @io
     fn finish_failure(mut self, error: DeliveryError) -> void {
         let mut control = pull_control(self)
         control.terminal = Some(error)

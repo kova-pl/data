@@ -45,14 +45,17 @@ impl ConnManager for MysqlPoolManager {
             return
         }
         defer slot.release()
-        conn.disconnect(conn.session.get().stream == None)
+        let is_clean = match conn.session.get().stream {
+            None => true,
+            Some(_) => false,
+        }
+        conn.disconnect(is_clean)
     }
 }
 
 pub type MysqlLease = Pooled[MysqlClient, MysqlError]
 
 pub struct MysqlPool {
-    observer: Option[SqlObserver],
     pool: SqlConnPool[MysqlClient, MysqlError],
 }
 
@@ -74,7 +77,7 @@ impl MysqlPool {
         let options = pool_config.for_driver("mysql", "mysql")
         let manager = MysqlPoolManager { host: host, port: port, config: config, tls: tls }
         let pool = try SqlConnPool[MysqlClient, MysqlError].open[MysqlPoolManager](manager, options)
-        return Ok(MysqlPool { pool: pool, observer: options.observer })
+        return Ok(MysqlPool { pool: pool })
     }
 
     @io
@@ -83,7 +86,7 @@ impl MysqlPool {
     // Use the client only within the callback. Close any stream before releasing the lease.
     @io
     pub fn with_conn[R](self, lease: MysqlLease, use_conn: fn(MysqlClient) -> R) -> Result[R, PoolErr[MysqlError]] {
-        if let Some(observer) = self.observer {
+        if let Some(observer) = self.pool.observer() {
             let wait = lease.pool_wait_ns()
             return self.pool.with_conn[R](lease, |client: MysqlClient| use_conn(client.observed_lease(observer, wait)))
         }
@@ -94,7 +97,7 @@ impl MysqlPool {
     @io
     pub fn with_wire[R](self, lease: MysqlLease,
                         exchange: fn(MysqlClient) -> SqlWireResult[R]) -> Result[R, PoolErr[MysqlError]] {
-        if let Some(observer) = self.observer {
+        if let Some(observer) = self.pool.observer() {
             let wait = lease.pool_wait_ns()
             return self.pool.with_wire[R](lease, |client: MysqlClient| exchange(client.observed_lease(observer, wait)))
         }

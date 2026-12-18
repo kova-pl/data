@@ -4,6 +4,7 @@ package x.migrate
 
 import dialect
 
+import std.bytes.bytesize.{ByteSize}
 import std.collections.{Vec}
 import std.fs.{OsFs}
 import x.sql.{SqlSchema, SqlSchemaColumn, SqlSchemaDialect, SqlSchemaErr, SqlSchemaTable, SqlTableName,
@@ -14,25 +15,26 @@ import x.sql.{SqlSchema, SqlSchemaColumn, SqlSchemaDialect, SqlSchemaErr, SqlSch
 @io
 pub fn build_sql_schema(fs: OsFs, up_files: []String, max_file_bytes: i64,
                         dialect: MigrateDialect) -> Result[SqlSchema, SqlSchemaErr] {
+    if max_file_bytes < 0 { return Err(SqlSchemaErr.InvalidSnapshot) }
     let sql_dialect = match dialect {
         MigrateDialect.Postgres => SqlSchemaDialect.Postgres,
         MigrateDialect.MySql => SqlSchemaDialect.MySql,
         MigrateDialect.Sqlite => SqlSchemaDialect.Sqlite,
     }
-    let schema = SqlSchema.for_dialect(sql_dialect)
-    errdefer schema.destroy()
+    let mut schema = SqlSchema.for_dialect(sql_dialect)
     let mut active_schema = ""
-    for index in 0..up_files.len {
+    let max_bytes = ByteSize.b(builtin.bitcast[u64](max_file_bytes))
+    for index in 0..up_files.len() {
         let path = up_files[index]
-        let ddl = fs.read_to_string(path, max_file_bytes) catch error { return Err(SqlSchemaErr.File(path, error)) }
+        let ddl = fs.read_to_string(path, max_bytes) catch error { return Err(SqlSchemaErr.File(path, error)) }
         let tokens = try sql_schema_tokens_for(ddl, sql_dialect)
-        defer tokens.destroy()
         let mut parser = SchemaDdl {
-            tokens: tokens, dialect: dialect, schema: schema, active_schema: active_schema,
+            tokens: move tokens, dialect: dialect, schema: move schema, active_schema: active_schema,
         }
         active_schema = try parser.apply()
+        schema = move parser.schema
     }
-    return Ok(schema)
+    return Ok(move schema)
 }
 
 struct DdlColumn {
@@ -112,23 +114,15 @@ impl SchemaDdl {
         if name.schema == "" { return Err(SqlSchemaErr.UnknownTable(name.name)) }
         let table = try self.table_definition(name)
         if guarded && self.schema.exact_index(name) != None {
-            table.columns.destroy()
             return Ok(void)
         }
-        self.schema.add_table(table) catch error {
-            table.columns.destroy()
-            return Err(error)
-        }
-        return Ok(void)
+        return self.schema.add_table(move table)
     }
 
     fn table_definition(mut self, name: SqlTableName) -> Result[SqlSchemaTable, SqlSchemaErr] {
         try self.tokens.require_symbol("(")
-        let columns = Vec[SqlSchemaColumn].new()
-        errdefer columns.destroy()
-        let primary = Vec[String].new()
-        defer primary.destroy()
-        let table = SqlSchemaTable { name: name, columns: columns }
+        let mut primary = Vec[String].new()
+        let mut table = SqlSchemaTable { name: name, columns: Vec[SqlSchemaColumn].new() }
         let mut has_inline_primary = false
         while true {
             let named = self.tokens.take_word("constraint")
@@ -136,7 +130,7 @@ impl SchemaDdl {
             if self.tokens.take_word("primary") {
                 if has_inline_primary || primary.len() > 0 { return Err(self.tokens.syntax()) }
                 try self.tokens.require_word("key")
-                try self.index_columns(primary)
+                try self.index_columns(mut primary)
             } else if self.tokens.take_word("unique") || self.tokens.take_word("check") {
                 try self.tokens.require_symbol("(")
                 try self.tokens.skip_group()
@@ -150,10 +144,11 @@ impl SchemaDdl {
                 return Err(self.tokens.unsupported())
             } else {
                 let field = try self.column()
+                let col_name = field.column.name
                 if field.primary {
                     if primary.len() > 0 { return Err(self.tokens.syntax()) }
                     has_inline_primary = true
-                    primary.push(field.column.name)
+                    primary.push(col_name)
                 }
                 try table.add_column_for(field.column, self.schema.dialect)
             }
@@ -174,17 +169,18 @@ impl SchemaDdl {
                 }
             }
         }
-        for key in primary {
+        for i in 0..primary.len() {
+            let key = primary.index_get(i)
             let index = table.column_index_for(key, self.schema.dialect) ?? { return Err(SqlSchemaErr.UnknownColumn(key)) }
             if self.dialect != MigrateDialect.Sqlite || strict {
-                let column = columns.index_get(index)
-                let _updated = columns.set(index, SqlSchemaColumn { name: column.name, nullable: false })
+                let column = table.columns.index_get(index)
+                let _updated = table.columns.set(index, SqlSchemaColumn { name: column.name, nullable: false })
             }
         }
-        return Ok(table)
+        return Ok(move table)
     }
 
-    fn index_columns(mut self, columns: Vec[String]) -> Result[void, SqlSchemaErr] {
+    fn index_columns(mut self, mut columns: Vec[String]) -> Result[void, SqlSchemaErr] {
         try self.tokens.require_symbol("(")
         while true {
             columns.push(try self.tokens.name())
@@ -293,10 +289,29 @@ impl SchemaDdl {
         return Ok(void)
     }
 
+    fn replace_table(mut self, index: i64, move updated: SqlSchemaTable) -> Result[void, SqlSchemaErr] {
+        let mut tail = Vec[SqlSchemaTable].new()
+        let count = self.schema.table_count()
+        let mut i = index + 1
+        while i < count {
+            tail.push(self.schema.table_at(i))
+            i += 1
+        }
+        let mut remove_i = count
+        while remove_i > index {
+            remove_i -= 1
+            self.schema.drop_table(remove_i)
+        }
+        try self.schema.add_table(move updated)
+        while let Some(move item) = tail.remove(0) {
+            try self.schema.add_table(move item)
+        }
+        return Ok(void)
+    }
+
     fn alter(mut self) -> Result[void, SqlSchemaErr] {
         try self.tokens.require_word("table")
         let index = try self.schema.resolve(self.ddl_table_name(try self.tokens.table_name()))
-        let table = self.schema.table_at(index)
         if self.tokens.take_word("add") {
             let _column = self.tokens.take_word("column")
             if self.tokens.word("constraint") || self.tokens.word("check") || self.tokens.word("primary") ||
@@ -304,33 +319,37 @@ impl SchemaDdl {
                 return Err(self.tokens.unsupported())
             }
             let field = try self.column()
-            return table.add_column_for(field.column, self.schema.dialect)
+            return self.schema.add_table_column(index, field.column)
         }
         if self.tokens.take_word("rename") {
             if self.tokens.take_word("to") {
-                return self.schema.rename_table(index, SqlTableName { schema: table.name.schema, name: try self.tokens.name() })
+                let current_name = self.schema.table_name_at(index)
+                return self.schema.rename_table(index, SqlTableName { schema: current_name.schema, name: try self.tokens.name() })
             }
             let _column = self.tokens.take_word("column")
             let from = try self.tokens.name()
             try self.tokens.require_word("to")
             let to = try self.tokens.name()
+            let mut table = self.schema.table_at(index)
             let old = table.column_index_for(from, self.schema.dialect) ?? { return Err(SqlSchemaErr.UnknownColumn(from)) }
             if let Some(existing) = table.column_index_for(to, self.schema.dialect) {
                 if existing != old || to == table.columns.index_get(old).name { return Err(SqlSchemaErr.DuplicateColumn(to)) }
             }
             let _updated = table.columns.set(old, SqlSchemaColumn { name: to, nullable: table.columns.index_get(old).nullable })
-            return Ok(void)
+            return self.replace_table(index, move table)
         }
         if self.tokens.take_word("drop") {
             try self.tokens.require_word("column")
             let name = try self.tokens.name()
+            let mut table = self.schema.table_at(index)
             let col = table.column_index_for(name, self.schema.dialect) ?? { return Err(SqlSchemaErr.UnknownColumn(name)) }
             let _removed = table.columns.remove(col)
-            return Ok(void)
+            return self.replace_table(index, move table)
         }
         if self.tokens.take_word("alter") {
             let _column = self.tokens.take_word("column")
             let name = try self.tokens.name()
+            let mut table = self.schema.table_at(index)
             let col = table.column_index_for(name, self.schema.dialect) ?? { return Err(SqlSchemaErr.UnknownColumn(name)) }
             let nullable = self.tokens.take_word("drop")
             if !nullable { try self.tokens.require_word("set") }
@@ -338,7 +357,7 @@ impl SchemaDdl {
             try self.tokens.require_word("null")
             let column = table.columns.index_get(col)
             let _updated = table.columns.set(col, SqlSchemaColumn { name: column.name, nullable: nullable })
-            return Ok(void)
+            return self.replace_table(index, move table)
         }
         return Err(self.tokens.unsupported())
     }

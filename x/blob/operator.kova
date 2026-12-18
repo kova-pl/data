@@ -4,10 +4,11 @@ package x.blob
 
 import std.bytes.{Bytes}
 import std.collections.{Vec}
-import std.crypto.{sha256_hex_bytes_buf}
+import std.crypto.{sha256_hex_bytes}
 import std.io.{IoErr, Reactor}
 import std.task.{is_canceled}
 import std.text.{byte_at}
+import std.time.{Duration}
 
 // Backend-neutral failures. Backends map transport-specific errors into this
 // set and must not report success after a partial publication.
@@ -28,7 +29,7 @@ pub type BlobError = BlobErr
 pub fn blob_sleep(reactor: Reactor, ns: i64) -> Result[void, BlobErr] {
     if is_canceled() { return Err(BlobErr.Canceled) }
     if ns <= 0 { return Ok(void) }
-    return match reactor.sleep_ns(ns) {
+    return match reactor.sleep(Duration.from_ns(ns)) {
         Ok(_) => Ok(void),
         Err(IoErr.Canceled) => Err(BlobErr.Canceled),
         Err(IoErr.TimedOut) => Err(BlobErr.TimedOut),
@@ -146,9 +147,9 @@ pub struct BlobEntry {
 
 // A source owns a stable snapshot until close. Later overwrites or deletes of
 // the key must not change bytes observed through this source.
-pub trait BlobReadSource {
+pub trait BlobReadSource: NoDrop {
     @io
-    fn read_into(self, offset: i64, dst: Bytes, max_bytes: i64) -> Result[usize, BlobErr]
+    fn read_into(self, offset: i64, mut dst: Bytes, max_bytes: i64) -> Result[usize, BlobErr]
     @io
     fn read_bytes(self, offset: i64, count: i64) -> Result[Bytes, BlobErr]
     @io
@@ -170,13 +171,13 @@ pub struct BlobReader {
 
 impl BlobReader {
     @io
-    pub fn read(mut self, dst: Bytes) -> Result[usize, BlobErr] {
+    pub fn read(mut self, mut dst: Bytes) -> Result[usize, BlobErr] {
         if is_canceled() { return Err(BlobErr.Canceled) }
         let remaining = self.remaining()
         if remaining < 0 { return Err(BlobErr.Corrupt) }
         let count = if dst.len() < remaining { dst.len() } else { remaining }
         if count == 0 { return Ok(0) }
-        let actual = try self.source.read_into(self.offset, dst, count)
+        let actual = try self.source.read_into(self.offset, mut dst, count)
         if builtin.lossy_to[i64](actual) != count { return Err(BlobErr.Corrupt) }
         self.offset += count
         return Ok(actual)
@@ -191,11 +192,10 @@ impl BlobReader {
         if count > max_bytes { return Err(BlobErr.Corrupt) }
         let output = try self.source.read_bytes(self.offset, count)
         if output.len() != count {
-            output.destroy()
             return Err(BlobErr.Corrupt)
         }
         self.offset += count
-        return Ok(output)
+        return Ok(move output)
     }
 
     pub fn remaining(self) -> i64 { return self.size - self.offset }
@@ -206,35 +206,18 @@ impl BlobReader {
     @io
     pub fn close(move self) -> void { self.destroy() }
     @io
-    pub fn destroy(self) -> void { self.source.close() }
+    pub fn destroy(move self) -> void { self.source.close() }
 }
 
-// Staging is private. `append` borrows `part` for the duration of the call; it
-// must copy any bytes retained after returning, because the caller may reuse or
-// destroy `part` immediately. On successful append the stage owns that staged
-// copy until commit or abort; on failure it must release any partial copy.
-// `commit` atomically publishes on success and leaves the stage live for exactly
-// one subsequent `abort` cleanup call, whether it succeeds or fails. `abort`
-// releases the stage and any unpublished copy; after a successful commit it is
-// resource-only cleanup and must not remove or modify the published object. The
-// writer calls abort exactly once for every stage it owns, so backends must keep
-// the stage valid until that cleanup call.
-pub trait BlobUploadStage {
+pub trait BlobUploadStage: NoDrop {
     @io
-    fn append(self, part: Bytes) -> Result[void, BlobErr]
+    fn append(self, mut part: Bytes) -> Result[void, BlobErr]
     @io
     fn commit(self) -> Result[String, BlobErr]
     @io
     fn abort(self) -> void
 }
 
-// Bind with `using let mut writer` to abort uncommitted parts on scope exit,
-// including cancellation. Every part except the last must be at least
-// `min_part_bytes`; the writer may also enforce a total byte bound, which callers
-// opening a backend-neutral writer can set with `set_max_bytes` before the first
-// part. `complete` and `abort` consume the writer. A successful complete transfers
-// the published object and then performs the stage's one cleanup abort; a failed
-// complete, write, or abandoned scope also performs exactly one cleanup abort.
 @unique
 pub struct MultipartWriter {
     stage: dyn BlobUploadStage,
@@ -247,21 +230,14 @@ pub struct MultipartWriter {
 }
 
 impl MultipartWriter {
-    // Set the total byte bound before staging the first part. A negative limit is
-    // normalized to zero. A closed writer or one that already staged a part
-    // rejects the change with `Corrupt`, so a limit can never be loosened after
-    // bytes have been accepted.
     pub fn set_max_bytes(mut self, max_bytes: i64) -> Result[void, BlobErr] {
         if self.closed || self.parts > 0 { return Err(BlobErr.Corrupt) }
         self.max_bytes = if max_bytes < 0 { 0 } else { max_bytes }
         return Ok(void)
     }
 
-    // Borrow `data` for the duration of the call. On success the stage owns its
-    // own staged copy; the caller retains ownership and may reuse or destroy
-    // `data` immediately after this returns.
     @io
-    pub fn write_part(mut self, data: Bytes) -> Result[void, BlobErr] {
+    pub fn write_part(mut self, mut data: Bytes) -> Result[void, BlobErr] {
         if self.closed { return Err(BlobErr.Canceled) }
         if is_canceled() {
             self.close_stage()
@@ -271,7 +247,8 @@ impl MultipartWriter {
             self.close_stage()
             return Err(BlobErr.Corrupt)
         }
-        let size = self.size.checked_add(data.len()) ?? {
+        let dlen = data.len()
+        let size = self.size.checked_add(dlen) ?? {
             self.close_stage()
             return Err(BlobErr.Corrupt)
         }
@@ -279,13 +256,13 @@ impl MultipartWriter {
             self.close_stage()
             return Err(BlobErr.Corrupt)
         }
-        self.stage.append(data) catch error {
+        self.stage.append(mut data) catch error {
             self.close_stage()
             return Err(error)
         }
         self.size = size
         self.parts += 1
-        self.last_part_bytes = data.len()
+        self.last_part_bytes = dlen
         return Ok(void)
     }
 
@@ -296,39 +273,32 @@ impl MultipartWriter {
 
     @io
     pub fn complete(move self) -> Result[String, BlobErr] {
-        defer self.destroy()
-        if self.closed || is_canceled() { return Err(BlobErr.Canceled) }
-        return self.stage.commit()
+        let stage = self.stage
+        let closed = self.closed
+        defer { if !closed { stage.abort() } }
+        if closed || is_canceled() { return Err(BlobErr.Canceled) }
+        return stage.commit()
     }
 
     @io
     pub fn abort(move self) -> void { self.destroy() }
 
     @io
-    pub fn destroy(self) -> void {
+    pub fn destroy(move self) -> void {
         if !self.closed { self.stage.abort() }
     }
 
+    @io
     fn close_stage(mut self) -> void {
         self.closed = true
         self.stage.abort()
     }
 }
 
-// The shared object-storage interface. Plain read/put are mandatory; methods
-// backed by an optional capability must return `UnsupportedCapability` before
-// side effects when the corresponding flag is false. `put` and `put_with` leave
-// `data` caller-owned and must not retain it after returning. `read` and
-// `get_reader_bounded` reject an object larger than `max_bytes` with `Corrupt`;
-// range reads clamp at end of object and return an empty result past EOF.
-// read_range_into writes up to max_bytes into the initialized destination
-// buffer from index zero. The caller provides exclusive access during the call.
-// When supported, `delete` is idempotent. ETags returned by put and complete are
-// opaque CAS tokens accepted by `PutOpts.if_match_etag`.
-pub trait BlobOperator {
+pub trait BlobOperator: NoDrop {
     fn capability(self) -> BlobCapability
     @io
-    fn read_range_into(self, key: String, offset: i64, dst: Bytes, max_bytes: i64) -> Result[usize, BlobErr]
+    fn read_range_into(self, key: String, offset: i64, mut dst: Bytes, max_bytes: i64) -> Result[usize, BlobErr]
     @io
     fn read_range(self, key: String, offset: i64, max_bytes: i64) -> Result[Bytes, BlobErr]
     @io
@@ -340,9 +310,9 @@ pub trait BlobOperator {
     @io
     fn read(self, key: String, max_bytes: i64) -> Result[Bytes, BlobErr]
     @io
-    fn put(self, key: String, data: Bytes) -> Result[String, BlobErr]
+    fn put(self, key: String, mut data: Bytes) -> Result[String, BlobErr]
     @io
-    fn put_with(self, key: String, data: Bytes, opts: PutOpts) -> Result[String, BlobErr]
+    fn put_with(self, key: String, mut data: Bytes, opts: PutOpts) -> Result[String, BlobErr]
     @io
     fn open_multipart_writer(self, key: String, content_type: String) -> Result[MultipartWriter, BlobErr]
     @io
@@ -360,20 +330,33 @@ pub fn blob_copy_text(text: String) -> String {
     return text + ""
 }
 
-pub fn blob_copy_bytes(data: Bytes) -> Result[Bytes, BlobErr] {
-    let copy = data.slice_owned(0, data.len()) catch { return Err(BlobErr.Corrupt) }
-    return Ok(copy)
+pub fn blob_copy_bytes(data: []u8) -> Result[Bytes, BlobErr] {
+    let mut copy = Bytes.try_with_capacity(data.len()) catch { return Err(BlobErr.Corrupt) }
+    copy.append_bytes(data) catch { return Err(BlobErr.Corrupt) }
+    return Ok(move copy)
 }
 
-pub fn blob_etag(data: Bytes) -> String {
-    return sha256_hex_bytes_buf(data) + ""
+pub fn blob_copy_bytes_ptr(src: *mut Bytes) -> Result[Bytes, BlobErr] {
+    let length = unsafe { (*src).len() }
+    let mut copy = Bytes.try_with_capacity(length) catch { return Err(BlobErr.Corrupt) }
+    let mut i = 0
+    while i < length {
+        let byte = unsafe { (*src).at(i) } ?? { return Err(BlobErr.Corrupt) }
+        copy.push_byte(byte) catch { return Err(BlobErr.Corrupt) }
+        i += 1
+    }
+    return Ok(move copy)
+}
+
+pub fn blob_etag(data: []u8) -> String {
+    return sha256_hex_bytes(ByteString.from_slice(data)) + ""
 }
 
 fn blob_reserved_segment(key: String, start: i64, end: i64) -> bool {
     let marker = ".keel-blob-"
-    if end - start < marker.len { return false }
+    if end - start < marker.len() { return false }
     let mut i = 0
-    while i < marker.len {
+    while i < marker.len() {
         if byte_at(key, start + i) != byte_at(marker, i) { return false }
         i += 1
     }
@@ -383,17 +366,17 @@ fn blob_reserved_segment(key: String, start: i64, end: i64) -> bool {
 // Reject storage keys that could alias runtime paths or change component
 // identity. Filesystem backends additionally impose a path-length limit.
 pub fn blob_valid_key(key: String) -> bool {
-    if key.len == 0 || byte_at(key, key.len - 1) == 47 { return false }
+    if key.len() == 0 || byte_at(key, key.len() - 1) == 47 { return false }
     return blob_valid_prefix(key)
 }
 
 pub fn blob_valid_prefix(key: String) -> bool {
-    if key.len == 0 { return true }
-    if key.len > 4095 || byte_at(key, 0) == 47 { return false }
+    if key.len() == 0 { return true }
+    if key.len() > 4095 || byte_at(key, 0) == 47 { return false }
     let mut start = 0
-    while start < key.len {
+    while start < key.len() {
         let mut end = start
-        while end < key.len && byte_at(key, end) != 47 {
+        while end < key.len() && byte_at(key, end) != 47 {
             let ch = byte_at(key, end)
             if ch == 0 || ch == 92 || ch == 58 { return false }
             end += 1
@@ -411,28 +394,28 @@ pub fn blob_valid_prefix(key: String) -> bool {
 }
 
 pub fn blob_compare_text(left: String, right: String) -> i64 {
-    let size = if left.len < right.len { left.len } else { right.len }
+    let size = if left.len() < right.len() { left.len() } else { right.len() }
     let mut i = 0
     while i < size {
         let difference = byte_at(left, i) - byte_at(right, i)
         if difference != 0 { return difference }
         i += 1
     }
-    return left.len - right.len
+    return left.len() - right.len()
 }
 
 pub fn blob_sort_entries(mut entries: Vec[BlobEntry]) -> void {
     let mut i = 1
     while i < entries.len() {
-        let item = entries.index_get(i)
+        let item = entries[i]
         let mut at = i
         while at > 0 {
-            let previous = entries.index_get(at - 1)
+            let previous = entries[at - 1]
             if blob_compare_text(previous.key, item.key) <= 0 { break }
-            entries.index_set(at, previous)
+            let _ = entries.set(at, previous)
             at -= 1
         }
-        entries.index_set(at, item)
+        let _ = entries.set(at, item)
         i += 1
     }
 }
@@ -445,8 +428,6 @@ pub fn blob_multipart_writer(stage: dyn BlobUploadStage, min_part_bytes: i64) ->
     return blob_multipart_writer_bounded(stage, min_part_bytes, 9223372036854775807)
 }
 
-// A negative limit is normalized to zero. Use blob_multipart_writer for an
-// effectively unbounded writer.
 pub fn blob_multipart_writer_bounded(stage: dyn BlobUploadStage, min_part_bytes: i64,
                                      max_bytes: i64) -> MultipartWriter {
     return MultipartWriter {
@@ -458,24 +439,55 @@ pub fn blob_multipart_writer_bounded(stage: dyn BlobUploadStage, min_part_bytes:
     }
 }
 
-pub fn blob_bytes_read_range(source: Bytes, offset: i64, max_bytes: i64) -> Result[Bytes, BlobErr] {
+pub fn blob_bytes_read_range(source: []u8, offset: i64, max_bytes: i64) -> Result[Bytes, BlobErr] {
     if offset < 0 || max_bytes < 0 { return Err(BlobErr.Corrupt) }
     let start = if offset < source.len() { offset } else { source.len() }
     let available = source.len() - start
     let count = if available < max_bytes { available } else { max_bytes }
-    let data = source.slice_owned(start, start + count) catch { return Err(BlobErr.Corrupt) }
-    return Ok(data)
+    let mut data = Bytes.try_with_capacity(count) catch { return Err(BlobErr.Corrupt) }
+    data.append_bytes(source[start..(start + count)]) catch { return Err(BlobErr.Corrupt) }
+    return Ok(move data)
 }
 
-pub fn blob_bytes_read_into(source: Bytes, offset: i64, dst: Bytes, max_bytes: i64) -> Result[usize, BlobErr] {
+pub fn blob_bytes_ptr_read_range(source: *mut Bytes, offset: i64, max_bytes: i64) -> Result[Bytes, BlobErr] {
+    if offset < 0 || max_bytes < 0 { return Err(BlobErr.Corrupt) }
+    let slen = unsafe { (*source).len() }
+    let start = if offset < slen { offset } else { slen }
+    let available = slen - start
+    let count = if available < max_bytes { available } else { max_bytes }
+    let mut data = Bytes.try_with_capacity(count) catch { return Err(BlobErr.Corrupt) }
+    let mut i = 0
+    while i < count {
+        let byte = unsafe { (*source).at(start + i) } ?? { return Err(BlobErr.Corrupt) }
+        data.push_byte(byte) catch { return Err(BlobErr.Corrupt) }
+        i += 1
+    }
+    return Ok(move data)
+}
+
+pub fn blob_bytes_ptr_read_into(source: *mut Bytes, offset: i64, mut dst: Bytes, max_bytes: i64) -> Result[usize, BlobErr] {
+    if offset < 0 || max_bytes < 0 || max_bytes > dst.len() { return Err(BlobErr.Corrupt) }
+    let slen = unsafe { (*source).len() }
+    if offset >= slen { return Ok(0) }
+    let available = slen - offset
+    let count = if max_bytes < available { max_bytes } else { available }
+    let mut i = 0
+    while i < count {
+        let byte = unsafe { (*source).at(offset + i) } ?? { return Err(BlobErr.Corrupt) }
+        dst.set(i, byte) catch { return Err(BlobErr.Corrupt) }
+        i += 1
+    }
+    return Ok(builtin.lossy_to[usize](count))
+}
+
+pub fn blob_bytes_read_into(source: []u8, offset: i64, mut dst: Bytes, max_bytes: i64) -> Result[usize, BlobErr] {
     if offset < 0 || max_bytes < 0 || max_bytes > dst.len() { return Err(BlobErr.Corrupt) }
     if offset >= source.len() { return Ok(0) }
     let available = source.len() - offset
     let count = if max_bytes < available { max_bytes } else { available }
     let mut i = 0
     while i < count {
-        let byte = source.at(offset + i) ?? { return Err(BlobErr.Corrupt) }
-        dst.set(i, byte) catch { return Err(BlobErr.Corrupt) }
+        dst.set(i, source[offset + i]) catch { return Err(BlobErr.Corrupt) }
         i += 1
     }
     return Ok(builtin.lossy_to[usize](count))

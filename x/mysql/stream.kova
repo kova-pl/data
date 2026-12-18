@@ -7,7 +7,7 @@ import stmt
 import types
 import wire
 
-import std.bytes.{ByteBuffer}
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 
 // Each row owns its cells and may outlive the stream. Call destroy after
@@ -20,9 +20,10 @@ impl MysqlRow {
     pub fn col_count(self) -> i64 { return self.cells.len() }
 
     @io
-    pub fn get_bytes(self, col: i64) -> Option[ByteBuffer] {
+    pub fn get_bytes(self, col: i64) -> Option[Bytes] {
         let cell = (self.cells.get(col) ?? None) ?? { return None }
-        return Some(cell.bytes)
+        let copy = cell.bytes.copy_bytes() catch { return None }
+        return Some(copy)
     }
 
     @io
@@ -33,7 +34,11 @@ impl MysqlRow {
 
     @io
     pub fn is_null(self, col: i64) -> bool {
-        return col >= 0 && col < self.col_count() && (self.cells.get(col) ?? None) == None
+        if col < 0 || col >= self.col_count() { return false }
+        return match self.cells.get(col) ?? None {
+            None => true,
+            Some(_) => false,
+        }
     }
 
     @io
@@ -76,14 +81,14 @@ impl MysqlClient {
 
 impl MysqlStmt {
     @io
-    pub fn query_stream(self, params: Vec[MysqlParam]) -> Result[MysqlStream, MysqlError] {
+    pub fn query_stream(self, mut params: Vec[MysqlParam]) -> Result[MysqlStream, MysqlError] {
         let slot = self.slot ?? { return Err(mysql_closed()) }
         let conn = try slot.acquire()
         defer slot.release()
         let wire = try conn.wire()
         let state = try conn.statement(self)
         if params.len() != self.params { return Err(mysql_protocol("wrong MySQL statement parameter count")) }
-        self.send_execute(conn, wire, state, params) catch error {
+        self.send_execute(conn, wire, state, mut params) catch error {
             conn.on_error(error.kind)
             return Err(error)
         }
@@ -92,17 +97,17 @@ impl MysqlStmt {
 }
 
 impl MysqlStream {
-    // Return a snapshot independent of the cursor. The caller destroys it.
+    // Return a snapshot independent of the cursor.
     @io
     pub fn copy_columns(self) -> Result[Vec[MysqlStreamColumn], MysqlError] {
         let conn = try self.slot.borrow()
         defer self.slot.release()
         let state = try conn.stream_state(self.generation)
         let columns = state.columns ?? { return Ok(Vec[MysqlStreamColumn].new()) }
-        let result = Vec[MysqlStreamColumn].try_owned_with_capacity(columns.len()) ?? { return Err(mysql_memory()) }
+        if !unsafe { keel_rt_audit_allow_alloc() } { return Err(mysql_memory()) }
+        let mut result = Vec[MysqlStreamColumn].try_with_capacity(columns.len()) catch { return Err(mysql_memory()) }
         for index in 0..columns.len() {
             let column = columns.get(index) ?? {
-                result.destroy()
                 return Err(mysql_protocol("missing MySQL stream column"))
             }
             result.push(MysqlStreamColumn { field_type: column.field_type, charset: column.charset })
@@ -121,13 +126,13 @@ impl MysqlStream {
 
     // The caller owns the returned copy of the column name.
     @io
-    pub fn copy_col_name(self, index: i64) -> Result[Option[ByteBuffer], MysqlError] {
+    pub fn copy_col_name(self, index: i64) -> Result[Option[Bytes], MysqlError] {
         let conn = try self.slot.borrow()
         defer self.slot.release()
         let state = try conn.stream_state(self.generation)
         let columns = state.columns ?? { return Ok(None) }
         let column = columns.get(index) ?? { return Ok(None) }
-        return Ok(Some(try mysql_slice(column.name.bytes, 0, column.name.bytes.len())))
+        return Ok(Some(try column.name.bytes.copy_bytes()))
     }
 
     @io
@@ -210,9 +215,9 @@ impl MysqlConn {
     fn stream_row(self, wire: MysqlWire, mut state: MysqlStreamState) -> Result[Option[MysqlRow], MysqlError] {
         let column_defs = state.columns ?? { return Err(mysql_protocol("missing MySQL stream columns")) }
         let body = try self.reply(wire)
-        defer body.destroy()
-        if mysql_row_end(body) {
-            self.status(try mysql_eof(body))
+        let slice = body.as_slice()
+        if mysql_row_end(slice) {
+            self.status(try mysql_eof(slice))
             let mut session = self.session.get()
             state.done = true
             session.stream = Some(state)
@@ -220,7 +225,7 @@ impl MysqlConn {
             return Ok(None)
         }
         let cells = try MysqlList[Option[MysqlValue]].create(column_defs.len())
-        mysql_decode_row(body, column_defs, cells, state.binary) catch error {
+        mysql_decode_row(slice, column_defs, cells, state.binary) catch error {
             mysql_destroy_cells(cells)
             return Err(error)
         }
@@ -241,9 +246,9 @@ impl MysqlConn {
     fn skip_rows(self, wire: MysqlWire) -> Result[void, MysqlError] {
         while true {
             let body = try self.reply(wire)
-            defer body.destroy()
-            if mysql_row_end(body) {
-                self.status(try mysql_eof(body))
+            let slice = body.as_slice()
+            if mysql_row_end(slice) {
+                self.status(try mysql_eof(slice))
                 return Ok(void)
             }
             if body.is_empty() { return Err(mysql_protocol("empty MySQL row packet")) }
@@ -252,6 +257,6 @@ impl MysqlConn {
     }
 }
 
-fn mysql_row_end(body: ByteBuffer) -> bool {
-    return body.at(0) == Some(builtin.truncate[u8](254)) && body.len() < 9
+fn mysql_row_end(body: []u8) -> bool {
+    return body.len() > 0 && body[0] == 254 && body.len() < 9
 }

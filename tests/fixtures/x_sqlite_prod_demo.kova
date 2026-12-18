@@ -1,20 +1,20 @@
 //! Native SQLite operations and allocation-failure coverage.
 
-import std.bytes.{Bytes, ByteBuffer}
-import std.mem.{ArenaMgr}
+import std.bytes.{Bytes}
+import std.mem.{ArenaMgr, ByteSize}
 import x.sqlite
 
-extern "c" fn keel_rt_audit_live_bytes() -> i64
-extern "c" fn keel_rt_audit_live_handles() -> i64
-extern "c" fn keel_rt_audit_oom_arm(fail_after: i64) -> void
-extern "c" fn keel_rt_audit_oom_disarm() -> void
-extern "c" fn keel_rt_audit_oom_hits() -> i64
-extern "c" fn opendir(path: String) -> i64
-extern "c" fn readdir(dir: i64) -> i64
-extern "c" fn closedir(dir: i64) -> i32
-extern "c" fn mkdtemp(template: *mut u8) -> i64
-extern "c" fn unlink(path: String) -> i32
-extern "c" fn rmdir(path: String) -> i32
+extern "C" fn keel_rt_audit_live_bytes() -> i64
+extern "C" fn keel_rt_audit_live_handles() -> i64
+extern "C" fn keel_rt_audit_oom_arm(fail_after: i64) -> void
+extern "C" fn keel_rt_audit_oom_disarm() -> void
+extern "C" fn keel_rt_audit_oom_hits() -> i64
+extern "C" fn opendir(path: String) -> i64
+extern "C" fn readdir(dir: i64) -> i64
+extern "C" fn closedir(dir: i64) -> i32
+extern "C" fn mkdtemp(template: *mut u8) -> i64
+extern "C" fn unlink(path: String) -> i32
+extern "C" fn rmdir(path: String) -> i32
 
 fn require(label: String, condition: bool) -> void { assert_msg(condition, label) }
 
@@ -50,22 +50,22 @@ impl Audit {
     }
 }
 
-fn owned(capacity: i64) -> Result[ByteBuffer, SqliteError] {
-    let bytes = Bytes.owned_with_capacity(capacity) catch {
+fn owned(capacity: i64) -> Result[Bytes, SqliteError] {
+    let bytes = Bytes.try_with_capacity(capacity) catch {
         return Err(SqliteError {
             kind: SqliteErrorKind.OutOfMemory, code: 7, extended_code: 7, message: "test buffer allocation failed",
         })
     }
-    return Ok(bytes)
+    return Ok(move bytes)
 }
 
-fn sample() -> Result[ByteBuffer, SqliteError] {
-    let bytes = try owned(4)
+fn sample() -> Result[Bytes, SqliteError] {
+    let mut bytes = try owned(4)
     bytes.push_byte(200) catch { require("first byte", false) }
     bytes.push_byte(0) catch { require("second byte", false) }
     bytes.push_byte(255) catch { require("third byte", false) }
     bytes.push_byte(0) catch { require("fourth byte", false) }
-    return Ok(bytes)
+    return Ok(move bytes)
 }
 
 fn scalar(db: SqliteDb, sql: String) -> Result[i64, SqliteError] {
@@ -75,7 +75,7 @@ fn scalar(db: SqliteDb, sql: String) -> Result[i64, SqliteError] {
     return stmt.column_i64(0)
 }
 
-fn streaming(db: SqliteDb, input: ByteBuffer) -> Result[void, SqliteError] {
+fn streaming(db: SqliteDb, mut input: Bytes) -> Result[void, SqliteError] {
     let stmt = try db.prepare("SELECT :n AS missing, @i AS count, $f AS amount, :t AS label, @b AS data")
     defer { stmt.close() catch {} }
     require("column metadata before stepping", try stmt.column_count() == 5 && try stmt.column_name(3) == "label")
@@ -88,23 +88,21 @@ fn streaming(db: SqliteDb, input: ByteBuffer) -> Result[void, SqliteError] {
     try stmt.bind_named_int("@i", -9)
     try stmt.bind_named_float("$f", 1.25)
     try stmt.bind_named_text(":t", "ready 猫")
-    try stmt.bind_named_blob("@b", input)
+    try stmt.bind_named_blob("@b", input.as_slice())
     require("step to parameter row", try stmt.step())
     require("read NULL, integer, and real", try stmt.column_is_null(0) &&
         try stmt.column_i64(1) == -9 && try stmt.column_f64(2) == 1.25)
-    let text = try owned(32)
-    defer text.destroy()
-    require("read text into caller buffer", try stmt.column_str_into(3, text) == "ready 猫")
+    let mut text = try owned(32)
+    require("read text into caller buffer", try stmt.column_str_into(3, mut text) == "ready 猫")
     let data = try stmt.column_blob(4)
-    defer data.destroy()
-    require("read owned BLOB with embedded NUL", data.eq(input))
+    require("read owned BLOB with embedded NUL", data.eq(input.as_slice()))
     require("statement finishes", !(try stmt.step()))
     require("column read requires a row", match stmt.column_i64(0) {
         Err(error) => error.kind == SqliteErrorKind.Misuse,
         Ok(_) => false,
     })
 
-    let arena = ArenaMgr.create(65536)
+    let arena = ArenaMgr.create(ByteSize.b(65536))
     defer arena.destroy()
     with (mem: arena) {
         let used = arena.used()
@@ -113,7 +111,7 @@ fn streaming(db: SqliteDb, input: ByteBuffer) -> Result[void, SqliteError] {
         let mut sum = 0
         while try scan.step() {
             sum += try scan.column_i64(0)
-            require("reusable streaming text buffer", try scan.column_str_into(1, text) == "row")
+            require("reusable streaming text buffer", try scan.column_str_into(1, mut text) == "row")
         }
         require("stream every row", sum == 200010000)
         require("streaming uses no arena memory", arena.used() == used)
@@ -174,22 +172,20 @@ fn online(path: String, backup_path: String) -> Result[void, SqliteError] {
     let db = try SqliteDb.open_with_config(config)
     defer { db.close() catch {} }
     let _schema = try db.exec("CREATE TABLE items(id INTEGER PRIMARY KEY, content BLOB); INSERT INTO items VALUES(1, zeroblob(8))")
-    let input = try sample()
-    defer input.destroy()
-    try streaming(db, input)
+    let mut input = try sample()
+    try streaming(db, mut input)
     try transactions(db, path)
 
     let blob = try db.open_blob("main", "items", "content", 1, true)
     defer { blob.close() catch {} }
     require("fixed BLOB length", blob.is_open() && try blob.len() == 8)
-    try blob.write(2, input)
+    try blob.write(2, input.as_slice())
     try blob.close()
     let reader = try db.open_blob("main", "items", "content", 1, false)
     defer { reader.close() catch {} }
-    let bytes = try owned(4)
-    defer bytes.destroy()
-    try reader.read_into(2, 4, bytes)
-    require("incremental BLOB round trip", bytes.eq(input))
+    let mut bytes = try owned(4)
+    try reader.read_into(2, 4, mut bytes)
+    require("incremental BLOB round trip", bytes.eq(input.as_slice()))
     try reader.close()
 
     let frames = try db.wal_checkpoint(SqliteCheckpointMode.Passive)
@@ -205,8 +201,8 @@ fn online(path: String, backup_path: String) -> Result[void, SqliteError] {
     defer { backup.close() catch {} }
     require("backup is an independent snapshot", try scalar(backup, "SELECT count(*) FROM items") == 1)
     let saved = try backup.open_blob("main", "items", "content", 1, false)
-    try saved.read_into(2, 4, bytes)
-    require("backup contains written BLOB bytes", bytes.eq(input))
+    try saved.read_into(2, 4, mut bytes)
+    require("backup contains written BLOB bytes", bytes.eq(input.as_slice()))
     try backup.close()
     require("database close invalidates BLOB", !saved.is_open() && match saved.len() {
         Err(error) => error.kind == SqliteErrorKind.Closed,
@@ -224,7 +220,6 @@ fn blob_close_contention(path: String) -> Result[void, SqliteError] {
     defer { reader.close() catch {} }
     let _schema = try reader.exec("PRAGMA journal_mode=DELETE; CREATE TABLE data (value BLOB); INSERT INTO data VALUES(zeroblob(4))")
     let input = try sample()
-    defer input.destroy()
     let mut attempt = 0
     while attempt < 2 {
         try reader.begin()
@@ -233,7 +228,7 @@ fn blob_close_contention(path: String) -> Result[void, SqliteError] {
         defer { writer.close() catch {} }
         let blob = try writer.open_blob("main", "data", "value", 1, true)
         defer { blob.close() catch {} }
-        try blob.write(0, input)
+        try blob.write(0, input.as_slice())
         require("autocommit BLOB close surfaces Busy", match (if attempt == 0 { blob.close() } else { writer.close() }) {
             Err(error) => error.kind == SqliteErrorKind.Busy && error.code == 5 && error.extended_code == 5,
             Ok(_) => false,
@@ -330,27 +325,25 @@ fn shared_memory_dsn() -> Result[void, SqliteError] {
     return Ok(void)
 }
 
-fn oom_work(dsn: String, dest: String, input: ByteBuffer) -> Result[void, SqliteError] {
+fn oom_work(dsn: String, dest: String, mut input: Bytes) -> Result[void, SqliteError] {
     let config = try SqliteConfig.from_dsn(dsn)
     let db = try SqliteDb.open_with_config(config)
     defer { db.close() catch {} }
     try db.begin_tx(SqliteTxMode.Immediate)
     let blob = try db.open_blob("main", "items", "content", 1, true)
     defer { blob.close() catch {} }
-    try blob.write(0, input)
-    let buf = try owned(0)
-    defer buf.destroy()
-    try blob.read_into(0, 4, buf)
-    require("transactional BLOB read", buf.eq(input))
+    try blob.write(0, input.as_slice())
+    let mut buf = try owned(0)
+    try blob.read_into(0, 4, mut buf)
+    require("transactional BLOB read", buf.eq(input.as_slice()))
     try blob.close()
     try db.reset_session()
     let stmt = try db.prepare("SELECT @label, content FROM items LIMIT 1")
     defer { stmt.close() catch {} }
     try stmt.bind_named_text("@label", "rolled back")
     require("read streamed row", try stmt.step())
-    require("read streamed text", try stmt.column_str_into(0, buf) == "rolled back")
+    require("read streamed text", try stmt.column_str_into(0, mut buf) == "rolled back")
     let saved = try stmt.column_blob(1)
-    defer saved.destroy()
     require("session reset rolled back the BLOB write", saved.at(0) == Some(0))
     try stmt.close()
     let _frames = try db.wal_checkpoint(SqliteCheckpointMode.Passive)
@@ -359,13 +352,12 @@ fn oom_work(dsn: String, dest: String, input: ByteBuffer) -> Result[void, Sqlite
 }
 
 fn oom_sweep(path: String, dsn: String, backup_path: String) -> Result[void, SqliteError] {
-    let input = try sample()
-    defer input.destroy()
+    let mut input = try sample()
     let audit = Audit.read()
     let mut fail_after = 0
     while fail_after < 256 {
         unsafe { keel_rt_audit_oom_arm(fail_after) }
-        let failure: Option[SqliteErrorKind] = match oom_work(dsn, backup_path, input) {
+        let failure: Option[SqliteErrorKind] = match oom_work(dsn, backup_path, mut input) {
             Ok(_) => None,
             Err(error) => Some(error.kind),
         }
@@ -376,9 +368,8 @@ fn oom_sweep(path: String, dsn: String, backup_path: String) -> Result[void, Sql
             let db = try SqliteDb.open(path)
             defer { db.close() catch {} }
             let blob = try db.open_blob("main", "items", "content", 1, false)
-            let bytes = try owned(4)
-            defer bytes.destroy()
-            try blob.read_into(0, 4, bytes)
+            let mut bytes = try owned(4)
+            try blob.read_into(0, 4, mut bytes)
             require("OOM left on-disk BLOB bytes intact", bytes.at(0) == Some(0) && bytes.at(2) == Some(200))
         }
         audit.unchanged()
@@ -406,11 +397,10 @@ fn run() -> Result[void, SqliteError] {
     try shared_memory_dsn()
     before.unchanged()
     {
-        let template = Bytes.owned_from_str("./.keel-sqlite-prod-XXXXXX") catch {
+        let mut template = Bytes.from_str("./.keel-sqlite-prod-XXXXXX") catch {
             require("allocate temp path", false)
             return Ok(void)
         }
-        defer template.destroy()
         template.push_byte(0) catch { require("terminate temp path", false) }
         require("create fixture directory", unsafe { mkdtemp(template.as_mut_ptr()) } != 0)
         template.set_len(template.len() - 1)

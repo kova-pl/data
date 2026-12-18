@@ -5,29 +5,41 @@ package x.nats.jetstream_admin
 import core_request
 import json
 
-import std.bytes.{Bytes, ByteBuffer}
-import std.collections.{Vec}
+import std.bytes.{Bytes}
 import std.crypto.{random_hex}
+import std.sync.{Mutex}
 import std.task.{TaskMgr, TaskScope, is_canceled, monotonic_now_ns}
+import std.time.{Deadline}
 import std.tls.{TlsErr}
 import std.text.scan.{byte_at, byte_len}
-import x.nats.{NatsClient, NatsConfig, NatsError}
-import x.nats.tls.{NatsTlsClient, NatsTlsConfig, NatsTlsError}
+import x.nats.{NatsClient, NatsConfig, NatsError, NatsMessage}
+import x.nats.tls.{NatsTlsClient, NatsTlsConfig, NatsTlsError, NatsTlsMessage}
 
 enum JsTransport {
     Core(JsCoreConnection),
     Tls(JsTlsConnection),
 }
 
+struct JsExchangeOutcome {
+    data: Option[Bytes],
+    err: Option[JsError],
+}
+
+struct JsExchange {
+    transport: JsTransport,
+    outcome: JsExchangeOutcome,
+}
+
 impl JsTransport {
-    fn close(self, graceful: bool) -> Result[void, JsError] {
-        match self {
-            JsTransport.Core(core) => {
-                let mut connection = core
+    @io
+    fn close(move self, graceful: bool) -> Result[void, JsError] {
+        match move self {
+            JsTransport.Core(move core) => {
+                let mut connection = move core
                 connection.client.close()
             },
-            JsTransport.Tls(tls) => {
-                let mut connection = tls
+            JsTransport.Tls(move tls) => {
+                let mut connection = move tls
                 if graceful {
                     connection.client.close() catch error { return Err(js_tls_error(error)) }
                 } else {
@@ -38,27 +50,31 @@ impl JsTransport {
         return Ok(void)
     }
 
-    fn exchange(self, subject: String, inbox: String, payload: ByteBuffer,
+    @io
+    fn exchange(move self, subject: String, inbox: String, mut payload: Bytes,
         deadline_ns: i64,
     ) -> JsExchange {
-        return match self {
-            JsTransport.Core(core) => {
-                let mut connection = core
-                let response = connection.request(subject, inbox, payload, deadline_ns)
-                JsExchange { transport: JsTransport.Core(connection), response: move response }
+        return match move self {
+            JsTransport.Core(move core) => {
+                let mut connection = move core
+                let result = connection.request(subject, inbox, mut payload, deadline_ns)
+                let outcome = match move result {
+                    Ok(move buf) => JsExchangeOutcome { data: Some(move buf), err: None },
+                    Err(error) => JsExchangeOutcome { data: None, err: Some(error) },
+                }
+                JsExchange { transport: JsTransport.Core(move connection), outcome: move outcome }
             },
-            JsTransport.Tls(tls) => {
-                let mut connection = tls
-                let response = connection.request(subject, inbox, payload, deadline_ns)
-                JsExchange { transport: JsTransport.Tls(connection), response: move response }
+            JsTransport.Tls(move tls) => {
+                let mut connection = move tls
+                let result = connection.request(subject, inbox, mut payload, deadline_ns)
+                let outcome = match move result {
+                    Ok(move buf) => JsExchangeOutcome { data: Some(move buf), err: None },
+                    Err(error) => JsExchangeOutcome { data: None, err: Some(error) },
+                }
+                JsExchange { transport: JsTransport.Tls(move connection), outcome: move outcome }
             },
         }
     }
-}
-
-struct JsExchange {
-    transport: JsTransport,
-    response: Result[ByteBuffer, JsError],
 }
 
 fn js_core_error(error: NatsError) -> JsError {
@@ -79,30 +95,27 @@ fn js_check_wait(deadline_ns: i64) -> Result[void, JsError] {
     return Ok(void)
 }
 
-fn js_no_responders(headers: ByteBuffer) -> bool {
+fn js_no_responders(headers: []u8) -> bool {
     let status = "NATS/1.0 503"
     let size = byte_len(status)
     if headers.len() <= size { return false }
     for i in 0..size {
-        if headers.at(i) != Some(byte_at(status, i) as u8) { return false }
+        if headers[i] != builtin.truncate[u8](byte_at(status, i)) { return false }
     }
-    return headers.at(size) == Some(32 as u8) || headers.at(size) == Some(13 as u8)
+    return headers[size] == builtin.truncate[u8](32) || headers[size] == builtin.truncate[u8](13)
 }
 
 // Takes ownership of both incoming buffers on every path.
-fn js_take_reply(payload: ByteBuffer, headers: Option[ByteBuffer]) -> Result[ByteBuffer, JsError] {
+fn js_take_reply(move payload: Bytes, move headers: Option[Bytes]) -> Result[Bytes, JsError] {
     if let Some(value) = headers {
-        defer value.destroy()
-        if payload.is_empty() && js_no_responders(value) {
-            payload.destroy()
+        if payload.is_empty() && js_no_responders(value.as_slice()) {
             return Err(JsError.NoResponders)
         }
     }
     if payload.len() > JS_MAX_RESPONSE_BYTES {
-        payload.destroy()
         return Err(JsError.InvalidResponse("JetStream JSON exceeds limit"))
     }
-    return Ok(payload)
+    return Ok(move payload)
 }
 
 struct JsCoreConnection {
@@ -110,13 +123,15 @@ struct JsCoreConnection {
 }
 
 impl JsCoreConnection {
-    fn request(mut self, subject: String, inbox: String, payload: ByteBuffer,
+    @io
+    fn request(mut self, subject: String, inbox: String, mut payload: Bytes,
         deadline_ns: i64,
-    ) -> Result[ByteBuffer, JsError] {
-        let reply = self.client.admin_request(subject, inbox, payload, deadline_ns) catch error {
+    ) -> Result[Bytes, JsError] {
+        let reply = self.client.admin_request(subject, inbox, mut payload, deadline_ns) catch error {
             return Err(js_core_error(error))
         }
-        return js_take_reply(reply.payload, reply.headers)
+        let NatsMessage { subject: _, sid: _, reply_to: _, headers: move headers, payload: move body } = move reply
+        return js_take_reply(move body, move headers)
     }
 }
 
@@ -125,18 +140,21 @@ struct JsTlsConnection {
 }
 
 impl JsTlsConnection {
-    fn request(mut self, subject: String, inbox: String, payload: ByteBuffer,
+    @io
+    fn request(mut self, subject: String, inbox: String, mut payload: Bytes,
         deadline_ns: i64,
-    ) -> Result[ByteBuffer, JsError] {
+    ) -> Result[Bytes, JsError] {
         try js_check_wait(deadline_ns)
         let sid = self.client.subscribe(inbox, None) catch error { return Err(js_tls_error(error)) }
         self.client.unsubscribe(sid, Some(1)) catch error { return Err(js_tls_error(error)) }
-        self.client.publish_with_reply(subject, Some(inbox), payload) catch error { return Err(js_tls_error(error)) }
+        self.client.publish_with_reply(subject, Some(inbox), mut payload) catch error { return Err(js_tls_error(error)) }
         while true {
             try js_check_wait(deadline_ns)
             let reply = self.client.next_message() catch error { return Err(js_tls_error(error)) }
-            if reply.sid == sid && reply.subject == inbox { return js_take_reply(reply.payload, reply.headers) }
-            reply.destroy()
+            if reply.sid == sid && reply.subject == inbox {
+                let NatsTlsMessage { subject: _, sid: _, reply_to: _, headers: move headers, payload: move body } = move reply
+                return js_take_reply(move body, move headers)
+            }
         }
         return Err(JsError.Closed)
     }
@@ -145,7 +163,7 @@ impl JsTlsConnection {
 // Owns its connection. Call methods from a single task and destroy the
 // client after use. A canceled, timed-out, or failed exchange closes it.
 pub struct JetStreamAdmin {
-    transport: Option[JsTransport],
+    transport: Option[Mutex[Option[JsTransport]]],
     manager: Option[TaskMgr],
     timeout_ms: i64,
 }
@@ -158,12 +176,15 @@ fn js_validate_timeout(timeout_ms: i64) -> Result[void, JsError] {
 }
 
 impl JetStreamAdmin {
-    fn create(transport: JsTransport, timeout_ms: i64) -> JetStreamAdmin {
+    fn create(move transport: JsTransport, timeout_ms: i64) -> JetStreamAdmin {
         return JetStreamAdmin {
-            transport: Some(transport), manager: Some(TaskMgr.isolated(1, 0)), timeout_ms: timeout_ms,
+            transport: Some(Mutex[Option[JsTransport]].new(Some(move transport))),
+            manager: Some(TaskMgr.isolated(1, 0)),
+            timeout_ms: timeout_ms,
         }
     }
 
+    @io
     pub fn connect(host: String, port: i64, config: NatsConfig) -> Result[JetStreamAdmin, JsError] {
         try js_validate_timeout(config.request_timeout_ms)
         if is_canceled() { return Err(JsError.Canceled) }
@@ -172,9 +193,10 @@ impl JetStreamAdmin {
             settings.max_message_bytes = JS_MAX_RESPONSE_BYTES
         }
         let client = NatsClient.connect(host, port, settings) catch error { return Err(js_core_error(error)) }
-        return Ok(JetStreamAdmin.create(JsTransport.Core(JsCoreConnection { client: client }), config.request_timeout_ms))
+        return Ok(JetStreamAdmin.create(JsTransport.Core(JsCoreConnection { client: move client }), config.request_timeout_ms))
     }
 
+    @io
     pub fn connect_tls(host: String, port: i64, config: NatsConfig,
         tls: NatsTlsConfig,
     ) -> Result[JetStreamAdmin, JsError] {
@@ -185,55 +207,66 @@ impl JetStreamAdmin {
             settings.max_message_bytes = JS_MAX_RESPONSE_BYTES
         }
         let client = NatsTlsClient.connect(host, port, settings, tls) catch error { return Err(js_tls_error(error)) }
-        return Ok(JetStreamAdmin.create(JsTransport.Tls(JsTlsConnection { client: client }), config.request_timeout_ms))
+        return Ok(JetStreamAdmin.create(JsTransport.Tls(JsTlsConnection { client: move client }), config.request_timeout_ms))
     }
 
     pub fn is_open(self) -> bool { return self.transport != None }
 
+    @io
     fn release(mut self, graceful: bool) -> Result[void, JsError] {
         if let Some(manager) = self.manager {
             self.manager = None
             manager.destroy()
         }
-        if let Some(transport) = self.transport {
+        if let Some(slot) = self.transport {
             self.transport = None
-            return transport.close(graceful)
+            let existing = slot.replace(None)
+            slot.destroy()
+            if let Some(move transport) = move existing {
+                return transport.close(graceful)
+            }
         }
         return Ok(void)
     }
 
+    @io
     pub fn close(mut self) -> Result[void, JsError] { return self.release(true) }
 
+    @io
     pub fn destroy(mut self) -> void { self.release(false) catch {} }
 
+    @io
     fn request(mut self, subject: String, body: String) -> Result[String, JsError] {
         if is_canceled() { return Err(JsError.Canceled) }
-        let transport = self.transport ?? { return Err(JsError.Closed) }
+        let slot = self.transport ?? { return Err(JsError.Closed) }
         let manager = self.manager ?? { return Err(JsError.Closed) }
         if byte_len(body) > JS_JSON_LIMIT { return Err(JsError.Invalid("JetStream request exceeds JSON limit")) }
-        let payload = Bytes.owned_from_str(body) catch error { return Err(JsError.Bytes(error)) }
-        defer payload.destroy()
+        let payload = Bytes.from_str(body) catch error { return Err(JsError.Bytes(error)) }
         let id = random_hex(16) catch error { return Err(JsError.Core(NatsError.Random(error))) }
         let inbox = "_INBOX." + id
-        let exchange = Vec[JsExchange].try_owned_with_capacity(1) ?? { return Err(JsError.OutOfMemory) }
-        defer exchange.destroy()
+
+        let payload_box = Mutex[Option[Bytes]].new(Some(move payload))
+        defer payload_box.destroy()
+        let result_box = Mutex[Option[JsExchangeOutcome]].new(None)
+        defer result_box.destroy()
 
         let deadline = monotonic_now_ns() + self.timeout_ms * 1000000
-        let status = try js_run_exchange(manager, exchange, transport, subject, inbox, payload, deadline)
-        let finished = exchange.pop()
+        let join_ok = try js_run_exchange(manager, slot, payload_box, result_box, subject, inbox, deadline)
+        let finished = result_box.replace(None)
         let canceled = is_canceled()
         let elapsed = monotonic_now_ns() >= deadline
-        if let Some(result) = finished {
-            self.transport = Some(result.transport)
-            let buffer = result.response catch error {
+        if let Some(move result) = move finished {
+            let JsExchangeOutcome { data: move data, err: err } = move result
+            if let Some(error) = err {
                 if canceled || elapsed || error != JsError.NoResponders { self.destroy() }
                 if canceled { return Err(JsError.Canceled) }
                 if elapsed { return Err(JsError.Timeout) }
                 return Err(error)
             }
-            defer buffer.destroy()
-            if status == 0 && !canceled && !elapsed {
-                return Ok(buffer.to_str() catch error { return Err(JsError.Bytes(error)) })
+            if let Some(buffer) = move data {
+                if join_ok && !canceled && !elapsed {
+                    return Ok(buffer.to_str() catch error { return Err(JsError.Bytes(error)) })
+                }
             }
         }
         self.destroy()
@@ -243,18 +276,37 @@ impl JetStreamAdmin {
     }
 }
 
-fn js_run_exchange(manager: TaskMgr, exchange: Vec[JsExchange], transport: JsTransport,
-    subject: String, inbox: String, payload: ByteBuffer, deadline: i64,
-) -> Result[i64, JsError] {
+@io
+fn js_run_exchange(
+    manager: TaskMgr,
+    slot: Mutex[Option[JsTransport]],
+    payload_box: Mutex[Option[Bytes]],
+    result_box: Mutex[Option[JsExchangeOutcome]],
+    subject: String,
+    inbox: String,
+    deadline: i64,
+) -> Result[bool, JsError] {
     // The scope supplies the deadline to socket waits. Joining retires
     // the worker's access before the caller releases the transport.
-    let scope = TaskScope.create(manager, deadline)
+    let scope = TaskScope.new(manager, Deadline.at_ns(deadline))
     defer scope.destroy()
     scope.spawn(move || {
-        exchange.push(transport.exchange(subject, inbox, payload, deadline))
+        if let Some(move existing) = slot.replace(None) {
+            let mut payload = match payload_box.replace(None) {
+                Some(move b) => move b,
+                None => Bytes.new(),
+            }
+            let exchanged = existing.exchange(subject, inbox, mut payload, deadline)
+            let JsExchange { transport: move transport, outcome: move outcome } = move exchanged
+            slot.set(Some(move transport))
+            result_box.set(Some(move outcome))
+        }
     }) catch {
         try js_check_wait(deadline)
         return Err(JsError.OutOfMemory)
     }
-    return Ok(scope.join())
+    return Ok(match scope.join() {
+        Ok(_) => true,
+        Err(_) => false,
+    })
 }

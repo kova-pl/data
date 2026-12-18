@@ -139,24 +139,24 @@ impl SqliteDb {
     // Wrap scripts in an explicit transaction to group their writes.
     @io
     pub fn exec(self, sql: String) -> Result[SqliteExecResult, SqliteError] {
-        let rows = try self.run_sql("exec", sql, None, false)
+        let rows = try self.run_sql("exec", sql, false)
         return Ok(rows.result)
     }
 
     @io
     pub fn query(self, sql: String) -> Result[SqliteRows, SqliteError] {
-        return self.run_sql("query", sql, None, true)
+        return self.run_sql("query", sql, true)
     }
 
     @io
-    pub fn exec_params(self, sql: String, params: Vec[SqliteValue]) -> Result[SqliteExecResult, SqliteError] {
-        let rows = try self.run_sql("exec", sql, Some(params), false)
+    pub fn exec_params(self, sql: String, mut params: Vec[SqliteValue]) -> Result[SqliteExecResult, SqliteError] {
+        let rows = try self.run_sql_params("exec", sql, mut params, false)
         return Ok(rows.result)
     }
 
     @io
-    pub fn query_params(self, sql: String, params: Vec[SqliteValue]) -> Result[SqliteRows, SqliteError] {
-        return self.run_sql("query", sql, Some(params), true)
+    pub fn query_params(self, sql: String, mut params: Vec[SqliteValue]) -> Result[SqliteRows, SqliteError] {
+        return self.run_sql_params("query", sql, mut params, true)
     }
 
     // Change counters are scoped to this connection.
@@ -170,23 +170,30 @@ impl SqliteDb {
     @io
     pub fn pragma(self, sql: String) -> Result[SqliteRows, SqliteError] { return self.query(sql) }
 
-    fn run_sql(self, operation: String, sql: String, params: Option[Vec[SqliteValue]],
-               want_rows: bool) -> Result[SqliteRows, SqliteError] {
+    fn run_sql(self, operation: String, sql: String, want_rows: bool) -> Result[SqliteRows, SqliteError] {
         if let Some(observer) = self.observer {
-            let count = match params { Some(values) => values.len(), None => 0 }
-            let start = observer.start("sqlite", operation, sql, count, self.observed_wait_ns)
-            return sql_finish_exec[SqliteRows, SqliteError](observer, start, self.run_sql_raw(sql, params, want_rows),
+            let start = observer.start("sqlite", operation, sql, 0, self.observed_wait_ns)
+            return sql_finish_exec[SqliteRows, SqliteError](observer, start, self.script(sql, want_rows),
                 |rows| Some(rows.affected_rows()), sqlite_hook_error)
         }
-        return self.run_sql_raw(sql, params, want_rows)
+        return self.script(sql, want_rows)
     }
 
-    fn run_sql_raw(self, sql: String, params: Option[Vec[SqliteValue]], want_rows: bool) -> Result[SqliteRows, SqliteError] {
-        let values = params ?? { return self.script(sql, want_rows) }
+    fn run_sql_params(self, operation: String, sql: String, mut params: Vec[SqliteValue],
+                      want_rows: bool) -> Result[SqliteRows, SqliteError] {
+        if let Some(observer) = self.observer {
+            let start = observer.start("sqlite", operation, sql, params.len(), self.observed_wait_ns)
+            return sql_finish_exec[SqliteRows, SqliteError](observer, start, self.run_sql_params_raw(sql, mut params, want_rows),
+                |rows| Some(rows.affected_rows()), sqlite_hook_error)
+        }
+        return self.run_sql_params_raw(sql, mut params, want_rows)
+    }
+
+    fn run_sql_params_raw(self, sql: String, mut params: Vec[SqliteValue], want_rows: bool) -> Result[SqliteRows, SqliteError] {
         let handle = try self.prepare_handle(sql)
         let cursor = SqliteCursor { db: self, stmt: handle }
         defer { cursor.close() catch {} }
-        try cursor.bind_all(values)
+        try cursor.bind_all(mut params)
         return cursor.run(want_rows)
     }
 
@@ -251,8 +258,7 @@ impl SqliteDb {
 
     fn named_command(self, prefix: String, name: String) -> Result[void, SqliteError] {
         let _db = try self.require_open()
-        let sql = Bytes.owned_from_str(prefix) catch { return Err(self.memory()) }
-        defer sql.destroy()
+        let mut sql = Bytes.from_str(prefix) catch { return Err(self.memory()) }
         let bytes = ByteString.from_str(name)
         let mut i = 0
         while i < bytes.len() {

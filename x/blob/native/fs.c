@@ -25,9 +25,6 @@ extern int64_t keel_sync_completion_create(void);
 extern void keel_sync_completion_complete(int64_t completion);
 extern int64_t keel_sync_completion_wait(int64_t completion);
 extern void keel_sync_completion_destroy(int64_t completion);
-extern char *keel_bytes_data(int64_t handle);
-extern int64_t keel_bytes_len(int64_t handle);
-extern void keel_bytes_destroy(int64_t handle);
 
 enum {
     BLOB_NOT_FOUND = -1,
@@ -98,12 +95,21 @@ typedef struct {
     int fd;
     char *key;
     char *name;
-    int64_t buffer;
+    uint8_t *raw_buf;
     int64_t offset;
     int64_t count;
     int64_t result;
     blob_read_slots *slots;
 } blob_read_job;
+
+uintptr_t keel_blob_alloc_state(int64_t size) {
+    if (size <= 0) return 0;
+    return (uintptr_t)calloc(1, (size_t)size);
+}
+
+void keel_blob_free_state(uintptr_t addr) {
+    free((void *)addr);
+}
 
 static int map_error(int error) {
     switch (error) {
@@ -422,7 +428,7 @@ static int64_t open_snapshot(int root, blob_read_slots *slots, const char *key, 
 static void dispose_read_job(blob_read_job *job) {
     if (job->fd >= 0) close(job->fd);
     if (job->key && job->result >= 0) keel_blob_fs_close_snapshot(job->result);
-    if (job->buffer) keel_bytes_destroy(job->buffer);
+    free(job->raw_buf);
     if (job->done) keel_sync_completion_destroy(job->done);
     release_read_slots(job->slots);
     free(job->key);
@@ -440,7 +446,7 @@ static void *run_read_job(void *arg) {
     if (job->key) {
         job->result = open_snapshot(job->fd, job->slots, job->key, job->name, &job->abandoned);
     } else {
-        job->result = read_at(job->fd, job->offset, (uint8_t *)keel_bytes_data(job->buffer),
+        job->result = read_at(job->fd, job->offset, job->raw_buf,
                               job->count, &job->abandoned);
     }
     close(job->fd);
@@ -471,7 +477,7 @@ static blob_read_job *create_read_job(int fd, blob_read_slots *slots) {
 // The worker owns a duplicate descriptor and all memory used by its syscalls.
 // Canceling a wait drops the caller's reference. The worker can finish and
 // release the request even after the policy, reader, or root has been closed.
-static int64_t await_read_job(blob_read_job *job) {
+static int64_t await_read_job(blob_read_job *job, uint8_t *out) {
     int64_t result = BLOB_CANCELED;
     if (blob_canceled()) {
         dispose_read_job(job);
@@ -491,7 +497,9 @@ static int64_t await_read_job(blob_read_job *job) {
             if (status == WAIT_OK && !blob_canceled()) {
                 result = job->result;
                 if (result >= 0) {
-                    job->buffer = 0;
+                    if (out && job->raw_buf && result > 0) {
+                        memcpy(out, job->raw_buf, (size_t)result);
+                    }
                     job->result = BLOB_CANCELED;
                 }
             } else {
@@ -520,35 +528,37 @@ int64_t keel_blob_fs_file(int64_t root, int64_t slots, const char *key, const ch
         dispose_read_job(job);
         return BLOB_CORRUPT;
     }
-    return await_read_job(job);
+    return await_read_job(job, NULL);
 }
 
-// Takes ownership of the output buffer until a nonnegative result transfers
-// it back to the caller. It is freed on error, including an abandoned read.
-int64_t keel_blob_fs_read(int64_t handle, int64_t offset, int64_t buffer, int64_t count) {
+// Reads into a worker-owned buffer and copies to caller-owned `out` only on success.
+int64_t keel_blob_fs_read(int64_t handle, int64_t offset, uint8_t *out, int64_t count) {
+    if (count < 0) return BLOB_CORRUPT;
+    if (count == 0) return 0;
     const blob_file *file = (const blob_file *)(intptr_t)handle;
     blob_read_job *job = create_read_job((int)file->fd, file->slots);
     if (!job) {
-        keel_bytes_destroy(buffer);
+        return BLOB_CORRUPT;
+    }
+    job->raw_buf = (uint8_t *)malloc((size_t)count);
+    if (!job->raw_buf) {
+        dispose_read_job(job);
         return BLOB_CORRUPT;
     }
     job->offset = offset;
     job->count = count;
-    job->buffer = buffer;
-    return await_read_job(job);
+    return await_read_job(job, out);
 }
 
 // The calling task retains the initialized destination for this bounded read.
-int64_t keel_blob_fs_read_chunk_into(int64_t handle, int64_t offset, int64_t buffer,
-                                    int64_t start, int64_t count) {
-    const int64_t length = keel_bytes_len(buffer);
+int64_t keel_blob_fs_read_chunk_into(int64_t handle, int64_t offset, uint8_t *dst,
+                                    int64_t length, int64_t start, int64_t count) {
     if (start < 0 || count < 0 || count > CHUNK_BYTES ||
         start > length || count > length - start) {
         return BLOB_CORRUPT;
     }
     if (count == 0) return 0;
     const blob_file *file = (const blob_file *)(intptr_t)handle;
-    uint8_t *dst = (uint8_t *)keel_bytes_data(buffer);
     return read_at((int)file->fd, offset, dst + start, count, NULL);
 }
 

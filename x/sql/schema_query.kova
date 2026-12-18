@@ -6,7 +6,7 @@ import std.collections.{HashSet, Vec}
 import std.text.{parse_i64, to_lower}
 
 struct SqlRelation {
-    table: SqlSchemaTable,
+    table_index: i64,
     qualifier: SqlTableName,
     nullable: bool,
 }
@@ -29,7 +29,8 @@ struct SchemaOutput {
 
 struct SchemaQuery {
     tokens: SqlTokens,
-    schema: SqlSchema,
+    dialect: SqlSchemaDialect,
+    tables: []SqlSchemaTable,
     relations: Vec[SqlRelation],
     output: Vec[SchemaOutput],
     has_aggregate: bool,
@@ -37,49 +38,49 @@ struct SchemaQuery {
 
 impl SqlSchema {
     pub fn verify_sql(self, statement: String, arity: i64) -> Result[void, SqlSchemaErr] {
-        return verify_schema_sql(self, statement, arity, None)
+        return verify_schema_sql(self.dialect, self.tables.as_slice(), statement, arity, None)
     }
 
     pub fn verify_query(self, query: SqlQuery) -> Result[void, SqlSchemaErr] {
-        return self.verify_sql(query.sql, query.params.len)
+        return self.verify_sql(query.sql, query.params.len())
     }
 
     pub fn verify_row_sql[T: SqlRowModel](self, statement: String, arity: i64) -> Result[void, SqlSchemaErr] {
-        let fields = Vec[SqlRowField].new()
-        defer fields.destroy()
-        T.sql_fields(fields)
-        return verify_schema_sql(self, statement, arity, Some(fields))
+        let mut fields = Vec[SqlRowField].new()
+        T.sql_fields(mut fields)
+        return verify_schema_sql(self.dialect, self.tables.as_slice(), statement, arity, Some(move fields))
     }
 
     pub fn verify_row[T: SqlRowModel](self, query: SqlQuery) -> Result[void, SqlSchemaErr] {
-        return self.verify_row_sql[T](query.sql, query.params.len)
+        return self.verify_row_sql[T](query.sql, query.params.len())
     }
 }
 
-fn verify_schema_sql(schema: SqlSchema, statement: String, arity: i64,
-                     fields: Option[Vec[SqlRowField]]) -> Result[void, SqlSchemaErr] {
-    let tokens = try sql_schema_tokens_for(statement, schema.dialect)
-    defer tokens.destroy()
+fn verify_schema_sql(dialect: SqlSchemaDialect, tables: []SqlSchemaTable, statement: String, arity: i64,
+                     move fields: Option[Vec[SqlRowField]]) -> Result[void, SqlSchemaErr] {
+    let tokens = try sql_schema_tokens_for(statement, dialect)
     let relations = Vec[SqlRelation].new()
-    defer relations.destroy()
     let output = Vec[SchemaOutput].new()
-    defer output.destroy()
     let mut query = SchemaQuery {
-        tokens: tokens, schema: schema, relations: relations, output: output, has_aggregate: false,
+        tokens: move tokens, dialect: dialect, tables: tables, relations: move relations, output: move output, has_aggregate: false,
     }
     try query.statement()
-    try schema_arity(tokens, arity)
-    if let Some(model) = fields {
-        for field in model {
+    query.tokens.index = 0
+    try schema_arity(mut query.tokens, arity)
+    if let Some(move model) = move fields {
+        for fi in 0..model.len() {
+            let field = model.index_get(fi)
             let mut found: Option[SqlSchemaColumn] = None
-            for entry in output {
+            for oi in 0..query.output.len() {
+                let entry = query.output.index_get(oi)
                 if entry.column.name == field.name {
                     if found != None { return Err(SqlSchemaErr.AmbiguousColumn(field.name)) }
                     found = Some(entry.column)
                 }
             }
-            if found == None && schema.dialect == SqlSchemaDialect.Generic {
-                for entry in output {
+            if found == None && dialect == SqlSchemaDialect.Generic {
+                for oi in 0..query.output.len() {
+                    let entry = query.output.index_get(oi)
                     if entry.unquoted_alias && field.name == to_lower(entry.column.name) {
                         if found != None { return Err(SqlSchemaErr.AmbiguousColumn(field.name)) }
                         found = Some(entry.column)
@@ -94,8 +95,7 @@ fn verify_schema_sql(schema: SqlSchema, statement: String, arity: i64,
 }
 
 fn schema_arity(mut tokens: SqlTokens, arity: i64) -> Result[void, SqlSchemaErr] {
-    let numbered = HashSet[i64].create()
-    defer numbered.destroy()
+    let mut numbered = HashSet[i64].new()
     let mut maximum = 0
     let mut questions = 0
     while !tokens.ended() {
@@ -132,6 +132,47 @@ fn schema_symbol(token: SqlToken, text: String) -> bool {
 }
 
 impl SchemaQuery {
+    fn exact_table_index(self, name: SqlTableName) -> Option[i64] {
+        for index in 0..self.tables.len() {
+            let candidate = self.tables[index].name
+            if self.dialect.table_name_matches(candidate.schema, name.schema) &&
+                self.dialect.table_name_matches(candidate.name, name.name) { return Some(index) }
+        }
+        return None
+    }
+
+    fn resolve_table(self, name: SqlTableName) -> Result[i64, SqlSchemaErr] {
+        if self.dialect == SqlSchemaDialect.Sqlite && name.schema == "" {
+            if let Some(index) = self.exact_table_index(SqlTableName { schema: "temp", name: name.name }) {
+                return Ok(index)
+            }
+        }
+        if self.dialect != SqlSchemaDialect.MySql || name.schema != "" {
+            let default_name = if name.schema != "" {
+                name
+            } else {
+                let ns = match self.dialect {
+                    SqlSchemaDialect.Postgres => "public",
+                    SqlSchemaDialect.Sqlite => "main",
+                    _ => "",
+                }
+                SqlTableName { schema: ns, name: name.name }
+            }
+            if let Some(index) = self.exact_table_index(default_name) { return Ok(index) }
+        }
+        return Err(SqlSchemaErr.UnknownTable(name.text()))
+    }
+
+    fn table_column_index(self, table_index: i64, name: String) -> Option[i64] {
+        let key = self.dialect.column_key(name)
+        for index in 0..self.tables[table_index].columns.len() {
+            if self.dialect.column_key(self.tables[table_index].columns.index_get(index).name) == key {
+                return Some(index)
+            }
+        }
+        return None
+    }
+
     fn statement(mut self) -> Result[void, SqlSchemaErr] {
         if self.tokens.take_word("select") {
             try self.select()
@@ -152,19 +193,19 @@ impl SchemaQuery {
     fn select(mut self) -> Result[void, SqlSchemaErr] {
         if !self.tokens.take_word("distinct") { let _all = self.tokens.take_word("all") }
         let first = self.tokens.index
-        let mut search = self.tokens
-        while !search.ended() && !search.take_symbol(";") && !search.word("from") {
-            if search.take_symbol("(") { try search.skip_group() } else { let _token = search.advance() }
+        while !self.tokens.ended() && !self.tokens.take_symbol(";") && !self.tokens.word("from") {
+            if self.tokens.take_symbol("(") { try self.tokens.skip_group() } else { let _token = self.tokens.advance() }
         }
-        if search.take_word("from") {
-            self.tokens.index = search.index
+        if self.tokens.take_word("from") {
+            let from_after = self.tokens.index
             try self.sources()
             let tail = self.tokens.index
             self.tokens.index = first
             try self.projection()
-            if self.tokens.index != search.index - 1 { return Err(self.tokens.syntax()) }
+            if self.tokens.index != from_after - 1 { return Err(self.tokens.syntax()) }
             self.tokens.index = tail
         } else {
+            self.tokens.index = first
             try self.projection()
         }
         try self.where_clause()
@@ -181,7 +222,7 @@ impl SchemaQuery {
         if self.tokens.take_word("limit") { let _limit = try self.expression(1, 0) }
         if self.tokens.take_word("offset") { let _offset = try self.expression(1, 0) }
         if !grouped && self.has_aggregate && self.relations.len() > 0 &&
-            (self.schema.dialect == SqlSchemaDialect.Sqlite || self.schema.dialect == SqlSchemaDialect.Generic) {
+            (self.dialect == SqlSchemaDialect.Sqlite || self.dialect == SqlSchemaDialect.Generic) {
             // SQLite produces a row for an empty input and evaluates bare
             // column references against an all-NULL row. Re-evaluate the
             // projection with that possibility, preserving constant results.
@@ -214,22 +255,21 @@ impl SchemaQuery {
         return Ok(None)
     }
 
-    fn relation(mut self, alias: bool) -> Result[SqlSchemaTable, SqlSchemaErr] {
+    fn relation(mut self, alias: bool) -> Result[i64, SqlSchemaErr] {
         let name = try self.tokens.table_name()
-        let index = try self.schema.resolve(name)
-        let table = self.schema.table_at(index)
+        let index = try self.resolve_table(name)
         let renamed = try self.alias(alias)
-        let mut qualifier = table.name
+        let mut qualifier = self.tables[index].name
         if let Some(value) = renamed { qualifier = SqlTableName { schema: "", name: value } }
-        for existing in self.relations {
-            let other = existing.qualifier
-            if self.schema.dialect.table_name_matches(other.schema, qualifier.schema) &&
-                self.schema.dialect.table_name_matches(other.name, qualifier.name) {
+        for ri in 0..self.relations.len() {
+            let other = self.relations.index_get(ri).qualifier
+            if self.dialect.table_name_matches(other.schema, qualifier.schema) &&
+                self.dialect.table_name_matches(other.name, qualifier.name) {
                 return Err(SqlSchemaErr.AmbiguousTable(qualifier.text()))
             }
         }
-        self.relations.push(SqlRelation { table: table, qualifier: qualifier, nullable: false })
-        return Ok(table)
+        self.relations.push(SqlRelation { table_index: index, qualifier: qualifier, nullable: false })
+        return Ok(index)
     }
 
     fn sources(mut self) -> Result[void, SqlSchemaErr] {
@@ -262,7 +302,7 @@ impl SchemaQuery {
         return Ok(void)
     }
 
-    fn extend_nulls(self, start: i64, end: i64) -> void {
+    fn extend_nulls(mut self, start: i64, end: i64) -> void {
         for i in start..end {
             let mut relation = self.relations.index_get(i)
             relation.nullable = true
@@ -298,13 +338,14 @@ impl SchemaQuery {
         let qualifier = reference.qualifier
         let mut matched_tables = 0
         let mut column: Option[SqlSchemaColumn] = None
-        for relation in self.relations {
-            if qualifier.name == "" || relation_matches(relation, qualifier, self.schema.dialect) {
+        for ri in 0..self.relations.len() {
+            let relation = self.relations.index_get(ri)
+            if qualifier.name == "" || relation_matches(relation, qualifier, self.dialect) {
                 matched_tables += 1
                 if qualifier.name != "" && matched_tables > 1 { return Err(SqlSchemaErr.AmbiguousTable(qualifier.text())) }
-                if let Some(index) = relation.table.column_index_for(reference.name, self.schema.dialect) {
+                if let Some(index) = self.table_column_index(relation.table_index, reference.name) {
                     if column != None { return Err(SqlSchemaErr.AmbiguousColumn(reference.name)) }
-                    let base = relation.table.columns.index_get(index)
+                    let base = self.tables[relation.table_index].columns.index_get(index)
                     column = Some(SqlSchemaColumn { name: base.name, nullable: base.nullable || relation.nullable })
                 }
             }
@@ -313,13 +354,15 @@ impl SchemaQuery {
         return Ok(column ?? { return Err(SqlSchemaErr.UnknownColumn(reference.name)) })
     }
 
-    fn stars(self, qualifier: SqlTableName) -> Result[void, SqlSchemaErr] {
+    fn stars(mut self, qualifier: SqlTableName) -> Result[void, SqlSchemaErr] {
         let mut matched = false
-        for relation in self.relations {
-            if qualifier.name == "" || relation_matches(relation, qualifier, self.schema.dialect) {
+        for ri in 0..self.relations.len() {
+            let relation = self.relations.index_get(ri)
+            if qualifier.name == "" || relation_matches(relation, qualifier, self.dialect) {
                 if matched && qualifier.name != "" { return Err(SqlSchemaErr.AmbiguousTable(qualifier.text())) }
                 matched = true
-                for column in relation.table.columns {
+                for ci in 0..self.tables[relation.table_index].columns.len() {
+                    let column = self.tables[relation.table_index].columns.index_get(ci)
                     self.output.push(SchemaOutput {
                         column: SqlSchemaColumn { name: column.name, nullable: column.nullable || relation.nullable },
                         unquoted_alias: false,
@@ -380,17 +423,18 @@ impl SchemaQuery {
         let next = self.tokens.at(self.tokens.index + 1)
         if next.kind == SqlTokenKind.Symbol && next.text != "," && next.text != ";" { return Ok(false) }
         let name = self.tokens.result_identifier(token)
-        let key = if self.schema.dialect == SqlSchemaDialect.Generic {
+        let key = if self.dialect == SqlSchemaDialect.Generic {
             if token.kind == SqlTokenKind.Word { to_lower(name) } else { name }
         } else {
-            self.schema.dialect.column_key(name)
+            self.dialect.column_key(name)
         }
         let mut found = false
-        for entry in self.output {
-            let column_key = if self.schema.dialect == SqlSchemaDialect.Generic {
+        for oi in 0..self.output.len() {
+            let entry = self.output.index_get(oi)
+            let column_key = if self.dialect == SqlSchemaDialect.Generic {
                 if entry.unquoted_alias { to_lower(entry.column.name) } else { entry.column.name }
             } else {
-                self.schema.dialect.column_key(entry.column.name)
+                self.dialect.column_key(entry.column.name)
             }
             if key == column_key {
                 if found { return Err(SqlSchemaErr.AmbiguousColumn(name)) }
@@ -407,15 +451,14 @@ impl SchemaQuery {
 
     fn insert(mut self) -> Result[void, SqlSchemaErr] {
         try self.tokens.require_word("into")
-        let table = try self.relation(false)
-        let mut width = table.columns.len()
+        let table_index = try self.relation(false)
+        let mut width = self.tables[table_index].columns.len()
         if self.tokens.take_symbol("(") {
-            let columns = HashSet[String].create()
-            defer columns.destroy()
+            let mut columns = HashSet[String].new()
             while true {
                 let name = try self.tokens.name()
-                if table.column_index_for(name, self.schema.dialect) == None { return Err(SqlSchemaErr.UnknownColumn(name)) }
-                if !columns.insert(self.schema.dialect.column_key(name)) { return Err(SqlSchemaErr.DuplicateColumn(name)) }
+                if self.table_column_index(table_index, name) == None { return Err(SqlSchemaErr.UnknownColumn(name)) }
+                if !columns.insert(self.dialect.column_key(name)) { return Err(SqlSchemaErr.DuplicateColumn(name)) }
                 if !self.tokens.take_symbol(",") { break }
             }
             try self.tokens.require_symbol(")")
@@ -442,11 +485,11 @@ impl SchemaQuery {
     }
 
     fn update(mut self) -> Result[void, SqlSchemaErr] {
-        let table = try self.relation(true)
+        let table_index = try self.relation(true)
         try self.tokens.require_word("set")
         while true {
             let name = try self.tokens.name()
-            if table.column_index_for(name, self.schema.dialect) == None { return Err(SqlSchemaErr.UnknownColumn(name)) }
+            if self.table_column_index(table_index, name) == None { return Err(SqlSchemaErr.UnknownColumn(name)) }
             try self.tokens.require_symbol("=")
             try self.assigned_value()
             if !self.tokens.take_symbol(",") { break }
@@ -522,8 +565,9 @@ impl SchemaQuery {
             // SQLite uses the column when its name shadows a Boolean literal.
             let _value = self.tokens.advance()
             let name = self.tokens.identifier(token)
-            for relation in self.relations {
-                if relation.table.column_index_for(name, self.schema.dialect) != None {
+            for ri in 0..self.relations.len() {
+                let relation = self.relations.index_get(ri)
+                if self.table_column_index(relation.table_index, name) != None {
                     return self.column(SqlReference {
                         qualifier: SqlTableName { schema: "", name: "" }, name: name, star: false,
                     })

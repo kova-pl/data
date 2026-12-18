@@ -70,7 +70,8 @@ impl[C, E] SqlPoolState[C, E] {
         self.lock()
         slot.generation += 1
         slot.phase = SlotPhase.Leased
-        let _ = self.slots.set(admission.index, slot)
+        let generation = slot.generation
+        self.slot_set(admission.index, slot)
         self.unlock()
         if let Some(observer) = self.config.observer {
             observer.hook.on_pool_acquire(SqlPoolAcquire {
@@ -78,24 +79,25 @@ impl[C, E] SqlPoolState[C, E] {
             })
         }
         return Pooled[C, E] {
-            pool_id: self.identity, slot_index: admission.index, generation: slot.generation, wait_ns: admission.wait_ns,
+            pool_id: pool_id_pack(self.identity), slot_index: admission.index, generation: generation, wait_ns: admission.wait_ns,
         }
     }
 
     fn checkout(self, lease: Pooled[C, E]) -> Result[PoolSlot[C], PoolErr[E]] {
-        if lease.pool_id.address() != self.identity.address() || !lease.pool_id.is_valid() {
+        let lease_id = pool_id_unpack(lease.pool_id)
+        if lease_id.address() != self.identity.address() || !lease_id.is_valid() {
             return Err(PoolErr[E].InvalidLease)
         }
         self.lock()
         defer self.unlock()
         if self.counters().phase != PoolPhase.Open { return Err(PoolErr[E].Closed) }
-        let mut slot = self.slots.index_get(lease.slot_index)
+        let mut slot = self.slot_get(lease.slot_index)
         if slot.phase != SlotPhase.Leased || slot.generation != lease.generation {
             return Err(PoolErr[E].InvalidLease)
         }
         slot.phase = SlotPhase.InUse
-        let _ = self.slots.set(lease.slot_index, slot)
-        return Ok(slot)
+        self.slot_set(lease.slot_index, slot)
+        return Ok(self.slot_get(lease.slot_index))
     }
 
     fn checkout_wire(self, lease: Pooled[C, E]) -> Result[C, PoolErr[E]] {
@@ -115,18 +117,18 @@ impl[C, E] SqlPoolState[C, E] {
     fn checkin(self, index: i64) -> void {
         self.lock()
         defer self.unlock()
-        let mut slot = self.slots.index_get(index)
+        let mut slot = self.slot_get(index)
         slot.phase = SlotPhase.Leased
-        let _ = self.slots.set(index, slot)
+        self.slot_set(index, slot)
     }
 
     // Only the exclusive checkout can change the exchange state.
     fn set_wire(self, index: i64, in_flight_wire: bool) -> void {
         self.lock()
         defer self.unlock()
-        let mut slot = self.slots.index_get(index)
+        let mut slot = self.slot_get(index)
         slot.in_flight_wire = in_flight_wire
-        let _updated = self.slots.set(index, slot)
+        self.slot_set(index, slot)
     }
 
     fn finish(self, index: i64, slot: PoolSlot[C], mut reason: SqlRecycleReason) -> void {
@@ -145,18 +147,24 @@ impl[C, E] SqlPoolState[C, E] {
         if slot.in_flight_wire { return SqlRecycleReason.WireTainted }
         if monotonic_now_ns() >= slot.expires_at_ns { return SqlRecycleReason.Lifetime }
         let previous = sql_begin_cleanup()
-        defer sql_end_cleanup(previous)
         let ops = self.manager
-        if ops.is_broken(ops.context, conn) { return SqlRecycleReason.Broken }
-        if ops.recycle(ops.context, conn) != RecycleAction.Keep { return SqlRecycleReason.Reset }
+        if ops.is_broken(ops.context, conn) {
+            sql_end_cleanup(previous)
+            return SqlRecycleReason.Broken
+        }
+        if ops.recycle(ops.context, conn) != RecycleAction.Keep {
+            sql_end_cleanup(previous)
+            return SqlRecycleReason.Reset
+        }
+        sql_end_cleanup(previous)
         if monotonic_now_ns() >= slot.expires_at_ns { return SqlRecycleReason.Lifetime }
         return SqlRecycleReason.Returned
     }
 
     fn close_conn(self, conn: C) -> void {
         let previous = sql_begin_cleanup()
-        defer sql_end_cleanup(previous)
         self.manager.close(self.manager.context, conn)
+        sql_end_cleanup(previous)
     }
 
     fn report_recycle(self, slot: PoolSlot[C], reason: SqlRecycleReason, discard: bool) -> void {
@@ -164,12 +172,12 @@ impl[C, E] SqlPoolState[C, E] {
             let now = monotonic_now_ns()
             let depth = self.snapshot_depth()
             let previous = sql_begin_cleanup()
-            defer sql_end_cleanup(previous)
             observer.hook.on_pool_recycle(SqlPoolRecycle {
                 pool: depth, action: if discard { RecycleAction.Discard } else { RecycleAction.Keep },
                 reason: reason, lifetime_ns: now - slot.created_at_ns,
                 idle_ns: if slot.phase == SlotPhase.Reserved { now - slot.last_used_at_ns } else { 0 },
             })
+            sql_end_cleanup(previous)
         }
     }
 
@@ -177,7 +185,7 @@ impl[C, E] SqlPoolState[C, E] {
         self.lock()
         defer self.unlock()
         let counters = self.counters()
-        let slot = self.slots.index_get(index)
+        let slot = self.slot_get(index)
         if slot.phase != SlotPhase.Idle { return false }
         if now != 0 && (counters.phase != PoolPhase.Open || !self.expired(slot, now)) { return false }
         self.update(self.reserve_idle(index, counters))
@@ -193,12 +201,12 @@ impl[C, E] SqlPoolState[C, E] {
             return NO_SLOT
         }
         let index = counters.free_head
-        let mut slot = self.slots.index_get(index)
+        let mut slot = self.slot_get(index)
         let mut next = counters
         next.free_head = slot.next
         next.active += 1
         slot.phase = SlotPhase.Reserved
-        let _ = self.slots.set(index, slot)
+        self.slot_set(index, slot)
         self.update(next)
         return index
     }
@@ -208,10 +216,11 @@ impl[C, E] SqlPoolState[C, E] {
         if index == NO_SLOT { return Ok(false) }
         let slot = try self.connect_slot(index, self.slot(index))
         self.lock()
-        let _ = self.slots.set(index, slot)
+        self.slot_set(index, slot)
         self.update(self.recycle_slot(index, true, self.counters()))
+        let reported = self.slot_get(index)
         self.unlock()
-        self.report_recycle(slot, SqlRecycleReason.Prewarm, false)
+        self.report_recycle(reported, SqlRecycleReason.Prewarm, false)
         return Ok(true)
     }
 

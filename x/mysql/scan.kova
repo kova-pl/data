@@ -6,7 +6,7 @@ import types
 
 import std.json.{JsonCursor}
 import std.text.{byte_at, byte_slice, parse_i64}
-import x.sql.{Date, Decimal, ScanErr, SqlRow, SqlRowView, SqlScanner, SqlValue, TemporalErr, Time, Timestamp}
+import x.sql.{Date, Decimal, ScanErr, SqlRow, SqlRowView, SqlScanner, SqlTimestamp, SqlValue, TemporalErr, Time}
 
 pub struct MysqlResultRow {
     rows: MysqlRows,
@@ -35,31 +35,36 @@ impl SqlRow for MysqlResultRow {
     }
 }
 
-fn mysql_scan_civil_timestamp(text: String, offset_seconds: i32) -> Result[Timestamp, ScanErr] {
-    if text.len < 19 { return Err(ScanErr.Temporal(TemporalErr.InvalidSyntax)) }
+fn mysql_scan_civil_timestamp(text: String, offset_seconds: i32) -> Result[SqlTimestamp, ScanErr] {
+    if text.len() < 19 { return Err(ScanErr.Temporal(TemporalErr.InvalidSyntax)) }
     let separator = byte_at(text, 10)
     if separator != 32 && separator != 84 && separator != 116 {
         return Err(ScanErr.Temporal(TemporalErr.InvalidSyntax))
     }
     let date = Date.parse(byte_slice(text, 0, 10)) catch error { return Err(ScanErr.Temporal(error)) }
-    let clock = Time.parse(byte_slice(text, 11, text.len)) catch error { return Err(ScanErr.Temporal(error)) }
-    let stamp = Timestamp.from_date_time(date, clock, Some(offset_seconds)) catch error {
+    let clock = Time.parse(byte_slice(text, 11, text.len())) catch error { return Err(ScanErr.Temporal(error)) }
+    let stamp = SqlTimestamp.from_date_time(date, clock, Some(offset_seconds)) catch error {
         return Err(ScanErr.Temporal(error))
     }
     return Ok(stamp)
 }
 
+fn mysql_scan_bytes(cell: MysqlValue) -> Result[SqlValue, ScanErr] {
+    let copy = cell.bytes.copy_bytes() catch { return Err(ScanErr.DriverError) }
+    return Ok(SqlValue.Bytes(move copy))
+}
+
 fn mysql_scan_cell(column: MysqlColumn, cell: MysqlValue, time_zone_offset: Option[i32]) -> Result[SqlValue, ScanErr] {
-    let text = cell.text ?? { return Ok(SqlValue.Bytes(cell.bytes)) }
+    let text = cell.text ?? { return mysql_scan_bytes(cell) }
     let value = SqlValue.Text(text)
     return match column.field_type {
-        0 | 246 => Ok(SqlValue.Decimal(try Decimal.scan_value(value))),
+        0 | 246 => Ok(SqlValue.Decimal(try Decimal.scan_value(move value))),
         1 | 2 | 3 | 8 | 9 | 13 => {
             let integer = parse_i64(text) ?? { return Err(ScanErr.InvalidValue) }
             Ok(SqlValue.Int(integer))
         },
         4 | 5 => {
-            let cursor = JsonCursor.create(text)
+            let mut cursor = JsonCursor.create(text)
             let number = cursor.read_f64() catch { return Err(ScanErr.InvalidValue) }
             cursor.expect_eof() catch { return Err(ScanErr.InvalidValue) }
             Ok(SqlValue.Float(number))
@@ -73,12 +78,12 @@ fn mysql_scan_cell(column: MysqlColumn, cell: MysqlValue, time_zone_offset: Opti
             // DATETIME has no zone; preserve its wall clock as UTC.
             Ok(SqlValue.Timestamp(try mysql_scan_civil_timestamp(text, 0)))
         },
-        10 | 14 => Ok(SqlValue.Date(try Date.scan_value(value))),
-        11 => Ok(SqlValue.Time(try Time.scan_value(value))),
-        16 | 242 | 255 => Ok(SqlValue.Bytes(cell.bytes)),
-        245 => Ok(value),
+        10 | 14 => Ok(SqlValue.Date(try Date.scan_value(move value))),
+        11 => Ok(SqlValue.Time(try Time.scan_value(move value))),
+        16 | 242 | 255 => mysql_scan_bytes(cell),
+        245 => Ok(move value),
         _ => {
-            if column.charset == 63 { Ok(SqlValue.Bytes(cell.bytes)) } else { Ok(value) }
+            if column.charset == 63 { mysql_scan_bytes(cell) } else { Ok(move value) }
         },
     }
 }

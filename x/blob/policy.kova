@@ -7,10 +7,62 @@ import operator
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.io.{Reactor}
-import std.mem.{__alloc_state, __free_state}
-import std.resilience.{TokenBucket, RetryPolicy}
-import std.sync.{CoMutex, Completion, SyncErr}
+import std.sync.{Completion, Semaphore, SyncErr}
 import std.task.{TaskMgr, TaskScope, is_canceled, monotonic_now_ns}
+import std.time.{Deadline}
+
+@no_suspend
+extern "C" fn keel_blob_alloc_state(size: i64) -> usize
+@no_suspend
+extern "C" fn keel_blob_free_state(addr: usize) -> void
+
+fn blob_backoff_delay_ms(attempt: i64, base_ms: i64, max_ms: i64) -> i64 {
+    if base_ms <= 0 || max_ms <= 0 { return 0 }
+    let mut delay = base_ms
+    let mut remaining = attempt
+    while remaining > 0 && delay < max_ms {
+        if delay > max_ms / 2 { return max_ms }
+        delay *= 2
+        remaining -= 1
+    }
+    return if delay < max_ms { delay } else { max_ms }
+}
+
+fn blob_splitmix64(mut value: u64) -> u64 {
+    value = value.wrapping_add(0x9E3779B97F4A7C15)
+    let mut mixed = value
+    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58476D1CE4E5B9)
+    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D049BB133111EB)
+    return mixed ^ (mixed >> 31)
+}
+
+fn blob_jitter_backoff_ms(attempt: i64, base_ms: i64, max_ms: i64, seed: u64) -> i64 {
+    let ceiling = blob_backoff_delay_ms(attempt, base_ms, max_ms)
+    if ceiling <= 0 { return 0 }
+    let stream = builtin.bitcast[u64](attempt)
+    let mixed = blob_splitmix64(seed ^ blob_splitmix64(stream))
+    return builtin.bitcast[i64](mixed % builtin.bitcast[u64](ceiling).wrapping_add(1))
+}
+
+pub struct RetryPolicy {
+    pub max_attempts: i64,
+    pub base_ms: i64,
+    pub max_ms: i64,
+}
+
+impl RetryPolicy {
+    pub fn create(max_attempts: i64, base_ms: i64, max_ms: i64) -> RetryPolicy {
+        return RetryPolicy { max_attempts: max_attempts, base_ms: base_ms, max_ms: max_ms }
+    }
+
+    pub fn delay_for_attempt(self, attempt: i64) -> i64 {
+        return blob_backoff_delay_ms(attempt, self.base_ms, self.max_ms)
+    }
+
+    pub fn jitter_delay_for_attempt(self, attempt: i64, seed: u64) -> i64 {
+        return blob_jitter_backoff_ms(attempt, self.base_ms, self.max_ms, seed)
+    }
+}
 
 pub struct BlobPolicyConfig {
     pub max_concurrent: i64,
@@ -52,6 +104,10 @@ struct BlobPolicyState {
     stats: BlobPolicyStats,
     byte_credit: u128,
     byte_clock_ns: i64,
+    token_whole: i64,
+    token_frac: i64,
+    token_clock_ns: i64,
+    token_init: bool,
     samples: [32]i64,
     next_sample: i64,
     sample_count: i64,
@@ -60,11 +116,10 @@ struct BlobPolicyState {
 pub struct BlobPolicy {
     inner: dyn BlobOperator,
     config: BlobPolicyConfig,
-    gate: CoMutex,
-    bucket: TokenBucket,
+    gate: Semaphore,
     reactor: Reactor,
     workers: Option[TaskMgr],
-    state: i64,
+    state_addr: usize,
 }
 
 impl BlobPolicy {
@@ -72,28 +127,34 @@ impl BlobPolicy {
     // all policy operations, readers, and upload stages have finished.
     @io
     pub fn create(inner: dyn BlobOperator, config: BlobPolicyConfig) -> BlobPolicy {
-        let state = __alloc_state(sizeof[BlobPolicyState]())
-        assert_msg(state != 0, "cannot allocate BlobPolicy state")
-        unsafe { ptr_store[BlobPolicyState](state, 0, BlobPolicyState {
+        let state_addr = unsafe { keel_blob_alloc_state(sizeof[BlobPolicyState]()) }
+        assert_msg(state_addr != 0, "cannot allocate BlobPolicy state")
+        let state_ptr = unsafe { ptr.from_addr[*mut BlobPolicyState](state_addr) }
+        let cap = if config.burst > 0 { config.burst } else { 0 }
+        unsafe { *state_ptr = BlobPolicyState {
             stats: BlobPolicyStats {
                 active: 0, peak_active: 0, admitted: 0, throttled: 0, retries: 0,
                 hedges_started: 0, hedges_won: 0,
             },
-            byte_credit: blob_byte_units(config.byte_burst), byte_clock_ns: monotonic_now_ns(),
+            byte_credit: blob_byte_units(config.byte_burst),
+            byte_clock_ns: monotonic_now_ns(),
+            token_whole: cap,
+            token_frac: 0,
+            token_clock_ns: 0,
+            token_init: false,
             samples: [0; 32], next_sample: 0, sample_count: 0,
-        }) }
+        } }
         let workers: Option[TaskMgr] = if config.hedge_after_ns > 0 { Some(TaskMgr.isolated(2, 0)) } else { None }
         return BlobPolicy {
-            inner: inner, config: config, gate: CoMutex.create(),
-            bucket: TokenBucket.create(config.burst, config.rate_per_sec),
-            reactor: Reactor.create(), workers: workers, state: state,
+            inner: inner, config: config, gate: Semaphore.new(1),
+            reactor: Reactor.create(), workers: workers, state_addr: state_addr,
         }
     }
 
     @io
     pub fn stats(self) -> BlobPolicyStats {
-        self.gate.lock()
-        defer self.gate.unlock()
+        self.gate.acquire()
+        defer self.gate.release()
         return blob_policy_load(self).stats
     }
 
@@ -101,21 +162,21 @@ impl BlobPolicy {
     pub fn destroy(self) -> void {
         if let Some(workers) = self.workers { workers.destroy() }
         let gate = self.gate
-        let bucket = self.bucket
         let reactor = self.reactor
-        bucket.destroy()
         reactor.destroy()
         gate.destroy()
-        __free_state(self.state)
+        unsafe { keel_blob_free_state(self.state_addr) }
     }
 }
 
 fn blob_policy_load(self: BlobPolicy) -> BlobPolicyState {
-    return unsafe { ptr_load[BlobPolicyState](self.state, 0) }
+    let state_ptr = unsafe { ptr.from_addr[*mut BlobPolicyState](self.state_addr) }
+    return unsafe { *state_ptr }
 }
 
 fn blob_policy_store(self: BlobPolicy, state: BlobPolicyState) -> void {
-    unsafe { ptr_store[BlobPolicyState](self.state, 0, state) }
+    let state_ptr = unsafe { ptr.from_addr[*mut BlobPolicyState](self.state_addr) }
+    unsafe { *state_ptr = state }
 }
 
 fn blob_byte_units(bytes: i64) -> u128 {
@@ -125,7 +186,7 @@ fn blob_byte_units(bytes: i64) -> u128 {
 fn blob_policy_refill(self: BlobPolicy, mut state: BlobPolicyState, now: i64) -> BlobPolicyState {
     if self.config.byte_burst <= 0 || now <= state.byte_clock_ns { return state }
     let rate = if self.config.bytes_per_sec > 0 { builtin.lossy_to[u128](self.config.bytes_per_sec) } else { builtin.lossy_to[u128](0) }
-    let elapsed = builtin.bitcast[u128]((now as i128) - (state.byte_clock_ns as i128))
+    let elapsed = builtin.bitcast[u128](builtin.to[i128](now) - builtin.to[i128](state.byte_clock_ns))
     let capacity = blob_byte_units(self.config.byte_burst)
     let available = state.byte_credit + elapsed * rate
     state.byte_credit = if available < capacity { available } else { capacity }
@@ -133,21 +194,54 @@ fn blob_policy_refill(self: BlobPolicy, mut state: BlobPolicyState, now: i64) ->
     return state
 }
 
+fn blob_token_allow(self: BlobPolicy, mut state: BlobPolicyState, now_ns: i64) -> (BlobPolicyState, bool) {
+    let scale: u128 = 1000000000
+    let cap = if self.config.burst > 0 { self.config.burst } else { 0 }
+    let rate = if self.config.rate_per_sec > 0 { self.config.rate_per_sec } else { 0 }
+    let mut credit = builtin.lossy_to[u128](state.token_whole) * scale +
+        builtin.lossy_to[u128](state.token_frac)
+    if !state.token_init {
+        state.token_clock_ns = now_ns
+        state.token_init = true
+    } else if now_ns > state.token_clock_ns {
+        let elapsed = builtin.bitcast[u128](builtin.to[i128](now_ns) - builtin.to[i128](state.token_clock_ns))
+        let capacity = builtin.lossy_to[u128](cap) * scale
+        credit += elapsed * builtin.lossy_to[u128](rate)
+        if credit > capacity { credit = capacity }
+        state.token_clock_ns = now_ns
+    }
+    let admitted = credit >= scale
+    if admitted { credit -= scale }
+    state.token_whole = builtin.truncate[i64](credit / scale)
+    state.token_frac = builtin.truncate[i64](credit % scale)
+    return (state, admitted)
+}
+
 // Each attempt, including a hedge, takes its own permit and tokens. Admission
 // at capacity returns RateLimited and uses the same bounded retry budget.
+@io
 fn blob_policy_admit(self: BlobPolicy, bytes: i64) -> Result[void, BlobErr] {
     if is_canceled() { return Err(BlobErr.Canceled) }
-    self.gate.lock()
-    defer self.gate.unlock()
+    self.gate.acquire()
+    defer self.gate.release()
     if is_canceled() { return Err(BlobErr.Canceled) }
     let now = monotonic_now_ns()
     let mut state = blob_policy_refill(self, blob_policy_load(self), now)
     let cost = if self.config.byte_burst > 0 { blob_byte_units(bytes) } else { builtin.lossy_to[u128](0) }
     if (self.config.max_concurrent > 0 && state.stats.active >= self.config.max_concurrent) ||
-       cost > state.byte_credit || (self.config.burst > 0 && !self.bucket.allow(now)) {
+       cost > state.byte_credit {
         state.stats.throttled = state.stats.throttled.saturating_add(1)
         blob_policy_store(self, state)
         return Err(BlobErr.RateLimited)
+    }
+    if self.config.burst > 0 {
+        let (next_state, allowed) = blob_token_allow(self, state, now)
+        state = next_state
+        if !allowed {
+            state.stats.throttled = state.stats.throttled.saturating_add(1)
+            blob_policy_store(self, state)
+            return Err(BlobErr.RateLimited)
+        }
     }
     state.byte_credit -= cost
     state.stats.active += 1
@@ -157,17 +251,19 @@ fn blob_policy_admit(self: BlobPolicy, bytes: i64) -> Result[void, BlobErr] {
     return Ok(void)
 }
 
+@io
 fn blob_policy_release(self: BlobPolicy) -> void {
-    self.gate.lock()
-    defer self.gate.unlock()
+    self.gate.acquire()
+    defer self.gate.release()
     let mut state = blob_policy_load(self)
     state.stats.active -= 1
     blob_policy_store(self, state)
 }
 
+@io
 fn blob_policy_record(self: BlobPolicy, elapsed_ns: i64) -> void {
-    self.gate.lock()
-    defer self.gate.unlock()
+    self.gate.acquire()
+    defer self.gate.release()
     let mut state = blob_policy_load(self)
     state.samples[state.next_sample] = elapsed_ns
     state.next_sample = (state.next_sample + 1) % 32
@@ -175,9 +271,10 @@ fn blob_policy_record(self: BlobPolicy, elapsed_ns: i64) -> void {
     blob_policy_store(self, state)
 }
 
+@io
 fn blob_policy_hedge_delay(self: BlobPolicy) -> i64 {
-    self.gate.lock()
-    defer self.gate.unlock()
+    self.gate.acquire()
+    defer self.gate.release()
     let state = blob_policy_load(self)
     let floor = self.config.hedge_after_ns
     if state.sample_count < 8 { return floor }
@@ -197,9 +294,10 @@ fn blob_policy_hedge_delay(self: BlobPolicy) -> i64 {
     return if p95 > floor { p95 } else { floor }
 }
 
+@io
 fn blob_policy_record_hedge(self: BlobPolicy, won: bool) -> void {
-    self.gate.lock()
-    defer self.gate.unlock()
+    self.gate.acquire()
+    defer self.gate.release()
     let mut state = blob_policy_load(self)
     if won {
         state.stats.hedges_won = state.stats.hedges_won.saturating_add(1)
@@ -209,26 +307,29 @@ fn blob_policy_record_hedge(self: BlobPolicy, won: bool) -> void {
     blob_policy_store(self, state)
 }
 
+@io
 fn blob_policy_retry(self: BlobPolicy, error: BlobErr, attempt: i64, read: bool) -> Result[void, BlobErr] {
     let transient = error == BlobErr.RateLimited ||
         (read && (error == BlobErr.TimedOut || error == BlobErr.Corrupt))
     if !transient || attempt + 1 >= self.config.retry.max_attempts { return Err(error) }
-    self.gate.lock()
+    self.gate.acquire()
     let mut state = blob_policy_load(self)
     state.stats.retries = state.stats.retries.saturating_add(1)
     let seed = self.config.jitter_seed ^ (builtin.bitcast[u64](state.stats.retries))
     blob_policy_store(self, state)
-    self.gate.unlock()
+    self.gate.release()
     let delay = self.config.retry.jitter_delay_for_attempt(attempt, seed)
     return blob_sleep(self.reactor, delay.saturating_mul(1000000))
 }
 
+@io
 fn blob_policy_once[T](self: BlobPolicy, bytes: i64, op: fn() -> Result[T, BlobErr]) -> Result[T, BlobErr] {
     try blob_policy_admit(self, bytes)
     defer blob_policy_release(self)
     return op()
 }
 
+@io
 fn blob_policy_run[T](self: BlobPolicy, bytes: i64, read: bool, op: fn() -> Result[T, BlobErr]) -> Result[T, BlobErr] {
     let mut attempt = 0
     while true {
@@ -249,6 +350,7 @@ struct BlobReadRequest {
     ranged: bool,
 }
 
+@io
 fn blob_policy_owned_read(self: BlobPolicy, request: BlobReadRequest) -> Result[Bytes, BlobErr] {
     try blob_policy_admit(self, request.max_bytes)
     defer blob_policy_release(self)
@@ -256,76 +358,83 @@ fn blob_policy_owned_read(self: BlobPolicy, request: BlobReadRequest) -> Result[
     return self.inner.read(request.key, request.max_bytes)
 }
 
-enum BlobRaceOutcome {
-    Pending,
-    Data(Bytes),
-    Failure(BlobErr),
-}
-
 struct BlobReadRace {
-    gate: CoMutex,
+    policy: BlobPolicy,
+    gate: Semaphore,
     primary_done: Completion,
     race_done: Completion,
-    primary: BlobRaceOutcome,
-    hedge: BlobRaceOutcome,
+    primary_kind: i64, // 0=pending, 1=data, 2=error
+    primary_err: BlobErr,
+    primary_data_ptr: *mut Bytes,
+    hedge_kind: i64, // 0=pending, 1=data, 2=error
+    hedge_err: BlobErr,
+    hedge_data_ptr: *mut Bytes,
     winner: i64,
 }
 
-fn blob_race_load(address: i64) -> BlobReadRace {
-    return unsafe { ptr_load[BlobReadRace](address, 0) }
-}
-
-fn blob_race_store(address: i64, race: BlobReadRace) -> void {
-    unsafe { ptr_store[BlobReadRace](address, 0, race) }
-}
-
+@io
 fn blob_race_call(policy: BlobPolicy, request: BlobReadRequest) -> Result[Bytes, BlobErr] {
     let data = try blob_policy_owned_read(policy, request)
-    if !data.is_arena_backed() { return Ok(data) }
-    defer data.destroy()
-    return blob_copy_bytes(data)
+    if !data.is_arena_backed() { return Ok(move data) }
+    return blob_copy_bytes(data.as_slice())
 }
 
-fn blob_race_attempt(address: i64, primary: bool, policy: BlobPolicy, request: BlobReadRequest,
-                     gate: CoMutex) -> void {
+@io
+fn blob_race_attempt(race_addr: usize, primary: bool, request: BlobReadRequest) -> void {
+    let race_ptr = unsafe { ptr.from_addr[*mut BlobReadRace](race_addr) }
+    let initial = unsafe { *race_ptr }
+    let policy = initial.policy
+    let gate = initial.gate
     let start = monotonic_now_ns()
-    let outcome = match blob_race_call(policy, request) {
-        Ok(data) => {
-            if primary { blob_policy_record(policy, monotonic_now_ns() - start) }
-            BlobRaceOutcome.Data(data)
+    let result = blob_race_call(policy, request)
+    gate.acquire()
+    defer gate.release()
+    let mut race = unsafe { *race_ptr }
+    match move result {
+        Ok(move data) => {
+            if primary {
+                blob_policy_record(policy, monotonic_now_ns() - start)
+                unsafe { *race.primary_data_ptr = move data }
+                race.primary_kind = 1
+            } else {
+                unsafe { *race.hedge_data_ptr = move data }
+                race.hedge_kind = 1
+            }
+            if race.winner == 0 { race.winner = if primary { 1 } else { 2 } }
         },
-        Err(error) => BlobRaceOutcome.Failure(error),
+        Err(error) => {
+            if primary {
+                race.primary_kind = 2
+                race.primary_err = error
+            } else {
+                race.hedge_kind = 2
+                race.hedge_err = error
+            }
+        },
     }
-    gate.lock()
-    defer gate.unlock()
-    let mut race = blob_race_load(address)
-    if primary { race.primary = outcome } else { race.hedge = outcome }
-    if race.winner == 0 {
-        if let BlobRaceOutcome.Data(_) = outcome { race.winner = if primary { 1 } else { 2 } }
-    }
-    blob_race_store(address, race)
+    unsafe { *race_ptr = race }
     if primary { race.primary_done.complete() }
-    if race.winner != 0 || (race.primary != BlobRaceOutcome.Pending && race.hedge != BlobRaceOutcome.Pending) { race.race_done.complete() }
+    if race.winner != 0 || (race.primary_kind != 0 && race.hedge_kind != 0) { race.race_done.complete() }
 }
 
-fn blob_race_run(address: i64, workers: TaskMgr, race: BlobReadRace,
+@io
+fn blob_race_run(race_addr: usize, workers: TaskMgr, race: BlobReadRace,
                  policy: BlobPolicy, request: BlobReadRequest) -> Result[void, BlobErr] {
-    let scope = TaskScope.create(workers, 0)
+    let scope = TaskScope.new(workers, Deadline.none())
     defer scope.destroy()
-    let gate = race.gate
     let delay = blob_policy_hedge_delay(policy)
-    scope.spawn(move || { blob_race_attempt(address, true, policy, request, gate) }) catch {
+    scope.spawn(move || { blob_race_attempt(race_addr, true, request) }) catch {
         return Err(BlobErr.RateLimited)
     }
     let deadline = monotonic_now_ns().saturating_add(delay)
-    match race.primary_done.wait_until(deadline) {
+    match race.primary_done.wait_until(Deadline.at_ns(deadline)) {
         Ok(_) => { return Ok(void) },
         Err(SyncErr.Canceled) => { return Err(BlobErr.Canceled) },
         Err(SyncErr.TimedOut) => {},
         Err(_) => { return Err(BlobErr.Corrupt) },
     }
 
-    scope.spawn(move || { blob_race_attempt(address, false, policy, request, gate) }) catch {
+    scope.spawn(move || { blob_race_attempt(race_addr, false, request) }) catch {
         return match race.primary_done.wait() {
             Ok(_) => Ok(void),
             Err(SyncErr.Canceled) => Err(BlobErr.Canceled),
@@ -340,52 +449,75 @@ fn blob_race_run(address: i64, workers: TaskMgr, race: BlobReadRace,
     }
 }
 
-fn blob_race_discard(outcome: BlobRaceOutcome) -> void {
-    if let BlobRaceOutcome.Data(data) = outcome { data.destroy() }
-}
-
+@io
 fn blob_policy_hedged_read(self: BlobPolicy, workers: TaskMgr, request: BlobReadRequest) -> Result[Bytes, BlobErr] {
-    let address = __alloc_state(sizeof[BlobReadRace]())
-    if address == 0 { return blob_policy_owned_read(self, request) }
+    let race_addr = unsafe { keel_blob_alloc_state(sizeof[BlobReadRace]()) }
+    if race_addr == 0 { return blob_policy_owned_read(self, request) }
+    let pdata_addr = unsafe { keel_blob_alloc_state(sizeof[Bytes]()) }
+    if pdata_addr == 0 {
+        unsafe { keel_blob_free_state(race_addr) }
+        return blob_policy_owned_read(self, request)
+    }
+    let hdata_addr = unsafe { keel_blob_alloc_state(sizeof[Bytes]()) }
+    if hdata_addr == 0 {
+        unsafe {
+            keel_blob_free_state(pdata_addr)
+            keel_blob_free_state(race_addr)
+        }
+        return blob_policy_owned_read(self, request)
+    }
+    let race_ptr = unsafe { ptr.from_addr[*mut BlobReadRace](race_addr) }
+    let pdata_ptr = unsafe { ptr.from_addr[*mut Bytes](pdata_addr) }
+    let hdata_ptr = unsafe { ptr.from_addr[*mut Bytes](hdata_addr) }
+    unsafe {
+        *pdata_ptr = Bytes.new()
+        *hdata_ptr = Bytes.new()
+    }
     let race = BlobReadRace {
-        gate: CoMutex.create(),
+        policy: self,
+        gate: Semaphore.new(1),
         primary_done: Completion.create(), race_done: Completion.create(),
-        primary: BlobRaceOutcome.Pending, hedge: BlobRaceOutcome.Pending, winner: 0,
+        primary_kind: 0, primary_err: BlobErr.Canceled, primary_data_ptr: pdata_ptr,
+        hedge_kind: 0, hedge_err: BlobErr.Canceled, hedge_data_ptr: hdata_ptr,
+        winner: 0,
     }
-    blob_race_store(address, race)
+    unsafe { *race_ptr = race }
     defer {
-        let final = blob_race_load(address)
-        blob_race_discard(final.primary)
-        blob_race_discard(final.hedge)
-        let primary_done = final.primary_done
-        let race_done = final.race_done
-        let gate = final.gate
-        primary_done.destroy()
-        race_done.destroy()
-        gate.destroy()
-        __free_state(address)
+        let final = unsafe { *race_ptr }
+        unsafe {
+            builtin.drop_in_place[Bytes](*final.primary_data_ptr)
+            builtin.drop_in_place[Bytes](*final.hedge_data_ptr)
+        }
+        final.primary_done.destroy()
+        final.race_done.destroy()
+        final.gate.destroy()
+        unsafe {
+            keel_blob_free_state(hdata_addr)
+            keel_blob_free_state(pdata_addr)
+            keel_blob_free_state(race_addr)
+        }
     }
-    try blob_race_run(address, workers, race, self, request)
+    try blob_race_run(race_addr, workers, race, self, request)
     if is_canceled() { return Err(BlobErr.Canceled) }
-    let mut final = blob_race_load(address)
-    let result = if final.winner == 2 {
+    let final = unsafe { *race_ptr }
+    if final.winner == 2 {
         blob_policy_record_hedge(self, true)
-        let value = final.hedge
-        final.hedge = BlobRaceOutcome.Pending
-        value
-    } else {
-        let value = final.primary
-        final.primary = BlobRaceOutcome.Pending
-        value
+        if final.hedge_kind == 1 {
+            let copy = try blob_copy_bytes_ptr(final.hedge_data_ptr)
+            return Ok(move copy)
+        }
+        if final.hedge_kind == 2 { return Err(final.hedge_err) }
+        return Err(BlobErr.Canceled)
     }
-    blob_race_store(address, final)
-    return match result {
-        BlobRaceOutcome.Data(data) => Ok(data),
-        BlobRaceOutcome.Failure(error) => Err(error),
-        BlobRaceOutcome.Pending => Err(BlobErr.Canceled),
+    if final.primary_kind == 1 {
+        let copy = try blob_copy_bytes_ptr(final.primary_data_ptr)
+        return Ok(move copy)
     }
+    if final.primary_kind == 2 { return Err(final.primary_err) }
+    return Err(BlobErr.Canceled)
 }
 
+@io
 fn blob_policy_read(self: BlobPolicy, request: BlobReadRequest) -> Result[Bytes, BlobErr] {
     let mut attempt = 0
     while true {
@@ -393,8 +525,8 @@ fn blob_policy_read(self: BlobPolicy, request: BlobReadRequest) -> Result[Bytes,
             Some(workers) => blob_policy_hedged_read(self, workers, request),
             None => blob_policy_owned_read(self, request),
         }
-        match result {
-            Ok(data) => { return Ok(data) },
+        match move result {
+            Ok(move data) => { return Ok(move data) },
             Err(error) => try blob_policy_retry(self, error, attempt, true),
         }
         attempt += 1
@@ -409,8 +541,8 @@ struct PolicyReadSource {
 
 impl BlobReadSource for PolicyReadSource {
     @io
-    fn read_into(self, offset: i64, dst: Bytes, max_bytes: i64) -> Result[usize, BlobErr] {
-        return blob_policy_range_into(self.policy, PolicyRangeTarget.Snapshot(self.inner), offset, dst, max_bytes)
+    fn read_into(self, offset: i64, mut dst: Bytes, max_bytes: i64) -> Result[usize, BlobErr] {
+        return blob_policy_range_into(self.policy, PolicyRangeTarget.Snapshot(self.inner), offset, mut dst, max_bytes)
     }
 
     @io
@@ -418,10 +550,9 @@ impl BlobReadSource for PolicyReadSource {
         return blob_policy_run[Bytes](self.policy, count, true, || {
             let data = try self.inner.read_bytes(offset, count)
             if data.len() != count {
-                data.destroy()
                 return Err(BlobErr.Corrupt)
             }
-            return Ok(data)
+            return Ok(move data)
         })
     }
 
@@ -436,8 +567,10 @@ struct PolicyUploadStage {
 
 impl BlobUploadStage for PolicyUploadStage {
     @io
-    fn append(self, part: Bytes) -> Result[void, BlobErr] {
-        return blob_policy_once[void](self.policy, part.len(), || self.inner.append(part))
+    fn append(self, mut part: Bytes) -> Result[void, BlobErr] {
+        try blob_policy_admit(self.policy, part.len())
+        defer blob_policy_release(self.policy)
+        return self.inner.append(mut part)
     }
 
     @io
@@ -466,14 +599,15 @@ enum PolicyRangeTarget {
     Snapshot(dyn BlobReadSource),
 }
 
+@io
 fn blob_policy_range_attempt(self: BlobPolicy, target: PolicyRangeTarget, offset: i64,
-                             dst: Bytes, max_bytes: i64) -> Result[usize, BlobErr] {
+                             mut dst: Bytes, max_bytes: i64) -> Result[usize, BlobErr] {
     try blob_policy_admit(self, max_bytes)
     defer blob_policy_release(self)
     return match target {
-        PolicyRangeTarget.Object(key) => self.inner.read_range_into(key, offset, dst, max_bytes),
+        PolicyRangeTarget.Object(key) => self.inner.read_range_into(key, offset, mut dst, max_bytes),
         PolicyRangeTarget.Snapshot(source) => {
-            let count = try source.read_into(offset, dst, max_bytes)
+            let count = try source.read_into(offset, mut dst, max_bytes)
             if builtin.lossy_to[i64](count) != max_bytes { return Err(BlobErr.Corrupt) }
             Ok(count)
         },
@@ -482,12 +616,13 @@ fn blob_policy_range_attempt(self: BlobPolicy, target: PolicyRangeTarget, offset
 
 // Each attempt writes to the same caller-owned buffer. Errors leave its
 // contents unspecified.
+@io
 fn blob_policy_range_into(self: BlobPolicy, target: PolicyRangeTarget, offset: i64,
-                          dst: Bytes, max_bytes: i64) -> Result[usize, BlobErr] {
+                          mut dst: Bytes, max_bytes: i64) -> Result[usize, BlobErr] {
     if max_bytes < 0 || max_bytes > dst.len() { return Err(BlobErr.Corrupt) }
     let mut attempt = 0
     while true {
-        match blob_policy_range_attempt(self, target, offset, dst, max_bytes) {
+        match blob_policy_range_attempt(self, target, offset, mut dst, max_bytes) {
             Ok(count) => { return Ok(count) },
             Err(error) => try blob_policy_retry(self, error, attempt, true),
         }
@@ -500,9 +635,9 @@ impl BlobOperator for BlobPolicy {
     pub fn capability(self) -> BlobCapability { return self.inner.capability() }
 
     @io
-    pub fn read_range_into(self, key: String, offset: i64, dst: Bytes, max_bytes: i64) -> Result[usize, BlobErr] {
+    pub fn read_range_into(self, key: String, offset: i64, mut dst: Bytes, max_bytes: i64) -> Result[usize, BlobErr] {
         if !self.inner.capability().read_range { return Err(BlobErr.UnsupportedCapability) }
-        return blob_policy_range_into(self, PolicyRangeTarget.Object(key), offset, dst, max_bytes)
+        return blob_policy_range_into(self, PolicyRangeTarget.Object(key), offset, mut dst, max_bytes)
     }
 
     @io
@@ -529,25 +664,36 @@ impl BlobOperator for BlobPolicy {
 
     @io
     pub fn get_reader_bounded(self, key: String, max_bytes: i64) -> Result[BlobReader, BlobErr] {
-        using let mut reader = try blob_policy_run[BlobReader](self, 0, true,
+        let mut reader = try blob_policy_run[BlobReader](self, 0, true,
             || self.inner.get_reader_bounded(key, max_bytes))
         reader.apply_policy(self)
         return Ok(move reader)
     }
 
     @io
-    pub fn put(self, key: String, data: Bytes) -> Result[String, BlobErr] {
-        return self.put_with(key, data, PutOpts.plain())
+    pub fn put(self, key: String, mut data: Bytes) -> Result[String, BlobErr] {
+        return self.put_with(key, mut data, PutOpts.plain())
     }
 
     @io
-    pub fn put_with(self, key: String, data: Bytes, opts: PutOpts) -> Result[String, BlobErr] {
+    pub fn put_with(self, key: String, mut data: Bytes, opts: PutOpts) -> Result[String, BlobErr] {
         let capability = self.inner.capability()
         if (opts.if_none_match_star && !capability.write_if_none_match) ||
            (opts.if_match_etag != None && !capability.write_if_match) {
             return Err(BlobErr.UnsupportedCapability)
         }
-        return blob_policy_run[String](self, data.len(), false, || self.inner.put_with(key, data, opts))
+        let mut attempt = 0
+        while true {
+            try blob_policy_admit(self, data.len())
+            let res = self.inner.put_with(key, mut data, opts)
+            blob_policy_release(self)
+            match res {
+                Ok(tag) => { return Ok(tag) },
+                Err(error) => try blob_policy_retry(self, error, attempt, false),
+            }
+            attempt += 1
+        }
+        return Err(BlobErr.Corrupt)
     }
 
     @io
@@ -564,7 +710,7 @@ impl BlobOperator for BlobPolicy {
            (opts.if_match_etag != None && !capability.write_if_match) {
             return Err(BlobErr.UnsupportedCapability)
         }
-        using let mut writer = try blob_policy_run[MultipartWriter](self, 0, false,
+        let mut writer = try blob_policy_run[MultipartWriter](self, 0, false,
             || self.inner.open_multipart_writer_with(key, content_type, opts))
         writer.apply_policy(self)
         return Ok(move writer)

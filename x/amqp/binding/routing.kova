@@ -3,9 +3,10 @@
 package x.amqp.binding
 
 import x.amqp.tls.{AmqpTlsError}
-import std.bytes.{ByteBuffer, Bytes}
+import std.bytes.bytesize.{ByteSize}
 import std.collections.{Vec}
 import std.encoding.{ByteString}
+import std.mem.{ArenaMgr, ArenaRef}
 import std.text.scan.{byte_len}
 
 pub enum ExchangeKind {
@@ -16,9 +17,9 @@ pub enum ExchangeKind {
 }
 
 struct Binding {
-    queue: ByteBuffer,
-    exchange: ByteBuffer,
-    key: ByteBuffer,
+    queue: ByteString,
+    exchange: ByteString,
+    key: ByteString,
     kind: ExchangeKind,
     arguments: FieldTable,
 }
@@ -27,25 +28,18 @@ impl Binding {
     fn create(queue: String, exchange: String, key: String, kind: ExchangeKind,
         arguments: FieldTable,
     ) -> Result[Binding, AmqpTlsError] {
-        let owned_queue = try owned_binding_text(queue)
-        errdefer owned_queue.destroy()
-        let owned_exchange = try owned_binding_text(exchange)
-        errdefer owned_exchange.destroy()
-        let owned_key = try owned_binding_text(key)
-        errdefer owned_key.destroy()
         let copy = try arguments.snapshot()
-        return Ok(Binding { queue: owned_queue, exchange: owned_exchange, key: owned_key, kind: kind, arguments: copy })
+        return Ok(Binding {
+            queue: ByteString.from_str(queue),
+            exchange: ByteString.from_str(exchange),
+            key: ByteString.from_str(key),
+            kind: kind,
+            arguments: copy,
+        })
     }
 
     fn destroy(self) -> void {
-        let queue = self.queue
-        let exchange = self.exchange
-        let key = self.key
-        let arguments = self.arguments
-        queue.destroy()
-        exchange.destroy()
-        key.destroy()
-        arguments.destroy()
+        self.arguments.destroy()
     }
 
     fn has_identity(self, queue: ByteString, key: ByteString, arguments: FieldTable) -> bool {
@@ -57,7 +51,7 @@ impl Binding {
         return match self.kind {
             ExchangeKind.Direct => Ok(compare_field_key(self.key, key) == 0),
             ExchangeKind.Fanout => Ok(true),
-            ExchangeKind.Topic => match_topic(ByteString.from_bytes(self.key), key),
+            ExchangeKind.Topic => match_topic(self.key, key),
             ExchangeKind.Headers => headers_match(self.arguments, headers),
         }
     }
@@ -65,45 +59,69 @@ impl Binding {
 
 // Owns every routed queue name and the vector that backs them.
 pub struct RouteResult {
-    queues: Vec[ByteBuffer],
+    arena: ArenaMgr,
+    queues_ptr: *mut Vec[ByteString],
 }
 
 impl RouteResult {
-    pub fn len(self) -> i64 { return self.queues.len() }
+    pub fn len(self) -> i64 { return unsafe { (*self.queues_ptr).len() } }
 
     // The returned view is valid while this result is alive and undestroyed.
     pub fn get(self, index: i64) -> Option[ByteString] {
-        let name = self.queues.get(index) ?? { return None }
-        return Some(ByteString.from_bytes(name))
+        let size = unsafe { (*self.queues_ptr).len() }
+        if index < 0 || index >= size { return None }
+        return Some(unsafe { (*self.queues_ptr).index_get(index) })
     }
 
     pub fn matches(self, index: i64, name: String) -> bool {
-        let routed = self.queues.get(index) ?? { return false }
+        let routed = self.get(index) ?? { return false }
         return compare_field_key(routed, ByteString.from_str(name)) == 0
     }
 
-    pub fn destroy(self) -> void { destroy_route_names(self.queues) }
+    pub fn destroy(self) -> void {
+        unsafe { builtin.drop_in_place[Vec[ByteString]](*self.queues_ptr) }
+        self.arena.destroy()
+    }
 }
 
 // Owns its bindings and argument snapshots. Copies alias the same registry.
 // Serialize access and destroy the table once after its last use.
 pub struct BindingTable {
-    entries: Vec[Binding],
+    arena: ArenaMgr,
+    entries_ptr: *mut Vec[Binding],
 }
 
 impl BindingTable {
     pub fn create() -> Result[BindingTable, AmqpTlsError] {
-        let entries = Vec[Binding].try_owned_with_capacity(0) ?? {
+        let budget = sizeof[Vec[Binding]]().saturating_add(4096)
+        let arena = ArenaMgr.try_create(ByteSize.b(builtin.bitcast[u64](budget))) ?? {
             return Err(AmqpTlsError.OutOfMemory)
         }
-        return Ok(BindingTable { entries: entries })
+        let slot = ArenaRef[Vec[Binding]].try_alloc(arena) ?? {
+            arena.destroy()
+            return Err(AmqpTlsError.OutOfMemory)
+        }
+        let entries = Vec[Binding].try_with_capacity(0) catch {
+            arena.destroy()
+            return Err(AmqpTlsError.OutOfMemory)
+        }
+        let entries_ptr = unsafe { ptr.from_addr[*mut Vec[Binding]](slot.address()) }
+        unsafe { *entries_ptr = move entries }
+        return Ok(BindingTable { arena: arena, entries_ptr: entries_ptr })
     }
 
-    pub fn len(self) -> i64 { return self.entries.len() }
+    pub fn len(self) -> i64 { return unsafe { (*self.entries_ptr).len() } }
 
     pub fn destroy(self) -> void {
-        for i in 0..self.len() { self.entries.iter_get(i).destroy() }
-        self.entries.destroy()
+        let mut tables = Vec[FieldTable].new()
+        while let Some(entry) = unsafe { (*self.entries_ptr).pop() } {
+            tables.push(entry.arguments)
+        }
+        unsafe { builtin.drop_in_place[Vec[Binding]](*self.entries_ptr) }
+        self.arena.destroy()
+        for i in 0..tables.len() {
+            tables.index_get(i).destroy()
+        }
     }
 
     // A binding is identified by exchange, queue, routing key and argument
@@ -119,17 +137,20 @@ impl BindingTable {
         let queue_name = ByteString.from_str(queue)
         let key = ByteString.from_str(routing_key)
         for i in 0..self.len() {
-            let entry = self.entries.iter_get(i)
+            let entry = unsafe { (*self.entries_ptr).index_get(i) }
             if compare_field_key(entry.exchange, exchange_name) != 0 { continue }
             if entry.kind != kind {
                 return Err(AmqpTlsError.Invalid("AMQP exchange already has a different routing kind"))
             }
             if entry.has_identity(queue_name, key, arguments) { return Ok(false) }
         }
-        if self.len() == self.entries.capacity() && !self.entries.try_reserve(self.len() + 1) {
-            return Err(AmqpTlsError.OutOfMemory)
+        if self.len() == unsafe { (*self.entries_ptr).capacity() } {
+            unsafe { (*self.entries_ptr).try_reserve(1) } catch {
+                return Err(AmqpTlsError.OutOfMemory)
+            }
         }
-        self.entries.push(try Binding.create(queue, exchange, routing_key, kind, arguments))
+        let binding = try Binding.create(queue, exchange, routing_key, kind, arguments)
+        unsafe { (*self.entries_ptr).push(binding) }
         return Ok(true)
     }
 
@@ -139,9 +160,9 @@ impl BindingTable {
         let queue_name = ByteString.from_str(queue)
         let key = ByteString.from_str(routing_key)
         for i in 0..self.len() {
-            let entry = self.entries.iter_get(i)
+            let entry = unsafe { (*self.entries_ptr).index_get(i) }
             if compare_field_key(entry.exchange, exchange_name) == 0 && entry.has_identity(queue_name, key, arguments) {
-                if let Some(removed) = self.entries.remove(i) { removed.destroy() }
+                if let Some(removed) = unsafe { (*self.entries_ptr).remove(i) } { removed.destroy() }
                 return true
             }
         }
@@ -151,42 +172,44 @@ impl BindingTable {
     // Return each destination once, in order of its first matching binding.
     // The caller owns the result. Its names survive table changes.
     pub fn route(self, exchange: String, routing_key: String, headers: FieldTable) -> Result[RouteResult, AmqpTlsError] {
-        let queues = Vec[ByteBuffer].try_owned_with_capacity(0) ?? { return Err(AmqpTlsError.OutOfMemory) }
-        errdefer destroy_route_names(queues)
+        let budget = sizeof[Vec[ByteString]]().saturating_add(4096)
+        let arena = ArenaMgr.try_create(ByteSize.b(builtin.bitcast[u64](budget))) ?? {
+            return Err(AmqpTlsError.OutOfMemory)
+        }
+        let slot = ArenaRef[Vec[ByteString]].try_alloc(arena) ?? {
+            arena.destroy()
+            return Err(AmqpTlsError.OutOfMemory)
+        }
+        let queues = Vec[ByteString].try_with_capacity(0) catch {
+            arena.destroy()
+            return Err(AmqpTlsError.OutOfMemory)
+        }
+        let queues_ptr = unsafe { ptr.from_addr[*mut Vec[ByteString]](slot.address()) }
+        unsafe { *queues_ptr = move queues }
+        let result = RouteResult { arena: arena, queues_ptr: queues_ptr }
+        errdefer result.destroy()
         let exchange_name = ByteString.from_str(exchange)
         let key = ByteString.from_str(routing_key)
         for i in 0..self.len() {
-            let entry = self.entries.iter_get(i)
+            let entry = unsafe { (*self.entries_ptr).index_get(i) }
             if compare_field_key(entry.exchange, exchange_name) != 0 || !(try entry.matches(key, headers)) { continue }
-            if queue_is_routed(queues, entry.queue) { continue }
-            if queues.len() == queues.capacity() && !queues.try_reserve(queues.len() + 1) {
-                return Err(AmqpTlsError.OutOfMemory)
+            if queue_is_routed(queues_ptr, entry.queue) { continue }
+            let count = unsafe { (*queues_ptr).len() }
+            if count == unsafe { (*queues_ptr).capacity() } {
+                unsafe { (*queues_ptr).try_reserve(1) } catch {
+                    return Err(AmqpTlsError.OutOfMemory)
+                }
             }
-            queues.push(try owned_route_name(entry.queue))
+            unsafe { (*queues_ptr).push(entry.queue) }
         }
-        return Ok(RouteResult { queues: queues })
+        return Ok(result)
     }
 }
 
-fn owned_route_name(name: ByteBuffer,
-) -> Result[ByteBuffer, AmqpTlsError] {
-    let copy = Bytes.owned_with_capacity(name.len()) catch e { return Err(binding_bytes_error(e)) }
-    copy.append_bytes(name) catch e { copy.destroy(); return Err(binding_bytes_error(e)) }
-    return Ok(copy)
-}
-
-fn destroy_route_names(queues: Vec[ByteBuffer]) -> void {
-    for i in 0..queues.len() { queues.iter_get(i).destroy() }
-    queues.destroy()
-}
-
-fn owned_binding_text(text: String) -> Result[ByteBuffer, AmqpTlsError] {
-    return Ok(Bytes.owned_from_str(text) catch e { return Err(binding_bytes_error(e)) })
-}
-
-fn queue_is_routed(queues: Vec[ByteBuffer], name: ByteBuffer) -> bool {
-    for i in 0..queues.len() {
-        if compare_field_key(name, ByteString.from_bytes(queues.iter_get(i))) == 0 { return true }
+fn queue_is_routed(queues_ptr: *mut Vec[ByteString], name: ByteString) -> bool {
+    let count = unsafe { (*queues_ptr).len() }
+    for i in 0..count {
+        if compare_field_key(name, unsafe { (*queues_ptr).index_get(i) }) == 0 { return true }
     }
     return false
 }
@@ -194,9 +217,9 @@ fn queue_is_routed(queues: Vec[ByteBuffer], name: ByteBuffer) -> bool {
 fn headers_match_any(arguments: FieldTable) -> Result[bool, AmqpTlsError] {
     let mode = arguments.lookup(ByteString.from_str("x-match")) ?? { return Ok(false) }
     // One longstr type byte, four length bytes and three text bytes.
-    if mode.len() == 8 && mode.at(0) == Some(0x53 as u8) {
-        if binding_word(mode, 5, 3) == 0x616c6c { return Ok(false) } // all
-        if binding_word(mode, 5, 3) == 0x616e79 { return Ok(true) } // any
+    if mode.len() == 8 && mode.at(0) == Some(builtin.truncate[u8](0x53)) {
+        if field_word_bs(mode, 5, 3) == 0x616c6c { return Ok(false) } // all
+        if field_word_bs(mode, 5, 3) == 0x616e79 { return Ok(true) } // any
     }
     return Err(AmqpTlsError.Invalid("AMQP x-match must be the long string all or any"))
 }
@@ -206,11 +229,11 @@ fn headers_match_any(arguments: FieldTable) -> Result[bool, AmqpTlsError] {
 pub fn headers_match(arguments: FieldTable, headers: FieldTable) -> Result[bool, AmqpTlsError] {
     let match_any = try headers_match_any(arguments)
     for i in 0..arguments.len() {
-        let entry = arguments.entries.iter_get(i)
-        if entry.key.at(0) == Some(120 as u8) && entry.key.at(1) == Some(45 as u8) { continue }
+        let entry = unsafe { (*arguments.entries_ptr).index_get(i) }
+        if entry.key.at(0) == Some(builtin.truncate[u8](120)) && entry.key.at(1) == Some(builtin.truncate[u8](45)) { continue }
         let mut matched = false
-        if let Some(actual) = headers.lookup(ByteString.from_bytes(entry.key)) {
-            matched = entry.value.at(0) == Some(0x56 as u8) || entry.value.eq(actual)
+        if let Some(actual) = headers.lookup(entry.key) {
+            matched = entry.value.at(0) == Some(builtin.truncate[u8](0x56)) || compare_field_key(entry.value, actual) == 0
         }
         if matched == match_any { return Ok(match_any) }
     }

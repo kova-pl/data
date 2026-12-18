@@ -2,7 +2,7 @@
 
 package x.s3
 
-import std.bytes.{ByteBuffer}
+import std.bytes.{Bytes}
 import std.text.scan.{byte_at, byte_len, byte_slice, find_byte_offset}
 import std.text.{trim_ascii, replace_all}
 
@@ -90,28 +90,28 @@ fn s3_xml_document(source: String) -> Result[S3XmlElement, S3Error] {
     return Ok(root)
 }
 
-fn s3_xml_put(out: ByteBuffer, ch: i64) -> Result[void, S3Error] {
+fn s3_xml_put(mut out: Bytes, ch: i64) -> Result[void, S3Error] {
     out.push_byte(builtin.truncate[u8](ch)) catch e { return Err(S3Error.Bytes(e)) }
     return Ok(void)
 }
 
-fn s3_xml_scalar(out: ByteBuffer, ch: i64) -> Result[void, S3Error] {
-    if ch == 9 || ch == 10 || ch == 13 || (ch >= 32 && ch < 128) { return s3_xml_put(out, ch) }
+fn s3_xml_scalar(mut out: Bytes, ch: i64) -> Result[void, S3Error] {
+    if ch == 9 || ch == 10 || ch == 13 || (ch >= 32 && ch < 128) { return s3_xml_put(mut out, ch) }
     if ch < 128 || ch > 1114111 || (ch >= 55296 && ch <= 57343) || ch == 65534 || ch == 65535 {
         return Err(s3_xml_error())
     }
     if ch < 2048 {
-        try s3_xml_put(out, 192 | (ch >> 6))
+        try s3_xml_put(mut out, 192 | (ch >> 6))
     } else {
         if ch < 65536 {
-            try s3_xml_put(out, 224 | (ch >> 12))
+            try s3_xml_put(mut out, 224 | (ch >> 12))
         } else {
-            try s3_xml_put(out, 240 | (ch >> 18))
-            try s3_xml_put(out, 128 | ((ch >> 12) & 63))
+            try s3_xml_put(mut out, 240 | (ch >> 18))
+            try s3_xml_put(mut out, 128 | ((ch >> 12) & 63))
         }
-        try s3_xml_put(out, 128 | ((ch >> 6) & 63))
+        try s3_xml_put(mut out, 128 | ((ch >> 6) & 63))
     }
-    return s3_xml_put(out, 128 | (ch & 63))
+    return s3_xml_put(mut out, 128 | (ch & 63))
 }
 
 fn s3_xml_entity(entity: String) -> Result[i64, S3Error] {
@@ -126,20 +126,19 @@ fn s3_xml_entity(entity: String) -> Result[i64, S3Error] {
 }
 
 fn s3_xml_text(source: String, element: S3XmlElement) -> Result[String, S3Error] {
-    let out = try s3_buffer(element.last - element.first)
-    defer out.destroy()
+    let mut out = try s3_buffer(element.last - element.first)
     let mut i = element.first
     while i < element.last {
         let ch = byte_at(source, i)
         if ch == 38 {
             let end = find_byte_offset(source, ";", i + 1) ?? { return Err(s3_xml_error()) }
             if end >= element.last { return Err(s3_xml_error()) }
-            try s3_xml_scalar(out, try s3_xml_entity(byte_slice(source, i + 1, end)))
+            try s3_xml_scalar(mut out, try s3_xml_entity(byte_slice(source, i + 1, end)))
             i = end + 1
         } else if ch == 60 {
             if byte_slice(source, i, i + 9) == "<![CDATA[" {
                 let end = find_byte_offset(source, "]]>", i + 9) ?? { return Err(s3_xml_error()) }
-                for j in (i + 9)..end { try s3_xml_put(out, byte_at(source, j)) }
+                for j in (i + 9)..end { try s3_xml_put(mut out, byte_at(source, j)) }
                 i = end + 3
             } else if byte_slice(source, i, i + 4) == "<!--" {
                 i = (find_byte_offset(source, "-->", i + 4) ?? { return Err(s3_xml_error()) }) + 3
@@ -147,11 +146,11 @@ fn s3_xml_text(source: String, element: S3XmlElement) -> Result[String, S3Error]
                 i = (find_byte_offset(source, "?>", i + 2) ?? { return Err(s3_xml_error()) }) + 2
             } else { return Err(s3_xml_error()) }
         } else {
-            try s3_xml_put(out, ch)
+            try s3_xml_put(mut out, ch)
             i += 1
         }
     }
-    return s3_buffer_text(out)
+    return s3_buffer_text(mut out)
 }
 
 fn s3_xml_field(source: String, parent: S3XmlElement, name: String) -> Result[Option[String], S3Error] {

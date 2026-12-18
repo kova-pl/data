@@ -5,18 +5,18 @@ package rpc.grpc
 import hpack.{HpackError, HpackState, hpack_encode}
 import metadata.{Metadata}
 
-import std.bytes.{ByteBuffer, Bytes}
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.mem.{__alloc_state, __free_state}
 import std.net.{TcpListener, TcpStream}
 import std.task.{monotonic_now_ns}
 
-extern "c" fn shutdown(fd: i32, how: i32) -> i32
-extern "c" fn keel_default_reactor() -> i64
-extern "c" fn keel_cancel_current() -> i64
-extern "c" fn keel_cancel_init(state: i64, parent: i64, deadline_ns: i64) -> void
-extern "c" fn keel_current_frame() -> i64
-extern "c" fn keel_reactor_wait_fd(reactor: i64, fd: i64, events: i64,
+extern "C" fn shutdown(fd: i32, how: i32) -> i32
+extern "C" fn keel_default_reactor() -> i64
+extern "C" fn keel_cancel_current() -> i64
+extern "C" fn keel_cancel_init(state: i64, parent: i64, deadline_ns: i64) -> void
+extern "C" fn keel_current_frame() -> i64
+extern "C" fn keel_reactor_wait_fd(reactor: i64, fd: i64, events: i64,
     cancel: i64, deadline_ns: u64,
 ) -> i32
 
@@ -56,7 +56,7 @@ pub enum Http2Error {
 
 pub enum Http2Event {
     Headers(Vec[Metadata], bool),
-    Data(ByteBuffer, bool),
+    Data(Bytes, bool),
     Reset(i64),
     Closed,
 }
@@ -104,7 +104,7 @@ struct Http2Frame {
     kind: u8,
     flags: u8,
     stream_id: i64,
-    payload: ByteBuffer,
+    payload: Bytes,
 }
 
 // These layouts mirror keel_cancel_state_t and keel_context_frame_t in
@@ -157,26 +157,26 @@ fn http2_with_io_deadline[T](
     return Ok(value)
 }
 
-fn http2_byte(data: ByteBuffer, index: i64) -> i64 {
+fn http2_byte(data: Bytes, index: i64) -> i64 {
     return (data.at(index) ?? 0) as i64
 }
 
-fn http2_u24(data: ByteBuffer, index: i64) -> i64 {
+fn http2_u24(data: Bytes, index: i64) -> i64 {
     return http2_byte(data, index) * 65536 + http2_byte(data, index + 1) * 256 +
     http2_byte(data, index + 2)
 }
 
-fn http2_u32(data: ByteBuffer, index: i64) -> i64 {
+fn http2_u32(data: Bytes, index: i64) -> i64 {
     return http2_u24(data, index) * 256 + http2_byte(data, index + 3)
 }
 
-fn http2_put_u16(out: ByteBuffer, value: i64) -> Result[void, Http2Error] {
+fn http2_put_u16(out: Bytes, value: i64) -> Result[void, Http2Error] {
     out.push_byte(builtin.truncate[u8]((value >> 8) & 255)) catch { return Err(Http2Error.OutOfMemory) }
     out.push_byte(builtin.truncate[u8](value & 255)) catch { return Err(Http2Error.OutOfMemory) }
     return Ok(void)
 }
 
-fn http2_put_u32(out: ByteBuffer, value: i64) -> Result[void, Http2Error] {
+fn http2_put_u32(out: Bytes, value: i64) -> Result[void, Http2Error] {
     out.push_byte(builtin.truncate[u8]((value >> 24) & 255)) catch { return Err(Http2Error.OutOfMemory) }
     out.push_byte(builtin.truncate[u8]((value >> 16) & 255)) catch { return Err(Http2Error.OutOfMemory) }
     out.push_byte(builtin.truncate[u8]((value >> 8) & 255)) catch { return Err(Http2Error.OutOfMemory) }
@@ -212,14 +212,14 @@ fn http2_wait_writable(stream: TcpStream, deadline_ns: i64) -> Result[void, Http
 
 fn http2_fill(
     stream: TcpStream,
-    output: ByteBuffer,
+    output: Bytes,
     size: i64,
     deadline_ns: i64,
 ) -> Result[void, Http2Error] {
     while output.len() < size {
         try http2_wait_readable(stream, deadline_ns)
         let remaining = size - output.len()
-        let chunk = try http2_with_io_deadline[ByteBuffer](deadline_ns, || {
+        let chunk = try http2_with_io_deadline[Bytes](deadline_ns, || {
             let data = stream.recv_owned_bytes(remaining) catch {
                 return Err(Http2Error.Network)
             }
@@ -239,7 +239,7 @@ fn http2_frame_header(
     flags: u8,
     stream_id: i64,
     size: i64,
-) -> Result[ByteBuffer, Http2Error] {
+) -> Result[Bytes, Http2Error] {
     if size < 0 || size > 16777215 || stream_id < 0 || stream_id > 2147483647 {
         return Err(Http2Error.Protocol)
     }
@@ -273,7 +273,7 @@ struct Http2FrameWriter {
 }
 
 impl Http2FrameWriter {
-    fn write_part(mut self, stream: TcpStream, data: ByteBuffer, start: i64,
+    fn write_part(mut self, stream: TcpStream, data: Bytes, start: i64,
         deadline_ns: i64,
     ) -> Result[void, Http2Error] {
         while self.offset < start + data.len() {
@@ -293,7 +293,7 @@ impl Http2FrameWriter {
     }
 
     fn write_frame(mut self, stream: TcpStream, kind: u8, flags: u8, stream_id: i64,
-        payload: ByteBuffer, deadline_ns: i64,
+        payload: Bytes, deadline_ns: i64,
     ) -> Result[void, Http2Error] {
         let header = try http2_frame_header(kind, flags, stream_id, payload.len())
         defer header.destroy()
@@ -305,7 +305,7 @@ impl Http2FrameWriter {
 fn http2_settings_payload(
     initial_window: i64,
     max_frame_size: i64,
-) -> Result[ByteBuffer, Http2Error] {
+) -> Result[Bytes, Http2Error] {
     let payload = Bytes.owned_with_capacity(12) catch { return Err(Http2Error.OutOfMemory) }
     try http2_put_u16(payload, 4)
     try http2_put_u32(payload, initial_window)
@@ -314,7 +314,7 @@ fn http2_settings_payload(
     return Ok(payload)
 }
 
-fn http2_preface_bytes() -> Result[ByteBuffer, Http2Error] {
+fn http2_preface_bytes() -> Result[Bytes, Http2Error] {
     let preface = Bytes.owned_with_capacity(24) catch { return Err(Http2Error.OutOfMemory) }
     preface.append_str("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") catch {
         preface.destroy()
@@ -347,8 +347,8 @@ pub struct Http2Transport {
     window_update_writer: Http2FrameWriter,
     pending: Vec[Http2Event],
     hpack: HpackState,
-    frame_bytes: ByteBuffer,
-    header_block: ByteBuffer,
+    frame_bytes: Bytes,
+    header_block: Bytes,
     awaiting_continuation: bool,
     header_block_end_stream: bool,
     last_headers_end_stream: bool,
@@ -480,7 +480,7 @@ impl Http2Transport {
     }
 
     fn write_frame(mut self, kind: u8, flags: u8, stream_id: i64,
-        payload: ByteBuffer,
+        payload: Bytes,
     ) -> Result[void, Http2Error] {
         if self.closed { return Err(Http2Error.Closed) }
         try self.flush_window_updates()
@@ -570,7 +570,7 @@ impl Http2Transport {
         return self.write_frame(http2_settings_frame, http2_ack, 0, empty)
     }
 
-    fn apply_settings(mut self, payload: ByteBuffer) -> Result[void, Http2Error] {
+    fn apply_settings(mut self, payload: Bytes) -> Result[void, Http2Error] {
         if payload.len() % 6 != 0 { return Err(Http2Error.Protocol) }
         let mut offset = 0
         while offset < payload.len() {
@@ -594,7 +594,7 @@ impl Http2Transport {
     fn apply_window_update(
         mut self,
         stream_id: i64,
-        payload: ByteBuffer,
+        payload: Bytes,
     ) -> Result[void, Http2Error] {
         if payload.len() != 4 { return Err(Http2Error.Protocol) }
         let increment = http2_u32(payload, 0) & 2147483647
@@ -613,7 +613,7 @@ impl Http2Transport {
         return Ok(void)
     }
 
-    fn answer_ping(mut self, flags: u8, payload: ByteBuffer) -> Result[void, Http2Error] {
+    fn answer_ping(mut self, flags: u8, payload: Bytes) -> Result[void, Http2Error] {
         if payload.len() != 8 { return Err(Http2Error.Protocol) }
         if (flags & http2_ack) == 0 {
             try self.write_frame(http2_ping_frame, http2_ack, 0, payload)
@@ -733,7 +733,7 @@ impl Http2Transport {
     }
 
     @io
-    pub fn send_data(mut self, data: ByteBuffer, end_stream: bool) -> Result[void, Http2Error] {
+    pub fn send_data(mut self, data: Bytes, end_stream: bool) -> Result[void, Http2Error] {
         if self.closed { return Err(Http2Error.Closed) }
         if self.stream_id == 0 || self.reset_seen { return Err(Http2Error.StreamReset) }
         if data.is_empty() {
@@ -828,7 +828,7 @@ impl Http2Transport {
         return Ok(void)
     }
 
-    fn strip_padding(payload: ByteBuffer, flags: u8) -> Result[ByteBuffer, Http2Error] {
+    fn strip_padding(payload: Bytes, flags: u8) -> Result[Bytes, Http2Error] {
         if (flags & http2_padded) == 0 { return Ok(payload) }
         let padding = http2_byte(payload, 0)
         if padding + 1 > payload.len() {
@@ -842,7 +842,7 @@ impl Http2Transport {
         return Ok(inner)
     }
 
-    fn strip_headers_payload(payload: ByteBuffer, flags: u8) -> Result[ByteBuffer, Http2Error] {
+    fn strip_headers_payload(payload: Bytes, flags: u8) -> Result[Bytes, Http2Error] {
         let padded = try Http2Transport.strip_padding(payload, flags)
         if (flags & http2_priority) == 0 { return Ok(padded) }
         if padded.len() < 5 {
@@ -857,7 +857,7 @@ impl Http2Transport {
         return Ok(inner)
     }
 
-    fn receive_header_fragment(mut self, payload: ByteBuffer, flags: u8,
+    fn receive_header_fragment(mut self, payload: Bytes, flags: u8,
     ) -> Result[Option[Http2Event], Http2Error] {
         defer payload.destroy()
         let block = self.header_block

@@ -9,28 +9,27 @@ import std.collections.{HashSet}
 
 struct TreeVerifier {
     tree: TreeRead,
-    seen: HashSet[i64],
     previous_leaf: i64,
     previous_index: i64,
 }
 
 impl TreeVerifier {
-    fn verify_root(mut self, root: i64) -> Result[void, KvErr] {
+    fn verify_root(mut self, root: i64, mut seen: HashSet[i64]) -> Result[void, KvErr] {
         if root == 0 { return Ok(void) }
         let node = try self.tree.load_node(root, self.tree.scratch)
         if node.level != 0 && node.count < 2 { return Err(KvErr.Corrupt) }
-        let _ = try self.verify_node(root, node.level, true)
+        let _ = try self.verify_node(root, node.level, true, mut seen)
         return Ok(void)
     }
 
-    fn verify_node(mut self, id: i64, level: i64, root: bool) -> Result[i64, KvErr] {
-        if !self.seen.insert(id) { return Err(KvErr.Corrupt) }
+    fn verify_node(mut self, id: i64, level: i64, root: bool, mut seen: HashSet[i64]) -> Result[i64, KvErr] {
+        if !seen.insert(id) { return Err(KvErr.Corrupt) }
         let data = self.tree.scratch
         let node = try self.tree.load_node(id, data)
         if node.level != level || (!root && node.count < MIN_CELLS) { return Err(KvErr.Corrupt) }
         if level == 0 {
             for index in 0..node.count {
-                try self.verify_record(id, index)
+                try self.verify_record(id, index, mut seen)
             }
             return Ok(id)
         }
@@ -39,13 +38,13 @@ impl TreeVerifier {
         for index in 0..node.count {
             if index != 0 { try self.tree.load(id, data) }
             let child = child_at(data, index)
-            fence = try self.verify_node(child.page_id, level - 1, false)
+            fence = try self.verify_node(child.page_id, level - 1, false, mut seen)
             if fence != child.fence { return Err(KvErr.Corrupt) }
         }
         return Ok(fence)
     }
 
-    fn verify_record(mut self, id: i64, index: i64) -> Result[void, KvErr] {
+    fn verify_record(mut self, id: i64, index: i64, mut seen: HashSet[i64]) -> Result[void, KvErr] {
         let data = self.tree.scratch
         let record = try record_at(data, index)
         if self.previous_leaf != 0 {
@@ -60,7 +59,7 @@ impl TreeVerifier {
         }
         let mut cursor = start_record(record)
         while cursor.next != 0 {
-            if !self.seen.insert(cursor.next) { return Err(KvErr.Corrupt) }
+            if !seen.insert(cursor.next) { return Err(KvErr.Corrupt) }
             try cursor.advance(self.tree, data + 2 * PAGE_SIZE)
         }
         self.previous_leaf = id
@@ -91,7 +90,7 @@ impl TreeVerifier {
     }
 }
 
-fn verify_tree(tree: TreeRead, root: i64, seen: HashSet[i64]) -> Result[void, KvErr] {
-    let mut verifier = TreeVerifier { tree: tree, seen: seen, previous_leaf: 0, previous_index: 0 }
-    return verifier.verify_root(root)
+fn verify_tree(tree: TreeRead, root: i64, mut seen: HashSet[i64]) -> Result[void, KvErr] {
+    let mut verifier = TreeVerifier { tree: tree, previous_leaf: 0, previous_index: 0 }
+    return verifier.verify_root(root, mut seen)
 }

@@ -1,24 +1,24 @@
 //! SQLite integration fixture for Stage-0 and Stage-1.
 
-import std.bytes.{Bytes, ByteBuffer}
+import std.bytes.{Bytes}
 import std.collections.{Vec}
-import std.mem.{ArenaMgr}
+import std.mem.{ArenaMgr, ByteSize}
 import x.sqlite
 
-extern "c" fn keel_rt_audit_live_bytes() -> i64
-extern "c" fn keel_rt_audit_live_handles() -> i64
-extern "c" fn keel_rt_audit_alloc_total() -> i64
-extern "c" fn keel_rt_audit_oom_arm(countdown: i64) -> void
-extern "c" fn keel_rt_audit_oom_disarm() -> void
-extern "c" fn keel_rt_audit_oom_hits() -> i64
+extern "C" fn keel_rt_audit_live_bytes() -> i64
+extern "C" fn keel_rt_audit_live_handles() -> i64
+extern "C" fn keel_rt_audit_alloc_total() -> i64
+extern "C" fn keel_rt_audit_oom_arm(countdown: i64) -> void
+extern "C" fn keel_rt_audit_oom_disarm() -> void
+extern "C" fn keel_rt_audit_oom_hits() -> i64
 
 // These POSIX pointers are compared as ABI words in this 64-bit fixture.
-extern "c" fn opendir(path: String) -> i64
-extern "c" fn readdir(dir: i64) -> i64
-extern "c" fn closedir(dir: i64) -> i32
-extern "c" fn mkdtemp(template: *mut u8) -> i64
-extern "c" fn unlink(path: String) -> i32
-extern "c" fn rmdir(path: String) -> i32
+extern "C" fn opendir(path: String) -> i64
+extern "C" fn readdir(dir: i64) -> i64
+extern "C" fn closedir(dir: i64) -> i32
+extern "C" fn mkdtemp(template: *mut u8) -> i64
+extern "C" fn unlink(path: String) -> i32
+extern "C" fn rmdir(path: String) -> i32
 
 fn require(label: String, condition: bool) -> void {
     assert_msg(condition, label)
@@ -56,13 +56,13 @@ impl Audit {
     }
 }
 
-fn binary_sample() -> ByteBuffer {
-    let bytes = Bytes.owned_with_capacity(4) catch { assert_msg(false, "allocate input blob"); return binary_sample() }
+fn binary_sample() -> Bytes {
+    let mut bytes = Bytes.try_with_capacity(4) catch { assert_msg(false, "allocate input blob"); return binary_sample() }
     bytes.push_byte(0) catch { assert_msg(false, "blob byte 0") }
     bytes.push_byte(255) catch { assert_msg(false, "blob byte 1") }
     bytes.push_byte(0) catch { assert_msg(false, "blob byte 2") }
     bytes.push_byte(127) catch { assert_msg(false, "blob byte 3") }
-    return bytes
+    return move bytes
 }
 
 fn scalar(db: SqliteDb, sql: String) -> Result[i64, SqliteError] {
@@ -82,17 +82,15 @@ fn memory_work() -> Result[SqliteRows, SqliteError] {
     })
     require("rejected PRAGMA leaves foreign keys disabled", try scalar(db, "PRAGMA foreign_keys") == 0)
     let _create = try db.exec("CREATE TABLE typed(n, low, high, real, text, blob); -- comment")
-    let params = Vec[SqliteValue].with_capacity(6)
-    defer params.destroy()
+    let mut params = Vec[SqliteValue].with_capacity(6)
     let blob = binary_sample()
-    defer blob.destroy()
     params.push(SqliteValue.Null)
     params.push(SqliteValue.Int(-9223372036854775807 - 1))
     params.push(SqliteValue.Int(9223372036854775807))
     params.push(SqliteValue.Float(-12.375))
     params.push(SqliteValue.Text("Keel 猫 🛶"))
-    params.push(SqliteValue.Blob(blob))
-    let insert = try db.exec_params("INSERT INTO typed VALUES (?, ?, ?, ?, ?, ?); /* allowed tail */", params)
+    params.push(SqliteValue.Blob(move blob))
+    let insert = try db.exec_params("INSERT INTO typed VALUES (?, ?, ?, ?, ?, ?); /* allowed tail */", mut params)
     require("insert metadata", insert.affected_rows == 1 && insert.last_insert_rowid == 1)
     let read = try db.exec("SELECT * FROM typed")
     require("SELECT does not inherit previous affected rows", read.affected_rows == 0)
@@ -103,13 +101,13 @@ fn memory_work() -> Result[SqliteRows, SqliteError] {
     params.clear()
     params.push(SqliteValue.Int(1))
     require("parameterized SQL tail rejected before executing any statements", match db.exec_params(
-        "INSERT INTO typed(n) VALUES (?); DELETE FROM typed", params
+        "INSERT INTO typed(n) VALUES (?); DELETE FROM typed", mut params
     ) {
         Err(error) => error.kind == SqliteErrorKind.Syntax,
         Ok(_) => false,
     })
     require("only the original row was saved", try scalar(db, "SELECT count(*) FROM typed") == 1)
-    let snapshot = try db.query_params("SELECT * FROM typed WHERE low < ?", params)
+    let snapshot = try db.query_params("SELECT * FROM typed WHERE low < ?", mut params)
     let borrowed_stmt = try db.prepare("SELECT ? AS value")
     try borrowed_stmt.bind_int(1, 123)
     require("prepared SELECT reaches ROW", try borrowed_stmt.step())
@@ -129,19 +127,30 @@ fn memory_work() -> Result[SqliteRows, SqliteError] {
 }
 
 fn scoped_memory() -> Result[void, SqliteError] {
-    let arena = ArenaMgr.create(65536)
-    let result: Result[SqliteRows, SqliteError] = with (mem: arena) {
+    let arena = ArenaMgr.create(ByteSize.b(65536))
+    let mut saved: Option[SqliteRows] = None
+    let mut failed = false
+    let mut fail_kind = SqliteErrorKind.Misuse
+    let mut fail_code: i32 = 0
+    let mut fail_ext: i32 = 0
+    with (mem: arena) {
         match memory_work() {
-            Ok(rows) => Ok(rows),
+            Ok(rows) => { saved = Some(rows) },
             Err(error) => {
                 println(error.message)
-                Err(SqliteError { kind: error.kind, code: error.code, extended_code: error.extended_code,
-                    message: "scoped SQLite operation failed" })
+                failed = true
+                fail_kind = error.kind
+                fail_code = error.code
+                fail_ext = error.extended_code
             },
         }
     }
     arena.destroy()
-    let rows = try result
+    if failed {
+        return Err(SqliteError { kind: fail_kind, code: fail_code, extended_code: fail_ext,
+            message: "scoped SQLite operation failed" })
+    }
+    let rows = saved ?? { require("scoped snapshot", false); return Ok(void) }
     defer rows.destroy()
     validate_snapshot(rows)
     return Ok(void)
@@ -157,8 +166,7 @@ fn validate_snapshot(rows: SqliteRows) -> void {
     require("UTF-8", rows.get_str(0, 4) == Some("Keel 猫 🛶"))
     let blob = rows.get_bytes(0, 5) ?? { require("blob in snapshot", false); return }
     let expected = binary_sample()
-    defer expected.destroy()
-    require("owned binary data survives arena and connection", !blob.is_arena_backed() && blob.eq(expected))
+    require("owned binary data survives arena and connection", !blob.is_arena_backed() && blob.eq(expected.as_slice()))
 }
 
 fn insert_loop(db: SqliteDb) -> Result[void, SqliteError] {
@@ -288,11 +296,10 @@ fn returning_work(path: String) -> Result[void, SqliteError] {
     require("collection error restored autocommit", try reopened.autocommit())
     require("collection error reverted the insert", try scalar(reopened, "SELECT count(*) FROM returned_items") == 0)
 
-    let params = Vec[SqliteValue].with_capacity(1)
-    defer params.destroy()
+    let mut params = Vec[SqliteValue].with_capacity(1)
     params.push(SqliteValue.Int(42))
     let rows = try reopened.query_params(
-        "WITH input(x) AS (VALUES (?)) INSERT INTO returned_items SELECT x FROM input RETURNING value", params
+        "WITH input(x) AS (VALUES (?)) INSERT INTO returned_items SELECT x FROM input RETURNING value", mut params
     )
     defer rows.destroy()
     require("successful RETURNING result", rows.get_i64(0, 0) == Some(42) && rows.affected_rows() == 1)
@@ -467,11 +474,10 @@ fn run() -> Result[void, SqliteError] {
     initial.unchanged()
 
     {
-        let template = Bytes.owned_from_str("./.keel-sqlite-XXXXXX") catch {
+        let mut template = Bytes.from_str("./.keel-sqlite-XXXXXX") catch {
             require("allocate fixture path", false)
             return Ok(void)
         }
-        defer template.destroy()
         template.push_byte(0) catch { require("terminate fixture path", false) }
         require("make fixture directory", unsafe { mkdtemp(template.as_mut_ptr()) } != 0)
         template.set_len(template.len() - 1)
@@ -496,7 +502,7 @@ fn run() -> Result[void, SqliteError] {
         before.unchanged()
     }
 
-    let arena = ArenaMgr.create(65536)
+    let arena = ArenaMgr.create(ByteSize.b(65536))
     defer arena.destroy()
     with (mem: arena) {
         try handle_churn(arena)

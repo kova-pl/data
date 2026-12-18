@@ -7,7 +7,7 @@ import packet
 import zstd_fse
 import zstd_block
 
-import std.bytes.{ByteBuffer}
+import std.bytes.{Bytes}
 
 const MYSQL_ZSTD_MAGIC: u64 = 0xfd2fb528
 const MYSQL_ZSTD_BLOCK: i64 = 131072
@@ -30,7 +30,7 @@ fn mysql_xxh_merge(acc: u64, lane: u64) -> u64 {
     return (acc ^ mysql_xxh_round(0, lane)).wrapping_mul(XXH_P1).wrapping_add(XXH_P4)
 }
 
-fn mysql_xxh64(input: ByteBuffer, start: i64, end: i64) -> Result[u64, MysqlError] {
+fn mysql_xxh64(input: []u8, start: i64, end: i64) -> Result[u64, MysqlError] {
     let mut pos = start
     let mut hash = XXH_P5
     if end - start >= 32 {
@@ -61,7 +61,7 @@ fn mysql_xxh64(input: ByteBuffer, start: i64, end: i64) -> Result[u64, MysqlErro
         pos += 4
     }
     while pos < end {
-        hash ^= ((input.at(pos) ?? 0) as u64).wrapping_mul(XXH_P5)
+        hash ^= builtin.to[u64](input[pos]).wrapping_mul(XXH_P5)
         hash = mysql_xxh_rot(hash, 11).wrapping_mul(XXH_P1)
         pos += 1
     }
@@ -104,7 +104,7 @@ impl MysqlZstdInput {
         return Ok(MysqlZstdFrame { window: window, content: content, checksum: (desc & 4) != 0 })
     }
 
-    fn frame(mut self, out: ByteBuffer, quota: i64) -> Result[void, MysqlError] {
+    fn frame(mut self, mut out: Bytes, quota: i64) -> Result[void, MysqlError] {
         let start = out.len()
         let frame = try self.frame_header(quota - start)
         let block_limit = if frame.window < MYSQL_ZSTD_BLOCK { frame.window } else { MYSQL_ZSTD_BLOCK }
@@ -126,16 +126,16 @@ impl MysqlZstdInput {
                     workspace = Some(allocated)
                     allocated
                 }
-                try state.decode(out, self.bytes, pos, self.pos, frame.window, start, block_limit, left)
+                try state.decode(mut out, self.bytes, pos, self.pos, frame.window, start, block_limit, left)
                 workspace = Some(state)
             } else {
                 if count > left { return Err(mysql_limit()) }
                 if kind == 0 {
                     let pos = try self.take(count)
-                    try mysql_copy_range(out, self.bytes, pos, count)
+                    try mysql_copy_range(mut out, self.bytes, pos, count)
                 } else {
                     let value = builtin.truncate[u8](try self.uint(1))
-                    for i in 0..count { try mysql_put(out, value) }
+                    for i in 0..count { try mysql_put(mut out, value) }
                 }
             }
             if frame.content >= 0 && out.len() - start > frame.content { return Err(mysql_zstd_error()) }
@@ -143,19 +143,19 @@ impl MysqlZstdInput {
         if frame.content >= 0 && frame.content != out.len() - start { return Err(mysql_zstd_error()) }
         if frame.checksum {
             let expected = builtin.truncate[u32](try self.uint(4))
-            if expected != builtin.truncate[u32](try mysql_xxh64(out, start, out.len())) { return Err(mysql_zstd_error()) }
+            if expected != builtin.truncate[u32](try mysql_xxh64(out.as_slice(), start, out.len())) { return Err(mysql_zstd_error()) }
         }
         return Ok(void)
     }
 }
 
-fn mysql_zstd_decode_into(out: ByteBuffer, input: ByteBuffer, quota: i64) -> Result[void, MysqlError] {
-    if input.is_empty() { return Err(mysql_zstd_error()) }
+fn mysql_zstd_decode_into(mut out: Bytes, input: []u8, quota: i64) -> Result[void, MysqlError] {
+    if input.len() == 0 { return Err(mysql_zstd_error()) }
     let mut cursor = MysqlZstdInput { bytes: input, pos: 0, end: input.len() }
     while cursor.pos < cursor.end {
         let magic = try cursor.uint(4)
         if magic == MYSQL_ZSTD_MAGIC {
-            try cursor.frame(out, quota)
+            try cursor.frame(mut out, quota)
         } else if (magic & 0xfffffff0) == 0x184d2a50 {
             let size = builtin.bitcast[i64](try cursor.uint(4))
             let _skip = try cursor.take(size)
@@ -166,50 +166,47 @@ fn mysql_zstd_decode_into(out: ByteBuffer, input: ByteBuffer, quota: i64) -> Res
     return Ok(void)
 }
 
-fn mysql_zstd_decode(input: ByteBuffer, quota: i64) -> Result[ByteBuffer, MysqlError] {
-    let out = try mysql_bytes(quota)
-    mysql_zstd_decode_into(out, input, quota) catch error {
-        out.destroy()
-        return Err(error)
-    }
+fn mysql_zstd_decode(input: []u8, quota: i64) -> Result[Bytes, MysqlError] {
+    let mut out = try mysql_bytes(quota)
+    try mysql_zstd_decode_into(mut out, input, quota)
     return Ok(out)
 }
 
-fn mysql_zstd_run(input: ByteBuffer, start: i64, end: i64) -> i64 {
-    let value = input.at(start)
+fn mysql_zstd_run(input: []u8, start: i64, end: i64) -> i64 {
+    let value = input[start]
     let mut stop = start + 1
-    while stop < end && input.at(stop) == value { stop += 1 }
+    while stop < end && input[stop] == value { stop += 1 }
     return stop - start
 }
 
-fn mysql_zstd_write_block(out: ByteBuffer, input: ByteBuffer, start: i64, count: i64, rle: bool) -> Result[void, MysqlError] {
+fn mysql_zstd_write_block(mut out: Bytes, input: []u8, start: i64, count: i64, rle: bool) -> Result[void, MysqlError] {
     let last: u64 = if start + count == input.len() { 1 } else { 0 }
     let kind: u64 = if rle { 1 } else { 0 }
-    try mysql_uint(out, ((builtin.bitcast[u64](count)) << 3) | (kind << 1) | last, 3)
-    if rle { return mysql_put(out, input.at(start) ?? 0) }
-    return mysql_copy_range(out, input, start, count)
+    try mysql_uint(mut out, ((builtin.bitcast[u64](count)) << 3) | (kind << 1) | last, 3)
+    if rle { return mysql_put(mut out, input[start]) }
+    return mysql_copy_range(mut out, input, start, count)
 }
 
-fn mysql_zstd_encode_into(out: ByteBuffer, input: ByteBuffer) -> Result[void, MysqlError] {
+fn mysql_zstd_encode_into(mut out: Bytes, input: []u8) -> Result[void, MysqlError] {
     let size = input.len()
-    try mysql_uint(out, MYSQL_ZSTD_MAGIC, 4)
+    try mysql_uint(mut out, MYSQL_ZSTD_MAGIC, 4)
     if size <= 255 {
-        try mysql_put(out, 0x20)
-        try mysql_uint(out, builtin.bitcast[u64](size), 1)
+        try mysql_put(mut out, 0x20)
+        try mysql_uint(mut out, builtin.bitcast[u64](size), 1)
     } else if size <= 65791 {
-        try mysql_put(out, 0x60)
-        try mysql_uint(out, builtin.bitcast[u64](size - 256), 2)
+        try mysql_put(mut out, 0x60)
+        try mysql_uint(mut out, builtin.bitcast[u64](size - 256), 2)
     } else {
-        try mysql_put(out, 0xa0)
-        try mysql_uint(out, builtin.bitcast[u64](size), 4)
+        try mysql_put(mut out, 0xa0)
+        try mysql_uint(mut out, builtin.bitcast[u64](size), 4)
     }
-    if size == 0 { return mysql_zstd_write_block(out, input, 0, 0, false) }
+    if size == 0 { return mysql_zstd_write_block(mut out, input, 0, 0, false) }
     let mut start = 0
     while start < size {
         let limit = if size - start < MYSQL_ZSTD_BLOCK { size } else { start + MYSQL_ZSTD_BLOCK }
         let repeat = mysql_zstd_run(input, start, limit)
         if repeat >= 8 {
-            try mysql_zstd_write_block(out, input, start, repeat, true)
+            try mysql_zstd_write_block(mut out, input, start, repeat, true)
             start += repeat
         } else {
             let mut end = start + repeat
@@ -218,18 +215,15 @@ fn mysql_zstd_encode_into(out: ByteBuffer, input: ByteBuffer) -> Result[void, My
                 if count >= 8 { break }
                 end += count
             }
-            try mysql_zstd_write_block(out, input, start, end - start, false)
+            try mysql_zstd_write_block(mut out, input, start, end - start, false)
             start = end
         }
     }
     return Ok(void)
 }
 
-fn mysql_zstd_encode(input: ByteBuffer) -> Result[ByteBuffer, MysqlError] {
-    let out = try mysql_bytes(input.len() / 8 + 16)
-    mysql_zstd_encode_into(out, input) catch error {
-        out.destroy()
-        return Err(error)
-    }
+fn mysql_zstd_encode(input: []u8) -> Result[Bytes, MysqlError] {
+    let mut out = try mysql_bytes(input.len() / 8 + 16)
+    try mysql_zstd_encode_into(mut out, input)
     return Ok(out)
 }

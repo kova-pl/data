@@ -8,12 +8,12 @@ import xml
 
 import std.bytes.{Bytes, BytesErr}
 import std.collections.{Vec}
-import std.crypto.{sha256_hex, hmac_sha256_hex_bytes_buf}
+import std.crypto.{sha256_hex, hmac_sha256_hex_bytes}
 import std.encoding.{ByteString, hex_decode}
 import std.fmt.{fmt_i64}
 import std.text.{to_lower, ends_with, replace_all}
 import std.text.scan.{byte_at, byte_len, byte_slice, contains}
-import std.time.{UtcDateTime}
+import std.time.civil.{Timestamp, OffsetDateTime, UtcOffset}
 import std.tls.{TlsClientConfig, TlsErr}
 import std.net.{NetErr}
 import std.url.{Url, percent_encode}
@@ -85,8 +85,7 @@ fn s3_token_char(ch: i64) -> bool {
 }
 
 fn s3_normalize_header_value(value: String) -> Result[String, S3Error] {
-    let out = Bytes.owned_with_capacity(byte_len(value)) catch e { return Err(S3Error.Bytes(e)) }
-    defer out.destroy()
+    let mut out = Bytes.try_with_capacity(byte_len(value)) catch e { return Err(S3Error.Bytes(e)) }
     let mut space = false
     for i in 0..byte_len(value) {
         let ch = byte_at(value, i)
@@ -114,29 +113,30 @@ fn s3_compare(first: String, second: String) -> i64 {
     return a - b
 }
 
-fn s3_insert(items: Vec[S3Param], entry: S3Param, sort_values: bool) -> void {
+fn s3_insert(mut items: Vec[S3Param], entry: S3Param, sort_values: bool) -> void {
+    let entry_name = entry.name
+    let entry_value = entry.value
     items.push(entry)
     let mut i = items.len() - 1
     while i > 0 {
-        let previous = items.iter_get(i - 1)
-        let order = s3_compare(previous.name, entry.name)
-        if order < 0 || (order == 0 && (!sort_values || s3_compare(previous.value, entry.value) <= 0)) { break }
-        items.set(i, previous)
+        let previous = items.index_get(i - 1)
+        let order = s3_compare(previous.name, entry_name)
+        if order < 0 || (order == 0 && (!sort_values || s3_compare(previous.value, entry_value) <= 0)) { break }
+        let _ = items.set(i, previous)
         i -= 1
     }
-    items.set(i, entry)
+    let _ = items.set(i, S3Param { name: entry_name, value: entry_value })
 }
 
 fn s3_canonical_query(query: []S3Param) -> String {
-    let sorted = Vec[S3Param].create()
-    defer sorted.destroy()
-    for i in 0..query.len {
+    let mut sorted = Vec[S3Param].new()
+    for i in 0..query.len() {
         let item = query[i]
-        s3_insert(sorted, s3_param(percent_encode(item.name), percent_encode(item.value)), true)
+        s3_insert(mut sorted, s3_param(percent_encode(item.name), percent_encode(item.value)), true)
     }
     let mut result = ""
     for i in 0..sorted.len() {
-        let item = sorted.iter_get(i)
+        let item = sorted.index_get(i)
         result = result + (if i == 0 { "" } else { "&" }) + item.name + "=" + item.value
     }
     return result
@@ -158,20 +158,20 @@ fn s3_http_token(name: String) -> bool {
     return true
 }
 
-fn s3_add_header(items: Vec[S3Param], field: S3Param) -> Result[void, S3Error] {
+fn s3_add_header(mut items: Vec[S3Param], field: S3Param) -> Result[void, S3Error] {
     if !s3_http_token(field.name) { return Err(S3Error.Invalid("invalid signed header name")) }
     let name = to_lower(field.name)
     if name == "authorization" { return Err(S3Error.Invalid("invalid signed header name")) }
-    s3_insert(items, s3_param(name, try s3_normalize_header_value(field.value)), false)
+    s3_insert(mut items, s3_param(name, try s3_normalize_header_value(field.value)), false)
     return Ok(void)
 }
 
-fn s3_canonical_headers(sorted: Vec[S3Param]) -> S3CanonicalHeaders {
+fn s3_canonical_headers(mut sorted: Vec[S3Param]) -> S3CanonicalHeaders {
     let mut lines = ""
     let mut names = ""
     let mut previous = ""
     for i in 0..sorted.len() {
-        let item = sorted.iter_get(i)
+        let item = sorted.index_get(i)
         if item.name == previous {
             lines = lines + "," + item.value
         } else {
@@ -183,13 +183,34 @@ fn s3_canonical_headers(sorted: Vec[S3Param]) -> S3CanonicalHeaders {
     return S3CanonicalHeaders { lines: lines + "\n", names: names }
 }
 
-fn s3_amz_date(now: UtcDateTime) -> Result[String, S3Error] {
-    if now.year < 0 || now.year > 9999 { return Err(S3Error.Invalid("unsupported signing date")) }
-    let utc = UtcDateTime.from_unix_secs(now.to_unix_secs())
-    if utc.year < 0 || utc.year > 9999 { return Err(S3Error.Invalid("unsupported signing date")) }
-    let iso = utc.format_rfc3339()
-    return Ok(byte_slice(iso, 0, 4) + byte_slice(iso, 5, 7) + byte_slice(iso, 8, 13) +
-        byte_slice(iso, 14, 16) + byte_slice(iso, 17, 20))
+fn s3_push_digits(mut out: Bytes, value: i64, width: i64) -> Result[void, S3Error] {
+    let mut scale = 1
+    for _ in 1..width { scale *= 10 }
+    while scale > 0 {
+        let digit = builtin.truncate[u8]((value / scale) % 10 + 48)
+        out.push_byte(digit) catch e { return Err(S3Error.Bytes(e)) }
+        scale /= 10
+    }
+    return Ok(void)
+}
+
+fn s3_amz_date(now: Timestamp) -> Result[String, S3Error] {
+    let utc = OffsetDateTime.from_timestamp(now, UtcOffset.utc()) catch {
+        return Err(S3Error.Invalid("unsupported signing date"))
+    }
+    let civil = utc.civil()
+    let year = builtin.to[i64](civil.date.year())
+    if year < 0 || year > 9999 { return Err(S3Error.Invalid("unsupported signing date")) }
+    let mut out = Bytes.try_with_capacity(16) catch e { return Err(S3Error.Bytes(e)) }
+    try s3_push_digits(mut out, year, 4)
+    try s3_push_digits(mut out, builtin.to[i64](civil.date.month()), 2)
+    try s3_push_digits(mut out, builtin.to[i64](civil.date.day()), 2)
+    out.push_byte(84) catch e { return Err(S3Error.Bytes(e)) }
+    try s3_push_digits(mut out, builtin.to[i64](civil.time.hour()), 2)
+    try s3_push_digits(mut out, builtin.to[i64](civil.time.minute()), 2)
+    try s3_push_digits(mut out, builtin.to[i64](civil.time.second()), 2)
+    out.push_byte(90) catch e { return Err(S3Error.Bytes(e)) }
+    return Ok(out.to_str() catch e { return Err(S3Error.Bytes(e)) })
 }
 
 fn s3_credential_scope(date: String, region: String) -> String {
@@ -197,11 +218,7 @@ fn s3_credential_scope(date: String, region: String) -> String {
 }
 
 fn s3_hmac(key: ByteString, value: String) -> Result[String, S3Error] {
-    let key_bytes = key.to_bytes() catch e { return Err(S3Error.Bytes(e)) }
-    defer key_bytes.destroy()
-    let message = Bytes.owned_from_str(value) catch e { return Err(S3Error.Bytes(e)) }
-    defer message.destroy()
-    return Ok(hmac_sha256_hex_bytes_buf(key_bytes, message))
+    return Ok(hmac_sha256_hex_bytes(key, ByteString.from_str(value)))
 }
 
 fn s3_sign(config: S3Config, date: String, canonical: String) -> Result[String, S3Error] {
@@ -263,28 +280,28 @@ impl S3Client {
 
     // Additional signed headers are normalized and duplicate values are joined in input order.
     pub fn sign_request(self, method: String, bucket: String, key: String, query: []S3Param,
-        headers: []S3Param, payload_sha256: String, now_utc: UtcDateTime) -> Result[S3Signature, S3Error] {
+        headers: []S3Param, payload_sha256: String, now_utc: Timestamp) -> Result[S3Signature, S3Error] {
         if !s3_http_token(method) { return Err(S3Error.Invalid("invalid HTTP method")) }
         let target = try self.target(bucket, key)
-        let fields = Vec[S3Param].create()
-        defer fields.destroy()
+        let mut fields = Vec[S3Param].new()
         let date = try s3_amz_date(now_utc)
-        try self.request_fields(fields, target, headers, payload_sha256, date)
-        return self.sign_fields(method, target, s3_canonical_query(query), s3_canonical_headers(fields), payload_sha256, date)
+        try self.request_fields(mut fields, target, headers, payload_sha256, date)
+        let canonical_headers = s3_canonical_headers(mut fields)
+        return self.sign_fields(method, target, s3_canonical_query(query), canonical_headers, payload_sha256, date)
     }
 
-    fn request_fields(self, fields: Vec[S3Param], target: S3RequestTarget, headers: []S3Param,
+    fn request_fields(self, mut fields: Vec[S3Param], target: S3RequestTarget, headers: []S3Param,
         payload: String, date: String) -> Result[void, S3Error] {
-        try s3_add_header(fields, s3_param("host", target.authority))
-        try s3_add_header(fields, s3_param("x-amz-content-sha256", payload))
-        try s3_add_header(fields, s3_param("x-amz-date", date))
-        if let Some(token) = self.config.session_token { try s3_add_header(fields, s3_param("x-amz-security-token", token)) }
-        for i in 0..headers.len {
+        try s3_add_header(mut fields, s3_param("host", target.authority))
+        try s3_add_header(mut fields, s3_param("x-amz-content-sha256", payload))
+        try s3_add_header(mut fields, s3_param("x-amz-date", date))
+        if let Some(token) = self.config.session_token { try s3_add_header(mut fields, s3_param("x-amz-security-token", token)) }
+        for i in 0..headers.len() {
             let name = to_lower(headers[i].name)
             if name == "host" || name == "x-amz-content-sha256" || name == "x-amz-date" || name == "x-amz-security-token" {
                 return Err(S3Error.Invalid("generated signed header supplied twice"))
             }
-            try s3_add_header(fields, headers[i])
+            try s3_add_header(mut fields, headers[i])
         }
         return Ok(void)
     }
@@ -300,7 +317,7 @@ impl S3Client {
         })
     }
 
-    fn presign(self, method: String, bucket: String, key: String, expires_secs: i64, now_utc: UtcDateTime) -> Result[String, S3Error] {
+    fn presign(self, method: String, bucket: String, key: String, expires_secs: i64, now_utc: Timestamp) -> Result[String, S3Error] {
         if key == "" || expires_secs < 1 || expires_secs > 604800 { return Err(S3Error.Invalid("invalid presign key or expiry")) }
         let target = try self.target(bucket, key)
         let date = try s3_amz_date(now_utc)
@@ -320,11 +337,11 @@ impl S3Client {
             "&X-Amz-Signature=" + (try s3_sign(self.config, date, canonical)))
     }
 
-    pub fn presign_get(self, bucket: String, key: String, expires_secs: i64, now_utc: UtcDateTime) -> Result[String, S3Error] {
+    pub fn presign_get(self, bucket: String, key: String, expires_secs: i64, now_utc: Timestamp) -> Result[String, S3Error] {
         return self.presign("GET", bucket, key, expires_secs, now_utc)
     }
 
-    pub fn presign_put(self, bucket: String, key: String, expires_secs: i64, now_utc: UtcDateTime) -> Result[String, S3Error] {
+    pub fn presign_put(self, bucket: String, key: String, expires_secs: i64, now_utc: Timestamp) -> Result[String, S3Error] {
         return self.presign("PUT", bucket, key, expires_secs, now_utc)
     }
 }

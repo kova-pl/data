@@ -4,9 +4,11 @@ package x.redis
 
 import endpoint
 import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
 import std.collections.{Vec}
 import std.encoding.{ByteString}
 import std.fmt.{fmt_i64}
+import std.mem.{ArenaMgr, ArenaRef}
 
 struct ScriptDigest {
     a: u32,
@@ -39,7 +41,8 @@ impl RedisScript {
 // destroy the cache once. Redis may evict scripts at any time.
 pub struct RedisScriptCache {
     client: RedisClient,
-    loaded: Vec[ScriptDigest],
+    arena: ArenaMgr,
+    loaded_ptr: *mut Vec[ScriptDigest],
 }
 
 impl RedisScriptCache {
@@ -49,13 +52,25 @@ impl RedisScriptCache {
 
     pub fn with_capacity(client: RedisClient, capacity: i64) -> Result[RedisScriptCache, RedisErr] {
         if capacity < 1 { return Err(RedisErr.Protocol) }
-        let loaded = Vec[ScriptDigest].try_owned_with_capacity(capacity) ?? { return Err(RedisErr.OutOfMemory) }
-        return Ok(RedisScriptCache { client: client, loaded: loaded })
+        let arena = ArenaMgr.try_create(ByteSize.b(4096)) ?? { return Err(RedisErr.OutOfMemory) }
+        let loaded_ref = ArenaRef[Vec[ScriptDigest]].try_alloc(arena) ?? {
+            arena.destroy()
+            return Err(RedisErr.OutOfMemory)
+        }
+        let loaded = Vec[ScriptDigest].try_with_capacity(capacity) catch {
+            arena.destroy()
+            return Err(RedisErr.OutOfMemory)
+        }
+        redis_zero_bytes(loaded_ref.address(), sizeof[Vec[ScriptDigest]]())
+        let loaded_ptr = unsafe { ptr.from_addr[*mut Vec[ScriptDigest]](loaded_ref.address()) }
+        unsafe { *loaded_ptr = move loaded }
+        return Ok(RedisScriptCache { client: client, arena: arena, loaded_ptr: loaded_ptr })
     }
 
     fn find(self, digest: ScriptDigest) -> i64 {
-        for i in 0..self.loaded.len() {
-            if self.loaded.get(i) == Some(digest) { return i }
+        let len = unsafe { (*self.loaded_ptr).len() }
+        for i in 0..len {
+            if unsafe { (*self.loaded_ptr).index_get(i) } == digest { return i }
         }
         return -1
     }
@@ -68,39 +83,49 @@ impl RedisScriptCache {
 
     fn remember(self, digest: ScriptDigest) -> void {
         if self.find(digest) >= 0 { return }
-        if self.loaded.len() == self.loaded.capacity() { let _ = self.loaded.remove(0) }
-        self.loaded.push(digest)
+        if unsafe { (*self.loaded_ptr).len() == (*self.loaded_ptr).capacity() } {
+            let _ = unsafe { (*self.loaded_ptr).remove(0) }
+        }
+        unsafe { (*self.loaded_ptr).push(digest) }
     }
 
     // Always try EVALSHA first. Only NOSCRIPT triggers fallback. The caller
     // owns the reply and retains ownership of keys and args, including buffers.
     @io
-    pub fn eval(self, script: RedisScript, keys: Vec[RedisArg], args: Vec[RedisArg]) -> Result[RedisValue, RedisErr] {
+    pub fn eval(self, script: RedisScript, mut keys: Vec[RedisArg], mut args: Vec[RedisArg]) -> Result[RedisValue, RedisErr] {
         if keys.len() > max_nodes() - 3 || args.len() > max_nodes() - 3 - keys.len() {
             return Err(RedisErr.FrameTooLarge)
         }
-        let request = Vec[RedisArg].try_owned_with_capacity(3 + keys.len() + args.len()) ?? {
+        let mut request = Vec[RedisArg].try_with_capacity(3 + keys.len() + args.len()) catch {
             return Err(RedisErr.OutOfMemory)
         }
-        defer request.destroy()
         request.push(RedisArg.Text("EVALSHA"))
         request.push(RedisArg.Text(script.hex))
         request.push(RedisArg.Text(fmt_i64(keys.len())))
-        request.extend(keys)
-        request.extend(args)
-        let reply = self.client.command(request) catch error {
+        try clone_args_into(mut request, mut keys)
+        try clone_args_into(mut request, mut args)
+        let reply = self.client.command(mut request) catch error {
             if !redis_has_error_code(error, "NOSCRIPT") { return Err(error) }
             let index = self.find(script.digest)
-            if index >= 0 { let _ = self.loaded.remove(index) }
-            let _ = request.set(0, RedisArg.Text("EVAL"))
-            let _ = request.set(1, RedisArg.Text(script.source))
-            try self.client.command(request)
+            if index >= 0 { let _ = unsafe { (*self.loaded_ptr).remove(index) } }
+            match request.replace(0, RedisArg.Text("EVAL")) {
+                Ok(_) => {},
+                Err(_) => {},
+            }
+            match request.replace(1, RedisArg.Text(script.source)) {
+                Ok(_) => {},
+                Err(_) => {},
+            }
+            try self.client.command(mut request)
         }
         self.remember(script.digest)
-        return Ok(reply)
+        return Ok(move reply)
     }
 
-    pub fn destroy(self) -> void { self.loaded.destroy() }
+    pub fn destroy(self) -> void {
+        unsafe { builtin.drop_in_place[Vec[ScriptDigest]](*self.loaded_ptr) }
+        self.arena.destroy()
+    }
 }
 
 fn script_rotate_left(value: u32, bits: u32) -> u32 {
@@ -125,7 +150,7 @@ fn script_sha1_block(initial: ScriptDigest, input: ByteString, offset: i64, tota
     let bits = builtin.bitcast[u64](length) * 8
     for i in 0..64 {
         let position = offset + i
-        let byte = if position < length { (input.at(position) ?? 0) as u32 }
+        let byte = if position < length { builtin.to[u32](input.at(position) ?? 0) }
             else if position == length { builtin.truncate[u32](128) }
             else if position >= total - 8 { builtin.truncate[u32]((bits >> builtin.bitcast[u64]((total - 1 - position) * 8)) & 255) }
             else { builtin.truncate[u32](0) }
@@ -160,8 +185,7 @@ fn script_sha1_block(initial: ScriptDigest, input: ByteString, offset: i64, tota
 }
 
 fn script_digest_hex(digest: ScriptDigest) -> Result[String, RedisErr] {
-    let hex = Bytes.owned_with_capacity(40) catch error { return Err(redis_memory(error)) }
-    defer hex.destroy()
+    let mut hex = Bytes.try_with_capacity(40) catch error { return Err(redis_memory(error)) }
     for word in [digest.a, digest.b, digest.c, digest.d, digest.e] {
         for i in 0..8 {
             let digit = builtin.truncate[u8]((word >> builtin.truncate[u32]((7 - i) * 4)) & 15)

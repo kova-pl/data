@@ -7,8 +7,10 @@ import hyperloglog
 
 import x.sql.{SqlHook, SqlExecStart, SqlExecEnd, SqlPoolDepth, SqlPoolAcquire, SqlPoolWait, SqlPoolRecycle,
     SqlErrorEvent, SqlRecycleReason, RecycleAction}
+import std.bytes.bytesize.{ByteSize}
 import std.collections.{Vec}
-import std.sync.{CoMutex}
+import std.mem.{ArenaMgr, ArenaRef}
+import std.sync.{Semaphore}
 
 pub struct PoolMetricSnapshot {
     pub wait_count: i64,
@@ -49,10 +51,12 @@ struct ObservedPoolDepth {
 }
 
 pub struct PoolMetrics {
-    gate: CoMutex,
-    totals: Vec[PoolMetricSnapshot],
-    pools: Vec[ObservedPoolDepth],
-    sketches: Option[Vec[PoolMetricSketches]],
+    arena: ArenaMgr,
+    gate: Semaphore,
+    total_ptr: *mut PoolMetricSnapshot,
+    pools_ptr: *mut Vec[ObservedPoolDepth],
+    has_sketches: bool,
+    sketches_ptr: *mut PoolMetricSketches,
     slow_threshold_ns: i64,
 }
 
@@ -100,90 +104,95 @@ pub struct PoolMetricWaitUpdate {
 impl PoolMetrics {
     @io
     pub fn create(slow_threshold_ms: i64) -> Option[PoolMetrics] {
-        let totals = Vec[PoolMetricSnapshot].try_owned_with_capacity(1) ?? { return None }
-        let pools = Vec[ObservedPoolDepth].try_owned_with_capacity(0) ?? { totals.destroy(); return None }
-        let gate = CoMutex.try_create() ?? { totals.destroy(); pools.destroy(); return None }
-        totals.push(PoolMetricSnapshot {
-            wait_count: 0, wait_duration_count: 0, wait_duration_total_ns: 0, wait_duration_max_ns: 0,
-            wait_histogram: [0, 0, 0, 0, 0, 0, 0, 0], active: 0, idle: 0, waiting: 0,
-            reuse_count: 0, fresh_connect_count: 0, recycle_keep_count: 0, recycle_discard_count: 0,
-            exec_count: 0, error_count: 0, slow_query_count: 0,
-        })
-        return Some(PoolMetrics {
-            gate: gate, totals: totals, pools: pools, sketches: None,
-            slow_threshold_ns: obs_threshold_ns(slow_threshold_ms),
-        })
+        return PoolMetrics.create_inner(slow_threshold_ms, false)
     }
 
     // Record latency for the same completed waits as the legacy counters.
     @io
     pub fn create_with_sketches(slow_threshold_ms: i64) -> Option[PoolMetrics] {
-        let mut metrics = PoolMetrics.create(slow_threshold_ms) ?? { return None }
-        let sketches = Vec[PoolMetricSketches].try_owned_with_capacity(1) ?? {
-            metrics.destroy()
-            return None
+        return PoolMetrics.create_inner(slow_threshold_ms, true)
+    }
+
+    fn create_inner(slow_threshold_ms: i64, with_sketches: bool) -> Option[PoolMetrics] {
+        let budget = sizeof[PoolMetricSnapshot]().saturating_add(sizeof[PoolMetricSketches]()).saturating_add(8192)
+        let arena = ArenaMgr.try_create(ByteSize.b(builtin.bitcast[u64](budget))) ?? { return None }
+        let total_slot = ArenaRef[PoolMetricSnapshot].try_alloc(arena) ?? { arena.destroy(); return None }
+        let pools_slot = ArenaRef[Vec[ObservedPoolDepth]].try_alloc(arena) ?? { arena.destroy(); return None }
+        let sketches_slot = ArenaRef[PoolMetricSketches].try_alloc(arena) ?? { arena.destroy(); return None }
+        let pools = Vec[ObservedPoolDepth].try_with_capacity(0) catch { arena.destroy(); return None }
+        let gate = Semaphore.new(1)
+        let total_ptr = unsafe { ptr.from_addr[*mut PoolMetricSnapshot](total_slot.address()) }
+        let pools_ptr = unsafe { ptr.from_addr[*mut Vec[ObservedPoolDepth]](pools_slot.address()) }
+        let sketches_ptr = unsafe { ptr.from_addr[*mut PoolMetricSketches](sketches_slot.address()) }
+        unsafe {
+            *total_ptr = PoolMetricSnapshot {
+                wait_count: 0, wait_duration_count: 0, wait_duration_total_ns: 0, wait_duration_max_ns: 0,
+                wait_histogram: [0, 0, 0, 0, 0, 0, 0, 0], active: 0, idle: 0, waiting: 0,
+                reuse_count: 0, fresh_connect_count: 0, recycle_keep_count: 0, recycle_discard_count: 0,
+                exec_count: 0, error_count: 0, slow_query_count: 0,
+            }
+            *pools_ptr = move pools
+            *sketches_ptr = PoolMetricSketches.create()
         }
-        sketches.push(PoolMetricSketches.create())
-        metrics.sketches = Some(sketches)
-        return Some(metrics)
+        return Some(PoolMetrics {
+            arena: arena, gate: gate, total_ptr: total_ptr, pools_ptr: pools_ptr,
+            has_sketches: with_sketches, sketches_ptr: sketches_ptr,
+            slow_threshold_ns: obs_threshold_ns(slow_threshold_ms),
+        })
     }
 
     // A consistent copy of counters and the last reported depths summed
     // across pools. Safe to call concurrently with all hook callbacks.
     @io
     pub fn snapshot(self) -> PoolMetricSnapshot {
-        self.gate.lock()
-        defer self.gate.unlock()
-        return self.totals.index_get(0)
+        self.gate.acquire()
+        defer self.gate.release()
+        return unsafe { *self.total_ptr }
     }
 
     // Return a synchronized, independent copy for merging or JSON export.
     @io
     pub fn sketch_snapshot(self) -> Option[PoolMetricSketches] {
-        let sketches = self.sketches ?? { return None }
-        self.gate.lock()
-        defer self.gate.unlock()
-        return Some(sketches.index_get(0))
+        self.gate.acquire()
+        defer self.gate.release()
+        if !self.has_sketches { return None }
+        return Some(unsafe { *self.sketches_ptr })
     }
 
     // Cardinality is based on caller-supplied values when sketches are enabled.
     @io
     pub fn observe_distinct_u64(self, value: u64) -> void {
-        let sketches = self.sketches ?? { return }
-        self.gate.lock()
-        defer self.gate.unlock()
-        let mut current = sketches.index_get(0)
+        self.gate.acquire()
+        defer self.gate.release()
+        if !self.has_sketches { return }
+        let mut current = unsafe { *self.sketches_ptr }
         current.observe_distinct_u64(value)
-        let _ = sketches.set(0, current)
+        unsafe { *self.sketches_ptr = current }
     }
 
     @io
     pub fn observe_distinct_str(self, value: String) -> void {
-        let sketches = self.sketches ?? { return }
-        self.gate.lock()
-        defer self.gate.unlock()
-        let mut current = sketches.index_get(0)
+        self.gate.acquire()
+        defer self.gate.release()
+        if !self.has_sketches { return }
+        let mut current = unsafe { *self.sketches_ptr }
         current.observe_distinct_str(value)
-        let _ = sketches.set(0, current)
+        unsafe { *self.sketches_ptr = current }
     }
 
     // Call after all attached pools and clients have stopped reporting.
     @io
     pub fn destroy(self) -> void {
-        let totals = self.totals
-        let pools = self.pools
-        let gate = self.gate
-        if let Some(sketches) = self.sketches { sketches.destroy() }
-        totals.destroy()
-        pools.destroy()
-        gate.destroy()
+        unsafe { builtin.drop_in_place[Vec[ObservedPoolDepth]](*self.pools_ptr) }
+        self.gate.destroy()
+        self.arena.destroy()
     }
 
     // The caller holds gate so both views account for this wait together.
     fn apply_wait(self, total: PoolMetricSnapshot, nanos: i64) -> PoolMetricSnapshot {
-        if let Some(sketches) = self.sketches {
-            let update = metrics_add_wait_with_sketch(total, nanos, sketches.index_get(0))
-            let _ = sketches.set(0, update.sketches)
+        if self.has_sketches {
+            let update = metrics_add_wait_with_sketch(total, nanos, unsafe { *self.sketches_ptr })
+            unsafe { *self.sketches_ptr = update.sketches }
             return update.total
         }
         return metrics_add_wait(total, nanos)
@@ -196,9 +205,10 @@ impl PoolMetrics {
             active: event.stats.active, idle: event.stats.idle, waiting: event.stats.waiting,
         }
         let mut at = 0
-        while at < self.pools.len() && self.pools.index_get(at).id != event.id { at += 1 }
-        if at < self.pools.len() {
-            let previous = self.pools.index_get(at)
+        let count = unsafe { (*self.pools_ptr).len() }
+        while at < count && unsafe { (*self.pools_ptr).index_get(at).id } != event.id { at += 1 }
+        if at < count {
+            let previous = unsafe { (*self.pools_ptr).index_get(at) }
             if current.opened_at_ns < previous.opened_at_ns ||
                 (current.opened_at_ns == previous.opened_at_ns && current.revision <= previous.revision) {
                 return total
@@ -206,14 +216,17 @@ impl PoolMetrics {
             total.active -= previous.active
             total.idle -= previous.idle
             total.waiting -= previous.waiting
-            let _ = self.pools.set(at, current)
+            let _ = unsafe { (*self.pools_ptr).set(at, current) }
         } else {
-            if self.pools.len() == self.pools.capacity() && !self.pools.try_reserve(at + 1) { return total }
-            self.pools.push(current)
+            let cap = unsafe { (*self.pools_ptr).capacity() }
+            if count == cap {
+                unsafe { (*self.pools_ptr).try_reserve(1) } catch { return total }
+            }
+            unsafe { (*self.pools_ptr).push(current) }
         }
-        total.active += current.active
-        total.idle += current.idle
-        total.waiting += current.waiting
+        total.active += event.stats.active
+        total.idle += event.stats.idle
+        total.waiting += event.stats.waiting
         return total
     }
 }
@@ -246,44 +259,44 @@ impl SqlHook for PoolMetrics {
 
     @io
     pub fn after_exec(self, event: SqlExecEnd) -> void {
-        self.gate.lock()
-        defer self.gate.unlock()
-        let mut total = self.totals.index_get(0)
+        self.gate.acquire()
+        defer self.gate.release()
+        let mut total = unsafe { *self.total_ptr }
         total.exec_count = total.exec_count.saturating_add(1)
         if event.duration_ns >= self.slow_threshold_ns {
             total.slow_query_count = total.slow_query_count.saturating_add(1)
         }
-        let _ = self.totals.set(0, total)
+        unsafe { *self.total_ptr = total }
     }
 
     @io
     pub fn on_pool_acquire(self, event: SqlPoolAcquire) -> void {
-        self.gate.lock()
-        defer self.gate.unlock()
-        let mut total = self.apply_depth(self.totals.index_get(0), event.pool)
+        self.gate.acquire()
+        defer self.gate.release()
+        let mut total = self.apply_depth(unsafe { *self.total_ptr }, event.pool)
         if event.reused {
             total.reuse_count = total.reuse_count.saturating_add(1)
         } else {
             total.fresh_connect_count = total.fresh_connect_count.saturating_add(1)
         }
         if event.queued { total = self.apply_wait(total, event.wait_ns) }
-        let _ = self.totals.set(0, total)
+        unsafe { *self.total_ptr = total }
     }
 
     @io
     pub fn on_pool_wait(self, event: SqlPoolWait) -> void {
-        self.gate.lock()
-        defer self.gate.unlock()
-        let mut total = self.apply_depth(self.totals.index_get(0), event.pool)
+        self.gate.acquire()
+        defer self.gate.release()
+        let mut total = self.apply_depth(unsafe { *self.total_ptr }, event.pool)
         total.wait_count = total.wait_count.saturating_add(1)
-        let _ = self.totals.set(0, total)
+        unsafe { *self.total_ptr = total }
     }
 
     @io
     pub fn on_pool_recycle(self, event: SqlPoolRecycle) -> void {
-        self.gate.lock()
-        defer self.gate.unlock()
-        let mut total = self.apply_depth(self.totals.index_get(0), event.pool)
+        self.gate.acquire()
+        defer self.gate.release()
+        let mut total = self.apply_depth(unsafe { *self.total_ptr }, event.pool)
         if event.reason == SqlRecycleReason.Prewarm {
             total.fresh_connect_count = total.fresh_connect_count.saturating_add(1)
         } else if event.action == RecycleAction.Keep {
@@ -291,17 +304,17 @@ impl SqlHook for PoolMetrics {
         } else {
             total.recycle_discard_count = total.recycle_discard_count.saturating_add(1)
         }
-        let _ = self.totals.set(0, total)
+        unsafe { *self.total_ptr = total }
     }
 
     @io
     pub fn on_error(self, event: SqlErrorEvent) -> void {
-        self.gate.lock()
-        defer self.gate.unlock()
-        let mut total = self.totals.index_get(0)
+        self.gate.acquire()
+        defer self.gate.release()
+        let mut total = unsafe { *self.total_ptr }
         if let Some(pool) = event.pool { total = self.apply_depth(total, pool) }
         if let Some(wait) = event.pool_wait_ns { total = self.apply_wait(total, wait) }
         total.error_count = total.error_count.saturating_add(1)
-        let _ = self.totals.set(0, total)
+        unsafe { *self.total_ptr = total }
     }
 }

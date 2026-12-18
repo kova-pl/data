@@ -1,16 +1,18 @@
 //! Scripted loopback peer for Redis binary framing and reply ordering.
 
-import std.bytes.{Bytes, ByteBuffer}
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
 import std.mem.{ArenaMgr}
 import std.net.{TcpListener, TcpStream, NetErr}
 import x.redis
 import std.sync.{Channel}
-import std.task.{TaskMgr, worker_index, monotonic_now_ns}
+import std.task.{TaskMgr, monotonic_now_ns}
+import std.time.{Deadline}
 
-extern "c" fn keel_rt_audit_live_bytes() -> i64
-extern "c" fn keel_rt_audit_live_handles() -> i64
+extern "C" fn keel_rt_audit_live_bytes() -> i64
+extern "C" fn keel_rt_audit_live_handles() -> i64
 
 fn require(label: String, ok: bool) -> void {
     if !ok { println("FAIL: " + label) }
@@ -19,29 +21,27 @@ fn require(label: String, ok: bool) -> void {
 
 fn fail(label: String) -> void { require(label, false) }
 
-fn wire_bytes(text: String) -> ByteBuffer {
+fn wire_bytes(text: String) -> Bytes {
     return Bytes.from_str(text) catch {
         fail("mock byte allocation")
         return wire_bytes("")
     }
 }
 
-fn binary_value() -> ByteBuffer {
-    let buffer = wire_bytes("")
+fn binary_value() -> Bytes {
+    let mut buffer = wire_bytes("")
     buffer.push_byte(0) catch { fail("mock byte append") }
     buffer.append_str("KEEL\r\n") catch { fail("mock byte append") }
     buffer.push_byte(0) catch { fail("mock byte append") }
     return buffer
 }
 
-fn expect_bytes(stream: TcpStream, expected: ByteBuffer, label: String) -> Result[void, NetErr] {
-    let data = wire_bytes("")
-    defer data.destroy()
+fn expect_bytes(stream: TcpStream, expected: []u8, label: String) -> Result[void, NetErr] {
+    let mut data = wire_bytes("")
     while data.len() < expected.len() {
-        let part = try stream.recv_bytes(expected.len() - data.len())
+        let part = try stream.recv_bytes(ByteSize.b(builtin.lossy_to[u64](expected.len() - data.len())))
         require("request did not end early: " + label, !part.is_empty())
-        data.append_bytes(part) catch { fail("mock receive append") }
-        part.destroy()
+        data.append_bytes(part.as_slice()) catch { fail("mock receive append") }
     }
     require("wire request: " + label, data.eq(expected))
     return Ok(void)
@@ -49,21 +49,19 @@ fn expect_bytes(stream: TcpStream, expected: ByteBuffer, label: String) -> Resul
 
 fn expect(stream: TcpStream, expected: String, label: String) -> Result[void, NetErr] {
     let data = wire_bytes(expected)
-    defer data.destroy()
-    return expect_bytes(stream, data, label)
+    return expect_bytes(stream, data.as_slice(), label)
 }
 
-fn fragmented(stream: TcpStream, frame: ByteBuffer) -> Result[void, NetErr] {
+fn fragmented(stream: TcpStream, mut frame: Bytes) -> Result[void, NetErr] {
     let mut offset = 0
     let mut width = 1
     while offset < frame.len() {
         let count = if width < frame.len() - offset { width } else { frame.len() - offset }
-        let chunk = frame.slice(offset, offset + count) catch {
+        let mut chunk = frame.slice_copy(offset, offset + count) catch {
             fail("mock fragment allocation")
             return Err(NetErr.IoFailed)
         }
-        let result = stream.send_bytes(chunk)
-        chunk.destroy()
+        let result = stream.send_bytes(mut chunk)
         require("fragment written", try result == count)
         offset += count
         width = if width == 3 { 1 } else { width + 1 }
@@ -72,9 +70,8 @@ fn fragmented(stream: TcpStream, frame: ByteBuffer) -> Result[void, NetErr] {
 }
 
 fn reply(stream: TcpStream, text: String) -> Result[void, NetErr] {
-    let data = wire_bytes(text)
-    defer data.destroy()
-    return fragmented(stream, data)
+    let mut data = wire_bytes(text)
+    return fragmented(stream, mut data)
 }
 
 fn exchange(stream: TcpStream, request: String, response: String, label: String) -> Result[void, NetErr] {
@@ -97,22 +94,19 @@ fn serve_session(stream: TcpStream) -> Result[void, NetErr] {
     try exchange(stream, "*2\r\n$4\r\nRPOP\r\n$1\r\nl\r\n", "$1\r\nv\r\n", "RPOP")
 
     let data = binary_value()
-    defer data.destroy()
-    let set = wire_bytes("*3\r\n$3\r\nSET\r\n$3\r\nbin\r\n$8\r\n")
-    defer set.destroy()
-    set.append_bytes(data) catch { fail("mock binary SET") }
+    let mut set = wire_bytes("*3\r\n$3\r\nSET\r\n$3\r\nbin\r\n$8\r\n")
+    set.append_bytes(data.as_slice()) catch { fail("mock binary SET") }
     set.append_str("\r\n") catch { fail("mock binary SET terminator") }
-    try expect_bytes(stream, set, "SET binary")
+    try expect_bytes(stream, set.as_slice(), "SET binary")
     try reply(stream, "+OK\r\n")
-    let bulk = wire_bytes("$8\r\n")
-    defer bulk.destroy()
-    bulk.append_bytes(data) catch { fail("mock binary GET") }
+    let mut bulk = wire_bytes("$8\r\n")
+    bulk.append_bytes(data.as_slice()) catch { fail("mock binary GET") }
     bulk.append_str("\r\n") catch { fail("mock binary GET terminator") }
     let mut reads = 0
     while reads < 3 {
         try expect(stream, "*2\r\n$3\r\nGET\r\n$3\r\nbin\r\n", "GET binary")
         if reads == 1 { try reply(stream, "|1\r\n+source\r\n+mock\r\n") }
-        try fragmented(stream, bulk)
+        try fragmented(stream, mut bulk)
         reads += 1
     }
     try exchange(stream, "*1\r\n$7\r\nUNKNOWN\r\n", "-ERR direct\r\n", "direct server error")
@@ -143,7 +137,7 @@ fn serve_session(stream: TcpStream) -> Result[void, NetErr] {
 fn serve(ready: Channel) -> Result[void, NetErr] {
     let mut listener = try TcpListener.bind("127.0.0.1", 0)
     defer { listener.close() }
-    ready.send(listener.port) catch { fail("publish Redis port") }
+    ready.send(builtin.to[i64](listener.port)) catch { fail("publish Redis port") }
     {
         let mut stream = try listener.accept()
         defer { stream.close() }
@@ -169,34 +163,18 @@ fn serve(ready: Channel) -> Result[void, NetErr] {
     return Ok(void)
 }
 
-fn keel_vthread_entry(entry: i64, arg: i64) -> void {
-    require("Redis mock virtual thread", entry == 1 && worker_index() >= 0)
-    let channel = Channel.from_task_arg(arg) ?? {
-        fail("borrow Redis channel")
-        return
-    }
-    serve(channel) catch { fail("Redis mock I/O") }
-}
-
-fn queue(batch: RedisPipeline, args: Vec[RedisArg], words: [4]String, count: i64) -> Result[void, RedisErr] {
+fn queue(batch: RedisPipeline, mut args: Vec[RedisArg], words: [4]String, count: i64) -> Result[void, RedisErr] {
     args.clear()
     let mut i = 0
     while i < count {
         args.push(RedisArg.Text(words[i]))
         i += 1
     }
-    return batch.queue(args)
+    return batch.queue(mut args)
 }
 
-fn at(items: Vec[RedisValue], index: i64) -> RedisValue {
-    return items.get(index) ?? {
-        fail("missing Redis aggregate item")
-        return RedisValue.Null
-    }
-}
-
-fn is_text(value: RedisValue, expected: String) -> bool {
-    return match value {
+fn is_text_val(move value: RedisValue, expected: String) -> bool {
+    return match value.data() {
         RedisValue.Simple(text) => text == expected,
         RedisValue.Bulk(bytes) => match bytes.to_str() {
             Ok(text) => text == expected,
@@ -206,101 +184,164 @@ fn is_text(value: RedisValue, expected: String) -> bool {
     }
 }
 
+fn is_int_val(move value: RedisValue, expected: i64) -> bool {
+    return match value.data() {
+        RedisValue.Int(num) => num == expected,
+        _ => false,
+    }
+}
+
+fn is_bool_val(move value: RedisValue, expected: bool) -> bool {
+    return match value.data() {
+        RedisValue.Bool(flag) => flag == expected,
+        _ => false,
+    }
+}
+
+fn is_null_val(move value: RedisValue) -> bool {
+    return match value.data() {
+        RedisValue.Null => true,
+        _ => false,
+    }
+}
+
+fn is_server_err_val(move value: RedisValue, expected: String) -> bool {
+    return match value.data() {
+        RedisValue.ServerError(text) => text == expected,
+        _ => false,
+    }
+}
+
+fn is_double_val(move value: RedisValue, expected: String) -> bool {
+    return match value.data() {
+        RedisValue.Double(text) => text == expected,
+        _ => false,
+    }
+}
+
+fn is_bignum_val(move value: RedisValue, expected: String) -> bool {
+    return match value.data() {
+        RedisValue.BigNumber(text) => text == expected,
+        _ => false,
+    }
+}
+
+fn pop_front(mut items: Vec[RedisValue]) -> RedisValue {
+    return items.remove(0) ?? {
+        fail("missing Redis aggregate item")
+        return RedisValue.Null
+    }
+}
+
 fn pipeline_test(client: RedisClient) -> Result[void, RedisErr] {
     let batch = RedisPipeline.create()
     defer batch.destroy()
-    let args = Vec[RedisArg].create()
-    defer args.destroy()
-    try queue(batch, args, ["GET", "a", "", ""], 2)
-    try queue(batch, args, ["SET", "a", "b", ""], 3)
-    try queue(batch, args, ["DEL", "old", "", ""], 2)
-    try queue(batch, args, ["HELLO", "3", "", ""], 2)
-    try queue(batch, args, ["BOGUS", "", "", ""], 1)
-    try queue(batch, args, ["GET", "missing", "", ""], 2)
-    try queue(batch, args, ["EXISTS", "a", "", ""], 2)
-    try queue(batch, args, ["ZSCORE", "z", "m", ""], 3)
-    try queue(batch, args, ["EXEC", "", "", ""], 1)
-    try queue(batch, args, ["LRANGE", "l", "0", "-1"], 4)
+    let mut args = Vec[RedisArg].new()
+    try queue(batch, mut args, ["GET", "a", "", ""], 2)
+    try queue(batch, mut args, ["SET", "a", "b", ""], 3)
+    try queue(batch, mut args, ["DEL", "old", "", ""], 2)
+    try queue(batch, mut args, ["HELLO", "3", "", ""], 2)
+    try queue(batch, mut args, ["BOGUS", "", "", ""], 1)
+    try queue(batch, mut args, ["GET", "missing", "", ""], 2)
+    try queue(batch, mut args, ["EXISTS", "a", "", ""], 2)
+    try queue(batch, mut args, ["ZSCORE", "z", "m", ""], 3)
+    try queue(batch, mut args, ["EXEC", "", "", ""], 1)
+    try queue(batch, mut args, ["LRANGE", "l", "0", "-1"], 4)
     require("queued 10 commands", batch.len() == 10)
     let replies = try client.flush(batch)
-    defer replies.destroy()
     require("10 associated replies", replies.len() == 10 && batch.len() == 0)
-    require("pipeline bulk", is_text((replies.get(0) ?? RedisValue.Null), "one"))
-    require("pipeline simple", is_text((replies.get(1) ?? RedisValue.Null), "OK"))
-    require("pipeline integer", (replies.get(2) ?? RedisValue.Null) == RedisValue.Int(2))
-    if let RedisValue.Map(pairs) = (replies.get(3) ?? RedisValue.Null) {
-        require("map", pairs.len() == 4 && is_text(at(pairs, 0), "proto") &&
-            at(pairs, 1) == RedisValue.Int(3) && is_text(at(pairs, 2), "ready") &&
-            at(pairs, 3) == RedisValue.Bool(true))
-    } else { fail("expected map") }
-    require("pipeline middle error", (replies.get(4) ?? RedisValue.Null) == RedisValue.ServerError("ERR middle"))
-    require("null bulk", (replies.get(5) ?? RedisValue.Null) == RedisValue.Null)
-    require("false", (replies.get(6) ?? RedisValue.Null) == RedisValue.Bool(false))
-    require("double", (replies.get(7) ?? RedisValue.Null) == RedisValue.Double("-1.25e+3"))
-    require("null array", (replies.get(8) ?? RedisValue.Null) == RedisValue.Null)
-    if let RedisValue.Array(items) = (replies.get(9) ?? RedisValue.Null) {
-        require("streamed array", items.len() == 6 && at(items, 0) == RedisValue.Null)
-        if let RedisValue.Set(values) = at(items, 1) {
-            require("set with signed integer bounds",
-                values.len() == 3 && at(values, 0) == RedisValue.Int(9223372036854775807) &&
-                at(values, 1) == RedisValue.Int(-9223372036854775807 - 1) &&
-                at(values, 2) == RedisValue.Int(0))
-        } else { fail("expected set") }
-        require("big number", at(items, 2) == RedisValue.BigNumber("-9223372036854775809"))
-        if let RedisValue.Verbatim(bytes) = at(items, 3) {
-            require("verbatim", (bytes.to_str() catch { "" }) == "txt:abc")
-        } else { fail("expected verbatim") }
-        if let RedisValue.BlobError(bytes) = at(items, 4) {
-            require("blob error", (bytes.to_str() catch { "" }) == "bad")
-        } else { fail("expected blob error") }
-        require("streamed bulk", is_text(at(items, 5), "abc"))
-    } else { fail("expected streamed array") }
+    let mut rs = replies.into_vec()
+    require("pipeline bulk", is_text_val(pop_front(mut rs), "one"))
+    require("pipeline simple", is_text_val(pop_front(mut rs), "OK"))
+    require("pipeline integer", is_int_val(pop_front(mut rs), 2))
+    match pop_front(mut rs).data() {
+        RedisValue.Map(mut pairs) => {
+            require("map", pairs.len() == 4 && is_text_val(pop_front(mut pairs), "proto") &&
+                is_int_val(pop_front(mut pairs), 3) && is_text_val(pop_front(mut pairs), "ready") &&
+                is_bool_val(pop_front(mut pairs), true))
+        },
+        _ => { fail("expected map") },
+    }
+    require("pipeline middle error", is_server_err_val(pop_front(mut rs), "ERR middle"))
+    require("null bulk", is_null_val(pop_front(mut rs)))
+    require("false", is_bool_val(pop_front(mut rs), false))
+    require("double", is_double_val(pop_front(mut rs), "-1.25e+3"))
+    require("null array", is_null_val(pop_front(mut rs)))
+    match pop_front(mut rs).data() {
+        RedisValue.Array(mut items) => {
+            require("streamed array", items.len() == 6 && is_null_val(pop_front(mut items)))
+            match pop_front(mut items).data() {
+                RedisValue.Set(mut values) => {
+                    require("set with signed integer bounds",
+                        values.len() == 3 && is_int_val(pop_front(mut values), 9223372036854775807) &&
+                        is_int_val(pop_front(mut values), -9223372036854775807 - 1) &&
+                        is_int_val(pop_front(mut values), 0))
+                },
+                _ => { fail("expected set") },
+            }
+            require("big number", is_bignum_val(pop_front(mut items), "-9223372036854775809"))
+            match pop_front(mut items).data() {
+                RedisValue.Verbatim(bytes) => {
+                    require("verbatim", (bytes.to_str() catch { "" }) == "txt:abc")
+                },
+                _ => { fail("expected verbatim") },
+            }
+            match pop_front(mut items).data() {
+                RedisValue.BlobError(bytes) => {
+                    require("blob error", (bytes.to_str() catch { "" }) == "bad")
+                },
+                _ => { fail("expected blob error") },
+            }
+            require("streamed bulk", is_text_val(pop_front(mut items), "abc"))
+        },
+        _ => { fail("expected streamed array") },
+    }
 
     let pushes = client.take_pushes() ?? {
         fail("missing push")
         return Err(RedisErr.Protocol)
     }
-    defer pushes.destroy()
     require("one out-of-band push", pushes.len() == 1)
-    if let RedisValue.Push(values) = (pushes.get(0) ?? RedisValue.Null).data() {
-        require("push retained", values.len() == 2 && is_text(at(values, 1), "push"))
-    } else { fail("expected push") }
+    let mut ps = pushes.into_vec()
+    match pop_front(mut ps).data() {
+        RedisValue.Push(mut values) => {
+            let _ = pop_front(mut values)
+            require("push retained", values.len() == 1 && is_text_val(pop_front(mut values), "push"))
+        },
+        _ => { fail("expected push") },
+    }
     return Ok(void)
 }
 
-fn check_scoped_get_bytes(client: RedisClient, expected: ByteBuffer) -> Result[void, RedisErr] {
-    let arena = ArenaMgr.create(65536)
-    let result: Result[Option[ByteBuffer], RedisErr] = with (mem: arena) { client.get_bytes("bin") }
-    arena.destroy()
+fn check_scoped_get_bytes(client: RedisClient, mut expected: Bytes) -> Result[void, RedisErr] {
+    let arena = ArenaMgr.create(ByteSize.b(65536))
+    defer arena.destroy()
+    let result: Result[Option[Bytes], RedisErr] = with (mem: arena) { client.get_bytes("bin") }
     let received = (try result) ?? { return Err(RedisErr.Protocol) }
-    defer received.destroy()
     require("binary reply is heap-owned", !received.is_arena_backed())
-    require("binary round trip after arena teardown", received.eq(expected))
+    require("binary round trip after arena teardown", received.eq(expected.as_slice()))
     return Ok(void)
 }
 
 fn reject_pipeline_subscriptions(client: RedisClient) -> Result[void, RedisErr] {
     let batch = RedisPipeline.create()
     defer batch.destroy()
-    let args = Vec[RedisArg].create()
-    defer args.destroy()
-    try queue(batch, args, ["PING", "", "", ""], 1)
+    let mut args = Vec[RedisArg].new()
+    try queue(batch, mut args, ["PING", "", "", ""], 1)
 
     let subscribe = wire_bytes("sUbScRiBe")
-    defer subscribe.destroy()
     args.clear()
-    args.push(RedisArg.Binary(subscribe))
+    args.push(RedisArg.Binary(move subscribe))
     args.push(RedisArg.Text("demo"))
-    require("reject binary SUBSCRIBE after HELLO 3", batch.queue(args) == Err(RedisErr.Protocol))
+    require("reject binary SUBSCRIBE after HELLO 3", batch.queue(mut args) == Err(RedisErr.Protocol))
     for command in ["PSUBSCRIBE", "SSUBSCRIBE", "UNSUBSCRIBE", "PUNSUBSCRIBE", "SUNSUBSCRIBE"] {
         require("reject subscription command in pipeline",
-            queue(batch, args, [command, "demo", "", ""], 2) == Err(RedisErr.Protocol))
+            queue(batch, mut args, [command, "demo", "", ""], 2) == Err(RedisErr.Protocol))
     }
     require("rejected commands leave the pipeline intact", batch.len() == 1)
     let replies = try client.flush(batch)
-    defer replies.destroy()
-    let reply = replies.get(0) ?? RedisValue.Null
-    require("only PING was sent after rejecting SUBSCRIBE", replies.len() == 1 && is_text(reply.data(), "PONG"))
+    let mut rs = replies.into_vec()
+    require("only PING was sent after rejecting SUBSCRIBE", rs.len() == 1 && is_text_val(pop_front(mut rs), "PONG"))
     return Ok(void)
 }
 
@@ -320,12 +361,11 @@ fn client_test(port: i64) -> Result[void, RedisErr] {
     require("LPUSH", try client.lpush("l", "v") == 1)
     require("RPOP", try client.rpop("l") == Some("v"))
 
-    let data = binary_value()
-    defer data.destroy()
-    try client.set_bytes("bin", data)
+    let mut data = binary_value()
+    try client.set_bytes("bin", data.as_slice())
     let mut reads = 0
     while reads < 2 {
-        try check_scoped_get_bytes(client, data)
+        try check_scoped_get_bytes(client, mut data)
         reads += 1
     }
     require("binary value rejected as text", match client.get("bin") {
@@ -333,10 +373,9 @@ fn client_test(port: i64) -> Result[void, RedisErr] {
         Ok(_) => false,
     })
 
-    let args = Vec[RedisArg].create()
-    defer args.destroy()
+    let mut args = Vec[RedisArg].new()
     args.push(RedisArg.Text("UNKNOWN"))
-    require("raw command returns server error", match client.command(args) {
+    require("raw command returns server error", match client.command(mut args) {
         Err(error) => error == RedisErr.Server("ERR direct"),
         Ok(_) => false,
     })
@@ -369,7 +408,9 @@ fn run_demo() -> i64 {
     defer ready.destroy()
     let mgr = TaskMgr.isolated(1, 2)
     defer mgr.destroy()
-    mgr.spawn(1, ready.task_arg()) catch { fail("spawn Redis mock") }
+    mgr.spawn(move || {
+        serve(ready) catch { fail("Redis mock I/O") }
+    }) catch { fail("spawn Redis mock") }
     let port = ready.recv() catch {
         fail("receive Redis port")
         return 1
@@ -387,7 +428,7 @@ fn run_demo() -> i64 {
         })
         fail("Redis client fixture")
     }
-    require("Redis mock joined", mgr.join(monotonic_now_ns() + 5000000000) && mgr.completed() == 1)
+    require("Redis mock joined", mgr.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)) && mgr.completed() == 1)
     return 0
 }
 

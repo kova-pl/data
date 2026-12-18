@@ -5,15 +5,15 @@ package x.kafka
 import types
 import wire
 
-import std.bytes.{ByteBuffer}
-import std.sync.{CoMutex, Completion}
+import std.bytes.{Bytes}
+import std.sync.{Completion, Semaphore}
 import std.collections.{Vec}
 import std.task.{monotonic_now_ns}
 import std.text.scan.{byte_len}
 
 pub struct ProduceFuture {
     cell: OwnedSlot[KafkaProduceFutureState],
-    gate: CoMutex,
+    gate: Semaphore,
     done: Completion,
     topic: String,
     partition: i32,
@@ -31,13 +31,8 @@ impl ProduceFuture {
             references: 2, offset: -1, error: None,
         })
         let name = own_text(topic) catch error { cell.destroy(); return Err(error) }
-        let gate = CoMutex.try_create() ?? { cell.destroy(); free_text(name); return Err(memory()) }
-        let done = Completion.try_create() ?? {
-            gate.destroy()
-            cell.destroy()
-            free_text(name)
-            return Err(memory())
-        }
+        let gate = Semaphore.new(1)
+        let done = Completion.new()
         return Ok(ProduceFuture { cell: cell, gate: gate, done: done, topic: name, partition: partition })
     }
 
@@ -46,8 +41,8 @@ impl ProduceFuture {
     @io
     pub fn await(self) -> Result[KafkaProduceResult, KafkaError] {
         self.done.wait() catch { return Err(kafka_error(KafkaErrorKind.Timeout, "Kafka delivery wait canceled")) }
-        self.gate.lock()
-        defer self.gate.unlock()
+        self.gate.acquire()
+        defer self.gate.release()
         let result = self.cell.get()
         if let Some(error) = result.error { return Err(error) }
         return Ok(KafkaProduceResult {
@@ -60,23 +55,24 @@ impl ProduceFuture {
     pub fn destroy(self) -> void { self.release() }
 
     fn finish(self, offset: i64, error: Option[KafkaError]) -> void {
-        self.gate.lock()
+        self.gate.acquire()
         let mut state = self.cell.get()
         state.offset = offset
         state.error = error
         self.cell.set(state)
         self.done.complete()
-        self.gate.unlock()
+        self.gate.release()
         self.release()
     }
 
     fn release(self) -> void {
-        self.gate.lock()
+        self.gate.acquire()
         let mut state = self.cell.get()
         state.references -= 1
+        let refs = state.references
         self.cell.set(state)
-        self.gate.unlock()
-        if state.references == 0 {
+        self.gate.release()
+        if refs == 0 {
             let cell = self.cell
             let gate = self.gate
             let done = self.done
@@ -89,6 +85,7 @@ impl ProduceFuture {
 }
 
 impl KafkaProduceResult {
+    @io
     pub fn destroy(self) -> void { free_text(self.topic) }
 }
 
@@ -110,7 +107,7 @@ struct KafkaQueuedBatch {
 impl KafkaQueuedBatch {
     fn create(topic: String, partition: i32, linger_ms: i64) -> Result[KafkaQueuedBatch, KafkaError] {
         let records = try OwnedVec[KafkaQueuedRecord].create(0)
-        let name = own_text(topic) catch error { records.items.destroy(); return Err(error) }
+        let name = own_text(topic) catch error { records.destroy(); return Err(error) }
         return Ok(KafkaQueuedBatch {
             topic: name, partition: partition, records: records, size: 61, reserved: 0,
             deadline: monotonic_now_ns() + linger_ms * 1000000, sealed: false,
@@ -119,7 +116,7 @@ impl KafkaQueuedBatch {
 
     fn destroy(self) -> void {
         free_text(self.topic)
-        self.records.items.destroy()
+        self.records.destroy()
     }
 
     fn ready(self, now: i64, flushing: bool) -> bool {
@@ -127,15 +124,44 @@ impl KafkaQueuedBatch {
     }
 }
 
-fn record_wire_size(record: KafkaProduceRecord, offset: i64) -> i64 {
-    let mut size = 2 + kafka_svar_size(offset) + field_wire_size(record.key) +
-                   field_wire_size(record.value) + kafka_svar_size(record.headers.len())
-    for index in 0..record.headers.len() {
-        let header = record.headers.iter_get(index)
-        let key_size = byte_len(header.key)
-        size += kafka_svar_size(key_size) + key_size + field_wire_size(header.value)
+impl KafkaProduceRecord {
+    fn wire_size(self, offset: i64) -> i64 {
+        let key_len = match self.key { Some(b) => b.len(), None => 0 }
+        let val_len = match self.value { Some(b) => b.len(), None => 0 }
+        let mut size = 2 + kafka_svar_size(offset) + key_len + kafka_svar_size(key_len) +
+                       val_len + kafka_svar_size(val_len) + kafka_svar_size(self.headers.len())
+        for index in 0..self.headers.len() {
+            if let Some(slot) = self.headers.get(index) {
+                let key_size = byte_len(slot[0].key)
+                let hval_len = match slot[0].value { Some(b) => b.len(), None => 0 }
+                size += kafka_svar_size(key_size) + key_size + hval_len + kafka_svar_size(hval_len)
+            }
+        }
+        return size + kafka_svar_size(size)
     }
-    return size + kafka_svar_size(size)
+
+    fn copy_with_topic(self, topic: String) -> Result[KafkaProduceRecord, KafkaError] {
+        let key: Option[Bytes] = match self.key {
+            Some(bytes) => Some(try copy_bytes_raw(bytes_addr(bytes.as_slice()), bytes.len(), 0, bytes.len())),
+            None => None,
+        }
+        let value: Option[Bytes] = match self.value {
+            Some(bytes) => Some(try copy_bytes_raw(bytes_addr(bytes.as_slice()), bytes.len(), 0, bytes.len())),
+            None => None,
+        }
+        let headers = try OwnedVec[KafkaHeader].create(self.headers.len())
+        for index in 0..self.headers.len() {
+            if let Some(slot) = self.headers.get(index) {
+                let hkey = own_text(slot[0].key) catch error { headers.destroy(); return Err(error) }
+                let hval: Option[Bytes] = match slot[0].value {
+                    Some(bytes) => Some(copy_bytes_raw(bytes_addr(bytes.as_slice()), bytes.len(), 0, bytes.len()) catch error { headers.destroy(); return Err(error) }),
+                    None => None,
+                }
+                headers.push_move(KafkaHeader { key: hkey, value: move hval }) catch error { headers.destroy(); return Err(error) }
+            }
+        }
+        return Ok(KafkaProduceRecord { topic: topic, partition: self.partition, key: move key, value: move value, headers: headers.into_vec() })
+    }
 }
 
 fn kafka_svar_size(value: i64) -> i64 {
@@ -148,50 +174,4 @@ fn kafka_svar_size(value: i64) -> i64 {
     return size
 }
 
-fn field_wire_size(value: Option[ByteBuffer]) -> i64 {
-    let size = optional_length(value)
-    return size + kafka_svar_size(size)
-}
-
-fn optional_length(value: Option[ByteBuffer]) -> i64 {
-    if let Some(bytes) = value { return bytes.len() }
-    return 0
-}
-
-fn copy_optional_bytes(value: Option[ByteBuffer]) -> Result[Option[ByteBuffer], KafkaError] {
-    if let Some(bytes) = value { return Ok(Some(try copy_bytes(bytes, 0, bytes.len()))) }
-    return Ok(None)
-}
-
-fn copy_produce_record(record: KafkaProduceRecord, topic: String) -> Result[KafkaProduceRecord, KafkaError] {
-    let key = try copy_optional_bytes(record.key)
-    let value = copy_optional_bytes(record.value) catch error { destroy_bytes(key); return Err(error) }
-    let headers = copy_produce_headers(record) catch error {
-        destroy_bytes(key)
-        destroy_bytes(value)
-        return Err(error)
-    }
-    return Ok(KafkaProduceRecord { topic: topic, partition: record.partition, key: key, value: value, headers: headers })
-}
-
-fn copy_produce_headers(record: KafkaProduceRecord) -> Result[Vec[KafkaHeader], KafkaError] {
-    let headers = try OwnedVec[KafkaHeader].create(record.headers.len())
-    copy_produce_headers_into(record.headers, headers) catch error { destroy_headers(headers.items); return Err(error) }
-    return Ok(headers.items)
-}
-
-fn copy_produce_headers_into(input: Vec[KafkaHeader], output: OwnedVec[KafkaHeader]) -> Result[void, KafkaError] {
-    for index in 0..input.len() {
-        let header = input.iter_get(index)
-        let key = try own_text(header.key)
-        let value = copy_optional_bytes(header.value) catch error { free_text(key); return Err(error) }
-        output.items.push(KafkaHeader { key: key, value: value })
-    }
-    return Ok(void)
-}
-
-fn destroy_queued_record(record: KafkaProduceRecord) -> void {
-    destroy_bytes(record.key)
-    destroy_bytes(record.value)
-    destroy_headers(record.headers)
-}
+fn destroy_queued_record(move record: KafkaProduceRecord) -> void {}

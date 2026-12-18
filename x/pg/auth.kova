@@ -5,7 +5,7 @@ package x.pg
 import types
 import wire
 
-import std.bytes.{Bytes, ByteBuffer}
+import std.bytes.{Bytes}
 import std.crypto.{sha256_hex_bytes, hmac_sha256_hex_bytes, ct_eq}
 import std.encoding.{ByteString, base64_decode, base64_encode_bytes, hex_decode}
 
@@ -13,33 +13,30 @@ fn pg_startup(wire: PgWire, config: PgConfig) -> Result[void, PgError] {
     if config.user == "" || config.database == "" {
         return Err(pg_protocol("startup requires a user and database"))
     }
-    let out = try pg_bytes(128)
-    defer out.destroy()
-    try pg_uint(out, 0, 4)
-    try pg_uint(out, 196608, 4)
-    try pg_cstring(out, "user")
-    try pg_cstring(out, config.user)
-    try pg_cstring(out, "database")
-    try pg_cstring(out, config.database)
-    try pg_cstring(out, "application_name")
-    try pg_cstring(out, config.application_name)
-    try pg_cstring(out, "client_encoding")
-    try pg_cstring(out, "UTF8")
-    try pg_cstring(out, "DateStyle")
-    try pg_cstring(out, "ISO")
-    try pg_put(out, 0)
-    try pg_finish(out, 0)
-    return wire.write_all(out)
+    let mut out = try pg_bytes(128)
+    try pg_uint(mut out, 0, 4)
+    try pg_uint(mut out, 196608, 4)
+    try pg_cstring(mut out, "user")
+    try pg_cstring(mut out, config.user)
+    try pg_cstring(mut out, "database")
+    try pg_cstring(mut out, config.database)
+    try pg_cstring(mut out, "application_name")
+    try pg_cstring(mut out, config.application_name)
+    try pg_cstring(mut out, "client_encoding")
+    try pg_cstring(mut out, "UTF8")
+    try pg_cstring(mut out, "DateStyle")
+    try pg_cstring(mut out, "ISO")
+    try pg_put(mut out, 0)
+    try pg_finish(mut out, 0)
+    return wire.write_all(mut out)
 }
 
 fn pg_ssl_request(wire: PgWire) -> Result[void, PgError] {
-    let request = try pg_bytes(8)
-    defer request.destroy()
-    try pg_uint(request, 8, 4)
-    try pg_uint(request, 80877103, 4)
-    try wire.write_all(request)
+    let mut request = try pg_bytes(8)
+    try pg_uint(mut request, 8, 4)
+    try pg_uint(mut request, 80877103, 4)
+    try wire.write_all(mut request)
     let response = try wire.recv(1)
-    defer response.destroy()
     if response.at(0) == Some(builtin.truncate[u8](83)) { return Ok(void) }
     if response.at(0) == Some(builtin.truncate[u8](78)) {
         return Err(pg_error(PgErrorKind.TlsRefused, "server refused PostgreSQL TLS upgrade"))
@@ -50,17 +47,16 @@ fn pg_ssl_request(wire: PgWire) -> Result[void, PgError] {
 enum PgPasswordKind { Cleartext, SaslInitial, SaslResponse }
 
 fn pg_password(wire: PgWire, message: String, kind: PgPasswordKind) -> Result[void, PgError] {
-    let out = try pg_bytes(128)
-    defer out.destroy()
-    let offset = try pg_start(out, 112)
+    let mut out = try pg_bytes(128)
+    let offset = try pg_start(mut out, 112)
     if kind == PgPasswordKind.SaslInitial {
-        try pg_cstring(out, "SCRAM-SHA-256")
-        try pg_uint(out, builtin.truncate[u32](ByteString.from_str(message).len()), 4)
+        try pg_cstring(mut out, "SCRAM-SHA-256")
+        try pg_uint(mut out, builtin.truncate[u32](ByteString.from_str(message).len()), 4)
     }
-    try pg_append(out, message)
-    if kind == PgPasswordKind.Cleartext { try pg_put(out, 0) }
-    try pg_finish(out, offset)
-    return wire.write_all(out)
+    try pg_append(mut out, message)
+    if kind == PgPasswordKind.Cleartext { try pg_put(mut out, 0) }
+    try pg_finish(mut out, offset)
+    return wire.write_all(mut out)
 }
 
 fn pg_auth_error(message: String) -> PgError {
@@ -71,11 +67,11 @@ fn pg_scram_error() -> PgError {
     return pg_auth_error("malformed SCRAM-SHA-256 challenge or response")
 }
 
-fn pg_sasl_supported(body: ByteBuffer) -> Result[void, PgError] {
+fn pg_sasl_supported(mut body: Bytes) -> Result[void, PgError] {
     let mut pos = 4
     let mut supported = false
     while pos < body.len() {
-        let field = try pg_read_cstring(body, pos)
+        let field = try pg_read_cstring(mut body, pos)
         if field.text == "" && field.next == body.len() {
             if supported { return Ok(void) }
             return Err(pg_error(PgErrorKind.UnsupportedAuth, "server did not offer SCRAM-SHA-256"))
@@ -87,15 +83,14 @@ fn pg_sasl_supported(body: ByteBuffer) -> Result[void, PgError] {
     return Err(pg_scram_error())
 }
 
-fn pg_hex(bytes: ByteBuffer) -> Result[String, PgError] {
-    let out = try pg_bytes(bytes.len() * 2)
-    defer out.destroy()
+fn pg_hex(mut bytes: Bytes) -> Result[String, PgError] {
+    let mut out = try pg_bytes(bytes.len() * 2)
     let digits = ByteString.from_str("0123456789abcdef")
     let mut i = 0
     while i < bytes.len() {
         let byte = bytes.at(i) ?? { return Err(pg_scram_error()) }
-        try pg_put(out, digits.at((byte >> 4) as i64) ?? 0)
-        try pg_put(out, digits.at((byte & 15) as i64) ?? 0)
+        try pg_put(mut out, digits.at((byte >> 4) as i64) ?? 0)
+        try pg_put(mut out, digits.at((byte & 15) as i64) ?? 0)
         i += 1
     }
     let text = out.to_str() catch { return Err(pg_memory()) }
@@ -133,28 +128,28 @@ struct PgScramStart {
     bare: String,
 }
 
-fn pg_scram_start(wire: PgWire, body: ByteBuffer, config: PgConfig) -> Result[PgScramStart, PgError] {
-    try pg_sasl_supported(body)
+fn pg_scram_start(wire: PgWire, mut body: Bytes, config: PgConfig) -> Result[PgScramStart, PgError] {
+    try pg_sasl_supported(mut body)
     let user = try pg_scram_credential(config.user)
     let _password = try pg_scram_credential(config.password)
     let source = config.entropy ?? {
         return Err(pg_error(PgErrorKind.Entropy, "SCRAM requires a secure entropy source"))
     }
-    let random = try pg_bytes(32)
-    defer random.destroy()
-    if !source(random) || random.len() != 32 {
+    let mut random = source() ?? {
         return Err(pg_error(PgErrorKind.Entropy, "SCRAM entropy source must supply 32 bytes"))
     }
-    let nonce = try pg_hex(random)
-    let escaped = try pg_bytes(user.len())
-    defer escaped.destroy()
+    if random.len() != 32 {
+        return Err(pg_error(PgErrorKind.Entropy, "SCRAM entropy source must supply 32 bytes"))
+    }
+    let nonce = try pg_hex(mut random)
+    let mut escaped = try pg_bytes(user.len())
     let mut i = 0
     while i < user.len() {
         let byte = user.at(i) ?? { return Err(pg_scram_error()) }
         match byte {
-            44 => { try pg_append(escaped, "=2C") },
-            61 => { try pg_append(escaped, "=3D") },
-            _ => { try pg_put(escaped, byte) },
+            44 => { try pg_append(mut escaped, "=2C") },
+            61 => { try pg_append(mut escaped, "=3D") },
+            _ => { try pg_put(mut escaped, byte) },
         }
         i += 1
     }
@@ -170,7 +165,7 @@ struct PgScramField {
     next: i64,
 }
 
-fn pg_scram_field(input: ByteBuffer, start: i64) -> Result[PgScramField, PgError] {
+fn pg_scram_field(mut input: Bytes, start: i64) -> Result[PgScramField, PgError] {
     let tag = input.at(start) ?? { return Err(pg_scram_error()) }
     if (tag < 65 || tag > 90) && (tag < 97 || tag > 122) { return Err(pg_scram_error()) }
     if input.at(start + 1) != Some(builtin.truncate[u8](61)) { return Err(pg_scram_error()) }
@@ -184,7 +179,7 @@ fn pg_scram_field(input: ByteBuffer, start: i64) -> Result[PgScramField, PgError
     if end == start + 2 || (end < input.len() && end + 1 == input.len()) {
         return Err(pg_scram_error())
     }
-    let text = try pg_text(input, start + 2, end)
+    let text = try pg_text(mut input, start + 2, end)
     return Ok(PgScramField { attribute: tag, text: text, next: if end < input.len() { end + 1 } else { end } })
 }
 
@@ -192,9 +187,9 @@ fn pg_attr_bit(attribute: u8) -> u64 {
     return (builtin.bitcast[u64](1)) << ((attribute - 65) as u64)
 }
 
-fn pg_scram_extensions(input: ByteBuffer, mut pos: i64, mut seen: u64) -> Result[void, PgError] {
+fn pg_scram_extensions(mut input: Bytes, mut pos: i64, mut seen: u64) -> Result[void, PgError] {
     while pos < input.len() {
-        let extension = try pg_scram_field(input, pos)
+        let extension = try pg_scram_field(mut input, pos)
         let bit = pg_attr_bit(extension.attribute)
         if extension.attribute == 109 || (seen & bit) != 0 { return Err(pg_scram_error()) }
         seen |= bit
@@ -238,59 +233,54 @@ fn pg_iterations(text: String) -> Result[i64, PgError] {
 
 // PBKDF2-HMAC-SHA-256, one 32-byte block. Hash APIs expose hex digests,
 // so decode each U value before feeding it back into the next HMAC.
-fn pg_salted_password(password: ByteString, salt: ByteString, iterations: i64) -> Result[ByteBuffer, PgError] {
-    let input = try pg_bytes(salt.len() + 4)
-    defer input.destroy()
+fn pg_salted_password(password: ByteString, salt: ByteString, iterations: i64) -> Result[Bytes, PgError] {
+    let mut input = try pg_bytes(salt.len() + 4)
     let mut j = 0
     while j < salt.len() {
-        try pg_put(input, salt.at(j) ?? 0)
+        try pg_put(mut input, salt.at(j) ?? 0)
         j += 1
     }
-    try pg_uint(input, 1, 4)
-    let first = try pg_decode_hex(hmac_sha256_hex_bytes(password, ByteString.from_bytes(input)))
-    let current = try pg_bytes(32)
-    defer current.destroy()
-    let folded = try pg_bytes(32)
-    pg_fold_password(password, current, folded, first, iterations) catch error {
-        folded.destroy()
-        return Err(error)
-    }
-    return Ok(folded)
+    try pg_uint(mut input, 1, 4)
+    let first = try pg_decode_hex(hmac_sha256_hex_bytes(password, ByteString.from_slice(input.as_slice())))
+    let mut current = try pg_bytes(32)
+    let mut folded = try pg_bytes(32)
+    try pg_fold_password(password, mut current, mut folded, first, iterations)
+    return Ok(move folded)
 }
 
-fn pg_fold_password(password: ByteString, current: ByteBuffer, folded: ByteBuffer, first: ByteString, iterations: i64) -> Result[void, PgError] {
+fn pg_fold_password(password: ByteString, mut current: Bytes, mut folded: Bytes, first: ByteString, iterations: i64) -> Result[void, PgError] {
     let mut j = 0
     while j < 32 {
         let byte = first.at(j) ?? { return Err(pg_scram_error()) }
-        try pg_put(current, byte)
-        try pg_put(folded, byte)
+        try pg_put(mut current, byte)
+        try pg_put(mut folded, byte)
         j += 1
     }
     let mut remaining = iterations - 1
     while remaining > 0 {
         let count = if remaining > 64 { 64 } else { remaining }
-        try pg_fold_rounds(password, current, folded, count)
+        try pg_fold_rounds(password, mut current, mut folded, count)
         remaining -= count
     }
     return Ok(void)
 }
 
-fn pg_fold_rounds(password: ByteString, current: ByteBuffer, folded: ByteBuffer, count: i64) -> Result[void, PgError] {
+fn pg_fold_rounds(password: ByteString, mut current: Bytes, mut folded: Bytes, count: i64) -> Result[void, PgError] {
     // std.crypto formats digests as strings. Retire that scratch after each
     // group of rounds and keep only the two 32-byte accumulators.
     let scratch = try pg_auth_scratch(PgAuthStep.Initial)
     defer scratch.arena.destroy()
     let ok = with (mem: scratch.arena) {
-        pg_fold_group(password, current, folded, count)
+        pg_fold_group(password, mut current, mut folded, count)
     }
     if !ok { return Err(pg_scram_error()) }
     return Ok(void)
 }
 
-fn pg_fold_group(password: ByteString, current: ByteBuffer, folded: ByteBuffer, count: i64) -> bool {
+fn pg_fold_group(password: ByteString, mut current: Bytes, mut folded: Bytes, count: i64) -> bool {
     let mut i = 0
     while i < count {
-        let next = pg_decode_hex(hmac_sha256_hex_bytes(password, ByteString.from_bytes(current))) catch { return false }
+        let next = pg_decode_hex(hmac_sha256_hex_bytes(password, ByteString.from_slice(current.as_slice()))) catch { return false }
         let mut j = 0
         while j < 32 {
             let byte = next.at(j) ?? { return false }
@@ -303,46 +293,44 @@ fn pg_fold_group(password: ByteString, current: ByteBuffer, folded: ByteBuffer, 
     return true
 }
 
-fn pg_scram_continue(wire: PgWire, body: ByteBuffer, start: PgScramStart, password: String) -> Result[String, PgError] {
-    let nonce = try pg_scram_field(body, 4)
-    let salt_field = try pg_scram_field(body, nonce.next)
-    let count = try pg_scram_field(body, salt_field.next)
+fn pg_scram_continue(wire: PgWire, mut body: Bytes, start: PgScramStart, password: String) -> Result[String, PgError] {
+    let nonce = try pg_scram_field(mut body, 4)
+    let salt_field = try pg_scram_field(mut body, nonce.next)
+    let count = try pg_scram_field(mut body, salt_field.next)
     if nonce.attribute != 114 || salt_field.attribute != 115 || count.attribute != 105 {
         return Err(pg_scram_error())
     }
     if !pg_matching_nonce(start.nonce, nonce.text) {
         return Err(pg_auth_error("server SCRAM nonce must extend the client nonce"))
     }
-    try pg_scram_extensions(body, count.next, pg_attr_bit(114) | pg_attr_bit(115) | pg_attr_bit(105))
+    try pg_scram_extensions(mut body, count.next, pg_attr_bit(114) | pg_attr_bit(115) | pg_attr_bit(105))
     let salt = try pg_base64(salt_field.text)
     if salt.len() == 0 || salt.len() > 1024 { return Err(pg_scram_error()) }
     let iterations = try pg_iterations(count.text)
-    let salted_bytes = try pg_salted_password(ByteString.from_str(password), salt, iterations)
-    defer salted_bytes.destroy()
-    let salted = ByteString.from_bytes(salted_bytes)
+    let mut salted_bytes = try pg_salted_password(ByteString.from_str(password), salt, iterations)
+    let salted = try pg_decode_hex(try pg_hex(mut salted_bytes))
     let client_key = try pg_decode_hex(hmac_sha256_hex_bytes(salted, ByteString.from_str("Client Key")))
     let stored = try pg_decode_hex(sha256_hex_bytes(client_key))
     let server_key = try pg_decode_hex(hmac_sha256_hex_bytes(salted, ByteString.from_str("Server Key")))
     let final_bare = "c=biws,r=" + nonce.text
-    let first = try pg_text(body, 4, body.len())
+    let first = try pg_text(mut body, 4, body.len())
     let transcript = ByteString.from_str(start.bare + "," + first + "," + final_bare)
     let client_sig = try pg_decode_hex(hmac_sha256_hex_bytes(stored, transcript))
     let server_sig = try pg_decode_hex(hmac_sha256_hex_bytes(server_key, transcript))
-    let proof = try pg_bytes(32)
-    defer proof.destroy()
+    let mut proof = try pg_bytes(32)
     let mut i = 0
     while i < 32 {
-        try pg_put(proof, (client_key.at(i) ?? 0) ^ (client_sig.at(i) ?? 0))
+        try pg_put(mut proof, (client_key.at(i) ?? 0) ^ (client_sig.at(i) ?? 0))
         i += 1
     }
-    let encoded = base64_encode_bytes(try pg_decode_hex(try pg_hex(proof)))
+    let encoded = base64_encode_bytes(try pg_decode_hex(try pg_hex(mut proof)))
     try pg_password(wire, final_bare + ",p=" + encoded, PgPasswordKind.SaslResponse)
     return Ok(base64_encode_bytes(server_sig))
 }
 
-fn pg_scram_verify(body: ByteBuffer, expected: String) -> Result[void, PgError] {
-    let field = try pg_scram_field(body, 4)
-    try pg_scram_extensions(body, field.next, pg_attr_bit(118) | pg_attr_bit(101))
+fn pg_scram_verify(mut body: Bytes, expected: String) -> Result[void, PgError] {
+    let field = try pg_scram_field(mut body, 4)
+    try pg_scram_extensions(mut body, field.next, pg_attr_bit(118) | pg_attr_bit(101))
     if field.attribute == 101 { return Err(pg_auth_error("server rejected SCRAM authentication")) }
     if field.attribute != 118 { return Err(pg_scram_error()) }
     if !ct_eq(field.text, expected) { return Err(pg_auth_error("SCRAM server signature mismatch")) }
@@ -358,9 +346,9 @@ enum PgAuthStep {
     Authenticated,
 }
 
-fn pg_auth(wire: PgWire, body: ByteBuffer, config: PgConfig, step: PgAuthStep) -> Result[PgAuthStep, PgError] {
+fn pg_auth(wire: PgWire, mut body: Bytes, config: PgConfig, step: PgAuthStep) -> Result[PgAuthStep, PgError] {
     if body.len() > 8192 { return Err(pg_limit()) }
-    let code = try pg_uint_at(body, 0, 4)
+    let code = try pg_uint_at(mut body, 0, 4)
     if code == 0 && body.len() == 4 {
         return match step {
             PgAuthStep.Initial => Ok(PgAuthStep.Authenticated),
@@ -380,17 +368,17 @@ fn pg_auth(wire: PgWire, body: ByteBuffer, config: PgConfig, step: PgAuthStep) -
                 if body.len() != 8 { return Err(pg_protocol("invalid MD5 challenge")) }
                 Err(pg_error(PgErrorKind.UnsupportedAuth, "PostgreSQL MD5 authentication is disabled"))
             },
-            10 => Ok(PgAuthStep.ScramStarted(try pg_scram_start(wire, body, config))),
+            10 => Ok(PgAuthStep.ScramStarted(try pg_scram_start(wire, mut body, config))),
             _ => Err(pg_error(PgErrorKind.UnsupportedAuth, "unsupported PostgreSQL authentication method")),
         },
         PgAuthStep.ScramStarted(start) => {
             if code != 11 { return Err(pg_auth_error("expected AuthenticationSASLContinue")) }
-            let signature = try pg_scram_continue(wire, body, start, config.password)
+            let signature = try pg_scram_continue(wire, mut body, start, config.password)
             Ok(PgAuthStep.ScramProofSent(signature))
         },
         PgAuthStep.ScramProofSent(expected) => {
             if code != 12 { return Err(pg_auth_error("expected AuthenticationSASLFinal")) }
-            try pg_scram_verify(body, expected)
+            try pg_scram_verify(mut body, expected)
             Ok(PgAuthStep.ScramVerified)
         },
         _ => Err(pg_auth_error("unexpected authentication message")),

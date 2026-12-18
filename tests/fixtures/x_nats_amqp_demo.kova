@@ -3,7 +3,8 @@
 import x.nats
 import x.amqp
 
-import std.bytes.{Bytes, ByteBuffer}
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
 import std.fmt.{fmt_i64}
 import std.io.{Reactor}
 import std.net.{TcpStream, NetErr, tcp_listen_loopback}
@@ -11,43 +12,42 @@ import std.sync.{Channel}
 import std.task.{TaskMgr, monotonic_now_ns}
 import std.text.{split_vec, repeat}
 import std.text.scan.{byte_len, starts_with, contains}
+import std.time.{Deadline, Duration}
 
 fn mq_require(ok: bool, label: String) -> void {
     if !ok { println(label) }
     assert_eq(if ok { 1 } else { 0 }, 1)
 }
 
-fn mq_bytes(text: String) -> ByteBuffer {
-    return Bytes.owned_from_str(text) catch { mq_require(false, "fixture allocation"); return mq_bytes("") }
+fn mq_bytes(text: String) -> Bytes {
+    return Bytes.from_str(text) catch { mq_require(false, "fixture allocation"); return mq_bytes("") }
 }
 
-fn mq_push(out: ByteBuffer, value: u8) -> void {
+fn mq_push(mut out: Bytes, value: u8) -> void {
     out.push_byte(value) catch { mq_require(false, "fixture append byte") }
 }
 
-fn mq_exact(stream: TcpStream, count: i64) -> Result[ByteBuffer, NetErr] {
-    let out = mq_bytes("")
-    mq_fill(stream, out, count) catch e { out.destroy(); return Err(e) }
+fn mq_exact(stream: TcpStream, count: i64) -> Result[Bytes, NetErr] {
+    let mut out = mq_bytes("")
+    try mq_fill(stream, mut out, count)
     return Ok(out)
 }
 
-fn mq_fill(stream: TcpStream, out: ByteBuffer, count: i64) -> Result[void, NetErr] {
+fn mq_fill(stream: TcpStream, mut out: Bytes, count: i64) -> Result[void, NetErr] {
     while out.len() < count {
         let size = if count - out.len() > 32768 { 32768 } else { count - out.len() }
-        let part = try stream.recv_owned_bytes(size)
-        defer part.destroy()
+        let part = try stream.recv_bytes(ByteSize.b(builtin.lossy_to[u64](size)))
         if part.is_empty() { return Err(NetErr.IoFailed) }
-        out.append_bytes(part) catch { return Err(NetErr.OutOfMemory) }
+        out.append_bytes(part.as_slice()) catch { return Err(NetErr.OutOfMemory) }
     }
     return Ok(void)
 }
 
-fn mq_send(stream: TcpStream, out: ByteBuffer) -> Result[void, NetErr] {
+fn mq_send(stream: TcpStream, mut out: Bytes) -> Result[void, NetErr] {
     let mut i = 0
     while i < out.len() {
-        let part = out.slice_owned(i, out.len()) catch { return Err(NetErr.OutOfMemory) }
-        defer part.destroy()
-        let count = try stream.send_bytes(part)
+        let mut part = out.slice_copy(i, out.len()) catch { return Err(NetErr.OutOfMemory) }
+        let count = try stream.send_bytes(mut part)
         if count <= 0 { return Err(NetErr.IoFailed) }
         i += count
     }
@@ -55,18 +55,16 @@ fn mq_send(stream: TcpStream, out: ByteBuffer) -> Result[void, NetErr] {
 }
 
 fn mq_text(stream: TcpStream, text: String) -> Result[void, NetErr] {
-    let out = mq_bytes(text)
-    defer out.destroy()
-    return mq_send(stream, out)
+    let mut out = mq_bytes(text)
+    return mq_send(stream, mut out)
 }
 
 fn mq_line(stream: TcpStream) -> Result[String, NetErr] {
-    let out = mq_bytes("")
-    defer out.destroy()
+    let mut out = mq_bytes("")
     while out.len() < 4096 {
-        try mq_fill(stream, out, out.len() + 1)
-        if out.at(out.len() - 1) == Some(builtin.truncate[u8](10)) {
-            mq_require(out.at(out.len() - 2) == Some(builtin.truncate[u8](13)), "mock received CRLF")
+        try mq_fill(stream, mut out, out.len() + 1)
+        if out.at(out.len() - 1) == Some(builtin.lossy_to[u8](10)) {
+            mq_require(out.at(out.len() - 2) == Some(builtin.lossy_to[u8](13)), "mock received CRLF")
             out.set_len(out.len() - 2)
             return Ok(out.to_str() catch { return Err(NetErr.IoFailed) })
         }
@@ -104,20 +102,18 @@ fn nats_mock_handshake(stream: TcpStream, mode: i64) -> Result[void, NetErr] {
 fn nats_mock_main(stream: TcpStream) -> Result[void, NetErr] {
     try mq_expect(stream, "SUB jobs.* workers 1")
     try mq_expect(stream, "PUB jobs.one response.subject 3")
-    let binary = try mq_exact(stream, 5)
-    defer binary.destroy()
-    mq_require(binary.at(0) == Some(builtin.truncate[u8](0)) && binary.at(1) == Some(builtin.truncate[u8](255)) &&
-        binary.at(2) == Some(builtin.truncate[u8](10)) && binary.at(3) == Some(builtin.truncate[u8](13)) && binary.at(4) == Some(builtin.truncate[u8](10)),
+    let mut binary = try mq_exact(stream, 5)
+    mq_require(binary.at(0) == Some(builtin.lossy_to[u8](0)) && binary.at(1) == Some(builtin.lossy_to[u8](255)) &&
+        binary.at(2) == Some(builtin.lossy_to[u8](10)) && binary.at(3) == Some(builtin.lossy_to[u8](13)) && binary.at(4) == Some(builtin.lossy_to[u8](10)),
         "NATS PUB binary bytes and terminator")
     try mq_text(stream, "+OK\r\nPING\r\nMSG jobs.one 1 response.subject 3\r\n")
-    try mq_send(stream, binary)
+    try mq_send(stream, mut binary)
     try mq_expect(stream, "PONG")
 
     let sub = try mq_line(stream)
     let fields = split_vec(sub, " ")
-    defer fields.destroy()
-    mq_require(fields.len() == 3 && fields.iter_get(0) == "SUB" && fields.iter_get(2) == "2", "NATS request SUB")
-    let inbox = fields.iter_get(1)
+    mq_require(fields.len() == 3 && fields.index_get(0) == "SUB" && fields.index_get(2) == "2", "NATS request SUB")
+    let inbox = fields.index_get(1)
     mq_require(starts_with(inbox, "_INBOX.") && byte_len(inbox) == 39, "NATS unique inbox")
     try mq_expect(stream, "UNSUB 2 1")
     try mq_expect(stream, "PUB ask " + inbox + " 3")
@@ -132,8 +128,7 @@ fn nats_mock_main(stream: TcpStream) -> Result[void, NetErr] {
     try mq_text(stream, "INFO {\"max_payload\":1}\r\nPONG\r\n")
     try mq_expect(stream, "PUB done 0")
     try mq_expect(stream, "")
-    let eof = try stream.recv_owned_bytes(1)
-    defer eof.destroy()
+    let eof = try stream.recv_bytes(ByteSize.b(1))
     mq_require(eof.is_empty(), "NATS client closed socket")
     return Ok(void)
 }
@@ -141,10 +136,9 @@ fn nats_mock_main(stream: TcpStream) -> Result[void, NetErr] {
 fn nats_mock(port: Channel) -> Result[void, NetErr] {
     let mut listener = try tcp_listen_loopback()
     defer listener.close()
-    port.send(listener.port) catch { return Err(NetErr.IoFailed) }
-    let modes = [0, 3, 4, 1, 2]
+    port.send(builtin.to[i64](listener.port)) catch { return Err(NetErr.IoFailed) }
     for i in 0..5 {
-        let mode = modes[i]
+        let mode = if i == 0 { 0 } else if i == 1 { 3 } else if i == 2 { 4 } else if i == 3 { 1 } else { 2 }
         let mut stream = try listener.accept()
         defer stream.close()
         try nats_mock_handshake(stream, mode)
@@ -167,33 +161,30 @@ fn nats_check(port: i64) -> Result[void, NatsError] {
     defer client.destroy()
     let sid = try client.subscribe("jobs.*", Some("workers"))
     mq_require(sid == 1, "first NATS SID")
-    let binary = mq_bytes("")
-    defer binary.destroy()
-    mq_push(binary, 0)
-    mq_push(binary, 255)
-    mq_push(binary, 10)
-    try client.publish_with_reply("jobs.one", "response.subject", binary)
+    let mut binary = mq_bytes("")
+    mq_push(mut binary, 0)
+    mq_push(mut binary, 255)
+    mq_push(mut binary, 10)
+    try client.publish_with_reply("jobs.one", "response.subject", mut binary)
     let incoming = try client.next_message()
-    defer incoming.destroy()
+    let incoming_no_headers = match incoming.headers { None => true, Some(_) => false }
     mq_require(incoming.subject == "jobs.one" && incoming.sid == 1 && incoming.reply_to == Some("response.subject") &&
-        incoming.headers == None && incoming.payload.eq(binary), "NATS incoming binary message")
-    let question = mq_bytes("why")
-    defer question.destroy()
-    let reply = try client.request("ask", question)
-    defer reply.destroy()
+        incoming_no_headers && incoming.payload.eq(binary.as_slice()), "NATS incoming binary message")
+    let mut question = mq_bytes("why")
+    let reply = try client.request("ask", mut question)
     let answer = mq_bytes("answer")
-    defer answer.destroy()
-    let header = reply.headers ?? { return Err(NatsError.Protocol("expected HMSG headers")) }
-    let header_text = header.to_str() catch e { return Err(NatsError.Bytes(e)) }
-    mq_require(reply.sid == 2 && starts_with(reply.subject, "_INBOX.") && reply.reply_to == None && reply.payload.eq(answer) &&
+    let header_text = match reply.headers {
+        Some(header) => header.to_str() catch e { return Err(NatsError.Bytes(e)) },
+        None => { return Err(NatsError.Protocol("expected HMSG headers")) },
+    }
+    mq_require(reply.sid == 2 && starts_with(reply.subject, "_INBOX.") && reply.reply_to == None && reply.payload.eq(answer.as_slice()) &&
         header_text == "NATS/1.0\r\nX-Mock: yes\r\n\r\n", "NATS request HMSG reply")
     let queued = try client.next_message()
-    defer queued.destroy()
     let queued_text = queued.payload.to_str() catch e { return Err(NatsError.Bytes(e)) }
     mq_require(queued.subject == "jobs.two" && queued_text == "first", "NATS preserves unrelated deliveries during request")
     try client.unsubscribe(sid, None)
     try client.flush()
-    match client.publish("oversize", binary) {
+    match client.publish("oversize", mut binary) {
         Ok(_) => { mq_require(false, "updated NATS max_payload was ignored") },
         Err(error) => {
             match error {
@@ -202,9 +193,8 @@ fn nats_check(port: i64) -> Result[void, NatsError] {
             }
         },
     }
-    let empty = mq_bytes("")
-    defer empty.destroy()
-    try client.publish("done", empty)
+    let mut empty = mq_bytes("")
+    try client.publish("done", mut empty)
     client.close()
     mq_require(!client.is_open(), "closed NATS client state")
     return Ok(void)
@@ -214,7 +204,7 @@ fn nats_bad_frames(port: i64) -> Result[void, NatsError] {
     let mut client = try NatsClient.connect("127.0.0.1", port, NatsConfig.create())
     defer client.destroy()
     match client.next_message() {
-        Ok(message) => { message.destroy(); mq_require(false, "malformed NATS payload accepted") },
+        Ok(_) => { mq_require(false, "malformed NATS payload accepted") },
         Err(error) => {
             match error {
                 NatsError.Protocol(_) => {},
@@ -226,7 +216,7 @@ fn nats_bad_frames(port: i64) -> Result[void, NatsError] {
     let mut config = NatsConfig.create()
     config.auth_token = Some("bad-token")
     match NatsClient.connect("127.0.0.1", port, config) {
-        Ok(client) => { let mut bad = client; bad.destroy(); mq_require(false, "NATS authorization error ignored") },
+        Ok(mut bad) => { bad.destroy(); mq_require(false, "NATS authorization error ignored") },
         Err(error) => {
             match error {
                 NatsError.Server(message) => { mq_require(message == "Authorization Violation", "NATS -ERR details") },
@@ -240,9 +230,8 @@ fn nats_bad_frames(port: i64) -> Result[void, NatsError] {
 fn nats_mock_request(stream: TcpStream, subject: String, sid: i64) -> Result[String, NetErr] {
     let sub = try mq_line(stream)
     let fields = split_vec(sub, " ")
-    defer fields.destroy()
-    mq_require(fields.len() == 3 && fields.iter_get(0) == "SUB" && fields.iter_get(2) == fmt_i64(sid), "NATS request SUB")
-    let inbox = fields.iter_get(1)
+    mq_require(fields.len() == 3 && fields.index_get(0) == "SUB" && fields.index_get(2) == fmt_i64(sid), "NATS request SUB")
+    let inbox = fields.index_get(1)
     mq_require(starts_with(inbox, "_INBOX.") && byte_len(inbox) == 39, "NATS request inbox")
     try mq_expect(stream, "UNSUB " + fmt_i64(sid) + " 1")
     try mq_expect(stream, "PUB " + subject + " " + inbox + " 3")
@@ -277,23 +266,23 @@ fn nats_mock_no_responders(stream: TcpStream) -> Result[void, NetErr] {
     try mq_text(stream, "PONG\r\n")
     try mq_expect(stream, "PUB done 0")
     try mq_expect(stream, "")
-    let eof = try stream.recv_owned_bytes(1)
-    defer eof.destroy()
+    let eof = try stream.recv_bytes(ByteSize.b(1))
     mq_require(eof.is_empty(), "NATS no-responders client closed cleanly")
     return Ok(void)
 }
 
 fn nats_mock_request_timeout(stream: TcpStream) -> Result[void, NetErr] {
     let _inbox = try nats_mock_request(stream, "slow", 1)
-    let eof = try stream.recv_owned_bytes(1)
-    defer eof.destroy()
+    let eof = try stream.recv_bytes(ByteSize.b(1))
     mq_require(eof.is_empty(), "NATS timed-out request closed the connection")
     return Ok(void)
 }
 
-fn nats_check_503(message: NatsMessage, sid: i64, body: String) -> Result[void, NatsError] {
-    let headers = message.headers ?? { return Err(NatsError.Protocol("expected 503 headers")) }
-    let header_text = headers.to_str() catch e { return Err(NatsError.Bytes(e)) }
+fn nats_check_503(move message: NatsMessage, sid: i64, body: String) -> Result[void, NatsError] {
+    let header_text = match message.headers {
+        Some(headers) => headers.to_str() catch e { return Err(NatsError.Bytes(e)) },
+        None => { return Err(NatsError.Protocol("expected 503 headers")) },
+    }
     let payload_text = message.payload.to_str() catch e { return Err(NatsError.Bytes(e)) }
     mq_require(message.sid == sid && header_text == "NATS/1.0 503\r\n\r\n" && payload_text == body,
         "NATS preserves subscription status and payload")
@@ -303,18 +292,16 @@ fn nats_check_503(message: NatsMessage, sid: i64, body: String) -> Result[void, 
 fn nats_no_responders(port: i64) -> Result[void, NatsError] {
     let mut client = try NatsClient.connect("127.0.0.1", port, NatsConfig.create())
     defer client.destroy()
-    let payload = mq_bytes("why")
-    defer payload.destroy()
+    let mut payload = mq_bytes("why")
     let sid = try client.subscribe("manual.inbox", None)
     for i in 0..2 {
-        try client.publish_with_reply("missing", "manual.inbox", payload)
+        try client.publish_with_reply("missing", "manual.inbox", mut payload)
         if i == 1 { try client.flush() }
         let message = try client.next_message()
-        defer message.destroy()
-        try nats_check_503(message, sid, "")
+        try nats_check_503(move message, sid, "")
     }
-    match client.request("missing", payload) {
-        Ok(message) => { message.destroy(); mq_require(false, "NATS 503 returned a reply") },
+    match client.request("missing", mut payload) {
+        Ok(_) => { mq_require(false, "NATS 503 returned a reply") },
         Err(error) => {
             match error {
                 NatsError.NoResponders => {},
@@ -324,15 +311,12 @@ fn nats_no_responders(port: i64) -> Result[void, NatsError] {
     }
     mq_require(client.is_open(), "NATS no responders preserved the connection")
     let queued = try client.next_message()
-    defer queued.destroy()
-    try nats_check_503(queued, sid, "")
-    let status = try client.request("status", payload)
-    defer status.destroy()
-    try nats_check_503(status, 3, "details")
+    try nats_check_503(move queued, sid, "")
+    let status = try client.request("status", mut payload)
+    try nats_check_503(move status, 3, "details")
     try client.flush()
-    let empty = mq_bytes("")
-    defer empty.destroy()
-    try client.publish("done", empty)
+    let mut empty = mq_bytes("")
+    try client.publish("done", mut empty)
     client.close()
     return Ok(void)
 }
@@ -342,10 +326,9 @@ fn nats_request_timeout(port: i64) -> Result[void, NatsError] {
     config.request_timeout_ms = 100
     let mut client = try NatsClient.connect("127.0.0.1", port, config)
     defer client.destroy()
-    let payload = mq_bytes("why")
-    defer payload.destroy()
-    match client.request("slow", payload) {
-        Ok(message) => { message.destroy(); mq_require(false, "NATS timed-out request returned a reply") },
+    let mut payload = mq_bytes("why")
+    match client.request("slow", mut payload) {
+        Ok(_) => { mq_require(false, "NATS timed-out request returned a reply") },
         Err(error) => {
             match error {
                 NatsError.RequestTimeout => {},
@@ -357,19 +340,12 @@ fn nats_request_timeout(port: i64) -> Result[void, NatsError] {
     return Ok(void)
 }
 
-fn keel_vthread_entry(entry: i64, arg: i64) -> void {
-    let port = Channel.from_task_arg(arg) ?? { mq_require(false, "broker mock channel"); return }
-    if entry == 1 { nats_mock(port) catch { mq_require(false, "NATS mock I/O") } }
-    else if entry == 2 { amqp_mock(port) catch { mq_require(false, "AMQP mock I/O") } }
-    else { mq_require(false, "unknown broker mock entry") }
-}
-
 fn main() -> i64 {
     let port = Channel.create(1)
     defer port.destroy()
     let manager = TaskMgr.isolated(1, 2)
     defer manager.destroy()
-    manager.spawn(1, port.task_arg()) catch { mq_require(false, "start NATS mock") }
+    manager.spawn(move || { nats_mock(port) catch { mq_require(false, "NATS mock I/O") } }) catch { mq_require(false, "start NATS mock") }
     let ready = port.recv() catch { mq_require(false, "receive NATS mock port"); 0 }
     nats_check(ready) catch error {
         match error {
@@ -383,9 +359,9 @@ fn main() -> i64 {
     nats_no_responders(ready) catch { mq_require(false, "NATS no-responders fixture") }
     nats_request_timeout(ready) catch { mq_require(false, "NATS request-timeout fixture") }
     nats_bad_frames(ready) catch { mq_require(false, "NATS negative fixtures") }
-    mq_require(manager.join(monotonic_now_ns() + 5000000000) && manager.completed() == 1, "join NATS mock")
+    mq_require(manager.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)) && manager.completed() == 1, "join NATS mock")
     println("x.nats PASS")
-    manager.spawn(2, port.task_arg()) catch { mq_require(false, "start AMQP mock") }
+    manager.spawn(move || { amqp_mock(port) catch { mq_require(false, "AMQP mock I/O") } }) catch { mq_require(false, "start AMQP mock") }
     let amqp_port = port.recv() catch { mq_require(false, "receive AMQP mock port"); 0 }
     amqp_check(amqp_port) catch error {
         match error {
@@ -411,242 +387,209 @@ fn main() -> i64 {
     amqp_pending_channel_errors(amqp_port, 0, true) catch { mq_require(false, "AMQP zero pending channel error budget") }
     amqp_pending_channel_errors(amqp_port, channel_error_bytes, true) catch { mq_require(false, "AMQP combined pending channel error budget") }
     amqp_pending_channel_errors(amqp_port, channel_error_bytes, false) catch { mq_require(false, "AMQP reuses pending channel error budget") }
-    mq_require(manager.join(monotonic_now_ns() + 5000000000) && manager.completed() == 2, "join AMQP mock")
+    mq_require(manager.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)) && manager.completed() == 2, "join AMQP mock")
     println("x.amqp PASS")
     return 0
 }
 
-fn mq_number(out: ByteBuffer, value: u64, width: i64) -> void {
+fn mq_number(mut out: Bytes, value: u64, width: i64) -> void {
     let mut i = width
     while i > 0 {
         i -= 1
-        mq_push(out, builtin.truncate[u8](value >> (builtin.bitcast[u64](i * 8))))
+        mq_push(mut out, builtin.lossy_to[u8](value >> (builtin.bitcast[u64](i * 8))))
     }
 }
 
-fn mq_word(data: ByteBuffer, first: i64, width: i64) -> u64 {
+fn mq_word(data: []u8, first: i64, width: i64) -> u64 {
     mq_require(first + width <= data.len(), "truncated mock number")
     let mut value: u64 = 0
-    for i in first..(first + width) { value = (value << 8) | ((data.at(i) ?? 0) as u64) }
+    for i in first..(first + width) { value = (value << 8) | builtin.to[u64](data[i]) }
     return value
 }
 
-fn mq_append(out: ByteBuffer, text: String) -> void {
+fn mq_append(mut out: Bytes, text: String) -> void {
     out.append_str(text) catch { mq_require(false, "fixture append text") }
 }
 
-fn mq_amqp_string(out: ByteBuffer, text: String, width: i64) -> void {
-    mq_number(out, builtin.bitcast[u64](byte_len(text)), width)
-    mq_append(out, text)
+fn mq_amqp_string(mut out: Bytes, text: String, width: i64) -> void {
+    mq_number(mut out, builtin.bitcast[u64](byte_len(text)), width)
+    mq_append(mut out, text)
 }
 
-fn mq_amqp_method(class_id: u64, method: u64) -> ByteBuffer {
-    let out = mq_bytes("")
-    mq_number(out, class_id, 2)
-    mq_number(out, method, 2)
+fn mq_amqp_method(class_id: u64, method: u64) -> Bytes {
+    let mut out = mq_bytes("")
+    mq_number(mut out, class_id, 2)
+    mq_number(mut out, method, 2)
     return out
 }
 
-fn mq_frame(stream: TcpStream, kind: u64, channel: u64, payload: ByteBuffer) -> Result[void, NetErr] {
-    let head = mq_bytes("")
-    defer head.destroy()
-    mq_number(head, kind, 1)
-    mq_number(head, channel, 2)
-    mq_number(head, builtin.bitcast[u64](payload.len()), 4)
-    try mq_send(stream, head)
-    try mq_send(stream, payload)
-    let end = mq_bytes("")
-    defer end.destroy()
-    mq_push(end, 206)
-    return mq_send(stream, end)
+fn mq_frame(stream: TcpStream, kind: u64, channel: u64, mut payload: Bytes) -> Result[void, NetErr] {
+    let mut head = mq_bytes("")
+    mq_number(mut head, kind, 1)
+    mq_number(mut head, channel, 2)
+    mq_number(mut head, builtin.bitcast[u64](payload.len()), 4)
+    try mq_send(stream, mut head)
+    try mq_send(stream, mut payload)
+    let mut end = mq_bytes("")
+    mq_push(mut end, 206)
+    return mq_send(stream, mut end)
 }
 
-fn mq_read_frame(stream: TcpStream, kind: u64, channel: u64) -> Result[ByteBuffer, NetErr] {
+fn mq_read_frame(stream: TcpStream, kind: u64, channel: u64) -> Result[Bytes, NetErr] {
     let head = try mq_exact(stream, 7)
-    defer head.destroy()
-    mq_require(mq_word(head, 0, 1) == kind && mq_word(head, 1, 2) == channel, "AMQP frame kind and channel")
-    let size = mq_word(head, 3, 4)
+    mq_require(mq_word(head.as_slice(), 0, 1) == kind && mq_word(head.as_slice(), 1, 2) == channel, "AMQP frame kind and channel")
+    let size = mq_word(head.as_slice(), 3, 4)
     mq_require(size <= 4088, "negotiated AMQP frame_max includes framing")
-    let data = try mq_exact(stream, (builtin.bitcast[i64](size)) + 1)
-    mq_require(data.at(builtin.bitcast[i64](size)) == Some(builtin.truncate[u8](206)), "AMQP frame terminator")
+    let mut data = try mq_exact(stream, (builtin.bitcast[i64](size)) + 1)
+    mq_require(data.at(builtin.bitcast[i64](size)) == Some(builtin.lossy_to[u8](206)), "AMQP frame terminator")
     data.set_len(builtin.bitcast[i64](size))
     return Ok(data)
 }
 
-fn mq_amqp_expect(stream: TcpStream, channel: u64, class_id: u64, method: u64) -> Result[ByteBuffer, NetErr] {
+fn mq_amqp_expect(stream: TcpStream, channel: u64, class_id: u64, method: u64) -> Result[Bytes, NetErr] {
     let data = try mq_read_frame(stream, 1, channel)
-    mq_require(mq_word(data, 0, 2) == class_id && mq_word(data, 2, 2) == method,
+    mq_require(mq_word(data.as_slice(), 0, 2) == class_id && mq_word(data.as_slice(), 2, 2) == method,
         "unexpected AMQP method " + fmt_i64(builtin.bitcast[i64](class_id)) + "/" + fmt_i64(builtin.bitcast[i64](method)))
     return Ok(data)
 }
 
 fn amqp_mock_handshake(stream: TcpStream, heartbeat: u64) -> Result[bool, NetErr] {
     let protocol = try mq_exact(stream, 8)
-    defer protocol.destroy()
-    mq_require(mq_word(protocol, 0, 8) == 0x414d515000000901, "AMQP protocol header")
-    let start = mq_amqp_method(10, 10)
-    defer start.destroy()
-    mq_number(start, 9, 2)
-    mq_number(start, 0, 4)
-    mq_amqp_string(start, "PLAIN EXTERNAL", 4)
-    mq_amqp_string(start, "en_US", 4)
-    try mq_frame(stream, 1, 0, start)
+    mq_require(mq_word(protocol.as_slice(), 0, 8) == 0x414d515000000901, "AMQP protocol header")
+    let mut start = mq_amqp_method(10, 10)
+    mq_number(mut start, 9, 2)
+    mq_number(mut start, 0, 4)
+    mq_amqp_string(mut start, "PLAIN EXTERNAL", 4)
+    mq_amqp_string(mut start, "en_US", 4)
+    try mq_frame(stream, 1, 0, mut start)
     let start_ok = try mq_amqp_expect(stream, 0, 10, 11)
-    defer start_ok.destroy()
-    let properties_end = 8 + builtin.bitcast[i64](mq_word(start_ok, 4, 4))
+    let properties_end = 8 + builtin.bitcast[i64](mq_word(start_ok.as_slice(), 4, 4))
     mq_require(properties_end <= start_ok.len(), "AMQP Start-Ok client properties length")
-    let properties = start_ok.slice_owned(4, properties_end) catch { return Err(NetErr.IoFailed) }
-    defer properties.destroy()
-    let expected_properties = mq_bytes("")
-    defer expected_properties.destroy()
-    mq_number(expected_properties, 43, 4)
-    mq_amqp_string(expected_properties, "capabilities", 1)
-    mq_push(expected_properties, 70)
-    mq_number(expected_properties, 25, 4)
-    mq_amqp_string(expected_properties, "consumer_cancel_notify", 1)
-    mq_push(expected_properties, 116)
-    mq_push(expected_properties, 1)
-    let cancel_notify = properties.eq(expected_properties)
+    let properties = start_ok.slice_copy(4, properties_end) catch { return Err(NetErr.IoFailed) }
+    let mut expected_properties = mq_bytes("")
+    mq_number(mut expected_properties, 43, 4)
+    mq_amqp_string(mut expected_properties, "capabilities", 1)
+    mq_push(mut expected_properties, 70)
+    mq_number(mut expected_properties, 25, 4)
+    mq_amqp_string(mut expected_properties, "consumer_cancel_notify", 1)
+    mq_push(mut expected_properties, 116)
+    mq_push(mut expected_properties, 1)
+    let cancel_notify = properties.eq(expected_properties.as_slice())
     mq_require(cancel_notify, "AMQP Start-Ok advertised consumer_cancel_notify")
 
-    let sasl = start_ok.slice_owned(properties_end, start_ok.len()) catch { return Err(NetErr.IoFailed) }
-    defer sasl.destroy()
-    let expected = mq_bytes("")
-    defer expected.destroy()
-    mq_amqp_string(expected, "PLAIN", 1)
-    mq_number(expected, 10, 4)
-    mq_push(expected, 0)
-    mq_append(expected, "alice")
-    mq_push(expected, 0)
-    mq_append(expected, "pwd")
-    mq_amqp_string(expected, "en_US", 1)
-    mq_require(expected.eq(sasl), "AMQP Start-Ok PLAIN SASL bytes and locale")
+    let sasl = start_ok.slice_copy(properties_end, start_ok.len()) catch { return Err(NetErr.IoFailed) }
+    let mut expected = mq_bytes("")
+    mq_amqp_string(mut expected, "PLAIN", 1)
+    mq_number(mut expected, 10, 4)
+    mq_push(mut expected, 0)
+    mq_append(mut expected, "alice")
+    mq_push(mut expected, 0)
+    mq_append(mut expected, "pwd")
+    mq_amqp_string(mut expected, "en_US", 1)
+    mq_require(expected.eq(sasl.as_slice()), "AMQP Start-Ok PLAIN SASL bytes and locale")
 
-    let tune = mq_amqp_method(10, 30)
-    defer tune.destroy()
-    mq_number(tune, 7, 2)
-    mq_number(tune, 4096, 4)
-    mq_number(tune, heartbeat, 2)
-    try mq_frame(stream, 1, 0, tune)
+    let mut tune = mq_amqp_method(10, 30)
+    mq_number(mut tune, 7, 2)
+    mq_number(mut tune, 4096, 4)
+    mq_number(mut tune, heartbeat, 2)
+    try mq_frame(stream, 1, 0, mut tune)
     let tune_ok = try mq_amqp_expect(stream, 0, 10, 31)
-    defer tune_ok.destroy()
-    mq_require(tune_ok.len() == 12 && mq_word(tune_ok, 4, 2) == 7 && mq_word(tune_ok, 6, 4) == 4096 &&
-        mq_word(tune_ok, 10, 2) == heartbeat, "AMQP Tune-Ok limits")
+    mq_require(tune_ok.len() == 12 && mq_word(tune_ok.as_slice(), 4, 2) == 7 && mq_word(tune_ok.as_slice(), 6, 4) == 4096 &&
+        mq_word(tune_ok.as_slice(), 10, 2) == heartbeat, "AMQP Tune-Ok limits")
     let opened = try mq_amqp_expect(stream, 0, 10, 40)
-    defer opened.destroy()
-    let vhost = mq_amqp_method(10, 40)
-    defer vhost.destroy()
-    mq_amqp_string(vhost, "/fixture", 1)
-    mq_number(vhost, 0, 2)
-    mq_require(vhost.eq(opened), "AMQP Connection.Open vhost")
-    let open_ok = mq_amqp_method(10, 41)
-    defer open_ok.destroy()
-    mq_number(open_ok, 0, 1)
-    try mq_frame(stream, 1, 0, open_ok)
+    let mut vhost = mq_amqp_method(10, 40)
+    mq_amqp_string(mut vhost, "/fixture", 1)
+    mq_number(mut vhost, 0, 2)
+    mq_require(vhost.eq(opened.as_slice()), "AMQP Connection.Open vhost")
+    let mut open_ok = mq_amqp_method(10, 41)
+    mq_number(mut open_ok, 0, 1)
+    try mq_frame(stream, 1, 0, mut open_ok)
     return Ok(cancel_notify)
 }
 
 fn amqp_mock_reject_start_ok(stream: TcpStream) -> Result[void, NetErr] {
     let protocol = try mq_exact(stream, 8)
-    defer protocol.destroy()
-    mq_require(mq_word(protocol, 0, 8) == 0x414d515000000901, "AMQP protocol header")
-    let start = mq_amqp_method(10, 10)
-    defer start.destroy()
-    mq_number(start, 9, 2)
-    mq_number(start, 0, 4)
-    mq_amqp_string(start, "PLAIN", 4)
-    mq_amqp_string(start, "en_US", 4)
-    try mq_frame(stream, 1, 0, start)
-    let eof = try stream.recv_owned_bytes(1)
-    defer eof.destroy()
+    mq_require(mq_word(protocol.as_slice(), 0, 8) == 0x414d515000000901, "AMQP protocol header")
+    let mut start = mq_amqp_method(10, 10)
+    mq_number(mut start, 9, 2)
+    mq_number(mut start, 0, 4)
+    mq_amqp_string(mut start, "PLAIN", 4)
+    mq_amqp_string(mut start, "en_US", 4)
+    try mq_frame(stream, 1, 0, mut start)
+    let eof = try stream.recv_bytes(ByteSize.b(1))
     mq_require(eof.is_empty(), "AMQP oversized Start-Ok rejected before send")
     return Ok(void)
 }
 
 fn amqp_mock_close(stream: TcpStream) -> Result[void, NetErr] {
     let ended = try mq_amqp_expect(stream, 0, 10, 50)
-    defer ended.destroy()
-    mq_require(ended.len() == 11 && mq_word(ended, 4, 2) == 200 && mq_word(ended, 6, 5) == 0,
+    mq_require(ended.len() == 11 && mq_word(ended.as_slice(), 4, 2) == 200 && mq_word(ended.as_slice(), 6, 5) == 0,
         "AMQP Connection.Close success fields")
-    let reply = mq_amqp_method(10, 51)
-    defer reply.destroy()
-    try mq_frame(stream, 1, 0, reply)
-    let eof = try stream.recv_owned_bytes(1)
-    defer eof.destroy()
+    let mut reply = mq_amqp_method(10, 51)
+    try mq_frame(stream, 1, 0, mut reply)
+    let eof = try stream.recv_bytes(ByteSize.b(1))
     mq_require(eof.is_empty(), "AMQP client closed socket")
     return Ok(void)
 }
 
 fn amqp_mock_open_channel(stream: TcpStream, channel: u64) -> Result[void, NetErr] {
     let open = try mq_amqp_expect(stream, channel, 20, 10)
-    defer open.destroy()
-    mq_require(open.len() == 5 && mq_word(open, 4, 1) == 0, "AMQP Channel.Open reserved field")
-    let reply = mq_amqp_method(20, 11)
-    defer reply.destroy()
-    mq_number(reply, 0, 4)
-    return mq_frame(stream, 1, channel, reply)
+    mq_require(open.len() == 5 && mq_word(open.as_slice(), 4, 1) == 0, "AMQP Channel.Open reserved field")
+    let mut reply = mq_amqp_method(20, 11)
+    mq_number(mut reply, 0, 4)
+    return mq_frame(stream, 1, channel, mut reply)
 }
 
 fn amqp_mock_channel_close(stream: TcpStream, channel: u64) -> Result[void, NetErr] {
     let close = try mq_amqp_expect(stream, channel, 20, 40)
-    defer close.destroy()
-    mq_require(close.len() == 11 && mq_word(close, 4, 2) == 200 && mq_word(close, 6, 5) == 0,
+    mq_require(close.len() == 11 && mq_word(close.as_slice(), 4, 2) == 200 && mq_word(close.as_slice(), 6, 5) == 0,
         "AMQP Channel.Close fields")
-    let reply = mq_amqp_method(20, 41)
-    defer reply.destroy()
-    return mq_frame(stream, 1, channel, reply)
+    let mut reply = mq_amqp_method(20, 41)
+    return mq_frame(stream, 1, channel, mut reply)
 }
 
 fn amqp_mock_declare(stream: TcpStream, queue: String, flags: u64) -> Result[void, NetErr] {
     let declare = try mq_amqp_expect(stream, 1, 50, 10)
-    defer declare.destroy()
-    let expected = mq_amqp_method(50, 10)
-    defer expected.destroy()
-    mq_number(expected, 0, 2)
-    mq_amqp_string(expected, queue, 1)
-    mq_number(expected, flags, 1)
-    mq_number(expected, 0, 4)
-    mq_require(expected.eq(declare), "AMQP Queue.Declare flags and arguments")
+    let mut expected = mq_amqp_method(50, 10)
+    mq_number(mut expected, 0, 2)
+    mq_amqp_string(mut expected, queue, 1)
+    mq_number(mut expected, flags, 1)
+    mq_number(mut expected, 0, 4)
+    mq_require(expected.eq(declare.as_slice()), "AMQP Queue.Declare flags and arguments")
     return Ok(void)
 }
 
 fn amqp_mock_declared(stream: TcpStream) -> Result[void, NetErr] {
-    let declare_ok = mq_amqp_method(50, 11)
-    defer declare_ok.destroy()
-    mq_amqp_string(declare_ok, "work", 1)
-    mq_number(declare_ok, 12, 4)
-    mq_number(declare_ok, 2, 4)
-    return mq_frame(stream, 1, 1, declare_ok)
+    let mut declare_ok = mq_amqp_method(50, 11)
+    mq_amqp_string(mut declare_ok, "work", 1)
+    mq_number(mut declare_ok, 12, 4)
+    mq_number(mut declare_ok, 2, 4)
+    return mq_frame(stream, 1, 1, mut declare_ok)
 }
 
 fn amqp_mock_publish(stream: TcpStream) -> Result[void, NetErr] {
     let publish = try mq_amqp_expect(stream, 1, 60, 40)
-    defer publish.destroy()
-    let expected = mq_amqp_method(60, 40)
-    defer expected.destroy()
-    mq_number(expected, 0, 2)
-    mq_amqp_string(expected, "events", 1)
-    mq_amqp_string(expected, "work", 1)
-    mq_number(expected, 0, 1)
-    mq_require(expected.eq(publish), "AMQP Basic.Publish exchange and routing key")
+    let mut expected = mq_amqp_method(60, 40)
+    mq_number(mut expected, 0, 2)
+    mq_amqp_string(mut expected, "events", 1)
+    mq_amqp_string(mut expected, "work", 1)
+    mq_number(mut expected, 0, 1)
+    mq_require(expected.eq(publish.as_slice()), "AMQP Basic.Publish exchange and routing key")
 
     let header = try mq_read_frame(stream, 2, 1)
-    defer header.destroy()
-    let header_expected = mq_bytes("")
-    defer header_expected.destroy()
-    mq_number(header_expected, 60, 2)
-    mq_number(header_expected, 0, 2)
-    mq_number(header_expected, 10000, 8)
-    mq_number(header_expected, 32768, 2)
-    mq_amqp_string(header_expected, "application/octet-stream", 1)
-    mq_require(header.eq(header_expected), "AMQP published content header")
+    let mut header_expected = mq_bytes("")
+    mq_number(mut header_expected, 60, 2)
+    mq_number(mut header_expected, 0, 2)
+    mq_number(mut header_expected, 10000, 8)
+    mq_number(mut header_expected, 32768, 2)
+    mq_amqp_string(mut header_expected, "application/octet-stream", 1)
+    mq_require(header.eq(header_expected.as_slice()), "AMQP published content header")
 
-    let sizes = [4088, 4088, 1824]
     let mut offset = 0
     for frame_index in 0..3 {
+        let expected_size = if frame_index == 2 { 1824 } else { 4088 }
         let part = try mq_read_frame(stream, 3, 1)
-        defer part.destroy()
-        mq_require(part.len() == sizes[frame_index], "AMQP multifragment publish lengths")
+        mq_require(part.len() == expected_size, "AMQP multifragment publish lengths")
         for i in 0..part.len() {
             mq_require(part.at(i) == Some(amqp_pattern(offset + i)), "AMQP publish binary byte")
         }
@@ -655,93 +598,83 @@ fn amqp_mock_publish(stream: TcpStream) -> Result[void, NetErr] {
     return Ok(void)
 }
 
-fn amqp_pattern(i: i64) -> u8 { return builtin.truncate[u8]((i * 31 + 7) % 256) }
+fn amqp_pattern(i: i64) -> u8 { return builtin.lossy_to[u8]((i * 31 + 7) % 256) }
 
 fn amqp_mock_consume(stream: TcpStream, channel: u64, tag: String, flags: u64) -> Result[void, NetErr] {
     let query = try mq_amqp_expect(stream, channel, 60, 20)
-    defer query.destroy()
-    let expected = mq_amqp_method(60, 20)
-    defer expected.destroy()
-    mq_number(expected, 0, 2)
-    mq_amqp_string(expected, "work", 1)
-    mq_amqp_string(expected, tag, 1)
-    mq_number(expected, flags, 1)
-    mq_number(expected, 0, 4)
-    mq_require(query.eq(expected), "AMQP Basic.Consume fields")
+    let mut expected = mq_amqp_method(60, 20)
+    mq_number(mut expected, 0, 2)
+    mq_amqp_string(mut expected, "work", 1)
+    mq_amqp_string(mut expected, tag, 1)
+    mq_number(mut expected, flags, 1)
+    mq_number(mut expected, 0, 4)
+    mq_require(query.eq(expected.as_slice()), "AMQP Basic.Consume fields")
     return Ok(void)
 }
 
 fn amqp_mock_consumed(stream: TcpStream, channel: u64, tag: String) -> Result[void, NetErr] {
-    let reply = mq_amqp_method(60, 21)
-    defer reply.destroy()
-    mq_amqp_string(reply, tag, 1)
-    return mq_frame(stream, 1, channel, reply)
+    let mut reply = mq_amqp_method(60, 21)
+    mq_amqp_string(mut reply, tag, 1)
+    return mq_frame(stream, 1, channel, mut reply)
 }
 
 fn amqp_mock_deliver(stream: TcpStream, channel: u64, name: String, tag: u64, redelivered: bool,
     size: u64, content_type: String) -> Result[void, NetErr] {
-    let delivery = mq_amqp_method(60, 60)
-    defer delivery.destroy()
-    mq_amqp_string(delivery, name, 1)
-    mq_number(delivery, tag, 8)
-    mq_number(delivery, if redelivered { 1 } else { 0 }, 1)
-    mq_amqp_string(delivery, "events", 1)
-    mq_amqp_string(delivery, "work", 1)
-    try mq_frame(stream, 1, channel, delivery)
-    let header = mq_bytes("")
-    defer header.destroy()
-    mq_number(header, 60, 2)
-    mq_number(header, 0, 2)
-    mq_number(header, size, 8)
-    mq_number(header, if content_type == "" { 0 } else { 0xb040 }, 2)
+    let mut delivery = mq_amqp_method(60, 60)
+    mq_amqp_string(mut delivery, name, 1)
+    mq_number(mut delivery, tag, 8)
+    mq_number(mut delivery, if redelivered { 1 } else { 0 }, 1)
+    mq_amqp_string(mut delivery, "events", 1)
+    mq_amqp_string(mut delivery, "work", 1)
+    try mq_frame(stream, 1, channel, mut delivery)
+    let mut header = mq_bytes("")
+    mq_number(mut header, 60, 2)
+    mq_number(mut header, 0, 2)
+    mq_number(mut header, size, 8)
+    mq_number(mut header, if content_type == "" { 0 } else { 0xb040 }, 2)
     if content_type != "" {
-        mq_amqp_string(header, content_type, 1)
-        mq_number(header, 0, 4)
-        mq_number(header, 2, 1)
-        mq_number(header, 1234567, 8)
+        mq_amqp_string(mut header, content_type, 1)
+        mq_number(mut header, 0, 4)
+        mq_number(mut header, 2, 1)
+        mq_number(mut header, 1234567, 8)
     }
-    return mq_frame(stream, 2, channel, header)
+    return mq_frame(stream, 2, channel, mut header)
 }
 
 fn amqp_mock_body(stream: TcpStream, channel: u64, first: i64, last: i64) -> Result[void, NetErr] {
-    let body = mq_bytes("")
-    defer body.destroy()
-    for i in first..last { mq_push(body, amqp_pattern(i)) }
-    return mq_frame(stream, 3, channel, body)
+    let mut body = mq_bytes("")
+    for i in first..last { mq_push(mut body, amqp_pattern(i)) }
+    return mq_frame(stream, 3, channel, mut body)
 }
 
 fn amqp_mock_ack(stream: TcpStream, method: u64, tag: u64, flags: u64) -> Result[void, NetErr] {
     let ack = try mq_amqp_expect(stream, 1, 60, method)
-    defer ack.destroy()
-    mq_require(ack.len() == 13 && mq_word(ack, 4, 8) == tag && mq_word(ack, 12, 1) == flags,
+    mq_require(ack.len() == 13 && mq_word(ack.as_slice(), 4, 8) == tag && mq_word(ack.as_slice(), 12, 1) == flags,
         "AMQP acknowledgement tag and flags")
     return Ok(void)
 }
 
 fn amqp_mock_broker_close(stream: TcpStream, channel: u64, code: u64, reason: String) -> Result[void, NetErr] {
     let class_id: u64 = if channel == 0 { 10 } else { 20 }
-    let close = mq_amqp_method(class_id, if channel == 0 { 50 } else { 40 })
-    defer close.destroy()
-    mq_number(close, code, 2)
-    mq_amqp_string(close, reason, 1)
-    mq_number(close, 60, 2)
-    mq_number(close, 40, 2)
-    return mq_frame(stream, 1, channel, close)
+    let mut close = mq_amqp_method(class_id, if channel == 0 { 50 } else { 40 })
+    mq_number(mut close, code, 2)
+    mq_amqp_string(mut close, reason, 1)
+    mq_number(mut close, 60, 2)
+    mq_number(mut close, 40, 2)
+    return mq_frame(stream, 1, channel, mut close)
 }
 
 fn amqp_mock_deferred_channel_close(stream: TcpStream, channel: u64, reason: String) -> Result[void, NetErr] {
     try amqp_mock_broker_close(stream, channel, 404, reason)
     let confirmed = try mq_amqp_expect(stream, channel, 20, 41)
-    defer confirmed.destroy()
     mq_require(confirmed.len() == 4, "AMQP broker Channel.Close acknowledged")
     return Ok(void)
 }
 
 fn amqp_mock_events(stream: TcpStream) -> Result[void, NetErr] {
-    let heartbeat = try mq_read_frame(stream, 8, 0)
-    defer heartbeat.destroy()
+    let mut heartbeat = try mq_read_frame(stream, 8, 0)
     mq_require(heartbeat.is_empty(), "AMQP heartbeat frame payload")
-    try mq_frame(stream, 8, 0, heartbeat)
+    try mq_frame(stream, 8, 0, mut heartbeat)
     try amqp_mock_open_channel(stream, 1)
     try amqp_mock_open_channel(stream, 3)
     try amqp_mock_declare(stream, "work", 12)
@@ -756,7 +689,7 @@ fn amqp_mock_events(stream: TcpStream) -> Result[void, NetErr] {
     try amqp_mock_body(stream, 1, 0, 4000)
     try amqp_mock_consumed(stream, 3, "auto")
     try amqp_mock_deliver(stream, 3, "auto", 87, false, 0, "")
-    try mq_frame(stream, 8, 0, heartbeat)
+    try mq_frame(stream, 8, 0, mut heartbeat)
     try amqp_mock_body(stream, 1, 4000, 5000)
     try amqp_mock_ack(stream, 80, big_tag, 0)
     try amqp_mock_deliver(stream, 1, "worker", big_tag + 1, false, 0, "")
@@ -772,17 +705,14 @@ fn amqp_mock_events(stream: TcpStream) -> Result[void, NetErr] {
 }
 
 fn amqp_mock_notify_cancel(stream: TcpStream, channel: u64) -> Result[void, NetErr] {
-    let cancel = mq_amqp_method(60, 30)
-    defer cancel.destroy()
-    mq_amqp_string(cancel, "worker", 1)
-    mq_number(cancel, 0, 1)
-    try mq_frame(stream, 1, channel, cancel)
+    let mut cancel = mq_amqp_method(60, 30)
+    mq_amqp_string(mut cancel, "worker", 1)
+    mq_number(mut cancel, 0, 1)
+    try mq_frame(stream, 1, channel, mut cancel)
     let acknowledged = try mq_amqp_expect(stream, channel, 60, 31)
-    defer acknowledged.destroy()
-    let expected = mq_amqp_method(60, 31)
-    defer expected.destroy()
-    mq_amqp_string(expected, "worker", 1)
-    mq_require(expected.eq(acknowledged), "AMQP Basic.Cancel-Ok consumer tag")
+    let mut expected = mq_amqp_method(60, 31)
+    mq_amqp_string(mut expected, "worker", 1)
+    mq_require(expected.eq(acknowledged.as_slice()), "AMQP Basic.Cancel-Ok consumer tag")
     return Ok(void)
 }
 
@@ -808,8 +738,7 @@ fn amqp_mock_pending_header(stream: TcpStream) -> Result[void, NetErr] {
     let content_type = repeat("h", 255)
     try amqp_mock_deliver(stream, 1, "worker", 1, false, 1, content_type)
     amqp_mock_body(stream, 1, 0, 1) catch {}
-    let eof = stream.recv_owned_bytes(1) catch { return Ok(void) }
-    defer eof.destroy()
+    let eof = stream.recv_bytes(ByteSize.b(1)) catch { return Ok(void) }
     mq_require(eof.is_empty(), "AMQP oversized pending header closed connection")
     return Ok(void)
 }
@@ -853,8 +782,7 @@ fn amqp_mock_pending_channel_errors(stream: TcpStream, two_channels: bool, over_
         if two_channels { try amqp_mock_deferred_channel_close(stream, 5, "y") }
         if over_limit {
             amqp_mock_declared(stream) catch { return Ok(void) }
-            let eof = stream.recv_owned_bytes(1) catch { return Ok(void) }
-            defer eof.destroy()
+            let eof = stream.recv_bytes(ByteSize.b(1)) catch { return Ok(void) }
             mq_require(eof.is_empty(), "AMQP channel error budget closed connection")
             return Ok(void)
         }
@@ -865,29 +793,24 @@ fn amqp_mock_pending_channel_errors(stream: TcpStream, two_channels: bool, over_
 }
 
 fn amqp_mock_heartbeat_timeout(stream: TcpStream) -> Result[void, NetErr] {
-    let eof = stream.recv_owned_bytes(1) catch { return Ok(void) }
-    defer eof.destroy()
+    let eof = stream.recv_bytes(ByteSize.b(1)) catch { return Ok(void) }
     mq_require(eof.is_empty(), "AMQP heartbeat timeout client closed cleanly")
     return Ok(void)
 }
 
 fn amqp_mock_queued_heartbeat_timeout(stream: TcpStream) -> Result[void, NetErr] {
-    let heartbeat = mq_bytes("")
-    defer heartbeat.destroy()
-    try mq_frame(stream, 8, 0, heartbeat)
-    let wake = try mq_read_frame(stream, 8, 0)
-    defer wake.destroy()
+    let mut heartbeat = mq_bytes("")
+    try mq_frame(stream, 8, 0, mut heartbeat)
+    let _wake = try mq_read_frame(stream, 8, 0)
     return amqp_mock_heartbeat_timeout(stream)
 }
 
 fn amqp_mock_buffered_heartbeat(stream: TcpStream) -> Result[void, NetErr] {
     try amqp_mock_open_channel(stream, 1)
-    let heartbeat = mq_bytes("")
-    defer heartbeat.destroy()
-    try mq_frame(stream, 8, 0, heartbeat)
+    let mut heartbeat = mq_bytes("")
+    try mq_frame(stream, 8, 0, mut heartbeat)
     try amqp_mock_deliver(stream, 1, "worker", 1, false, 0, "")
-    let wake = try mq_read_frame(stream, 8, 0)
-    defer wake.destroy()
+    let _wake = try mq_read_frame(stream, 8, 0)
     try amqp_mock_channel_close(stream, 1)
     return amqp_mock_close(stream)
 }
@@ -904,26 +827,25 @@ fn amqp_mock_cancel_rpc(stream: TcpStream) -> Result[void, NetErr] {
 }
 
 fn amqp_mock_bad(stream: TcpStream, mode: i64) -> Result[void, NetErr] {
-    let out = mq_bytes("")
-    defer out.destroy()
+    let mut out = mq_bytes("")
     if mode == 1 {
-        mq_number(out, 1, 1)
-        mq_number(out, 0, 2)
-        mq_number(out, 4089, 4)
-        return mq_send(stream, out)
+        mq_number(mut out, 1, 1)
+        mq_number(mut out, 0, 2)
+        mq_number(mut out, 4089, 4)
+        return mq_send(stream, mut out)
     }
     if mode == 2 {
-        mq_number(out, 8, 1)
-        mq_number(out, 0, 6)
-        mq_number(out, 0, 1)
-        return mq_send(stream, out)
+        mq_number(mut out, 8, 1)
+        mq_number(mut out, 0, 6)
+        mq_number(mut out, 0, 1)
+        return mq_send(stream, mut out)
     }
     if mode == 3 {
-        mq_number(out, 8, 1)
-        mq_number(out, 1, 2)
-        mq_number(out, 0, 4)
-        mq_number(out, 206, 1)
-        return mq_send(stream, out)
+        mq_number(mut out, 8, 1)
+        mq_number(mut out, 1, 2)
+        mq_number(mut out, 0, 4)
+        mq_number(mut out, 206, 1)
+        return mq_send(stream, mut out)
     }
     if mode == 4 {
         try amqp_mock_open_channel(stream, 1)
@@ -932,7 +854,6 @@ fn amqp_mock_bad(stream: TcpStream, mode: i64) -> Result[void, NetErr] {
     }
     try amqp_mock_broker_close(stream, 0, 320, "broker shutdown")
     let close_ok = try mq_amqp_expect(stream, 0, 10, 51)
-    defer close_ok.destroy()
     mq_require(close_ok.len() == 4, "AMQP broker Connection.Close acknowledged")
     return Ok(void)
 }
@@ -940,7 +861,7 @@ fn amqp_mock_bad(stream: TcpStream, mode: i64) -> Result[void, NetErr] {
 fn amqp_mock(port: Channel) -> Result[void, NetErr] {
     let mut listener = try tcp_listen_loopback()
     defer listener.close()
-    port.send(listener.port) catch { return Err(NetErr.IoFailed) }
+    port.send(builtin.to[i64](listener.port)) catch { return Err(NetErr.IoFailed) }
     for mode in 0..19 {
         let mut stream = try listener.accept()
         defer stream.close()
@@ -984,19 +905,16 @@ fn amqp_check(port: i64) -> Result[void, AmqpError] {
     try client.channel_open(3)
     let info = try client.queue_declare(1, "work", false, true, true)
     mq_require(info.name == "work" && info.message_count == 12 && info.consumer_count == 2, "AMQP declared queue counts")
-    let body = mq_bytes("")
-    defer body.destroy()
-    for i in 0..10000 { mq_push(body, amqp_pattern(i)) }
-    try client.basic_publish(1, "events", "work", body, "application/octet-stream")
+    let mut body = mq_bytes("")
+    for i in 0..10000 { mq_push(mut body, amqp_pattern(i)) }
+    try client.basic_publish(1, "events", "work", mut body, "application/octet-stream")
     mq_require((try client.basic_consume(1, "work", "worker", false)) == "worker", "AMQP consumer tag")
     mq_require((try client.basic_consume(3, "work", "", true)) == "auto", "AMQP broker generated consumer tag")
 
     let empty = try client.next_delivery()
-    defer empty.destroy()
     mq_require(empty.channel_id == 3 && empty.consumer_tag == "auto" && empty.delivery_tag == 87 &&
         !empty.redelivered && empty.content_type == "" && empty.body.is_empty(), "AMQP interleaved empty delivery")
     let message = try client.next_delivery()
-    defer message.destroy()
     mq_require(message.channel_id == 1 && message.consumer_tag == "worker" && message.delivery_tag == 0xf000000000000009 &&
         message.redelivered && message.exchange == "events" && message.routing_key == "work" &&
         message.content_type == "application/octet-stream" && message.body.len() == 5000, "AMQP delivery metadata")
@@ -1005,12 +923,11 @@ fn amqp_check(port: i64) -> Result[void, AmqpError] {
     }
     try client.basic_ack(message.channel_id, message.delivery_tag, false)
     let rejected = try client.next_delivery()
-    defer rejected.destroy()
     try client.basic_nack(rejected.channel_id, rejected.delivery_tag, true, true)
 
     try client.queue_declare(1, "work", true, false, false)
     match client.next_delivery() {
-        Ok(delivery) => { delivery.destroy(); mq_require(false, "broker channel close ignored") },
+        Ok(_) => { mq_require(false, "broker channel close ignored") },
         Err(error) => {
             match error {
                 AmqpError.Broker(channel, code, text, class_id, method) => {
@@ -1036,7 +953,7 @@ fn amqp_bad_frames(port: i64) -> Result[void, AmqpError] {
         defer client.destroy()
         if mode == 4 { try client.channel_open(1) }
         match client.next_delivery() {
-            Ok(delivery) => { delivery.destroy(); mq_require(false, "invalid AMQP input accepted") },
+            Ok(_) => { mq_require(false, "invalid AMQP input accepted") },
             Err(error) => {
                 match error {
                     AmqpError.FrameTooLarge => { mq_require(mode == 1, "AMQP rejects oversized frame header") },
@@ -1075,9 +992,9 @@ fn amqp_oversized_start_ok(port: i64) -> Result[void, AmqpError] {
     return Ok(void)
 }
 
-fn amqp_expect_consumer_cancel(result: Result[AmqpDelivery, AmqpError], channel_id: u16) -> void {
+fn amqp_expect_consumer_cancel(move result: Result[AmqpDelivery, AmqpError], channel_id: u16) -> void {
     match result {
-        Ok(delivery) => { delivery.destroy(); mq_require(false, "AMQP consumer cancellation ignored") },
+        Ok(_) => { mq_require(false, "AMQP consumer cancellation ignored") },
         Err(error) => {
             match error {
                 AmqpError.ConsumerCancelled(channel, tag) => {
@@ -1098,7 +1015,6 @@ fn amqp_consumer_cancel(port: i64) -> Result[void, AmqpError] {
     mq_require((try client.basic_consume(3, "work", "worker", false)) == "worker", "AMQP channel 3 consumer tag")
     amqp_expect_consumer_cancel(client.next_delivery(), 3)
     let delivery = try client.next_delivery()
-    defer delivery.destroy()
     mq_require(delivery.channel_id == 1 && delivery.consumer_tag == "worker",
         "AMQP same-tag consumer on channel 1 still receives deliveries")
     amqp_expect_consumer_cancel(client.next_delivery(), 1)
@@ -1123,7 +1039,7 @@ fn amqp_pending_header(port: i64) -> Result[void, AmqpError] {
     defer client.destroy()
     try client.channel_open(1)
     match client.next_delivery() {
-        Ok(delivery) => { delivery.destroy(); mq_require(false, "AMQP large content header bypassed pending limit") },
+        Ok(_) => { mq_require(false, "AMQP large content header bypassed pending limit") },
         Err(error) => {
             match error {
                 AmqpError.DeliveryLimit => {},
@@ -1141,7 +1057,6 @@ fn amqp_pending_pop(port: i64) -> Result[void, AmqpError] {
     try client.channel_open(1)
     for tag in 1..4 {
         let delivery = try client.next_delivery()
-        defer delivery.destroy()
         mq_require(delivery.delivery_tag == builtin.bitcast[u64](tag) && delivery.content_type == repeat("p", 255) &&
             delivery.body.len() == 1, "AMQP pending pop delivery " + fmt_i64(tag))
     }
@@ -1158,7 +1073,6 @@ fn amqp_pending_forget(port: i64) -> Result[void, AmqpError] {
     try client.channel_open(1)
     for tag in 3..5 {
         let delivery = try client.next_delivery()
-        defer delivery.destroy()
         mq_require(delivery.delivery_tag == builtin.bitcast[u64](tag) && delivery.content_type == repeat("f", 255) &&
             delivery.body.len() == 1, "AMQP pending forget delivery " + fmt_i64(tag))
     }
@@ -1190,7 +1104,7 @@ fn amqp_pending_channel_errors(port: i64, budget: i64, over_limit: bool) -> Resu
         }
         try client.queue_declare(1, "work", false, true, true)
         match client.next_delivery() {
-            Ok(delivery) => { delivery.destroy(); mq_require(false, "AMQP queued channel error missing") },
+            Ok(_) => { mq_require(false, "AMQP queued channel error missing") },
             Err(error) => {
                 match error {
                     AmqpError.Broker(channel, code, reason, _, _) => {
@@ -1214,7 +1128,7 @@ fn amqp_heartbeat_timeout(port: i64) -> Result[void, AmqpError] {
     mq_require(client.heartbeat_secs() == 1, "AMQP heartbeat interval negotiated")
     let started = monotonic_now_ns()
     match client.next_delivery() {
-        Ok(delivery) => { delivery.destroy(); mq_require(false, "silent AMQP peer kept the connection alive") },
+        Ok(_) => { mq_require(false, "silent AMQP peer kept the connection alive") },
         Err(error) => {
             match error {
                 AmqpError.HeartbeatTimeout => {},
@@ -1235,10 +1149,10 @@ fn amqp_heartbeat_check_timeout(port: i64, queued_heartbeat: bool) -> Result[voi
     defer client.destroy()
     let reactor = Reactor.create()
     defer reactor.destroy()
-    reactor.sleep_ns(2100000000) catch { mq_require(false, "AMQP heartbeat wait") }
+    reactor.sleep(Duration.from_ns(2100000000)) catch { mq_require(false, "AMQP heartbeat wait") }
     if queued_heartbeat {
         try client.heartbeat()
-        reactor.sleep_ns(2100000000) catch { mq_require(false, "AMQP queued heartbeat wait") }
+        reactor.sleep(Duration.from_ns(2100000000)) catch { mq_require(false, "AMQP queued heartbeat wait") }
     }
     match client.heartbeat() {
         Ok(_) => { mq_require(false, "AMQP heartbeat ignored stale inbound liveness") },
@@ -1261,10 +1175,9 @@ fn amqp_heartbeat_buffered(port: i64) -> Result[void, AmqpError] {
     try client.channel_open(1)
     let reactor = Reactor.create()
     defer reactor.destroy()
-    reactor.sleep_ns(2100000000) catch { mq_require(false, "AMQP buffered heartbeat wait") }
+    reactor.sleep(Duration.from_ns(2100000000)) catch { mq_require(false, "AMQP buffered heartbeat wait") }
     try client.heartbeat()
     let delivery = try client.next_delivery()
-    defer delivery.destroy()
     mq_require(delivery.consumer_tag == "worker" && delivery.delivery_tag == 1,
         "AMQP buffered heartbeat did not preempt delivery")
     mq_require(client.is_open(), "AMQP buffered heartbeat preserved connection")

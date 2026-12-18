@@ -4,7 +4,7 @@ package x.sqlite
 
 import ffi
 
-import std.bytes.{Bytes, ByteBuffer}
+import std.bytes.{Bytes}
 import std.encoding.{ByteString}
 
 pub enum SqliteSynchronous { Off, Normal, Full, Extra }
@@ -50,20 +50,19 @@ impl SqliteConfig {
         let query_end = sqlite_dsn_find(raw, path_end + 1, raw.len(), 35, 35)
         if path_end + 1 == query_end { return Ok(config) }
 
-        let scratch = Bytes.owned_with_capacity(0) catch { return Err(dsn_memory()) }
-        defer scratch.destroy()
+        let mut scratch = Bytes.try_with_capacity(0) catch { return Err(dsn_memory()) }
         let mut start = path_end + 1
         let mut mode_seen = false
         while start < query_end {
             let end = sqlite_dsn_find(raw, start, query_end, 38, 38)
             let equals = sqlite_dsn_find(raw, start, end, 61, 61)
-            let key = dsn_key(try dsn_text(raw, start, equals, scratch, false))
+            let key = dsn_key(try dsn_text(raw, start, equals, mut scratch, false))
             if key != DsnOption.Other {
                 if key == DsnOption.Mode {
                     if mode_seen { return Err(dsn_error("duplicate SQLite DSN mode")) }
                     mode_seen = true
                 }
-                let value = try dsn_text(raw, equals + 1, end, scratch, key != DsnOption.Mode)
+                let value = try dsn_text(raw, equals + 1, end, mut scratch, key != DsnOption.Mode)
                 config = try apply_dsn_option(config, key, value)
             }
             start = end + 1
@@ -186,7 +185,7 @@ fn dsn_hex_digit(byte: u8) -> i64 {
 }
 
 // The String borrows scratch and is consumed before the next call.
-fn dsn_text(raw: ByteString, start: i64, end: i64, scratch: ByteBuffer, fold_case: bool) -> Result[String, SqliteError] {
+fn dsn_text(raw: ByteString, start: i64, end: i64, mut scratch: Bytes, fold_case: bool) -> Result[String, SqliteError] {
     scratch.clear()
     let mut pos = start
     while pos < end {
@@ -268,8 +267,7 @@ impl SqliteDb {
     }
 
     fn pragma_integer(self, prefix: String, value: i64) -> Result[void, SqliteError] {
-        let sql = Bytes.owned_from_str(prefix) catch { return Err(self.memory()) }
-        defer sql.destroy()
+        let mut sql = Bytes.from_str(prefix) catch { return Err(self.memory()) }
         let mut scale = 1
         while value / scale >= 10 { scale *= 10 }
         while scale > 0 {

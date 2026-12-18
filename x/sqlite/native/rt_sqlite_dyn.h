@@ -122,6 +122,10 @@ int32_t keel_sqlite_finalize(int64_t stmt);
  * They return zero on success and -1 on error, leaving the buffer unchanged.
  * Text and names include a terminating NUL. Blobs retain their exact length. */
 int32_t keel_sqlite_column_count(int64_t stmt);
+int64_t keel_sqlite_column_name_len(int64_t stmt, int64_t col);
+int64_t keel_sqlite_column_bytes_len(int64_t stmt, int64_t col);
+int64_t keel_sqlite_alloc_state(int64_t bytes);
+void keel_sqlite_free_state(int64_t address, int64_t bytes);
 int32_t keel_sqlite_column_name_into(int64_t stmt, int64_t col, int64_t buffer);
 int32_t keel_sqlite_column_type(int64_t stmt, int64_t col);
 int64_t keel_sqlite_column_int64(int64_t stmt, int64_t col);

@@ -4,77 +4,81 @@ package x.mysql
 
 import types
 
-import std.bytes.{ByteBuffer}
+import std.bytes.{Bytes}
 
-fn mysql_put(out: ByteBuffer, byte: u8) -> Result[void, MysqlError] {
+fn mysql_put(mut out: Bytes, byte: u8) -> Result[void, MysqlError] {
     out.push_byte(byte) catch { return Err(mysql_memory()) }
     return Ok(void)
 }
 
-fn mysql_uint(out: ByteBuffer, word: u64, width: i64) -> Result[void, MysqlError] {
+fn mysql_uint(mut out: Bytes, word: u64, width: i64) -> Result[void, MysqlError] {
     let mut i = 0
     while i < width {
-        try mysql_put(out, builtin.truncate[u8](word >> builtin.bitcast[u64](i * 8)))
+        try mysql_put(mut out, builtin.truncate[u8](word >> builtin.bitcast[u64](i * 8)))
         i += 1
     }
     return Ok(void)
 }
 
-fn mysql_lenenc(out: ByteBuffer, number: u64) -> Result[void, MysqlError] {
-    if number < 251 { return mysql_put(out, builtin.truncate[u8](number)) }
+fn mysql_lenenc(mut out: Bytes, number: u64) -> Result[void, MysqlError] {
+    if number < 251 { return mysql_put(mut out, builtin.truncate[u8](number)) }
     if number <= 0xffff {
-        try mysql_put(out, 252)
-        return mysql_uint(out, number, 2)
+        try mysql_put(mut out, 252)
+        return mysql_uint(mut out, number, 2)
     }
     if number <= 0xffffff {
-        try mysql_put(out, 253)
-        return mysql_uint(out, number, 3)
+        try mysql_put(mut out, 253)
+        return mysql_uint(mut out, number, 3)
     }
-    try mysql_put(out, 254)
-    return mysql_uint(out, number, 8)
+    try mysql_put(mut out, 254)
+    return mysql_uint(mut out, number, 8)
 }
 
-fn mysql_append(out: ByteBuffer, bytes: ByteBuffer) -> Result[void, MysqlError] {
+fn mysql_append(mut out: Bytes, bytes: []u8) -> Result[void, MysqlError] {
     out.append_bytes(bytes) catch { return Err(mysql_memory()) }
     return Ok(void)
 }
 
-fn mysql_append_text(out: ByteBuffer, text: String) -> Result[void, MysqlError] {
+fn mysql_append_text(mut out: Bytes, text: String) -> Result[void, MysqlError] {
     out.append_str(text) catch { return Err(mysql_memory()) }
     return Ok(void)
 }
 
-fn mysql_cstring(out: ByteBuffer, text: String) -> Result[void, MysqlError] {
-    try mysql_append_text(out, text)
-    return mysql_put(out, 0)
+fn mysql_cstring(mut out: Bytes, text: String) -> Result[void, MysqlError] {
+    try mysql_append_text(mut out, text)
+    return mysql_put(mut out, 0)
 }
 
-fn mysql_slice(input: ByteBuffer, start: i64, end: i64) -> Result[ByteBuffer, MysqlError] {
+fn mysql_slice(input: []u8, start: i64, end: i64) -> Result[Bytes, MysqlError] {
     if start < 0 || end < start || end > input.len() { return Err(mysql_protocol("invalid field length")) }
-    let bytes = input.slice_owned(start, end) catch { return Err(mysql_memory()) }
-    return Ok(bytes)
+    let mut out = try mysql_bytes(end - start)
+    out.append(input[start..end]) catch { return Err(mysql_memory()) }
+    return Ok(out)
 }
 
-fn mysql_uint_at(input: ByteBuffer, index: i64, width: i64) -> Result[u64, MysqlError] {
+fn mysql_uint_at(input: []u8, index: i64, width: i64) -> Result[u64, MysqlError] {
     if index < 0 || width > input.len() - index { return Err(mysql_protocol("truncated integer")) }
     let mut value: u64 = 0
     let mut i = 0
     while i < width {
-        value |= ((input.at(index + i) ?? 0) as u64) << builtin.bitcast[u64](i * 8)
+        value |= builtin.to[u64](input[index + i]) << builtin.bitcast[u64](i * 8)
         i += 1
     }
     return Ok(value)
 }
 
 struct MysqlCursor {
-    data: ByteBuffer,
+    data: []u8,
     offset: i64,
 }
 
 impl MysqlCursor {
-    fn start(data: ByteBuffer) -> MysqlCursor { return MysqlCursor { data: data, offset: 0 } }
+    fn start(data: []u8) -> MysqlCursor { return MysqlCursor { data: data, offset: 0 } }
     fn remaining(self) -> i64 { return self.data.len() - self.offset }
-    fn peek(self) -> Option[u8] { return self.data.at(self.offset) }
+    fn peek(self) -> Option[u8] {
+        if self.offset < 0 || self.offset >= self.data.len() { return None }
+        return Some(self.data[self.offset])
+    }
 
     fn uint(mut self, width: i64) -> Result[u64, MysqlError] {
         let number = try mysql_uint_at(self.data, self.offset, width)
@@ -106,27 +110,30 @@ impl MysqlCursor {
         return Ok(builtin.bitcast[i64](size))
     }
 
-    fn take(mut self, size: i64) -> Result[ByteBuffer, MysqlError] {
+    fn take(mut self, size: i64) -> Result[Bytes, MysqlError] {
         let start = self.offset
         try self.skip(size)
         return mysql_slice(self.data, start, self.offset)
     }
 
-    fn field(mut self) -> Result[ByteBuffer, MysqlError] {
+    fn field(mut self) -> Result[Bytes, MysqlError] {
         let size = try self.length()
         return self.take(size)
     }
 
     fn nul_length(self) -> Result[i64, MysqlError] {
-        let end = self.data.index_of_byte(0, self.offset) ?? {
-            return Err(mysql_protocol("unterminated MySQL string"))
+        let mut i = self.offset
+        let n = self.data.len()
+        while i < n {
+            if self.data[i] == 0 { return Ok(i - self.offset) }
+            i += 1
         }
-        return Ok(end - self.offset)
+        return Err(mysql_protocol("unterminated MySQL string"))
     }
 }
 
 struct MysqlBits {
-    bytes: ByteBuffer,
+    bytes: []u8,
     bit: i64,
     end: i64,
 }
@@ -140,7 +147,7 @@ impl MysqlBits {
             let offset = self.bit % 8
             let available = 8 - offset
             let count = if left < available { left } else { available }
-            let octet = (self.bytes.at(self.bit / 8) ?? 0) as u32
+            let octet = builtin.to[u32](self.bytes[self.bit / 8])
             let part = (octet >> builtin.truncate[u32](offset)) & (((builtin.truncate[u32](1)) << builtin.truncate[u32](count)) - 1)
             value |= part << builtin.truncate[u32](width - left)
             left -= count
@@ -150,13 +157,16 @@ impl MysqlBits {
     }
 }
 
-fn mysql_copy_range(out: ByteBuffer, input: ByteBuffer, start: i64, count: i64) -> Result[void, MysqlError] {
-    for i in start..(start + count) { try mysql_put(out, input.at(i) ?? 0) }
+fn mysql_copy_range(mut out: Bytes, input: []u8, start: i64, count: i64) -> Result[void, MysqlError] {
+    for i in start..(start + count) {
+        let b: u8 = if i >= 0 && i < input.len() { input[i] } else { 0 }
+        try mysql_put(mut out, b)
+    }
     return Ok(void)
 }
 
-fn mysql_copy_match(out: ByteBuffer, length: i64, distance: i64) -> Result[void, MysqlError] {
+fn mysql_copy_match(mut out: Bytes, length: i64, distance: i64) -> Result[void, MysqlError] {
     let start = out.len() - distance
-    for i in start..(start + length) { try mysql_put(out, out.at(i) ?? 0) }
+    for i in start..(start + length) { try mysql_put(mut out, out.at(i) ?? 0) }
     return Ok(void)
 }

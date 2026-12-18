@@ -3,10 +3,11 @@
 package x.mysql
 
 import client
+import packet
 import types
 import wire
 
-import std.bytes.{ByteBuffer}
+import std.bytes.{Bytes}
 import std.encoding.{ByteString}
 
 pub enum MysqlIsolationLevel {
@@ -90,9 +91,8 @@ impl MysqlClient {
         let conn = try slot.acquire()
         defer slot.release()
         let wire = try conn.wire()
-        let out = try mysql_savepoint_packet(prefix, name, conn.reader.limit)
-        defer out.destroy()
-        conn.command_ok(wire, out) catch error {
+        let mut out = try mysql_savepoint_packet(prefix, name, conn.reader.limit)
+        conn.command_ok(wire, mut out) catch error {
             conn.on_error(error.kind)
             return Err(error)
         }
@@ -106,22 +106,20 @@ impl MysqlConn {
     }
 
     fn session_command(self, wire: MysqlWire, opcode: u8) -> Result[void, MysqlError] {
-        let out = try mysql_bytes(1)
-        defer out.destroy()
-        try mysql_put(out, opcode)
-        return self.command_ok(wire, out)
+        let mut out = try mysql_bytes(1)
+        try mysql_put(mut out, opcode)
+        return self.command_ok(wire, mut out)
     }
 
-    fn command_ok(self, wire: MysqlWire, out: ByteBuffer) -> Result[void, MysqlError] {
-        try self.command(wire, out)
+    fn command_ok(self, wire: MysqlWire, mut out: Bytes) -> Result[void, MysqlError] {
+        try self.command(wire, mut out)
         return self.expect_ok(wire)
     }
 
     fn expect_ok(self, wire: MysqlWire) -> Result[void, MysqlError] {
-        let reply = try self.reply(wire)
-        defer reply.destroy()
+        let mut reply = try self.reply(wire)
         if reply.at(0) != Some(builtin.truncate[u8](0)) { return Err(mysql_protocol("expected MySQL command OK")) }
-        let ok = try mysql_read_ok(reply)
+        let ok = try mysql_read_ok(mut reply)
         if (ok.status & MYSQL_MORE_RESULTS) != 0 { return Err(mysql_protocol("unexpected MySQL result after command OK")) }
         self.status(ok.status)
         return Ok(void)
@@ -149,10 +147,10 @@ impl MysqlConn {
     }
 }
 
-fn mysql_savepoint_packet(prefix: String, name: String, limit: i64) -> Result[ByteBuffer, MysqlError] {
-    if name.len == 0 { return Err(mysql_protocol("empty MySQL savepoint name")) }
+fn mysql_savepoint_packet(prefix: String, name: String, limit: i64) -> Result[Bytes, MysqlError] {
+    if name.len() == 0 { return Err(mysql_protocol("empty MySQL savepoint name")) }
     let text = ByteString.from_str(name)
-    let mut size = prefix.len + name.len + 3
+    let mut size = prefix.len() + name.len() + 3
     let mut i = 0
     while i < text.len() {
         let byte = text.at(i) ?? 0
@@ -161,24 +159,21 @@ fn mysql_savepoint_packet(prefix: String, name: String, limit: i64) -> Result[By
         i += 1
     }
     if size > limit { return Err(mysql_limit()) }
-    let out = try mysql_bytes(size)
-    mysql_write_savepoint(out, prefix, text) catch error {
-        out.destroy()
-        return Err(error)
-    }
+    let mut out = try mysql_bytes(size)
+    try mysql_write_savepoint(mut out, prefix, text)
     return Ok(out)
 }
 
-fn mysql_write_savepoint(out: ByteBuffer, prefix: String, name: ByteString) -> Result[void, MysqlError] {
-    try mysql_put(out, 3)
-    try mysql_append_text(out, prefix)
-    try mysql_put(out, 96)
+fn mysql_write_savepoint(mut out: Bytes, prefix: String, name: ByteString) -> Result[void, MysqlError] {
+    try mysql_put(mut out, 3)
+    try mysql_append_text(mut out, prefix)
+    try mysql_put(mut out, 96)
     let mut i = 0
     while i < name.len() {
         let byte = name.at(i) ?? 0
-        if byte == 96 { try mysql_put(out, 96) }
-        try mysql_put(out, byte)
+        if byte == 96 { try mysql_put(mut out, 96) }
+        try mysql_put(mut out, byte)
         i += 1
     }
-    return mysql_put(out, 96)
+    return mysql_put(mut out, 96)
 }

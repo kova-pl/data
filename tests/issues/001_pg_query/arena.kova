@@ -1,9 +1,9 @@
 import x.pg.{PgParam}
 import x.pg.query.{PgBuildError, PgQueryBuilder, PgFragment}
-import std.mem.{ArenaMgr}
+import std.mem.{ArenaMgr, ByteSize}
 
-extern "c" fn keel_rt_audit_live_bytes() -> i64
-extern "c" fn keel_rt_audit_live_handles() -> i64
+extern "C" fn keel_rt_audit_live_bytes() -> i64
+extern "C" fn keel_rt_audit_live_handles() -> i64
 
 fn expect_error(builder: PgQueryBuilder, fragment: PgFragment, expected: PgBuildError) -> void {
     match builder.build(fragment) {
@@ -24,9 +24,9 @@ fn exercise(arena: ArenaMgr) -> Result[void, PgBuildError] {
     assert_eq(literal.sql, "E'a\\\\b''; -- $2'")
     assert(literal.params.is_empty())
 
-    let bound = try builder.build(builder.param(PgParam.Text("a\\b'; -- $2")))
+    let mut bound = try builder.build(builder.param(PgParam.Text("a\\b'; -- $2")))
     assert_eq(bound.sql, "$1")
-    match bound.params.get(0) {
+    match bound.params.remove(0) {
         Some(PgParam.Text(value)) => assert_eq(value, "a\\b'; -- $2"),
         _ => assert_msg(false, "expected one text parameter"),
     }
@@ -48,7 +48,7 @@ fn exercise_exhaustion(suffix: String) -> void {
     // Sweep across allocation boundaries for builder creation, the traversal
     // stack, parameter storage, and escaped SQL output.
     for step in 1..257 {
-        let arena = ArenaMgr.create(step * 16)
+        let arena = ArenaMgr.create(ByteSize.b(builtin.bitcast[u64](step * 16)))
         defer arena.destroy()
         let builder = PgQueryBuilder.create(arena) catch error {
             assert(error == PgBuildError.OutOfMemory)
@@ -80,7 +80,7 @@ fn main() -> void {
     let handles = unsafe { keel_rt_audit_live_handles() }
     exercise_exhaustion("umn")
     for _ in 0..24 {
-        let arena = ArenaMgr.create(1024 * 1024)
+        let arena = ArenaMgr.create(ByteSize.b(1024 * 1024))
         defer arena.destroy()
         exercise(arena) catch { assert_msg(false, "arena query fixture failed") }
         assert(arena.used() > 0)

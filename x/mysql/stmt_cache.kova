@@ -7,7 +7,7 @@ import stmt
 import types
 import wire
 
-import std.bytes.{ByteBuffer, Bytes}
+import std.bytes.{Bytes}
 
 const MYSQL_STMT_CACHE_SIZE: i64 = 32
 
@@ -17,7 +17,7 @@ struct MysqlStatementState {
     generation: u64,
     last_used: u64,
     key: Option[MysqlValue],
-    long_data: Option[ByteBuffer],
+    long_data: Option[MysqlBuf],
 }
 
 impl MysqlStatementState {
@@ -83,7 +83,11 @@ impl MysqlConn {
         }
         let mut index = 0
         while index < entries.len() {
-            if (entries.get(index) ?? None) == None { break }
+            let empty = match entries.get(index) ?? None {
+                None => true,
+                Some(_) => false,
+            }
+            if empty { break }
             index += 1
         }
         if index == entries.len() { try entries.push(Some(state)) }
@@ -95,7 +99,7 @@ impl MysqlConn {
         let entries = self.session.get().statements ?? { return Err(mysql_closed()) }
         let mut state = (entries.get(handle.index) ?? None) ?? { return Err(mysql_closed()) }
         if state.generation != handle.generation { return Err(mysql_closed()) }
-        if state.key != None {
+        if let Some(_) = state.key {
             state.last_used = self.statement_clock()
             entries.replace(handle.index, Some(state))
         }
@@ -115,16 +119,15 @@ impl MysqlConn {
     }
 
     fn close_statement(self, wire: MysqlWire, index: i64, state: MysqlStatementState) -> Result[void, MysqlError] {
-        let out = try mysql_stmt_packet(0x19, state.id)
-        defer out.destroy()
-        try self.command(wire, out)
+        let mut out = try mysql_stmt_packet(0x19, state.id)
+        try self.command(wire, mut out)
         self.replace_statement(index, None)
         state.destroy()
         return Ok(void)
     }
 
     fn prepare_cached(self, slot: MysqlSessionSlot, wire: MysqlWire, sql: String) -> Result[MysqlStmt, MysqlError] {
-        if sql.len >= self.reader.limit { return Err(mysql_limit()) }
+        if sql.len() >= self.reader.limit { return Err(mysql_limit()) }
         if let Some(entries) = self.session.get().statements {
             let mut oldest = -1
             let mut age = ~(builtin.bitcast[u64](0))
@@ -152,14 +155,15 @@ impl MysqlConn {
                 if let Some(victim) = entries.get(oldest) ?? None { try self.close_statement(wire, oldest, victim) }
             }
         }
-        let bytes = Bytes.owned_from_str(sql) catch { return Err(mysql_memory()) }
-        let key = try mysql_value(bytes)
+        if !unsafe { keel_rt_audit_allow_alloc() } { return Err(mysql_memory()) }
+        let bytes = Bytes.from_str(sql) catch { return Err(mysql_memory()) }
+        let key = try mysql_value(move bytes)
         if key.text == None {
-            bytes.destroy()
+            key.bytes.destroy()
             return Err(mysql_protocol("invalid MySQL statement cache key"))
         }
         let handle = mysql_prepare(slot, self, wire, sql, Some(key)) catch error {
-            bytes.destroy()
+            key.bytes.destroy()
             return Err(error)
         }
         return Ok(handle)
@@ -170,7 +174,7 @@ impl MysqlConn {
         let mut index = 0
         while index < entries.len() {
             if let Some(state) = entries.get(index) ?? None {
-                if state.key != None { try self.close_statement(wire, index, state) }
+                if let Some(_) = state.key { try self.close_statement(wire, index, state) }
             }
             index += 1
         }

@@ -9,23 +9,23 @@ import storage
 import types
 import wire
 
-import std.bytes.{ByteBuffer}
+import std.bytes.{Bytes}
 import std.mem.{UnsafeCell}
 import std.task.{monotonic_now_ns}
 import std.text.{byte_len}
-import x.columnar.{ArrowArray, ArrowPair, ArrowSchema, ColumnType, ColumnarError, DecimalType, RecordBatch, Schema, export_batch, import_batch_trusted}
+import x.columnar.{ArrowArray, ArrowPair, ArrowSchema, ColumnType, ColumnarError, DecimalType, FieldSpec, RecordBatch, Schema, export_batch, import_batch_trusted}
 
-extern "c" fn keel_pg_copy_decoder_new(count: i64, capacity: i64) -> i64
-extern "c" fn keel_pg_copy_decoder_destroy(decoder: i64) -> void
-extern "c" fn keel_pg_copy_decoder_field(decoder: i64, index: i64, kind: i32,
+extern "C" fn keel_pg_copy_decoder_new(count: i64, capacity: i64) -> i64
+extern "C" fn keel_pg_copy_decoder_destroy(decoder: i64) -> void
+extern "C" fn keel_pg_copy_decoder_field(decoder: i64, index: i64, kind: i32,
     nullable: i32, precision: i32, scale: i32, name: String, len: i64) -> i64
-extern "c" fn keel_pg_copy_decoder_feed(decoder: i64, bytes: *mut u8, offset: i64, size: i64) -> i64
-extern "c" fn keel_pg_copy_decoder_ready(decoder: i64) -> i32
-extern "c" fn keel_pg_copy_decoder_finished(decoder: i64) -> i32
-extern "c" fn keel_pg_copy_decoder_publish(decoder: i64, schema: *mut ArrowSchema, array: *mut ArrowArray) -> i32
-extern "c" fn keel_pg_copy_encoder_new(schema: *mut ArrowSchema, array: *mut ArrowArray) -> i64
-extern "c" fn keel_pg_copy_encoder_destroy(encoder: i64) -> void
-extern "c" fn keel_pg_copy_encoder_fill(encoder: i64, out: *mut u8, capacity: i64) -> i64
+extern "C" fn keel_pg_copy_decoder_feed(decoder: i64, bytes: *mut u8, offset: i64, size: i64) -> i64
+extern "C" fn keel_pg_copy_decoder_ready(decoder: i64) -> i32
+extern "C" fn keel_pg_copy_decoder_finished(decoder: i64) -> i32
+extern "C" fn keel_pg_copy_decoder_publish(decoder: i64, schema: *mut ArrowSchema, array: *mut ArrowArray) -> i32
+extern "C" fn keel_pg_copy_encoder_new(schema: *mut ArrowSchema, array: *mut ArrowArray) -> i64
+extern "C" fn keel_pg_copy_encoder_destroy(encoder: i64) -> void
+extern "C" fn keel_pg_copy_encoder_fill(encoder: i64, out: *mut u8, capacity: i64) -> i64
 
 pub type PgCopyBatchSink = fn(RecordBatch) -> Result[void, PgError]
 
@@ -48,11 +48,11 @@ impl PgClient {
         let decoder = PgBatchDecoder { handle: unsafe { keel_pg_copy_decoder_new(schema.fields.len(), batch_rows) } }
         if decoder.handle == 0 { return Err(pg_memory()) }
         defer unsafe { keel_pg_copy_decoder_destroy(decoder.handle) }
-        try decoder.configure(schema)
+        try decoder.configure(schema.fields.as_slice())
 
         let conn = try self.slot.acquire()
         defer self.slot.release()
-        let sink_failed = UnsafeCell[bool].create(false)
+        let sink_failed = UnsafeCell[bool].new(false)
         conn.copy_out_batches(sql, schema.fields.len(), decoder, |batch: RecordBatch| {
             sink(batch) catch error {
                 sink_failed.set(true)
@@ -110,10 +110,10 @@ fn pg_batch_error(error: ColumnarError) -> PgError {
 }
 
 impl PgBatchDecoder {
-    fn configure(self, schema: Schema) -> Result[void, PgError] {
+    fn configure(self, fields: []FieldSpec) -> Result[void, PgError] {
         let mut i = 0
-        while i < schema.fields.len() {
-            let field = schema.fields.index_get(i)
+        while i < fields.len() {
+            let field = fields[i]
             let kind: i32 = match field.data_type {
                 ColumnType.Bool => 0,
                 ColumnType.Int64 => 1,
@@ -147,13 +147,13 @@ impl PgBatchDecoder {
     fn read_data(self, conn: PgConn, size: i64, pair: ArrowPair, sink: PgCopyBatchSink) -> Result[void, PgError] {
         let mut left = size
         while left > 0 {
-            let bytes = try conn.reader.fill(conn.wire)
-            let start = conn.reader.state.get().offset
-            let available = bytes.len() - start
+            try conn.reader.fill(conn.wire)
+            let start = unsafe { *conn.reader.offset_ptr }
+            let available = pg_bytes_slot_len(conn.reader.chunk_ptr) - start
             let count = if available < left { available } else { left }
-            let used = unsafe { keel_pg_copy_decoder_feed(self.handle, bytes.as_mut_ptr(), start, count) }
+            let used = unsafe { keel_pg_copy_decoder_feed(self.handle, pg_bytes_slot_ptr(conn.reader.chunk_ptr), start, count) }
             try pg_batch_status(used)
-            conn.reader.state.set(PgReadState { chunk: Some(bytes), offset: start + used })
+            unsafe { *conn.reader.offset_ptr = start + used }
             left -= used
             if unsafe { keel_pg_copy_decoder_ready(self.handle) } != 0 {
                 try self.deliver(pair, sink)
@@ -165,65 +165,60 @@ impl PgBatchDecoder {
 
 impl PgConn {
     fn copy_in_batch(self, sql: String, columns: i64, encoder: i64) -> Result[String, PgError] {
-        let out = try pg_bytes(128)
-        defer out.destroy()
-        let fail = try pg_bytes(64)
-        defer fail.destroy()
+        let mut out = try pg_bytes(128)
+        let mut fail = try pg_bytes(64)
         let capacity: i64 = 65536
         // Keep query formatting separate so a large query cannot grow the
         // reusable data frame midway through the exchange.
-        let frame = try pg_bytes(capacity + 5)
-        defer frame.destroy()
-        try pg_copy_fail(fail)
-        try self.send_copy_query(out, sql)
+        let mut frame = try pg_bytes(capacity + 5)
+        try pg_copy_fail(mut fail)
+        try self.send_copy_query(mut out, sql)
         let mut reader = PgResponse.start(self)
-        reader.copy_start(71, fail, Some(columns)) catch error {
+        reader.copy_start(71, mut fail, Some(columns)) catch error {
             try reader.recover(error)
             return Err(error)
         }
         while true {
             frame.clear()
-            let offset = try pg_start(frame, 100)
+            let offset = try pg_start(mut frame, 100)
             let size = unsafe { keel_pg_copy_encoder_fill(encoder, frame.as_mut_ptr(), capacity) }
             pg_batch_status(size) catch error {
                 let deadline = monotonic_now_ns().checked_add(2000000000) ?? 1
-                self.wire.write_until(fail, deadline) catch {}
+                self.wire.write_until(mut fail, deadline) catch {}
                 return Err(error)
             }
             if size == 0 { break }
             frame.set_len(size + 5)
-            try pg_finish(frame, offset)
-            try self.wire.write_all(frame)
+            try pg_finish(mut frame, offset)
+            try self.wire.write_all(mut frame)
         }
-        return reader.finish_copy_input(out)
+        return reader.finish_copy_input(mut out)
     }
 
     fn copy_out_batches(self, sql: String, columns: i64, decoder: PgBatchDecoder, sink: PgCopyBatchSink) -> Result[void, PgError] {
-        let out = try pg_bytes(128)
-        defer out.destroy()
-        let fail = try pg_bytes(64)
-        defer fail.destroy()
-        let header = try pg_bytes(5)
-        defer header.destroy()
+        let mut out = try pg_bytes(128)
+        let mut fail = try pg_bytes(64)
+        let mut header = try pg_bytes(5)
         let pair = ArrowPair.create() catch error { return Err(pg_batch_error(error)) }
         defer pair.destroy()
-        try pg_copy_fail(fail)
-        try self.send_copy_query(out, sql)
+        try pg_copy_fail(mut fail)
+        try self.send_copy_query(mut out, sql)
         let mut reader = PgResponse.start(self)
-        reader.copy_start(72, fail, Some(columns)) catch error {
+        reader.copy_start(72, mut fail, Some(columns)) catch error {
             try reader.recover(error)
             return Err(error)
         }
-        try reader.read_copy_batches(header, decoder, pair, sink)
+        try reader.read_copy_batches(decoder, pair, sink)
         return decoder.deliver(pair, sink)
     }
 }
 
 impl PgResponse {
-    fn read_copy_batches(mut self, header: ByteBuffer, decoder: PgBatchDecoder,
+    fn read_copy_batches(mut self, decoder: PgBatchDecoder,
         pair: ArrowPair, sink: PgCopyBatchSink) -> Result[void, PgError] {
         while true {
-            let frame = try self.conn.reader.streamed_copy_frame(self.conn.wire, header)
+            let header = try pg_bytes(5)
+            let frame = try self.conn.reader.streamed_copy_frame(self.conn.wire, move header)
             // COPY data has a per-frame bound and is consumed incrementally.
             if frame.tag == 100 && frame.size != 0 {
                 try decoder.read_data(self.conn, frame.size, pair, sink)
@@ -235,20 +230,18 @@ impl PgResponse {
                 if unsafe { keel_pg_copy_decoder_finished(decoder.handle) } == 0 {
                     return Err(pg_protocol("missing binary COPY trailer"))
                 }
-                let tag = self.copy_complete() catch error {
+                let _tag = self.copy_complete() catch error {
                     try self.recover(error)
                     return Err(error)
                 }
-                tag.destroy()
                 return self.ready()
             }
-            let raw = try self.conn.reader.body(self.conn.wire, frame)
-            if try self.side_message(raw, false) { continue }
-            let message = pg_check_error(raw) catch error {
+            let mut raw = try self.conn.reader.body(self.conn.wire, frame)
+            if try self.side_message(mut raw, false) { continue }
+            let _message = pg_check_error(move raw) catch error {
                 try self.recover(error)
                 return Err(error)
             }
-            message.body.destroy()
             return Err(pg_protocol("expected binary CopyData or CopyDone"))
         }
         return Err(pg_protocol("incomplete binary COPY OUT response"))

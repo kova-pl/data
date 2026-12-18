@@ -1,22 +1,24 @@
 //! Production SQL pool lifecycle, admission, ownership, and allocation checks.
 
 import x.sql
-import std.bytes.{ByteBuffer, Bytes}
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.io.{Reactor}
-import std.mem.{ArenaMgr}
-import std.sync.{CoMutex, Completion, Mutex, WaitGroup}
+import std.mem.{ArenaMgr, ArenaRef, ByteSize}
+import std.sync.{Completion, Mutex, Semaphore, WaitGroup}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.time.{Deadline, Duration}
 
-extern "c" fn keel_rt_audit_live_bytes() -> i64
-extern "c" fn keel_rt_audit_live_handles() -> i64
-extern "c" fn keel_rt_audit_oom_arm(after: i64) -> void
-extern "c" fn keel_rt_audit_oom_disarm() -> void
-extern "c" fn keel_rt_audit_oom_hits() -> i64
+extern "C" fn keel_rt_audit_allow_alloc() -> bool
+extern "C" fn keel_rt_audit_live_bytes() -> i64
+extern "C" fn keel_rt_audit_live_handles() -> i64
+extern "C" fn keel_rt_audit_oom_arm(after: i64) -> void
+extern "C" fn keel_rt_audit_oom_disarm() -> void
+extern "C" fn keel_rt_audit_oom_hits() -> i64
 
-extern "c" fn opendir(path: String) -> i64
-extern "c" fn readdir(dir: i64) -> i64
-extern "c" fn closedir(dir: i64) -> i32
+extern "C" fn opendir(path: String) -> i64
+extern "C" fn readdir(dir: i64) -> i64
+extern "C" fn closedir(dir: i64) -> i32
 
 fn fd_count() -> i64 {
     let dir = unsafe { opendir("/dev/fd") }
@@ -31,7 +33,8 @@ pub enum DemoErr { Connect, OutOfMemory, }
 
 pub struct TestConnection {
     id: i64,
-    owned: ByteBuffer,
+    arena: ArenaMgr,
+    owned_ptr: *mut Bytes,
 }
 
 struct ManagerState {
@@ -44,47 +47,82 @@ struct ManagerState {
 }
 
 pub struct DemoManager {
-    state: Vec[ManagerState],
-    gate: CoMutex,
+    arena: ArenaMgr,
+    state_ptr: *mut ManagerState,
+    gate: Semaphore,
 }
 
 impl DemoManager {
     fn create() -> DemoManager {
-        let state = Vec[ManagerState].with_capacity(1)
-        state.push(ManagerState { opened: 0, closed: 0, reject: false, dirty: -1, broken: -1, checks: 0 })
-        return DemoManager { state: state, gate: CoMutex.create() }
+        let arena = ArenaMgr.create(ByteSize.b(1024))
+        let slot = ArenaRef[ManagerState].try_alloc(arena) ?? {
+            arena.destroy()
+            assert_msg(false, "DemoManager state alloc")
+            return DemoManager {
+                arena: ArenaMgr.create(ByteSize.b(64)),
+                state_ptr: unsafe { ptr.from_addr[*mut ManagerState](0) },
+                gate: Semaphore.new(1),
+            }
+        }
+        let state_ptr = unsafe { ptr.from_addr[*mut ManagerState](slot.address()) }
+        unsafe { *state_ptr = ManagerState { opened: 0, closed: 0, reject: false, dirty: -1, broken: -1, checks: 0 } }
+        return DemoManager { arena: arena, state_ptr: state_ptr, gate: Semaphore.new(1) }
     }
 
+    @io
     fn snapshot(self) -> ManagerState {
-        self.gate.lock()
-        defer self.gate.unlock()
-        return self.state.index_get(0)
+        self.gate.acquire()
+        defer self.gate.release()
+        return unsafe { *self.state_ptr }
     }
 
+    @io
     fn reject_next(self) -> void {
-        self.gate.lock()
-        defer self.gate.unlock()
-        let mut state = self.state.index_get(0)
+        self.gate.acquire()
+        defer self.gate.release()
+        let mut state = unsafe { *self.state_ptr }
         state.reject = true
-        let _ = self.state.set(0, state)
+        unsafe { *self.state_ptr = state }
     }
 
+    @io
     fn mark(self, dirty: i64, broken: i64) -> void {
-        self.gate.lock()
-        defer self.gate.unlock()
-        let mut state = self.state.index_get(0)
+        self.gate.acquire()
+        defer self.gate.release()
+        let mut state = unsafe { *self.state_ptr }
         state.dirty = dirty
         state.broken = broken
-        let _ = self.state.set(0, state)
+        unsafe { *self.state_ptr = state }
     }
 
+    @io
     fn destroy(self) -> void {
         let state = self.snapshot()
         assert_eq(state.opened, state.closed)
         let gate = self.gate
-        self.state.destroy()
+        self.arena.destroy()
         gate.destroy()
     }
+}
+
+@no_suspend
+fn demo_bytes_init(addr: usize, move b: Bytes) -> *mut Bytes {
+    let raw = builtin.lossy_to[i64](addr)
+    for i in 0..sizeof[Bytes]() { unsafe { ptr_store[u8](raw, i, 0) } }
+    let p = unsafe { ptr.from_addr[*mut Bytes](addr) }
+    unsafe { *p = move b }
+    return p
+}
+
+@no_suspend
+fn demo_bytes_drop(p: *mut Bytes) -> void {
+    unsafe { builtin.drop_in_place[Bytes](*p) }
+}
+
+@no_suspend
+fn demo_push_i64(addr: usize, value: i64) -> void {
+    let p = unsafe { ptr.from_addr[*mut Vec[i64]](addr) }
+    unsafe { (*p).push(value) }
 }
 
 impl ConnManager for DemoManager {
@@ -93,27 +131,31 @@ impl ConnManager for DemoManager {
 
     @io
     pub fn connect(self) -> Result[TestConnection, DemoErr] {
-        self.gate.lock()
-        defer self.gate.unlock()
-        let mut state = self.state.index_get(0)
+        self.gate.acquire()
+        defer self.gate.release()
+        let mut state = unsafe { *self.state_ptr }
         if state.reject {
             state.reject = false
-            let _ = self.state.set(0, state)
+            unsafe { *self.state_ptr = state }
             return Err(DemoErr.Connect)
         }
-        let bytes = Bytes.owned_with_capacity(64) catch { return Err(DemoErr.OutOfMemory) }
+        if !unsafe { keel_rt_audit_allow_alloc() } { return Err(DemoErr.OutOfMemory) }
+        let bytes = Bytes.try_with_capacity(64) catch { return Err(DemoErr.OutOfMemory) }
+        let arena = ArenaMgr.try_create(ByteSize.b(512)) ?? { return Err(DemoErr.OutOfMemory) }
+        let slot = ArenaRef[Bytes].try_alloc(arena) ?? { arena.destroy(); return Err(DemoErr.OutOfMemory) }
+        let owned_ptr = demo_bytes_init(slot.address(), move bytes)
         state.opened += 1
-        let _ = self.state.set(0, state)
-        return Ok(TestConnection { id: state.opened, owned: bytes })
+        unsafe { *self.state_ptr = state }
+        return Ok(TestConnection { id: state.opened, arena: arena, owned_ptr: owned_ptr })
     }
 
     @io
     pub fn is_broken(self, conn: TestConnection) -> bool {
-        self.gate.lock()
-        defer self.gate.unlock()
-        let mut state = self.state.index_get(0)
+        self.gate.acquire()
+        defer self.gate.release()
+        let mut state = unsafe { *self.state_ptr }
         state.checks += 1
-        let _ = self.state.set(0, state)
+        unsafe { *self.state_ptr = state }
         return state.broken == conn.id
     }
 
@@ -124,12 +166,13 @@ impl ConnManager for DemoManager {
 
     @io
     pub fn close(self, conn: TestConnection) -> void {
-        conn.owned.destroy()
-        self.gate.lock()
-        defer self.gate.unlock()
-        let mut state = self.state.index_get(0)
+        demo_bytes_drop(conn.owned_ptr)
+        conn.arena.destroy()
+        self.gate.acquire()
+        defer self.gate.release()
+        let mut state = unsafe { *self.state_ptr }
         state.closed += 1
-        let _ = self.state.set(0, state)
+        unsafe { *self.state_ptr = state }
     }
 }
 
@@ -137,8 +180,9 @@ type DemoPool = SqlConnPool[TestConnection, DemoErr]
 
 fn connection_id(conn: TestConnection) -> i64 { return conn.id }
 
+@io
 fn nap(timer: Reactor, ms: i64) -> void {
-    timer.sleep_ns(ms * 1000000) catch { assert_msg(false, "timer failed") }
+    timer.sleep(Duration.from_ms(ms)) catch { assert_msg(false, "timer failed") }
 }
 
 fn wait_for_queue(pool: DemoPool, timer: Reactor, count: i64) -> void {
@@ -192,7 +236,10 @@ fn verify_lifecycle(timer: Reactor) -> Result[void, PoolErr[DemoErr]] {
     assert_eq(manager.snapshot().closed, 3)
 
     manager.reject_next()
-    assert_msg(match pool.acquire() { Err(PoolErr[DemoErr].Driver(DemoErr.Connect)) => true, _ => false }, "connect error")
+    assert_msg(match pool.acquire() {
+        Err(err) => match err { PoolErr[DemoErr].Driver(c) => c == DemoErr.Connect, _ => false },
+        Ok(_) => false,
+    }, "connect error")
     assert_eq(pool.stats().active, 0)
     let recovered = try pool.acquire()
     try pool.release(recovered)
@@ -242,8 +289,9 @@ impl DbDriver for SlowDbDriver {
     fn disconnect(self, connection: i64) -> void {}
 
     fn begin(self, connection: i64) -> Result[void, DbErr] {
-        let state = Bytes.owned_with_capacity(8) catch { return Err(DbErr.OutOfMemory) }
-        state.destroy()
+        if !unsafe { keel_rt_audit_allow_alloc() } { return Err(DbErr.OutOfMemory) }
+        let state = Bytes.try_with_capacity(8) catch { return Err(DbErr.OutOfMemory) }
+        let _ = state
         return Ok(void)
     }
 
@@ -260,9 +308,9 @@ impl DbDriver for SlowDbDriver {
 }
 
 fn verify_parallel(timer: Reactor) -> Result[void, DbErr] {
-    let tasks = TaskMgr.isolated(1, 4)
+    let tasks = TaskMgr.isolated(2, 4)
     defer tasks.destroy()
-    let scope = TaskScope.create(tasks, monotonic_now_ns() + 3000000000)
+    let scope = TaskScope.new(tasks, Deadline.at_ns(monotonic_now_ns() + 3000000000))
     defer scope.destroy()
     let arrived = WaitGroup.create()
     defer arrived.destroy()
@@ -279,7 +327,7 @@ fn verify_parallel(timer: Reactor) -> Result[void, DbErr] {
     for worker in 0..2 {
         scope.spawn(move || {
             let lease = pool.acquire() catch { return }
-            let worked = pool.exec(lease, sql"SELECT 1") catch { return }
+            let worked = pool.exec(lease, SqlQuery.raw("SELECT 1")) catch { return }
             assert_msg(worked > 0, "slow operation completed")
             pool.release(lease) catch { assert_msg(false, "parallel release") }
         }) catch { assert_msg(false, "parallel spawn") }
@@ -289,7 +337,7 @@ fn verify_parallel(timer: Reactor) -> Result[void, DbErr] {
     assert_eq(pool.active(), 2)
     assert_msg(match pool.acquire() { Err(DbErr.AcquireTimeout) => true, _ => false }, "DbPool timeout")
     proceed.complete()
-    assert_eq(scope.join(), 0)
+    assert_msg(match scope.join() { Ok(_) => true, Err(_) => false }, "parallel scope join")
     assert_eq(pool.idle(), 2)
 
     unsafe { keel_rt_audit_oom_arm(0) }
@@ -299,7 +347,7 @@ fn verify_parallel(timer: Reactor) -> Result[void, DbErr] {
     assert_eq(pool.active(), 0)
     assert_eq(pool.idle(), 1)
 
-    let arena = ArenaMgr.create(65536)
+    let arena = ArenaMgr.create(ByteSize.b(65536))
     defer arena.destroy()
     let used = arena.used()
     with (mem: arena) {
@@ -312,21 +360,26 @@ fn verify_parallel(timer: Reactor) -> Result[void, DbErr] {
     return Ok(void)
 }
 
-fn spawn_waiter(scope: TaskScope, pool: DemoPool, order: Vec[i64], gate: CoMutex, id: i64, fail_connect: bool) {
+@io
+fn spawn_waiter(scope: TaskScope, pool: DemoPool, order_addr: usize, gate: Semaphore, id: i64, fail_connect: bool) {
     scope.spawn(move || {
         let result = pool.acquire()
         if fail_connect {
-            assert_msg(match result { Err(PoolErr[DemoErr].Driver(DemoErr.Connect)) => true, _ => false }, "head connect error")
+            assert_msg(match result {
+                Err(err) => match err { PoolErr[DemoErr].Driver(c) => c == DemoErr.Connect, _ => false },
+                Ok(_) => false,
+            }, "head connect error")
             return
         }
         let lease = result catch { assert_msg(false, "waiter acquire"); return }
-        gate.lock()
-        order.push(id)
-        gate.unlock()
+        gate.acquire()
+        demo_push_i64(order_addr, id)
+        gate.release()
         pool.release(lease) catch { assert_msg(false, "waiter release") }
     }) catch { assert_msg(false, "waiter spawn") }
 }
 
+@io
 fn verify_waiters(timer: Reactor) -> Result[void, PoolErr[DemoErr]] {
     let manager = DemoManager.create()
     defer manager.destroy()
@@ -336,13 +389,18 @@ fn verify_waiters(timer: Reactor) -> Result[void, PoolErr[DemoErr]] {
     defer { pool.destroy() catch { assert_msg(false, "waiter pool destroy") } }
     let tasks = TaskMgr.isolated(8, 256)
     defer tasks.destroy()
-    let scope = TaskScope.create(tasks, monotonic_now_ns() + 3000000000)
+    let scope = TaskScope.new(tasks, Deadline.at_ns(monotonic_now_ns() + 3000000000))
     defer scope.destroy()
-    let canceled = TaskScope.create(tasks, 0)
+    let canceled = TaskScope.new(tasks, Deadline.none())
     defer canceled.destroy()
-    let order = Vec[i64].with_capacity(4)
-    defer order.destroy()
-    let gate = CoMutex.create()
+    let order_arena = ArenaMgr.create(ByteSize.b(1024))
+    defer order_arena.destroy()
+    let order_slot = ArenaRef[Vec[i64]].try_alloc(order_arena) ?? { return Err(PoolErr[DemoErr].OutOfMemory) }
+    let order_addr = order_slot.address()
+    let order_ptr = unsafe { ptr.from_addr[*mut Vec[i64]](order_addr) }
+    unsafe { *order_ptr = Vec[i64].with_capacity(4) }
+    defer unsafe { builtin.drop_in_place[Vec[i64]](*order_ptr) }
+    let gate = Semaphore.new(1)
     defer gate.destroy()
 
     let held = try pool.acquire()
@@ -351,31 +409,31 @@ fn verify_waiters(timer: Reactor) -> Result[void, PoolErr[DemoErr]] {
     }) catch { assert_msg(false, "cancel spawn") }
     wait_for_queue(pool, timer, 1)
     for i in 1..4 {
-        spawn_waiter(scope, pool, order, gate, i, false)
+        spawn_waiter(scope, pool, order_addr, gate, i, false)
         wait_for_queue(pool, timer, i + 1)
     }
     canceled.cancel()
-    assert_eq(canceled.join(), -1)
+    assert_msg(match canceled.join() { Err(_) => true, Ok(_) => false }, "canceled scope join")
     wait_for_queue(pool, timer, 3)
     try pool.release(held)
-    assert_eq(scope.join(), 0)
-    assert_eq(order.len(), 3)
-    for i in 0..3 { assert_eq(order.index_get(i), i + 1) }
+    assert_msg(match scope.join() { Ok(_) => true, Err(_) => false }, "waiter scope join")
+    assert_eq(unsafe { (*order_ptr).len() }, 3)
+    for i in 0..3 { assert_eq(unsafe { (*order_ptr)[i] }, i + 1) }
 
-    let failure_scope = TaskScope.create(tasks, monotonic_now_ns() + 3000000000)
+    let failure_scope = TaskScope.new(tasks, Deadline.at_ns(monotonic_now_ns() + 3000000000))
     defer failure_scope.destroy()
     let held_again = try pool.acquire()
-    spawn_waiter(failure_scope, pool, order, gate, 0, true)
+    spawn_waiter(failure_scope, pool, order_addr, gate, 0, true)
     wait_for_queue(pool, timer, 1)
-    spawn_waiter(failure_scope, pool, order, gate, 4, false)
+    spawn_waiter(failure_scope, pool, order_addr, gate, 4, false)
     wait_for_queue(pool, timer, 2)
     manager.reject_next()
     try pool.discard(held_again)
-    assert_eq(failure_scope.join(), 0)
-    assert_eq(order.index_get(3), 4)
+    assert_msg(match failure_scope.join() { Ok(_) => true, Err(_) => false }, "failure scope join")
+    assert_eq(unsafe { (*order_ptr)[3] }, 4)
 
     // More suspended acquisitions than the runtime's per-address borrow limit.
-    let burst_scope = TaskScope.create(tasks, monotonic_now_ns() + 4000000000)
+    let burst_scope = TaskScope.new(tasks, Deadline.at_ns(monotonic_now_ns() + 4000000000))
     defer burst_scope.destroy()
     let served = Mutex[i64].create(0)
     defer served.destroy()
@@ -389,7 +447,7 @@ fn verify_waiters(timer: Reactor) -> Result[void, PoolErr[DemoErr]] {
     }
     wait_for_queue(pool, timer, 160)
     try pool.release(burst_lease)
-    assert_eq(burst_scope.join(), 0)
+    assert_msg(match burst_scope.join() { Ok(_) => true, Err(_) => false }, "burst scope join")
     assert_eq(served.get(), 160)
     assert_eq(pool.stats().waiting, 0)
     assert_eq(pool.stats().active, 0)
@@ -422,7 +480,7 @@ fn verify_timeout() -> Result[void, PoolErr[DemoErr]] {
 fn verify_arena() -> Result[void, PoolErr[DemoErr]] {
     let manager = DemoManager.create()
     defer manager.destroy()
-    let arena = ArenaMgr.create(65536)
+    let arena = ArenaMgr.create(ByteSize.b(65536))
     defer arena.destroy()
     let initial = arena.used()
     with (mem: arena) {
@@ -432,6 +490,7 @@ fn verify_arena() -> Result[void, PoolErr[DemoErr]] {
             if i % 10 == 0 { try pool.discard(lease) } else { try pool.release(lease) }
         }
         try pool.destroy()
+        let _ = 0
     }
     assert_eq(arena.used(), initial)
     return Ok(void)
@@ -459,7 +518,7 @@ fn verify_oom() -> Result[void, PoolErr[DemoErr]] {
             },
             Err(error) => assert_msg(match error {
                 PoolErr[DemoErr].OutOfMemory => true,
-                PoolErr[DemoErr].Driver(DemoErr.OutOfMemory) => true,
+                PoolErr[DemoErr].Driver(c) => c == DemoErr.OutOfMemory,
                 _ => false,
             }, "pool open returned allocation failure"),
         }
@@ -472,7 +531,10 @@ fn verify_oom() -> Result[void, PoolErr[DemoErr]] {
     unsafe { keel_rt_audit_oom_arm(0) }
     let failed = pool.acquire()
     unsafe { keel_rt_audit_oom_disarm() }
-    assert_msg(match failed { Err(PoolErr[DemoErr].Driver(DemoErr.OutOfMemory)) => true, _ => false }, "connect OOM")
+    assert_msg(match failed {
+        Err(err) => match err { PoolErr[DemoErr].Driver(c) => c == DemoErr.OutOfMemory, _ => false },
+        Ok(_) => false,
+    }, "connect OOM")
     assert_eq(pool.stats().active, 0)
     let recovered = try pool.acquire()
     try pool.release(recovered)
@@ -504,7 +566,7 @@ fn verify_dsn() -> Result[void, DsnErr] {
                 "pg://host:", "pg://host/%Z1", "pg://host/%", "pg://host/%00", "pg://host/%FF",
                 "pg://host?a=1&", "pg://host?missing", "pg://host/path#anchor"] {
         match parse_dsn(raw) {
-            Ok(value) => { value.destroy(); assert_msg(false, "invalid DSN accepted") },
+            Ok(move value) => { value.destroy(); assert_msg(false, "invalid DSN accepted") },
             Err(_) => {},
         }
     }
@@ -516,8 +578,8 @@ fn verify_dsn() -> Result[void, DsnErr] {
         let result = parse_dsn("pg://user:password@localhost:1234/database?option=setting")
         hits += unsafe { keel_rt_audit_oom_hits() }
         unsafe { keel_rt_audit_oom_disarm() }
-        match result {
-            Ok(value) => value.destroy(),
+        match move result {
+            Ok(move value) => value.destroy(),
             Err(error) => assert_msg(error == DsnErr.OutOfMemory, "DSN allocation failure"),
         }
         assert_eq(unsafe { keel_rt_audit_live_bytes() }, audit)

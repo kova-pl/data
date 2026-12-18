@@ -11,7 +11,7 @@ import response
 
 import x.sql.{SqlHook, SqlObserver, SqlHookError, sql_finish_exec, sql_finish_exec_status}
 import std.text.{byte_at, starts_with}
-import std.bytes.{ByteBuffer}
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 
 impl PgClient {
@@ -33,58 +33,100 @@ impl PgClient {
 
     @io
     pub fn query(self, sql: String) -> Result[PgRows, PgError] {
-        return self.query_observed(sql, PgBindings.Empty, true)
+        if let Some(hook) = self.observer {
+            let start = hook.start("postgresql", "query", sql, 0, self.observed_wait_ns)
+            return sql_finish_exec[PgRows, PgError](hook, start, self.query_simple_raw(sql),
+                |rows| pg_tag_affected(rows.command_tag()), pg_hook_error)
+        }
+        return self.query_simple_raw(sql)
     }
 
     @io
-    pub fn query_params(self, sql: String, params: Vec[Option[String]]) -> Result[PgRows, PgError] {
-        return self.query_observed(sql, PgBindings.Text(params), false)
+    pub fn query_params(self, sql: String, mut params: Vec[Option[String]]) -> Result[PgRows, PgError] {
+        if let Some(hook) = self.observer {
+            let start = hook.start("postgresql", "query", sql, params.len(), self.observed_wait_ns)
+            return sql_finish_exec[PgRows, PgError](hook, start, self.query_text_raw(sql, mut params),
+                |rows| pg_tag_affected(rows.command_tag()), pg_hook_error)
+        }
+        return self.query_text_raw(sql, mut params)
     }
 
     @io
     pub fn exec(self, sql: String) -> Result[String, PgError] {
-        return self.exec_observed(sql, PgBindings.Empty, true)
-    }
-
-    @io
-    pub fn exec_params(self, sql: String, params: Vec[Option[String]]) -> Result[String, PgError] {
-        return self.exec_observed(sql, PgBindings.Text(params), false)
-    }
-
-    @io
-    pub fn query_typed(self, sql: String, params: Vec[PgParam]) -> Result[PgRows, PgError] {
-        return self.query_observed(sql, PgBindings.Typed(params), false)
-    }
-
-    @io
-    pub fn exec_typed(self, sql: String, params: Vec[PgParam]) -> Result[String, PgError] {
-        return self.exec_observed(sql, PgBindings.Typed(params), false)
-    }
-
-    fn query_observed(self, sql: String, params: PgBindings, simple: bool) -> Result[PgRows, PgError] {
-        return pg_query_observed(self.observer, self.observed_wait_ns, sql, params.len(),
-            || self.query_raw(sql, params, simple))
-    }
-
-    fn query_raw(self, sql: String, params: PgBindings, simple: bool) -> Result[PgRows, PgError] {
-        let conn = try self.slot.acquire()
-        defer self.slot.release()
-        return if simple { conn.query(sql) } else { conn.query_bound(sql, "", params) }
-    }
-
-    fn exec_observed(self, sql: String, params: PgBindings, simple: bool) -> Result[String, PgError] {
         if let Some(observer) = self.observer {
-            let start = observer.start("postgresql", "exec", sql, params.len(), self.observed_wait_ns)
-            return sql_finish_exec[String, PgError](observer, start, self.exec_raw(sql, params, simple),
+            let start = observer.start("postgresql", "exec", sql, 0, self.observed_wait_ns)
+            return sql_finish_exec[String, PgError](observer, start, self.exec_simple_raw(sql),
                 pg_tag_affected, pg_hook_error)
         }
-        return self.exec_raw(sql, params, simple)
+        return self.exec_simple_raw(sql)
     }
 
-    fn exec_raw(self, sql: String, params: PgBindings, simple: bool) -> Result[String, PgError] {
+    @io
+    pub fn exec_params(self, sql: String, mut params: Vec[Option[String]]) -> Result[String, PgError] {
+        if let Some(observer) = self.observer {
+            let start = observer.start("postgresql", "exec", sql, params.len(), self.observed_wait_ns)
+            return sql_finish_exec[String, PgError](observer, start, self.exec_text_raw(sql, mut params),
+                pg_tag_affected, pg_hook_error)
+        }
+        return self.exec_text_raw(sql, mut params)
+    }
+
+    @io
+    pub fn query_typed(self, sql: String, mut params: Vec[PgParam]) -> Result[PgRows, PgError] {
+        if let Some(hook) = self.observer {
+            let start = hook.start("postgresql", "query", sql, params.len(), self.observed_wait_ns)
+            return sql_finish_exec[PgRows, PgError](hook, start, self.query_typed_raw(sql, mut params),
+                |rows| pg_tag_affected(rows.command_tag()), pg_hook_error)
+        }
+        return self.query_typed_raw(sql, mut params)
+    }
+
+    @io
+    pub fn exec_typed(self, sql: String, mut params: Vec[PgParam]) -> Result[String, PgError] {
+        if let Some(observer) = self.observer {
+            let start = observer.start("postgresql", "exec", sql, params.len(), self.observed_wait_ns)
+            return sql_finish_exec[String, PgError](observer, start, self.exec_typed_raw(sql, mut params),
+                pg_tag_affected, pg_hook_error)
+        }
+        return self.exec_typed_raw(sql, mut params)
+    }
+
+    fn query_simple_raw(self, sql: String) -> Result[PgRows, PgError] {
         let conn = try self.slot.acquire()
         defer self.slot.release()
-        let rows = try (if simple { conn.query(sql) } else { conn.query_bound(sql, "", params) })
+        return conn.query(sql)
+    }
+
+    fn query_text_raw(self, sql: String, mut params: Vec[Option[String]]) -> Result[PgRows, PgError] {
+        let conn = try self.slot.acquire()
+        defer self.slot.release()
+        return conn.query_bound_text(sql, "", mut params)
+    }
+
+    fn query_typed_raw(self, sql: String, mut params: Vec[PgParam]) -> Result[PgRows, PgError] {
+        let conn = try self.slot.acquire()
+        defer self.slot.release()
+        return conn.query_bound_typed(sql, "", mut params)
+    }
+
+    fn exec_simple_raw(self, sql: String) -> Result[String, PgError] {
+        let conn = try self.slot.acquire()
+        defer self.slot.release()
+        let rows = try conn.query(sql)
+        return conn.exec_tag(rows)
+    }
+
+    fn exec_text_raw(self, sql: String, mut params: Vec[Option[String]]) -> Result[String, PgError] {
+        let conn = try self.slot.acquire()
+        defer self.slot.release()
+        let rows = try conn.query_bound_text(sql, "", mut params)
+        return conn.exec_tag(rows)
+    }
+
+    fn exec_typed_raw(self, sql: String, mut params: Vec[PgParam]) -> Result[String, PgError] {
+        let conn = try self.slot.acquire()
+        defer self.slot.release()
+        let rows = try conn.query_bound_typed(sql, "", mut params)
         return conn.exec_tag(rows)
     }
 
@@ -110,28 +152,17 @@ impl PgClient {
     }
 }
 
-// INSERT tags include an object ID before the count.
-fn pg_query_observed(observer: Option[SqlObserver], wait_ns: Option[i64], sql: String, count: i64,
-                     run: fn() -> Result[PgRows, PgError]) -> Result[PgRows, PgError] {
-    if let Some(hook) = observer {
-        let start = hook.start("postgresql", "query", sql, count, wait_ns)
-        return sql_finish_exec[PgRows, PgError](hook, start, run(),
-            |rows| pg_tag_affected(rows.command_tag()), pg_hook_error)
-    }
-    return run()
-}
-
 fn pg_tag_affected(tag: String) -> Option[i64] {
     if !starts_with(tag, "INSERT ") && !starts_with(tag, "UPDATE ") &&
         !starts_with(tag, "DELETE ") && !starts_with(tag, "MERGE ") && !starts_with(tag, "COPY ") {
         return None
     }
-    let mut at = tag.len - 1
+    let mut at = tag.len() - 1
     while at >= 0 && byte_at(tag, at) != 32 { at -= 1 }
     at += 1
-    if at == tag.len { return None }
+    if at == tag.len() { return None }
     let mut count: i64 = 0
-    for i in at..tag.len {
+    for i in at..tag.len() {
         let digit = byte_at(tag, i) - 48
         if digit < 0 || digit > 9 || count > (9223372036854775807 - digit) / 10 { return None }
         count = count * 10 + digit
@@ -172,38 +203,46 @@ impl PgConn {
         return Ok(void)
     }
 
-    fn output(self, capacity: i64) -> Result[ByteBuffer, PgError] {
+    fn output(self, capacity: i64) -> Result[Bytes, PgError] {
         let out = pg_bytes(capacity) catch error {
             self.disconnect(false)
             return Err(error)
         }
-        return Ok(out)
+        return Ok(move out)
     }
 
     fn query(self, sql: String) -> Result[PgRows, PgError] {
-        let out = try self.output(128)
-        defer out.destroy()
-        pg_simple(out, sql) catch error {
+        let mut out = try self.output(128)
+        pg_simple(mut out, sql) catch error {
             if error.kind == PgErrorKind.OutOfMemory { self.disconnect(false) }
             return Err(error)
         }
-        return self.exchange(out, PgQueryMode.Simple)
+        return self.exchange(move out, PgQueryMode.Simple)
     }
 
-    fn query_bound(self, sql: String, name: String, params: PgBindings) -> Result[PgRows, PgError] {
-        let out = try self.output(128)
-        defer out.destroy()
-        pg_bound(out, sql, name, params) catch error {
+    fn query_bound_text(self, sql: String, name: String, mut params: Vec[Option[String]]) -> Result[PgRows, PgError] {
+        let mut out = try self.output(128)
+        pg_bound_text(mut out, sql, name, params.as_slice()) catch error {
             if error.kind == PgErrorKind.OutOfMemory { self.disconnect(false) }
             return Err(error)
         }
         let mode = if name == "" { PgQueryMode.Extended } else { PgQueryMode.Prepared }
-        return self.exchange(out, mode)
+        return self.exchange(move out, mode)
     }
 
-    fn exchange(self, out: ByteBuffer, mode: PgQueryMode) -> Result[PgRows, PgError] {
+    fn query_bound_typed(self, sql: String, name: String, mut params: Vec[PgParam]) -> Result[PgRows, PgError] {
+        let mut out = try self.output(128)
+        pg_bound_typed(mut out, sql, name, mut params) catch error {
+            if error.kind == PgErrorKind.OutOfMemory { self.disconnect(false) }
+            return Err(error)
+        }
+        let mode = if name == "" { PgQueryMode.Extended } else { PgQueryMode.Prepared }
+        return self.exchange(move out, mode)
+    }
+
+    fn exchange(self, move out: Bytes, mode: PgQueryMode) -> Result[PgRows, PgError] {
         let mut reader = PgResponse.start(self)
-        let rows = reader.query_result(out, mode) catch error {
+        let rows = reader.query_result(move out, mode) catch error {
             self.on_error(error)
             return Err(error)
         }

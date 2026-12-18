@@ -3,12 +3,10 @@
 package x.pg.query
 
 import x.pg.{PgParam}
-import std.bytes.{ByteBuffer, Bytes}
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.mem.{ArenaMgr, ArenaRef}
 import std.text.{byte_at}
-
-extern "c" fn keel_typed_buf_create(elem_size: i64, elem_align: i64, initial_cap: i64) -> i64
 
 pub enum PgBuildError {
     OutOfMemory,
@@ -20,12 +18,18 @@ pub enum PgBuildError {
     DdlParameter,
 }
 
-enum QueryNode {
+enum QueryNodeSlot {
     Text(String),
     Identifier(String),
     Literal(String),
     Integer(i64),
-    Parameter(PgParam),
+    ParamNull,
+    ParamBool(bool),
+    ParamInt(i64),
+    ParamFloat(f64),
+    ParamText(String),
+    ParamJson(String),
+    ParamBytea(i64, i64),
     Pair(i64, i64),
 }
 
@@ -46,59 +50,62 @@ pub struct PgBuiltQuery {
     pub params: Vec[PgParam],
 }
 
-// Vec has one runtime ABI word. Use the fallible constructor in the active
-// arena scope and copy the handle through an aligned slot into the Vec value.
-fn arena_vec[T](slot: ArenaRef[i64]) -> Result[Vec[T], PgBuildError] {
-    let align = alignof[T]()
-    let stride = ((sizeof[T]() + align - 1) / align) * align
-    let handle = unsafe { keel_typed_buf_create(stride, align, 0) }
-    if handle == 0 { return Err(PgBuildError.OutOfMemory) }
-    let address = slot.address() as i64
-    unsafe { ptr_store[i64](address, 0, handle) }
-    return Ok(unsafe { ptr_load[Vec[T]](address, 0) })
-}
-
 // Builders, fragments and results live until the supplied arena is destroyed.
-// Parameter payloads are borrowed by value and must remain valid through execution.
 pub struct PgQueryBuilder {
     arena: ArenaMgr,
     owner: usize,
-    nodes: Vec[QueryNode],
+    nodes_ptr: *mut Vec[QueryNodeSlot],
+    param_bytes_ptr: *mut Vec[Bytes],
 }
 
 impl PgQueryBuilder {
     pub fn create(arena: ArenaMgr) -> Result[PgQueryBuilder, PgBuildError] {
         let identity = ArenaRef[i64].try_alloc(arena) ?? { return Err(PgBuildError.OutOfMemory) }
+        let nodes_ref = ArenaRef[Vec[QueryNodeSlot]].try_alloc(arena) ?? { return Err(PgBuildError.OutOfMemory) }
+        let bytes_ref = ArenaRef[Vec[Bytes]].try_alloc(arena) ?? { return Err(PgBuildError.OutOfMemory) }
+        let nodes_ptr = unsafe { ptr.from_addr[*mut Vec[QueryNodeSlot]](nodes_ref.address()) }
+        let param_bytes_ptr = unsafe { ptr.from_addr[*mut Vec[Bytes]](bytes_ref.address()) }
         with (mem: arena) {
-            let nodes = try arena_vec[QueryNode](identity)
-            return Ok(PgQueryBuilder { arena: arena, owner: identity.address(), nodes: nodes })
+            unsafe {
+                *nodes_ptr = Vec[QueryNodeSlot].new_in(arena)
+                *param_bytes_ptr = Vec[Bytes].new_in(arena)
+            }
         }
+        return Ok(PgQueryBuilder {
+            arena: arena,
+            owner: identity.address(),
+            nodes_ptr: nodes_ptr,
+            param_bytes_ptr: param_bytes_ptr,
+        })
     }
 
     fn at(self, root: i64) -> PgFragment {
         return PgFragment { owner: self.owner, root: root }
     }
 
-    fn node(self, node: QueryNode) -> PgFragment {
-        let index = self.nodes.len()
-        if index == self.nodes.capacity() && !self.nodes.try_reserve(index + 1) {
-            return self.at(OUT_OF_MEMORY_FRAGMENT)
+    fn node(self, node: QueryNodeSlot) -> PgFragment {
+        let index = unsafe { (*self.nodes_ptr).len() }
+        if index == unsafe { (*self.nodes_ptr).capacity() } {
+            let add: i64 = if index == 0 { 8 } else { index }
+            unsafe { (*self.nodes_ptr).try_reserve(builtin.lossy_to[usize](add)) } catch {
+                return self.at(OUT_OF_MEMORY_FRAGMENT)
+            }
         }
-        self.nodes.push(node)
+        unsafe { (*self.nodes_ptr).push(node) }
         return self.at(index)
     }
 
     fn empty(self) -> PgFragment { return self.at(EMPTY_FRAGMENT) }
     fn invalid(self) -> PgFragment { return self.at(INVALID_FRAGMENT) }
 
-    fn text(self, text: String) -> PgFragment { return self.node(QueryNode.Text(text)) }
+    fn text(self, text: String) -> PgFragment { return self.node(QueryNodeSlot.Text(text)) }
 
     fn pair(self, left: PgFragment, right: PgFragment) -> PgFragment {
         if left.owner != self.owner || right.owner != self.owner { return self.at(FOREIGN_FRAGMENT) }
         if left.root == EMPTY_FRAGMENT { return right }
         if right.root == EMPTY_FRAGMENT || left.root < EMPTY_FRAGMENT { return left }
         if right.root < EMPTY_FRAGMENT { return right }
-        return self.node(QueryNode.Pair(left.root, right.root))
+        return self.node(QueryNodeSlot.Pair(left.root, right.root))
     }
 
     fn wrap(self, prefix: String, content: PgFragment, suffix: String) -> PgFragment {
@@ -117,10 +124,10 @@ impl PgQueryBuilder {
     }
 
     // A dot inside one name is literal. Pass each component to qualified() for a dotted path.
-    pub fn name(self, text: String) -> PgFragment { return self.node(QueryNode.Identifier(text)) }
+    pub fn name(self, text: String) -> PgFragment { return self.node(QueryNodeSlot.Identifier(text)) }
 
     pub fn qualified(self, parts: []String) -> PgFragment {
-        if parts.len == 0 { return self.invalid() }
+        if parts.len() == 0 { return self.invalid() }
         let mut path = self.empty()
         for part in parts {
             if path.root != EMPTY_FRAGMENT { path = self.pair(path, self.text(".")) }
@@ -129,12 +136,41 @@ impl PgQueryBuilder {
         return path
     }
 
-    pub fn param(self, value: PgParam) -> PgFragment { return self.node(QueryNode.Parameter(value)) }
+    pub fn param(self, move value: PgParam) -> PgFragment {
+        return match move value {
+            PgParam.Null => self.node(QueryNodeSlot.ParamNull),
+            PgParam.Bool(flag) => self.node(QueryNodeSlot.ParamBool(flag)),
+            PgParam.Int(number) => self.node(QueryNodeSlot.ParamInt(number)),
+            PgParam.Float(number) => self.node(QueryNodeSlot.ParamFloat(number)),
+            PgParam.Text(text) => self.node(QueryNodeSlot.ParamText(text)),
+            PgParam.Json(text) => self.node(QueryNodeSlot.ParamJson(text)),
+            PgParam.Bytea(move bytes) => {
+                let len = bytes.len()
+                let cap = if len > 0 { len } else { 1 }
+                let mut stored = Bytes.with_capacity_in(cap, self.arena)
+                if len > 0 {
+                    stored.append_bytes(bytes.as_slice()) catch { return self.at(OUT_OF_MEMORY_FRAGMENT) }
+                }
+                let handle = stored.runtime_handle()
+                unsafe {
+                    let count = (*self.param_bytes_ptr).len()
+                    if count == (*self.param_bytes_ptr).capacity() {
+                        let add: i64 = if count == 0 { 4 } else { count }
+                        (*self.param_bytes_ptr).try_reserve(builtin.lossy_to[usize](add)) catch {
+                            return self.at(OUT_OF_MEMORY_FRAGMENT)
+                        }
+                    }
+                    (*self.param_bytes_ptr).push(move stored)
+                }
+                self.node(QueryNodeSlot.ParamBytea(handle, len))
+            },
+        }
+    }
 
     // For SQL positions that require a literal, such as a column default.
-    pub fn literal_text(self, value: String) -> PgFragment { return self.node(QueryNode.Literal(value)) }
+    pub fn literal_text(self, value: String) -> PgFragment { return self.node(QueryNodeSlot.Literal(value)) }
 
-    pub fn literal_int(self, value: i64) -> PgFragment { return self.node(QueryNode.Integer(value)) }
+    pub fn literal_int(self, value: i64) -> PgFragment { return self.node(QueryNodeSlot.Integer(value)) }
 
     pub fn literal_bool(self, value: bool) -> PgFragment {
         return self.text(if value { "TRUE" } else { "FALSE" })
@@ -152,17 +188,21 @@ impl PgQueryBuilder {
         if fragment.root == FOREIGN_FRAGMENT { return Err(PgBuildError.ForeignFragment) }
         if fragment.root < 0 { return Err(PgBuildError.InvalidShape) }
         with (mem: self.arena) {
-            let bytes = Bytes.create() catch { return Err(PgBuildError.OutOfMemory) }
-            let slot = ArenaRef[i64].try_alloc(self.arena) ?? { return Err(PgBuildError.OutOfMemory) }
-            let params = try arena_vec[PgParam](slot)
-            let pending = try arena_vec[i64](slot)
-            let output = QueryOutput { bytes: bytes, params: params, bind: bind }
+            let bytes = Bytes.new_in(self.arena)
+            let params = Vec[PgParam].new_in(self.arena)
+            let mut pending = Vec[i64].new_in(self.arena)
+            let mut output = QueryOutput { arena: self.arena, bytes: move bytes, params: move params, bind: bind }
             let mut next = fragment.root
+            let node_count = unsafe { (*self.nodes_ptr).len() }
             while true {
-                let node = self.nodes.get(next) ?? { return Err(PgBuildError.InvalidShape) }
-                if let QueryNode.Pair(left, right) = node {
-                    if pending.len() == pending.capacity() && !pending.try_reserve(pending.len() + 1) {
-                        return Err(PgBuildError.OutOfMemory)
+                if next < 0 || next >= node_count { return Err(PgBuildError.InvalidShape) }
+                let node = unsafe { (*self.nodes_ptr).index_get(next) }
+                if let QueryNodeSlot.Pair(left, right) = node {
+                    if pending.len() == pending.capacity() {
+                        let add: i64 = if pending.len() == 0 { 8 } else { pending.len() }
+                        pending.try_reserve(builtin.lossy_to[usize](add)) catch {
+                            return Err(PgBuildError.OutOfMemory)
+                        }
                     }
                     pending.push(right)
                     next = left
@@ -171,48 +211,49 @@ impl PgQueryBuilder {
                     next = pending.pop() ?? { break }
                 }
             }
-            let sql = bytes.to_str() catch { return Err(PgBuildError.OutOfMemory) }
-            return Ok(PgBuiltQuery { sql: sql, params: output.params })
+            let sql = output.bytes.to_str() catch { return Err(PgBuildError.OutOfMemory) }
+            return Ok(PgBuiltQuery { sql: sql, params: move output.params })
         }
     }
 }
 
 struct QueryOutput {
-    bytes: ByteBuffer,
+    arena: ArenaMgr,
+    bytes: Bytes,
     params: Vec[PgParam],
     bind: bool,
 }
 
 impl QueryOutput {
-    fn append(self, text: String) -> Result[void, PgBuildError] {
+    fn append(mut self, text: String) -> Result[void, PgBuildError] {
         self.bytes.append_str(text) catch { return Err(PgBuildError.OutOfMemory) }
         return Ok(void)
     }
 
-    fn byte(self, byte: u8) -> Result[void, PgBuildError] {
+    fn byte(mut self, byte: u8) -> Result[void, PgBuildError] {
         self.bytes.push_byte(byte) catch { return Err(PgBuildError.OutOfMemory) }
         return Ok(void)
     }
 
-    fn decimal(self, mut value: u64) -> Result[void, PgBuildError] {
+    fn decimal(mut self, mut value: u64) -> Result[void, PgBuildError] {
         let mut place: u64 = 1
         while value / place >= 10 { place *= 10 }
         while place > 0 {
-            try self.byte((value / place) as u8 + 48)
+            try self.byte(builtin.truncate[u8](value / place) + 48)
             value %= place
             place /= 10
         }
         return Ok(void)
     }
 
-    fn quote(self, text: String, quote: u8) -> Result[void, PgBuildError] {
+    fn quote(mut self, text: String, quote: u8) -> Result[void, PgBuildError] {
         let identifier = quote == 34
-        let size = text.len
+        let size = text.len()
         if identifier && (size == 0 || size > 63) { return Err(PgBuildError.InvalidIdentifier) }
         if !identifier { try self.append("E") }
         try self.byte(quote)
         for i in 0..size {
-            let byte = byte_at(text, i) as u8
+            let byte = builtin.truncate[u8](byte_at(text, i))
             if byte == 0 {
                 return Err(if identifier { PgBuildError.InvalidIdentifier } else { PgBuildError.InvalidLiteral })
             }
@@ -222,30 +263,52 @@ impl QueryOutput {
         return self.byte(quote)
     }
 
-    fn write(self, node: QueryNode) -> Result[void, PgBuildError] {
+    fn push_param(mut self, move value: PgParam) -> Result[void, PgBuildError] {
+        if !self.bind { return Err(PgBuildError.DdlParameter) }
+        let count = self.params.len()
+        if count == 65535 { return Err(PgBuildError.TooManyParameters) }
+        if count == self.params.capacity() {
+            let add: i64 = if count == 0 { 8 } else { count }
+            self.params.try_reserve(builtin.lossy_to[usize](add)) catch {
+                return Err(PgBuildError.OutOfMemory)
+            }
+        }
+        self.params.push(move value)
+        try self.append("$")
+        return self.decimal(builtin.bitcast[u64](count + 1))
+    }
+
+    fn write(mut self, node: QueryNodeSlot) -> Result[void, PgBuildError] {
         return match node {
-            QueryNode.Text(text) => self.append(text),
-            QueryNode.Identifier(text) => self.quote(text, 34),
-            QueryNode.Literal(text) => self.quote(text, 39),
-            QueryNode.Integer(value) => {
+            QueryNodeSlot.Text(text) => self.append(text),
+            QueryNodeSlot.Identifier(text) => self.quote(text, 34),
+            QueryNodeSlot.Literal(text) => self.quote(text, 39),
+            QueryNodeSlot.Integer(value) => {
                 if value < 0 {
                     try self.byte(45)
-                    return self.decimal((-(value + 1)) as u64 + 1)
+                    return self.decimal(builtin.bitcast[u64](-(value + 1)) + 1)
                 }
-                self.decimal(value as u64)
+                self.decimal(builtin.bitcast[u64](value))
             },
-            QueryNode.Parameter(value) => {
-                if !self.bind { return Err(PgBuildError.DdlParameter) }
-                let count = self.params.len()
-                if count == 65535 { return Err(PgBuildError.TooManyParameters) }
-                if count == self.params.capacity() && !self.params.try_reserve(count + 1) {
-                    return Err(PgBuildError.OutOfMemory)
+            QueryNodeSlot.ParamNull => self.push_param(PgParam.Null),
+            QueryNodeSlot.ParamBool(v) => self.push_param(PgParam.Bool(v)),
+            QueryNodeSlot.ParamInt(v) => self.push_param(PgParam.Int(v)),
+            QueryNodeSlot.ParamFloat(v) => self.push_param(PgParam.Float(v)),
+            QueryNodeSlot.ParamText(v) => self.push_param(PgParam.Text(v)),
+            QueryNodeSlot.ParamJson(v) => self.push_param(PgParam.Json(v)),
+            QueryNodeSlot.ParamBytea(handle, len) => {
+                let cap = if len > 0 { len } else { 1 }
+                let mut copy = Bytes.with_capacity_in(cap, self.arena)
+                if len > 0 {
+                    let src = unsafe { ptr_load[i64](handle, 0) }
+                    for i in 0..len {
+                        let b = unsafe { ptr_load[u8](src, i) }
+                        copy.push_byte(b) catch { return Err(PgBuildError.OutOfMemory) }
+                    }
                 }
-                self.params.push(value)
-                try self.append("$")
-                self.decimal((count + 1) as u64)
+                self.push_param(PgParam.Bytea(move copy))
             },
-            QueryNode.Pair(_, _) => Err(PgBuildError.InvalidShape),
+            QueryNodeSlot.Pair(_, _) => Err(PgBuildError.InvalidShape),
         }
     }
 }

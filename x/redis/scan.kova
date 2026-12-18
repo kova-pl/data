@@ -3,6 +3,8 @@
 package x.redis
 
 import endpoint
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
 import std.collections.{Vec}
 import std.encoding.{ByteString}
 import std.fmt.{fmt_i64, fmt_u64}
@@ -13,6 +15,22 @@ pub enum RedisScanKind {
     Hash(RedisArg),
     Set(RedisArg),
     SortedSet(RedisArg),
+}
+
+enum ScanKindTag {
+    Keys,
+    Hash,
+    Set,
+    SortedSet,
+}
+
+fn scan_kind_tag(kind: RedisScanKind) -> ScanKindTag {
+    return match kind {
+        RedisScanKind.Keys => ScanKindTag.Keys,
+        RedisScanKind.Hash(_) => ScanKindTag.Hash,
+        RedisScanKind.Set(_) => ScanKindTag.Set,
+        RedisScanKind.SortedSet(_) => ScanKindTag.SortedSet,
+    }
 }
 
 pub struct RedisScanOptions {
@@ -33,42 +51,56 @@ pub enum RedisScanItem {
     MemberScore(RedisValue, RedisValue),
 }
 
-// Owns one reply. Copies alias it. Destroy the batch once after its last use.
-// The items borrow from the batch and may contain binary strings.
-// Scores keep the wire spelling.
+// Flat struct so fields can be projected from []ScanValue without copying.
+struct ScanValue {
+    kind: u8, // 0=Bulk, 1=Simple, 2=Double
+    text: String,
+    bytes: Bytes,
+}
+
+fn scan_value_to_redis(slice: []ScanValue, index: i64) -> Option[RedisValue] {
+    let kind = slice[index].kind
+    if kind == 0 {
+        let len = slice[index].bytes.len()
+        let copy = slice[index].bytes.slice_copy(0, len) catch { return None }
+        return Some(RedisValue.Bulk(move copy))
+    }
+    if kind == 1 { return Some(RedisValue.Simple(slice[index].text)) }
+    return Some(RedisValue.Double(slice[index].text))
+}
+
+// Owns one page of decoded values. Items returned by `get` are owned copies
+// and may contain binary strings. Scores keep the wire spelling.
 pub struct RedisScanBatch {
-    reply: RedisValue,
-    values: Vec[RedisValue],
-    kind: RedisScanKind,
+    values: Vec[ScanValue],
+    tag: ScanKindTag,
 }
 
 impl RedisScanBatch {
     pub fn len(self) -> i64 {
-        return self.values.len() / scan_item_width(self.kind)
+        return self.values.len() / scan_tag_width(self.tag)
     }
 
     pub fn get(self, index: i64) -> Option[RedisScanItem] {
         if index < 0 || index >= self.len() { return None }
-        let offset = index * scan_item_width(self.kind)
-        let first = self.values.get(offset) ?? { return None }
-        return match self.kind {
-            RedisScanKind.Keys => Some(RedisScanItem.Key(first.data())),
-            RedisScanKind.Set(_) => Some(RedisScanItem.Member(first.data())),
-            RedisScanKind.Hash(_) => {
-                let second = self.values.get(offset + 1) ?? { return None }
-                Some(RedisScanItem.FieldValue(first.data(), second.data()))
+        let offset = index * scan_tag_width(self.tag)
+        let slice = self.values.as_slice()
+        let first = scan_value_to_redis(slice, offset) ?? { return None }
+        return match self.tag {
+            ScanKindTag.Keys => Some(RedisScanItem.Key(move first)),
+            ScanKindTag.Set => Some(RedisScanItem.Member(move first)),
+            ScanKindTag.Hash => {
+                let second = scan_value_to_redis(slice, offset + 1) ?? { return None }
+                Some(RedisScanItem.FieldValue(move first, move second))
             },
-            RedisScanKind.SortedSet(_) => {
-                let second = self.values.get(offset + 1) ?? { return None }
-                Some(RedisScanItem.MemberScore(first.data(), second.data()))
+            ScanKindTag.SortedSet => {
+                let second = scan_value_to_redis(slice, offset + 1) ?? { return None }
+                Some(RedisScanItem.MemberScore(move first, move second))
             },
         }
     }
 
-    pub fn destroy(self) -> void {
-        let reply = self.reply
-        reply.destroy()
-    }
+    pub fn destroy(move self) -> void {}
 }
 
 struct RedisScanState {
@@ -76,12 +108,12 @@ struct RedisScanState {
     done: bool,
 }
 
-// Borrows the client, collection key, and match pattern. Serialize iteration
-// with other uses of the client and keep it on the same server and database.
+// Serialize iteration with other uses of the client and keep it on the same
+// server and database.
 pub struct RedisScanIter {
     client: RedisClient,
-    kind: RedisScanKind,
-    options: RedisScanOptions,
+    kind_ptr: *mut RedisScanKind,
+    options_ptr: *mut RedisScanOptions,
     reference: ArenaRef[usize],
     arena: ArenaMgr,
     state: UnsafeCell[RedisScanState],
@@ -89,114 +121,179 @@ pub struct RedisScanIter {
 
 impl RedisScanIter {
     @io
-    pub fn create(client: RedisClient, kind: RedisScanKind, options: RedisScanOptions) -> Result[RedisScanIter, RedisErr] {
+    pub fn create(client: RedisClient, move kind: RedisScanKind, move options: RedisScanOptions) -> Result[RedisScanIter, RedisErr] {
         if let Some(count) = options.count {
             if count < 1 { return Err(RedisErr.Protocol) }
         }
-        let arena = ArenaMgr.try_create(4096) ?? { return Err(RedisErr.OutOfMemory) }
+        let arena = ArenaMgr.try_create(ByteSize.b(4096)) ?? { return Err(RedisErr.OutOfMemory) }
         let reference = ArenaRef[usize].try_alloc(arena) ?? {
             arena.destroy()
             return Err(RedisErr.OutOfMemory)
         }
+        let kind_ref = ArenaRef[RedisScanKind].try_alloc(arena) ?? {
+            arena.destroy()
+            return Err(RedisErr.OutOfMemory)
+        }
+        let options_ref = ArenaRef[RedisScanOptions].try_alloc(arena) ?? {
+            arena.destroy()
+            return Err(RedisErr.OutOfMemory)
+        }
+        let kind_ptr = unsafe { ptr.from_addr[*mut RedisScanKind](kind_ref.address()) }
+        let options_ptr = unsafe { ptr.from_addr[*mut RedisScanOptions](options_ref.address()) }
+        unsafe {
+            *kind_ptr = move kind
+            *options_ptr = move options
+        }
         let initial = RedisScanState { cursor: 0, done: false }
-        let state = with (mem: arena) { UnsafeCell[RedisScanState].create(initial) }
+        let state = with (mem: arena) { UnsafeCell[RedisScanState].new(initial) }
         return Ok(RedisScanIter {
-            client: client, kind: kind, options: options, reference: reference, arena: arena, state: state,
+            client: client, kind_ptr: kind_ptr, options_ptr: options_ptr,
+            reference: reference, arena: arena, state: state,
         })
     }
 
     // Fetch one page, including when it is empty. None means the last page
-    // was already returned. Destroy each batch after reading its items.
+    // was already returned.
     @io
     pub fn next_batch(self) -> Result[Option[RedisScanBatch], RedisErr] {
         if !self.reference.is_valid() { return Err(RedisErr.Closed) }
         let state = self.state.get()
         if state.done { return Ok(None) }
         let reply = try self.request(state.cursor)
-        let batch = self.accept_page(reply) catch error {
-            reply.destroy()
-            return Err(error)
-        }
-        return Ok(batch)
+        return self.accept_page(move reply)
     }
 
     fn request(self, cursor: u64) -> Result[RedisValue, RedisErr] {
-        let args = Vec[RedisArg].with_capacity(7)
-        defer args.destroy()
-        match self.kind {
-            RedisScanKind.Keys => { args.push(RedisArg.Text("SCAN")) },
-            RedisScanKind.Hash(key) => {
-                args.push(RedisArg.Text("HSCAN"))
-                args.push(key)
-            },
-            RedisScanKind.Set(key) => {
-                args.push(RedisArg.Text("SSCAN"))
-                args.push(key)
-            },
-            RedisScanKind.SortedSet(key) => {
-                args.push(RedisArg.Text("ZSCAN"))
-                args.push(key)
-            },
-        }
+        let mut args = Vec[RedisArg].with_capacity(7)
+        try push_scan_kind_args(mut args, unsafe { *self.kind_ptr })
         args.push(RedisArg.Text(fmt_u64(cursor)))
-        if let Some(pattern) = self.options.match_pattern {
-            args.push(RedisArg.Text("MATCH"))
-            args.push(pattern)
-        }
-        if let Some(count) = self.options.count {
-            args.push(RedisArg.Text("COUNT"))
-            args.push(RedisArg.Text(fmt_i64(count)))
-        }
-        return self.client.command(args)
+        try push_scan_option_args(mut args, unsafe { *self.options_ptr })
+        return self.client.command(mut args)
     }
 
-    fn accept_page(self, reply: RedisValue) -> Result[Option[RedisScanBatch], RedisErr] {
-        let parts = try redis_array(reply)
+    fn accept_page(self, move reply: RedisValue) -> Result[Option[RedisScanBatch], RedisErr] {
+        let mut parts = try redis_array(move reply)
         if parts.len() != 2 { return Err(RedisErr.Protocol) }
-        let cursor = try scan_cursor(parts.get(0) ?? RedisValue.Null)
-        let values = try redis_array(parts.get(1) ?? RedisValue.Null)
-        let width = scan_item_width(self.kind)
-        if values.len() % width != 0 { return Err(RedisErr.Protocol) }
-        for i in 0..values.len() {
-            let value = values.get(i) ?? { return Err(RedisErr.Protocol) }
-            match value.data() {
-                RedisValue.Bulk(_) => {},
-                RedisValue.Simple(_) => {},
-                RedisValue.Double(_) => {
-                    if !scan_is_score(self.kind, i) { return Err(RedisErr.Protocol) }
-                },
-                _ => { return Err(RedisErr.Protocol) },
-            }
+        let cursor_val = parts.remove(0) ?? RedisValue.Null
+        let cursor = try scan_cursor(move cursor_val)
+        let values_reply = parts.remove(0) ?? RedisValue.Null
+        let mut raw = try redis_array(move values_reply)
+        let tag = scan_kind_tag(unsafe { *self.kind_ptr })
+        let width = scan_tag_width(tag)
+        if raw.len() % width != 0 { return Err(RedisErr.Protocol) }
+        let mut values = Vec[ScanValue].try_with_capacity(raw.len()) catch { return Err(RedisErr.OutOfMemory) }
+        let mut offset = 0
+        while !raw.is_empty() {
+            let elem = raw.remove(0) ?? RedisValue.Null
+            values.push(try scan_accept_element(move elem, tag, offset))
+            offset += 1
         }
         self.state.set(RedisScanState { cursor: cursor, done: cursor == 0 })
-        return Ok(Some(RedisScanBatch { reply: reply, values: values, kind: self.kind }))
+        return Ok(Some(RedisScanBatch { values: move values, tag: tag }))
     }
 
     @io
     pub fn destroy(self) -> void {
-        if self.reference.is_valid() { self.arena.destroy() }
+        if self.reference.is_valid() {
+            unsafe {
+                builtin.drop_in_place[RedisScanKind](*self.kind_ptr)
+                builtin.drop_in_place[RedisScanOptions](*self.options_ptr)
+            }
+            self.arena.destroy()
+        }
     }
 }
 
-fn scan_item_width(kind: RedisScanKind) -> i64 {
-    return match kind {
-        RedisScanKind.Hash(_) => 2,
-        RedisScanKind.SortedSet(_) => 2,
+fn push_scan_kind_args(mut args: Vec[RedisArg], kind: RedisScanKind) -> Result[void, RedisErr] {
+    match kind {
+        RedisScanKind.Keys => { args.push(RedisArg.Text("SCAN")) },
+        RedisScanKind.Hash(RedisArg.Text(text)) => {
+            args.push(RedisArg.Text("HSCAN"))
+            args.push(RedisArg.Text(text))
+        },
+        RedisScanKind.Hash(RedisArg.Binary(bytes)) => {
+            args.push(RedisArg.Text("HSCAN"))
+            let copy = bytes.slice_copy(0, bytes.len()) catch error { return Err(redis_memory(error)) }
+            args.push(RedisArg.Binary(move copy))
+        },
+        RedisScanKind.Set(RedisArg.Text(text)) => {
+            args.push(RedisArg.Text("SSCAN"))
+            args.push(RedisArg.Text(text))
+        },
+        RedisScanKind.Set(RedisArg.Binary(bytes)) => {
+            args.push(RedisArg.Text("SSCAN"))
+            let copy = bytes.slice_copy(0, bytes.len()) catch error { return Err(redis_memory(error)) }
+            args.push(RedisArg.Binary(move copy))
+        },
+        RedisScanKind.SortedSet(RedisArg.Text(text)) => {
+            args.push(RedisArg.Text("ZSCAN"))
+            args.push(RedisArg.Text(text))
+        },
+        RedisScanKind.SortedSet(RedisArg.Binary(bytes)) => {
+            args.push(RedisArg.Text("ZSCAN"))
+            let copy = bytes.slice_copy(0, bytes.len()) catch error { return Err(redis_memory(error)) }
+            args.push(RedisArg.Binary(move copy))
+        },
+    }
+    return Ok(void)
+}
+
+fn push_scan_option_args(mut args: Vec[RedisArg], options: RedisScanOptions) -> Result[void, RedisErr] {
+    match options.match_pattern {
+        Some(RedisArg.Text(text)) => {
+            args.push(RedisArg.Text("MATCH"))
+            args.push(RedisArg.Text(text))
+        },
+        Some(RedisArg.Binary(bytes)) => {
+            args.push(RedisArg.Text("MATCH"))
+            let copy = bytes.slice_copy(0, bytes.len()) catch error { return Err(redis_memory(error)) }
+            args.push(RedisArg.Binary(move copy))
+        },
+        None => {},
+    }
+    if let Some(count) = options.count {
+        args.push(RedisArg.Text("COUNT"))
+        args.push(RedisArg.Text(fmt_i64(count)))
+    }
+    return Ok(void)
+}
+
+fn scan_accept_element(move value: RedisValue, tag: ScanKindTag, offset: i64) -> Result[ScanValue, RedisErr] {
+    match value.data() {
+        RedisValue.Bulk(move bytes) => {
+            return Ok(ScanValue { kind: 0, text: "", bytes: move bytes })
+        },
+        RedisValue.Simple(text) => {
+            return Ok(ScanValue { kind: 1, text: text, bytes: Bytes.new() })
+        },
+        RedisValue.Double(text) => {
+            if !scan_tag_is_score(tag, offset) { return Err(RedisErr.Protocol) }
+            return Ok(ScanValue { kind: 2, text: text, bytes: Bytes.new() })
+        },
+        _ => { return Err(RedisErr.Protocol) },
+    }
+}
+
+fn scan_tag_width(tag: ScanKindTag) -> i64 {
+    return match tag {
+        ScanKindTag.Hash => 2,
+        ScanKindTag.SortedSet => 2,
         _ => 1,
     }
 }
 
-fn scan_is_score(kind: RedisScanKind, offset: i64) -> bool {
-    if let RedisScanKind.SortedSet(_) = kind { return offset % 2 == 1 }
+fn scan_tag_is_score(tag: ScanKindTag, offset: i64) -> bool {
+    if let ScanKindTag.SortedSet = tag { return offset % 2 == 1 }
     return false
 }
 
-fn scan_cursor(value: RedisValue) -> Result[u64, RedisErr] {
-    let digits = match value.data() {
-        RedisValue.Bulk(bytes) => ByteString.from_bytes(bytes),
-        RedisValue.Simple(text) => ByteString.from_str(text),
+fn scan_cursor(move value: RedisValue) -> Result[u64, RedisErr] {
+    let text = match value.data() {
+        RedisValue.Bulk(move bytes) => bytes.to_str() catch error { return Err(redis_memory(error)) },
+        RedisValue.Simple(s) => s,
         _ => { return Err(RedisErr.Protocol) },
     }
+    let digits = ByteString.from_str(text)
     if digits.len() == 0 || digits.len() > 20 { return Err(RedisErr.Protocol) }
     let maximum: u64 = 18446744073709551615
     let mut cursor: u64 = 0

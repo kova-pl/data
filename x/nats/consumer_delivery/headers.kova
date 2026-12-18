@@ -4,7 +4,7 @@ package x.nats.consumer_delivery
 
 import errors
 
-import std.bytes.{ByteBuffer}
+import std.bytes.{Bytes}
 import std.text.{contains, lines, parse_i64, split_vec, trim_ascii}
 import std.text.scan.{byte_at, byte_len, byte_slice, starts_with}
 
@@ -13,14 +13,8 @@ pub struct DeliveryStatus {
     pub description: String,
 }
 
-fn header_text(headers: ByteBuffer) -> Result[String, DeliveryError] {
-    return Ok(headers.to_str() catch error { return Err(delivery_bytes(error)) })
-}
-
-pub fn delivery_status(headers: ByteBuffer) -> Result[Option[DeliveryStatus], DeliveryError] {
-    let text = try header_text(headers)
+pub fn delivery_status(text: String) -> Result[Option[DeliveryStatus], DeliveryError] {
     let records = lines(text)
-    defer records.destroy()
     if records.len() == 0 { return Ok(None) }
     let first = records.iter_get(0)
     if !starts_with(first, "NATS/1.0") { return Ok(None) }
@@ -41,14 +35,13 @@ pub fn delivery_status(headers: ByteBuffer) -> Result[Option[DeliveryStatus], De
 }
 
 fn ascii_lower(value: String) -> String {
-    let out = ByteBuffer.owned_with_capacity(byte_len(value)) catch error {
+    let mut out = Bytes.try_with_capacity(byte_len(value)) catch {
         return ""
     }
-    defer out.destroy()
     for i in 0..byte_len(value) {
         let ch = byte_at(value, i)
         let lowered = if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
-        out.push_byte(lowered as u8) catch { return "" }
+        out.push_byte(builtin.truncate[u8](lowered)) catch { return "" }
     }
     return out.to_str() catch { return "" }
 }
@@ -65,15 +58,12 @@ fn header_name_matches(name: String, expected: String) -> bool {
     return true
 }
 
-pub fn delivery_header(headers: ByteBuffer, name: String) -> Result[Option[String], DeliveryError] {
-    let text = try header_text(headers)
+pub fn delivery_header(text: String, name: String) -> Result[Option[String], DeliveryError] {
     let records = lines(text)
-    defer records.destroy()
     let mut i = 1
     while i < records.len() {
         let record = records.iter_get(i)
         let parts = split_vec(record, ":")
-        defer parts.destroy()
         if parts.len() >= 2 && header_name_matches(parts.iter_get(0), name) {
             let mut value = ""
             let mut part = 1
@@ -89,8 +79,8 @@ pub fn delivery_header(headers: ByteBuffer, name: String) -> Result[Option[Strin
     return Ok(None)
 }
 
-pub fn delivery_header_i64(headers: ByteBuffer, name: String) -> Result[Option[i64], DeliveryError] {
-    let value = try delivery_header(headers, name)
+pub fn delivery_header_i64(text: String, name: String) -> Result[Option[i64], DeliveryError] {
+    let value = try delivery_header(text, name)
     if value == None { return Ok(None) }
     let parsed = parse_i64(value ?? "") ?? {
         return Err(DeliveryError.Protocol("invalid numeric NATS delivery header"))
@@ -99,35 +89,34 @@ pub fn delivery_header_i64(headers: ByteBuffer, name: String) -> Result[Option[i
     return Ok(Some(parsed))
 }
 
-pub fn delivery_is_heartbeat(headers: ByteBuffer) -> bool {
-    let status = delivery_status(headers) catch { return false }
+pub fn delivery_is_heartbeat(text: String) -> bool {
+    let status = delivery_status(text) catch { return false }
     if let Some(value) = status {
         return value.code == 100
     }
     return false
 }
 
-pub fn delivery_stalled_subject(headers: ByteBuffer) -> Result[Option[String], DeliveryError] {
-    return delivery_header(headers, "Nats-Consumer-Stalled")
+pub fn delivery_stalled_subject(text: String) -> Result[Option[String], DeliveryError] {
+    return delivery_header(text, "Nats-Consumer-Stalled")
 }
 
-pub fn delivery_last_consumer(headers: ByteBuffer) -> Result[Option[i64], DeliveryError] {
-    return delivery_header_i64(headers, "Nats-Last-Consumer")
+pub fn delivery_last_consumer(text: String) -> Result[Option[i64], DeliveryError] {
+    return delivery_header_i64(text, "Nats-Last-Consumer")
 }
 
-pub fn delivery_last_stream(headers: ByteBuffer) -> Result[Option[i64], DeliveryError] {
-    return delivery_header_i64(headers, "Nats-Last-Stream")
+pub fn delivery_last_stream(text: String) -> Result[Option[i64], DeliveryError] {
+    return delivery_header_i64(text, "Nats-Last-Stream")
 }
 
-pub fn delivery_conflict_description(headers: ByteBuffer, payload: ByteBuffer) -> String {
-    let body = payload.to_str() catch { return "" }
+pub fn delivery_conflict_description(header_text: String, body: String) -> String {
     if body != "" {
         return body
     }
-    if let Some(status) = (delivery_status(headers) catch { None }) {
+    if let Some(status) = (delivery_status(header_text) catch { None }) {
         return status.description
     }
-    return "";
+    return ""
 }
 
 pub fn delivery_conflict_deleted(description: String) -> bool {

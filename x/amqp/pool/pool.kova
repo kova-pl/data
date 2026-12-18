@@ -2,25 +2,30 @@
 
 package x.amqp.pool
 
-import std.bytes.{ByteBuffer, Bytes, BytesErr}
+import std.bytes.{Bytes, BytesErr}
+import std.bytes.bytesize.{ByteSize}
 import std.collections.{Vec}
 import std.fmt.{fmt_i64, fmt_u64}
 import std.mem.{ArenaMgr, ArenaRef}
 import std.net.{NetErr, TcpStream}
-import std.sync.{CoMutex, Completion, SyncErr}
-import std.task.{is_canceled, monotonic_now_ns}
+import std.sync.{Completion, Semaphore, SyncErr}
+import std.task.{deadline, is_canceled, monotonic_now_ns}
 import std.text.scan.{byte_at, byte_len}
+import std.time.{Deadline}
 import std.tls.{TlsClientConfig, TlsErr, TlsStream}
 import x.amqp.confirms.{ConfirmError, ConfirmOutcome, ConfirmTracker, PublishConfirmation, ReturnedPublish}
 import x.amqp.tls.{AmqpEndpoint, AmqpTlsConfig, AmqpTlsError, AmqpTlsFrame, amqp_select_tls}
 
-extern "c" fn keel_bytes_valid_text(handle: i64) -> i32
-extern "c" fn keel_bytes_borrow_cstr(handle: i64, start: i64) -> String
+extern "C" fn keel_tcp_connect_addr(host: String, port: i64) -> i64
+extern "C" fn keel_tcp_close(fd: i64) -> void
+extern "C" fn keel_net_send_buffer(fd: i64, buffer: i64) -> i64
+extern "C" fn keel_net_recv_buffer(fd: i64, buffer: i64) -> i64
+extern "C" fn keel_bytes_borrow_cstr(handle: i64, start: i64) -> String
 
-extern "c" fn keel_current_frame_slot() -> *mut *mut PoolContextFrame
-extern "c" fn keel_task_io_cancel() -> usize
-extern "c" fn keel_cancel_init_shielded(state: *mut PoolCancelState, deadline_ns: i64) -> void
-extern "c" fn keel_cancel_trigger(state: *mut PoolCancelState) -> void
+extern "C" fn keel_current_frame_slot() -> *mut *mut PoolContextFrame
+extern "C" fn keel_task_io_cancel() -> usize
+extern "C" fn keel_cancel_init_shielded(state: *mut PoolCancelState, deadline_ns: i64) -> void
+extern "C" fn keel_cancel_trigger(state: *mut PoolCancelState) -> void
 
 // The runtime's socket operations use the current context cancellation token.
 // These layouts match rt_internal.h and rt_conc.h.
@@ -46,8 +51,8 @@ struct PoolCancelState {
     wait_count: usize,
 }
 
-extern "c" fn keel_task_shield_state() -> PoolShieldState
-extern "c" fn keel_task_restore_shield(state: PoolShieldState) -> void
+extern "C" fn keel_task_shield_state() -> PoolShieldState
+extern "C" fn keel_task_restore_shield(state: PoolShieldState) -> void
 
 @repr(.c)
 struct PoolShieldState {
@@ -55,8 +60,8 @@ struct PoolShieldState {
     depth: u32,
 }
 
-extern "c" fn poll(fds: *mut PoolPollFd, count: u32, timeout_ms: i32) -> i32
-extern "c" fn recv(fd: i32, buffer: *mut u8, count: usize, flags: i32) -> i64
+extern "C" fn poll(fds: *mut PoolPollFd, count: u32, timeout_ms: i32) -> i32
+extern "C" fn recv(fd: i32, buffer: *mut u8, count: usize, flags: i32) -> i64
 
 @repr(.c)
 struct PoolPollFd {
@@ -252,30 +257,30 @@ fn pool_confirm_error(error: ConfirmError) -> AmqpPoolError {
 }
 
 fn pool_channel_text(channel: u16) -> String {
-    return fmt_i64(channel as i64)
+    return fmt_i64(builtin.to[i64](channel))
 }
 
-fn pool_buffer(capacity: i64) -> Result[ByteBuffer, AmqpPoolError] {
-    return Ok(Bytes.owned_with_capacity(capacity) catch error { return Err(pool_bytes(error)) })
+fn pool_buffer(capacity: i64) -> Result[Bytes, AmqpPoolError] {
+    return Ok(Bytes.try_with_capacity(capacity) catch error { return Err(pool_bytes(error)) })
 }
 
-fn pool_write(out: ByteBuffer, value: u64, width: i64) -> Result[void, AmqpPoolError] {
+fn pool_write(mut out: Bytes, value: u64, width: i64) -> Result[void, AmqpPoolError] {
     let mut left = width
     while left > 0 {
         left -= 1
-        out.push_byte((value >> ((left * 8) as u64)) as u8) catch error {
+        out.push_byte(builtin.truncate[u8](value >> builtin.bitcast[u64](left * 8))) catch error {
             return Err(pool_bytes(error))
         }
     }
     return Ok(void)
 }
 
-fn pool_text(out: ByteBuffer, value: String) -> Result[void, AmqpPoolError] {
+fn pool_text(mut out: Bytes, value: String) -> Result[void, AmqpPoolError] {
     out.append_str(value) catch error { return Err(pool_bytes(error)) }
     return Ok(void)
 }
 
-fn pool_shortstr(out: ByteBuffer, value: String) -> Result[void, AmqpPoolError] {
+fn pool_shortstr(mut out: Bytes, value: String) -> Result[void, AmqpPoolError] {
     let size = byte_len(value)
     if size > 255 { return Err(AmqpPoolError.Invalid("AMQP short string exceeds 255 bytes")) }
     for i in 0..size {
@@ -283,21 +288,18 @@ fn pool_shortstr(out: ByteBuffer, value: String) -> Result[void, AmqpPoolError] 
             return Err(AmqpPoolError.Invalid("AMQP short string contains NUL"))
         }
     }
-    try pool_write(out, size as u64, 1)
-    return pool_text(out, value)
+    try pool_write(mut out, builtin.bitcast[u64](size), 1)
+    return pool_text(mut out, value)
 }
 
-fn pool_method(class_id: u16, method_id: u16) -> Result[ByteBuffer, AmqpPoolError] {
-    let out = try pool_buffer(16)
-    pool_write(out, ((class_id as u64) << 16) | (method_id as u64), 4) catch error {
-        out.destroy()
-        return Err(error)
-    }
-    return Ok(out)
+fn pool_method(class_id: u16, method_id: u16) -> Result[Bytes, AmqpPoolError] {
+    let mut out = try pool_buffer(16)
+    try pool_write(mut out, (builtin.to[u64](class_id) << 16) | builtin.to[u64](method_id), 4)
+    return Ok(move out)
 }
 
 struct PoolFields {
-    data: ByteBuffer,
+    data: []u8,
     pos: i64,
 }
 
@@ -317,36 +319,39 @@ impl PoolFields {
         let mut value: u64 = 0
         let end = self.pos + width
         for i in self.pos..end {
-            value = (value << 8) | ((self.data.at(i) ?? 0) as u64)
+            value = (value << 8) | builtin.to[u64](self.data[i])
         }
         self.pos = end
         return Ok(value)
     }
 
     fn string(mut self, width: i64) -> Result[String, AmqpPoolError] {
-        let size = (try self.number(width)) as i64
+        let size = builtin.bitcast[i64](try self.number(width))
         let start = self.pos
         try self.advance(size)
-        let data = self.data.slice_owned(start, self.pos) catch error {
+        let mut data = Bytes.new()
+        data.append(self.data[start..self.pos]) catch error {
             return Err(pool_bytes(error))
         }
-        defer data.destroy()
-        return Ok(data.to_str() catch error { return Err(pool_bytes(error)) })
+        return Ok(data.to_str() catch error {
+            if error == BytesErr.InvalidText { return Err(AmqpPoolError.Protocol("invalid AMQP text field")) }
+            return Err(pool_bytes(error))
+        })
     }
 
     fn contains_token(mut self, token: String) -> Result[bool, AmqpPoolError] {
-        let size = (try self.number(4)) as i64
+        let size = builtin.bitcast[i64](try self.number(4))
         let start = self.pos
         try self.advance(size)
         let width = byte_len(token)
         if size < width { return Ok(false) }
         for index in start..(self.pos - width + 1) {
-            if index != start && self.data.at(index - 1) != Some(32 as u8) { continue }
+            if index != start && self.data[index - 1] != 32 { continue }
             let end = index + width
-            if end != self.pos && self.data.at(end) != Some(32 as u8) { continue }
+            if end != self.pos && self.data[end] != 32 { continue }
             let mut equal = true
             for offset in 0..width {
-                if self.data.at(index + offset) != Some(byte_at(token, offset) as u8) {
+                if self.data[index + offset] != builtin.truncate[u8](byte_at(token, offset)) {
                     equal = false
                     break
                 }
@@ -356,23 +361,8 @@ impl PoolFields {
         return Ok(false)
     }
 
-    fn owned_shortstr(mut self, storage: ByteBuffer) -> Result[String, AmqpPoolError] {
-        let size = (try self.number(1)) as i64
-        let start = self.pos
-        try self.advance(size)
-        let text = self.data.slice_owned(start, self.pos) catch error { return Err(pool_bytes(error)) }
-        defer text.destroy()
-        if unsafe { keel_bytes_valid_text(text.runtime_handle()) } == 0 {
-            return Err(AmqpPoolError.Protocol("invalid AMQP return text"))
-        }
-        let offset = storage.len()
-        storage.append_bytes(text) catch error { return Err(pool_bytes(error)) }
-        try pool_write(storage, 0, 1)
-        return Ok(unsafe { keel_bytes_borrow_cstr(storage.runtime_handle(), offset) })
-    }
-
     fn skip_string(mut self, width: i64) -> Result[void, AmqpPoolError] {
-        let size = (try self.number(width)) as i64
+        let size = builtin.bitcast[i64](try self.number(width))
         return self.advance(size)
     }
 
@@ -384,16 +374,18 @@ impl PoolFields {
     }
 }
 
-fn pool_frame_method(frame: AmqpTlsFrame, class_id: u16, method_id: u16) -> bool {
-    return frame.kind == 1 && frame.payload.len() >= 4 &&
-        pool_word(frame.payload, 0, 2) == class_id as u64 &&
-        pool_word(frame.payload, 2, 2) == method_id as u64
+fn pool_frame_method(mut frame: AmqpTlsFrame, class_id: u16, method_id: u16) -> bool {
+    let data = frame.payload.as_slice()
+    return frame.kind == 1 && data.len() >= 4 &&
+        pool_word(data, 0, 2) == builtin.to[u64](class_id) &&
+        pool_word(data, 2, 2) == builtin.to[u64](method_id)
 }
 
-fn pool_word(data: ByteBuffer, start: i64, width: i64) -> u64 {
+fn pool_word(data: []u8, start: i64, width: i64) -> u64 {
     let mut value: u64 = 0
     for i in start..(start + width) {
-        value = (value << 8) | ((data.at(i) ?? 0) as u64)
+        let byte = if i >= 0 && i < data.len() { data[i] } else { 0 }
+        value = (value << 8) | builtin.to[u64](byte)
     }
     return value
 }
@@ -434,9 +426,9 @@ fn pool_expired(deadline_ns: i64) -> bool {
 }
 
 fn pool_pause(ms: i64) -> void {
-    let timer = Completion.create()
+    let timer = Completion.new()
     defer timer.destroy()
-    timer.wait_until(monotonic_now_ns() + ms * 1000000) catch {}
+    timer.wait_until(Deadline.at_ns(monotonic_now_ns() + ms * 1000000)) catch {}
 }
 
 fn pool_jitter(seed: u64) -> u64 {
@@ -463,8 +455,15 @@ fn pool_retryable(error: AmqpPoolError) -> bool {
     }
 }
 
+fn pool_net_interruption() -> Option[NetErr] {
+    let limit = deadline() ?? Deadline.none()
+    if limit.expired() { return Some(NetErr.Timeout) }
+    if is_canceled() { return Some(NetErr.Canceled) }
+    return None
+}
+
 struct PoolSession {
-    stream: TcpStream,
+    fd: i64,
     tls: Option[TlsStream],
     frame_max: i64,
     channel_max: u16,
@@ -476,27 +475,37 @@ impl PoolSession {
         match self.tls {
             Some(tls) => { tls.abort() },
             None => {
-                let mut stream = self.stream
-                stream.close()
+                if self.fd >= 0 {
+                    unsafe { keel_tcp_close(self.fd) }
+                }
             },
         }
     }
 
-    fn recv(self, size: i64) -> Result[ByteBuffer, AmqpPoolError] {
+    fn recv(self, size: i64) -> Result[Bytes, AmqpPoolError] {
         if let Some(tls) = self.tls {
-            return Ok(tls.recv_owned_bytes(size) catch error { return Err(AmqpPoolError.Tls(error)) })
+            return Ok(tls.recv_bytes(ByteSize.b(builtin.bitcast[u64](size))) catch error { return Err(AmqpPoolError.Tls(error)) })
         }
-        return Ok(self.stream.recv_owned_bytes(size) catch error { return Err(AmqpPoolError.Network(error)) })
+        if let Some(pending) = pool_net_interruption() { return Err(AmqpPoolError.Network(pending)) }
+        let mut chunk = try pool_buffer(if size < 1 { 1 } else { size })
+        let count = unsafe { keel_net_recv_buffer(self.fd, chunk.runtime_handle()) }
+        if count < 0 { return Err(AmqpPoolError.Network(pool_net_interruption() ?? NetErr.IoFailed)) }
+        chunk.set_len(count)
+        return Ok(move chunk)
     }
 
-    fn send(self, data: ByteBuffer) -> Result[i64, AmqpPoolError] {
+    fn send(self, mut data: Bytes) -> Result[i64, AmqpPoolError] {
         if let Some(tls) = self.tls {
-            return Ok(tls.send_bytes(data) catch error { return Err(AmqpPoolError.Tls(error)) })
+            return Ok(tls.send_bytes(mut data) catch error { return Err(AmqpPoolError.Tls(error)) })
         }
-        return Ok(self.stream.send_bytes(data) catch error { return Err(AmqpPoolError.Network(error)) })
+        if let Some(pending) = pool_net_interruption() { return Err(AmqpPoolError.Network(pending)) }
+        if data.is_empty() { return Ok(0) }
+        let count = unsafe { keel_net_send_buffer(self.fd, data.runtime_handle()) }
+        if count < 0 { return Err(AmqpPoolError.Network(pool_net_interruption() ?? NetErr.IoFailed)) }
+        return Ok(count)
     }
 
-    fn send_frame(self, kind: i64, channel: u16, payload: ByteBuffer,
+    fn send_frame(self, kind: i64, channel: u16, mut payload: Bytes,
         deadline_ns: i64,
     ) -> Result[void, AmqpPoolError] {
         let size = payload.len()
@@ -510,76 +519,59 @@ impl PoolSession {
         if channel > self.channel_max {
             return Err(AmqpPoolError.ChannelClosed(channel))
         }
-        let out = try pool_buffer(size + 8)
-        defer out.destroy()
-        try pool_write(out, kind as u64, 1)
-        try pool_write(out, channel as u64, 2)
-        try pool_write(out, size as u64, 4)
-        out.append_bytes(payload) catch error { return Err(pool_bytes(error)) }
-        try pool_write(out, 206, 1)
-        return pool_send_all(self, out, deadline_ns)
+        let mut out = try pool_buffer(size + 8)
+        try pool_write(mut out, builtin.bitcast[u64](kind), 1)
+        try pool_write(mut out, builtin.to[u64](channel), 2)
+        try pool_write(mut out, builtin.bitcast[u64](size), 4)
+        out.append_bytes(payload.as_slice()) catch error { return Err(pool_bytes(error)) }
+        try pool_write(mut out, 206, 1)
+        return pool_send_all(self, mut out, deadline_ns)
     }
 
     fn read_frame(self, deadline_ns: i64) -> Result[AmqpTlsFrame, AmqpPoolError] {
         let header = try pool_recv_exact(self, 7, deadline_ns)
-        defer header.destroy()
-        let kind = pool_word(header, 0, 1) as i64
-        let channel = pool_word(header, 1, 2) as u16
-        let size = pool_word(header, 3, 4) as i64
+        let hdr = header.as_slice()
+        let kind = builtin.bitcast[i64](pool_word(hdr, 0, 1))
+        let channel = builtin.truncate[u16](pool_word(hdr, 1, 2))
+        let size = builtin.bitcast[i64](pool_word(hdr, 3, 4))
         if size > self.frame_max - 8 { return Err(AmqpPoolError.Protocol("AMQP frame exceeds frame_max")) }
         if (kind != 1 && kind != 2 && kind != 3 && kind != 8) ||
             (kind == 8 && (channel != 0 || size != 0)) || (kind == 1 && size < 4) ||
             ((kind == 2 || kind == 3) && channel == 0) || channel > self.channel_max {
             return Err(AmqpPoolError.Protocol("invalid AMQP frame header"))
         }
-        let data = try pool_recv_exact(self, size + 1, deadline_ns)
-        if data.at(size) != Some(206 as u8) {
-            data.destroy()
+        let mut data = try pool_recv_exact(self, size + 1, deadline_ns)
+        if data.at(size) != Some(builtin.truncate[u8](206)) {
             return Err(AmqpPoolError.Protocol("invalid AMQP frame end"))
         }
         data.set_len(size)
-        return Ok(AmqpTlsFrame { kind: kind, channel: channel, payload: data })
+        return Ok(AmqpTlsFrame { kind: kind, channel: channel, payload: move data })
     }
 }
 
-fn pool_recv_exact(session: PoolSession, size: i64, deadline_ns: i64) -> Result[ByteBuffer, AmqpPoolError] {
+fn pool_recv_exact(session: PoolSession, size: i64, deadline_ns: i64) -> Result[Bytes, AmqpPoolError] {
     if size < 0 || size > 16777216 { return Err(AmqpPoolError.Protocol("invalid AMQP read size")) }
-    let out = try pool_buffer(size)
+    let mut out = try pool_buffer(size)
     while out.len() < size {
-        if pool_expired(deadline_ns) {
-            out.destroy()
-            return Err(AmqpPoolError.TimedOut)
-        }
-        if is_canceled() {
-            out.destroy()
-            return Err(AmqpPoolError.Canceled)
-        }
+        if pool_expired(deadline_ns) { return Err(AmqpPoolError.TimedOut) }
+        if is_canceled() { return Err(AmqpPoolError.Canceled) }
         let remaining = size - out.len()
-        let chunk = session.recv(if remaining > 65536 { 65536 } else { remaining }) catch error {
-            out.destroy()
-            return Err(error)
-        }
-        defer chunk.destroy()
-        if chunk.is_empty() {
-            out.destroy()
-            return Err(AmqpPoolError.Closed)
-        }
-        out.append_bytes(chunk) catch error {
-            out.destroy()
+        let chunk = try session.recv(if remaining > 65536 { 65536 } else { remaining })
+        if chunk.is_empty() { return Err(AmqpPoolError.Closed) }
+        out.append_bytes(chunk.as_slice()) catch error {
             return Err(pool_bytes(error))
         }
     }
-    return Ok(out)
+    return Ok(move out)
 }
 
 fn pool_expect_connection_method(session: PoolSession, class_id: u16, method_id: u16,
     deadline_ns: i64,
 ) -> Result[AmqpTlsFrame, AmqpPoolError] {
     while true {
-        let frame = try session.read_frame(deadline_ns)
-        if frame.channel == 0 && pool_frame_method(frame, class_id, method_id) { return Ok(frame) }
+        let mut frame = try session.read_frame(deadline_ns)
+        if frame.channel == 0 && pool_frame_method(mut frame, class_id, method_id) { return Ok(move frame) }
         let heartbeat = frame.kind == 8
-        frame.destroy()
         if !heartbeat { return Err(AmqpPoolError.Protocol("unexpected AMQP connection method")) }
     }
     return Err(AmqpPoolError.Closed)
@@ -597,33 +589,39 @@ fn pool_connect(endpoint: AmqpEndpoint, config: AmqpPoolConfig, tls_config: Opti
         return Err(AmqpPoolError.Invalid("invalid AMQP connection settings"))
     }
     let connect_deadline = deadline_ns
-    let mut stream = TcpStream.connect(endpoint.host, endpoint.port) catch error {
-        return Err(AmqpPoolError.Network(error))
-    }
+    let mut fd: i64 = -1
     let tls: Option[TlsStream] = match tls_config {
         Some(mut settings) => {
-            settings.deadline_ns = connect_deadline as u64
+            let mut stream = TcpStream.connect(endpoint.host, builtin.truncate[u16](endpoint.port)) catch error {
+                return Err(AmqpPoolError.Network(error))
+            }
+            settings.deadline_ns = connect_deadline
             let upgraded = TlsStream.connect(stream, settings) catch error {
                 stream.close()
                 return Err(AmqpPoolError.Tls(error))
             }
             Some(upgraded)
         },
-        None => None,
+        None => {
+            let raw_fd = unsafe { keel_tcp_connect_addr(endpoint.host, endpoint.port) }
+            if raw_fd < 0 {
+                return Err(AmqpPoolError.Network(pool_net_interruption() ?? NetErr.ConnectFailed))
+            }
+            fd = raw_fd
+            None
+        },
     }
     let mut session = PoolSession {
-        stream: stream, tls: tls, frame_max: config.frame_max, channel_max: 0, heartbeat_secs: 0,
+        fd: fd, tls: tls, frame_max: config.frame_max, channel_max: 0, heartbeat_secs: 0,
     }
     errdefer session.destroy()
-    let protocol = try pool_buffer(8)
-    defer protocol.destroy()
-    try pool_text(protocol, "AMQP")
-    try pool_write(protocol, 0x00000901, 4)
-    try pool_send_all(session, protocol, connect_deadline)
+    let mut protocol = try pool_buffer(8)
+    try pool_text(mut protocol, "AMQP")
+    try pool_write(mut protocol, 0x00000901, 4)
+    try pool_send_all(session, mut protocol, connect_deadline)
 
     let start = try pool_expect_connection_method(session, CONNECTION_CLASS, 10, connect_deadline)
-    defer start.destroy()
-    let mut fields = PoolFields { data: start.payload, pos: 4 }
+    let mut fields = PoolFields { data: start.payload.as_slice(), pos: 4 }
     if (try fields.number(2)) != 9 {
         return Err(AmqpPoolError.Protocol("expected AMQP 0-9-1 Start"))
     }
@@ -635,75 +633,140 @@ fn pool_connect(endpoint: AmqpEndpoint, config: AmqpPoolConfig, tls_config: Opti
         return Err(AmqpPoolError.Protocol("broker did not offer PLAIN and en_US"))
     }
 
-    let start_ok = try pool_method(CONNECTION_CLASS, 11)
-    defer start_ok.destroy()
-    try pool_write(start_ok, 0, 4)
-    try pool_shortstr(start_ok, "PLAIN")
-    try pool_write(start_ok, (2 + byte_len(user) + byte_len(password)) as u64, 4)
-    try pool_write(start_ok, 0, 1)
-    try pool_text(start_ok, user)
-    try pool_write(start_ok, 0, 1)
-    try pool_text(start_ok, password)
-    try pool_shortstr(start_ok, "en_US")
-    try session.send_frame(1, 0, start_ok, connect_deadline)
+    let mut start_ok = try pool_method(CONNECTION_CLASS, 11)
+    try pool_write(mut start_ok, 0, 4)
+    try pool_shortstr(mut start_ok, "PLAIN")
+    try pool_write(mut start_ok, builtin.bitcast[u64](2 + byte_len(user) + byte_len(password)), 4)
+    try pool_write(mut start_ok, 0, 1)
+    try pool_text(mut start_ok, user)
+    try pool_write(mut start_ok, 0, 1)
+    try pool_text(mut start_ok, password)
+    try pool_shortstr(mut start_ok, "en_US")
+    try session.send_frame(1, 0, mut start_ok, connect_deadline)
 
     let tune = try pool_expect_connection_method(session, CONNECTION_CLASS, 30, connect_deadline)
-    defer tune.destroy()
-    let mut tune_fields = PoolFields { data: tune.payload, pos: 4 }
-    let offered_channels = (try tune_fields.number(2)) as i64
-    let offered_frame = (try tune_fields.number(4)) as i64
-    let offered_heartbeat = (try tune_fields.number(2)) as i64
+    let mut tune_fields = PoolFields { data: tune.payload.as_slice(), pos: 4 }
+    let offered_channels = builtin.bitcast[i64](try tune_fields.number(2))
+    let offered_frame = builtin.bitcast[i64](try tune_fields.number(4))
+    let offered_heartbeat = builtin.bitcast[i64](try tune_fields.number(2))
     try tune_fields.done()
     if offered_frame != 0 && offered_frame < 4096 {
         return Err(AmqpPoolError.Protocol("broker frame_max is below 4096"))
     }
-    let negotiated_channels = pool_negotiate_limit(config.channel_max as i64, offered_channels)
+    let negotiated_channels = pool_negotiate_limit(builtin.to[i64](config.channel_max), offered_channels)
     let channel_max: i64 = if negotiated_channels == 0 { 65535 } else { negotiated_channels }
     let frame_max = pool_negotiate_limit(config.frame_max, offered_frame)
-    let heartbeat = pool_negotiate_limit(config.heartbeat_secs as i64, offered_heartbeat)
+    let heartbeat = pool_negotiate_limit(builtin.to[i64](config.heartbeat_secs), offered_heartbeat)
     if channel_max < 1 || channel_max > 65535 || frame_max < 4096 || frame_max > 16777216 ||
         heartbeat < 0 || heartbeat > 65535 {
         return Err(AmqpPoolError.Protocol("invalid negotiated AMQP connection limits"))
     }
-    let tune_ok = try pool_method(CONNECTION_CLASS, 31)
-    defer tune_ok.destroy()
-    try pool_write(tune_ok, channel_max as u64, 2)
-    try pool_write(tune_ok, frame_max as u64, 4)
-    try pool_write(tune_ok, heartbeat as u64, 2)
-    try session.send_frame(1, 0, tune_ok, connect_deadline)
+    let mut tune_ok = try pool_method(CONNECTION_CLASS, 31)
+    try pool_write(mut tune_ok, builtin.bitcast[u64](channel_max), 2)
+    try pool_write(mut tune_ok, builtin.bitcast[u64](frame_max), 4)
+    try pool_write(mut tune_ok, builtin.bitcast[u64](heartbeat), 2)
+    try session.send_frame(1, 0, mut tune_ok, connect_deadline)
     session.frame_max = frame_max
-    session.channel_max = channel_max as u16
-    session.heartbeat_secs = heartbeat as u16
+    session.channel_max = builtin.truncate[u16](channel_max)
+    session.heartbeat_secs = builtin.truncate[u16](heartbeat)
 
-    let open = try pool_method(CONNECTION_CLASS, 40)
-    defer open.destroy()
-    try pool_shortstr(open, endpoint.vhost)
-    try pool_write(open, 0, 2)
-    try session.send_frame(1, 0, open, connect_deadline)
+    let mut open = try pool_method(CONNECTION_CLASS, 40)
+    try pool_shortstr(mut open, endpoint.vhost)
+    try pool_write(mut open, 0, 2)
+    try session.send_frame(1, 0, mut open, connect_deadline)
     let open_ok = try pool_expect_connection_method(session, CONNECTION_CLASS, 41, connect_deadline)
-    defer open_ok.destroy()
-    let mut open_fields = PoolFields { data: open_ok.payload, pos: 4 }
+    let mut open_fields = PoolFields { data: open_ok.payload.as_slice(), pos: 4 }
     try open_fields.skip_string(1)
     try open_fields.done()
     return Ok(session)
 }
 
-fn pool_send_all(session: PoolSession, data: ByteBuffer,
+fn pool_send_all(session: PoolSession, mut data: Bytes,
     deadline_ns: i64,
 ) -> Result[void, AmqpPoolError] {
     let mut offset = 0
     while offset < data.len() {
         if pool_expired(deadline_ns) { return Err(AmqpPoolError.TimedOut) }
         if is_canceled() { return Err(AmqpPoolError.Canceled) }
-        let chunk = data.slice_owned(offset, data.len()) catch error {
+        let mut chunk = data.slice_copy(offset, data.len()) catch error {
             return Err(pool_bytes(error))
         }
-        defer chunk.destroy()
-        let sent = try session.send(chunk)
+        let sent = try session.send(mut chunk)
         if sent <= 0 { return Err(AmqpPoolError.Closed) }
         offset += sent
     }
     return Ok(void)
+}
+
+struct PoolVec[T] {
+    ptr: *mut Vec[T],
+}
+
+impl[T] PoolVec[T] {
+    fn alloc_in(arena: ArenaMgr, capacity: i64) -> Result[PoolVec[T], AmqpPoolError] {
+        let slot = ArenaRef[Vec[T]].try_alloc(arena) ?? { return Err(AmqpPoolError.OutOfMemory) }
+        let items = Vec[T].try_with_capacity(capacity) catch { return Err(AmqpPoolError.OutOfMemory) }
+        let items_ptr = unsafe { ptr.from_addr[*mut Vec[T]](slot.address()) }
+        unsafe { *items_ptr = move items }
+        return Ok(PoolVec[T] { ptr: items_ptr })
+    }
+
+    fn len(self) -> i64 { return unsafe { (*self.ptr).len() } }
+    fn index_get(self, index: i64) -> T { return unsafe { (*self.ptr).index_get(index) } }
+    fn set(self, index: i64, value: T) -> void { let _ = unsafe { (*self.ptr).set(index, value) } }
+    fn push(self, value: T) -> void { unsafe { (*self.ptr).push(value) } }
+    fn remove(self, index: i64) -> Option[T] { return unsafe { (*self.ptr).remove(index) } }
+
+    fn try_reserve(self, additional: i64) -> bool {
+        if additional <= 0 { return true }
+        unsafe { (*self.ptr).try_reserve(builtin.lossy_to[usize](additional)) } catch { return false }
+        return true
+    }
+
+    fn drop_in_place(self) -> void {
+        unsafe { builtin.drop_in_place[Vec[T]](*self.ptr) }
+    }
+}
+
+struct PoolOwnedVec[T] {
+    arena: ArenaMgr,
+    ptr: *mut Vec[T],
+}
+
+impl[T] PoolOwnedVec[T] {
+    fn create(capacity: i64) -> Result[PoolOwnedVec[T], AmqpPoolError] {
+        let budget = sizeof[Vec[T]]().saturating_add(4096)
+        let arena = ArenaMgr.try_create(ByteSize.b(builtin.bitcast[u64](budget))) ?? {
+            return Err(AmqpPoolError.OutOfMemory)
+        }
+        let slot = ArenaRef[Vec[T]].try_alloc(arena) ?? {
+            arena.destroy()
+            return Err(AmqpPoolError.OutOfMemory)
+        }
+        let items = Vec[T].try_with_capacity(capacity) catch {
+            arena.destroy()
+            return Err(AmqpPoolError.OutOfMemory)
+        }
+        let items_ptr = unsafe { ptr.from_addr[*mut Vec[T]](slot.address()) }
+        unsafe { *items_ptr = move items }
+        return Ok(PoolOwnedVec[T] { arena: arena, ptr: items_ptr })
+    }
+
+    fn len(self) -> i64 { return unsafe { (*self.ptr).len() } }
+    fn index_get(self, index: i64) -> T { return unsafe { (*self.ptr).index_get(index) } }
+    fn set(self, index: i64, value: T) -> void { let _ = unsafe { (*self.ptr).set(index, value) } }
+    fn push(self, value: T) -> void { unsafe { (*self.ptr).push(value) } }
+
+    fn try_reserve(self, additional: i64) -> bool {
+        if additional <= 0 { return true }
+        unsafe { (*self.ptr).try_reserve(builtin.lossy_to[usize](additional)) } catch { return false }
+        return true
+    }
+
+    fn destroy(self) -> void {
+        unsafe { builtin.drop_in_place[Vec[T]](*self.ptr) }
+        self.arena.destroy()
+    }
 }
 
 enum PoolPhase { Open, Closing, Closed, }
@@ -717,19 +780,12 @@ struct ChannelRuntime {
     tracker: Option[ConfirmTracker],
     unread_confirms: i64, // Pending publishes and settled results still in the tracker.
     returning: Option[PoolPendingReturn],
-    returned: Option[Vec[PoolRecordedReturn]],
 }
 
 struct PoolPendingReturn {
-    storage: ByteBuffer,
     metadata: ReturnedPublish,
     seqno: u64,
     remaining: Option[u64],
-}
-
-struct PoolRecordedReturn {
-    seqno: u64,
-    storage: ByteBuffer,
 }
 
 struct ChannelEntry {
@@ -746,7 +802,7 @@ struct ConnRuntime {
     heartbeat_secs: u16,
     last_read_ns: i64,
     broken: bool,
-    channels: Vec[ChannelEntry],
+    channels: PoolOwnedVec[ChannelEntry],
 }
 
 struct ConnEntry {
@@ -799,11 +855,11 @@ struct AmqpPoolState {
     config: AmqpPoolConfig,
     endpoint: AmqpEndpoint,
     tls: Option[TlsClientConfig],
-    dial_settings: ByteBuffer,
+    dial_settings_ptr: *mut Bytes,
     phase: PoolPhase,
-    conns: Vec[ConnEntry],
-    conn_waiters: Vec[PoolWaiter],
-    channel_waiters: Vec[PoolWaiter],
+    conns: PoolVec[ConnEntry],
+    conn_waiters: PoolVec[PoolWaiter],
+    channel_waiters: PoolVec[PoolWaiter],
     next_waiter_id: u64,
     next_connection_id: u64,
     active_connections: i64,
@@ -814,7 +870,7 @@ pub struct AmqpPool {
     arena: ArenaMgr,
     identity: ArenaRef[i64],
     state: ArenaRef[AmqpPoolState],
-    gate: ArenaRef[CoMutex],
+    gate: ArenaRef[Semaphore],
     share: ArenaRef[AmqpPool],
 }
 
@@ -841,11 +897,11 @@ pub struct ChannelLease {
 }
 
 fn pool_state_load(reference: ArenaRef[AmqpPoolState]) -> AmqpPoolState {
-    return unsafe { ptr_load[AmqpPoolState](reference.address() as i64, 0) }
+    return unsafe { ptr_load[AmqpPoolState](builtin.lossy_to[i64](reference.address()), 0) }
 }
 
 fn pool_state_store(reference: ArenaRef[AmqpPoolState], state: AmqpPoolState) -> void {
-    unsafe { ptr_store[AmqpPoolState](reference.address() as i64, 0, state) }
+    unsafe { ptr_store[AmqpPoolState](builtin.lossy_to[i64](reference.address()), 0, state) }
 }
 
 impl AmqpPool {
@@ -862,39 +918,39 @@ impl AmqpPool {
 
     fn count_user(self, delta: i64) -> void {
         let gate = self.mutex()
-        gate.lock()
-        defer gate.unlock()
-        let address = self.identity.address() as i64
+        gate.acquire()
+        defer gate.release()
+        let address = builtin.lossy_to[i64](self.identity.address())
         let users = unsafe { ptr_load[i64](address, 0) }
         unsafe { ptr_store[i64](address, 0, users + delta) }
     }
 
-    fn mutex(self) -> CoMutex {
-        return unsafe { ptr_load[CoMutex](self.gate.address() as i64, 0) }
+    fn mutex(self) -> Semaphore {
+        return unsafe { ptr_load[Semaphore](builtin.lossy_to[i64](self.gate.address()), 0) }
     }
 
     fn lock(self) -> AmqpPoolState {
-        self.mutex().lock()
+        self.mutex().acquire()
         return pool_state_load(self.state)
     }
 
-    fn unlock(self) -> void { self.mutex().unlock() }
+    fn unlock(self) -> void { self.mutex().release() }
 }
 
 fn conn_runtime_load(reference: ArenaRef[ConnRuntime]) -> ConnRuntime {
-    return unsafe { ptr_load[ConnRuntime](reference.address() as i64, 0) }
+    return unsafe { ptr_load[ConnRuntime](builtin.lossy_to[i64](reference.address()), 0) }
 }
 
 fn conn_runtime_store(reference: ArenaRef[ConnRuntime], runtime: ConnRuntime) -> void {
-    unsafe { ptr_store[ConnRuntime](reference.address() as i64, 0, runtime) }
+    unsafe { ptr_store[ConnRuntime](builtin.lossy_to[i64](reference.address()), 0, runtime) }
 }
 
 fn channel_runtime_load(reference: ArenaRef[ChannelRuntime]) -> ChannelRuntime {
-    return unsafe { ptr_load[ChannelRuntime](reference.address() as i64, 0) }
+    return unsafe { ptr_load[ChannelRuntime](builtin.lossy_to[i64](reference.address()), 0) }
 }
 
 fn channel_runtime_store(reference: ArenaRef[ChannelRuntime], runtime: ChannelRuntime) -> void {
-    unsafe { ptr_store[ChannelRuntime](reference.address() as i64, 0, runtime) }
+    unsafe { ptr_store[ChannelRuntime](builtin.lossy_to[i64](reference.address()), 0, runtime) }
 }
 
 fn conn_runtime_is_open(runtime: ConnRuntime) -> bool {
@@ -908,18 +964,18 @@ const POOL_MSG_PEEK: i32 = 2
 
 enum PoolPeerState { Idle, Readable, Closed, }
 
-fn pool_peer_state(stream: TcpStream) -> PoolPeerState {
-    let scratch = pool_buffer(sizeof[PoolPollFd]()) catch { return PoolPeerState.Idle }
-    defer scratch.destroy()
-    let descriptor = unsafe { scratch.as_mut_ptr() as *mut PoolPollFd }
-    unsafe { *descriptor = PoolPollFd { fd: stream.fd as i32, events: POOL_POLLIN, revents: 0 } }
+fn pool_peer_state(session: PoolSession) -> PoolPeerState {
+    if session.fd < 0 { return PoolPeerState.Idle }
+    let mut scratch = pool_buffer(sizeof[PoolPollFd]()) catch { return PoolPeerState.Idle }
+    let descriptor = unsafe { builtin.ptr_cast[*mut PoolPollFd](scratch.as_mut_ptr()) }
+    unsafe { *descriptor = PoolPollFd { fd: builtin.truncate[i32](session.fd), events: POOL_POLLIN, revents: 0 } }
     if unsafe { poll(descriptor, 1, 0) } <= 0 { return PoolPeerState.Idle }
     let events = unsafe { (*descriptor).revents }
     if (events & POOL_POLL_FAILURE) != 0 { return PoolPeerState.Closed }
     if (events & POOL_POLLIN) == 0 { return PoolPeerState.Idle }
     // The runtime creates nonblocking sockets. Peeking preserves both
     // application frames and TLS records for the connection dispatcher.
-    let bytes = unsafe { recv(stream.fd as i32, scratch.as_mut_ptr(), 1, POOL_MSG_PEEK) }
+    let bytes = unsafe { recv(builtin.truncate[i32](session.fd), scratch.as_mut_ptr(), 1, POOL_MSG_PEEK) }
     if bytes > 0 { return PoolPeerState.Readable }
     return PoolPeerState.Closed
 }
@@ -928,11 +984,11 @@ fn pool_connection_healthy(config: AmqpPoolConfig, runtime: ConnRuntime) -> bool
     if runtime.broken { return false }
     let session = runtime.session ?? { return false }
     if !config.health_check_on_acquire { return true }
-    return match pool_peer_state(session.stream) {
+    return match pool_peer_state(session) {
         PoolPeerState.Closed => false,
         PoolPeerState.Readable => true,
         PoolPeerState.Idle => runtime.heartbeat_secs == 0 ||
-            monotonic_now_ns() - runtime.last_read_ns < (runtime.heartbeat_secs as i64) * 2000000000,
+            monotonic_now_ns() - runtime.last_read_ns < builtin.to[i64](runtime.heartbeat_secs) * 2000000000,
     }
 }
 
@@ -942,13 +998,13 @@ struct PoolIo {
     generation: u64,
     previous: *mut PoolCancelState,
     shield: PoolShieldState,
-    storage: ByteBuffer,
+    storage: Bytes,
 }
 
 impl PoolIo {
     // Restore the caller's context before taking the pool gate again.
     // The close path can only cancel this token while it is registered.
-    fn finish(self) -> bool {
+    fn finish(move self) -> bool {
         let frame = unsafe { *keel_current_frame_slot() }
         let mut current = unsafe { *frame }
         current.cancel_state = self.previous
@@ -961,8 +1017,6 @@ impl PoolIo {
         state.conns.set(self.slot, owner)
         pool_notify_waiters(state)
         let invalidated = owner.generation != self.generation
-        let storage = self.storage
-        storage.destroy()
         return invalidated
     }
 }
@@ -976,8 +1030,8 @@ fn pool_begin_io(pool: AmqpPool, slot: i64, deadline_ns: i64) -> Result[PoolIo, 
     let state = pool_state_load(pool.state)
     let mut entry = state.conns.index_get(slot)
     assert_msg(!entry.has_io(), "AMQP transport already in use")
-    let storage = try pool_buffer(sizeof[PoolCancelState]())
-    let token = unsafe { storage.as_mut_ptr() as *mut PoolCancelState }
+    let mut storage = try pool_buffer(sizeof[PoolCancelState]())
+    let token = unsafe { builtin.ptr_cast[*mut PoolCancelState](storage.as_mut_ptr()) }
     let frame = unsafe { *keel_current_frame_slot() }
     let mut current = unsafe { *frame }
     let previous = current.cancel_state
@@ -985,7 +1039,7 @@ fn pool_begin_io(pool: AmqpPool, slot: i64, deadline_ns: i64) -> Result[PoolIo, 
     let parent = unsafe { keel_task_io_cancel() }
     // The deadline is the second 64-bit word of the runtime token. The
     // parent's deadline is immutable while this operation is registered.
-    let inherited = if parent == 0 { 0 } else { unsafe { ptr_load[i64](parent as i64, 1) } }
+    let inherited = if parent == 0 { 0 } else { unsafe { ptr_load[i64](builtin.lossy_to[i64](parent), 1) } }
     let deadline = pool_min_deadline(deadline_ns, inherited)
     unsafe { keel_cancel_init_shielded(token, deadline) }
     if shield.depth == 0 {
@@ -1008,7 +1062,7 @@ fn pool_begin_io(pool: AmqpPool, slot: i64, deadline_ns: i64) -> Result[PoolIo, 
     unsafe { *frame = current }
     return Ok(PoolIo {
         pool: pool, slot: slot, generation: entry.generation, previous: previous,
-        shield: shield, storage: storage,
+        shield: shield, storage: move storage,
     })
 }
 
@@ -1019,7 +1073,7 @@ fn pool_io_error(error: AmqpPoolError, deadline_ns: i64) -> AmqpPoolError {
 }
 
 fn conn_runtime_send(pool: AmqpPool, slot: i64, kind: i64, channel: u16,
-    payload: ByteBuffer, deadline_ns: i64,
+    mut payload: Bytes, deadline_ns: i64,
 ) -> Result[void, AmqpPoolError] {
     let state = pool_state_load(pool.state)
     let reference = state.conns.index_get(slot).runtime ?? { return Err(AmqpPoolError.Closed) }
@@ -1028,7 +1082,7 @@ fn conn_runtime_send(pool: AmqpPool, slot: i64, kind: i64, channel: u16,
     let session = runtime.session ?? { return Err(AmqpPoolError.Closed) }
     let deadline = pool_min_deadline(deadline_ns, pool_deadline_after(state.config.operation_timeout_ms))
     let io = try pool_begin_io(pool, slot, deadline)
-    let sent = session.send_frame(kind, channel, payload, deadline)
+    let sent = session.send_frame(kind, channel, mut payload, deadline)
     if io.finish() {
         session.destroy()
         sent catch {}
@@ -1053,7 +1107,10 @@ fn conn_runtime_read(pool: AmqpPool, slot: i64, deadline_ns: i64) -> Result[Amqp
     let received = session.read_frame(deadline)
     if io.finish() {
         session.destroy()
-        if let Ok(frame) = received { frame.destroy() }
+        match received {
+            Ok(_) => {},
+            Err(_) => {},
+        }
         return Err(AmqpPoolError.Closed)
     }
     let frame = received catch error {
@@ -1063,7 +1120,7 @@ fn conn_runtime_read(pool: AmqpPool, slot: i64, deadline_ns: i64) -> Result[Amqp
     }
     runtime.last_read_ns = monotonic_now_ns()
     conn_runtime_store(reference, runtime)
-    return Ok(frame)
+    return Ok(move frame)
 }
 
 fn conn_runtime_destroy_transport(reference: ArenaRef[ConnRuntime], io: Option[*mut PoolCancelState]) -> void {
@@ -1087,37 +1144,39 @@ fn conn_runtime_destroy_transport(reference: ArenaRef[ConnRuntime], io: Option[*
 
 fn channel_tracker_destroy(reference: ArenaRef[ChannelRuntime]) -> void {
     let mut runtime = channel_runtime_load(reference)
-    if let Some(tracker) = runtime.tracker { tracker.destroy() }
+    let old_tracker = runtime.tracker
     runtime.tracker = None
     runtime.unread_confirms = 0
     runtime.confirm = false
     runtime.active = false
     runtime = pool_clear_returns(runtime)
     channel_runtime_store(reference, runtime)
+    if let Some(tracker) = old_tracker { tracker.destroy() }
 }
 
 // Keep channel slots owned by the pool slot across socket generations.
 fn pool_install_runtime(reference: ArenaRef[ConnRuntime], mut runtime: ConnRuntime,
     replacing: bool,
 ) -> void {
+    let mut unused: Option[PoolOwnedVec[ChannelEntry]] = None
     if replacing {
-        let unused = runtime.channels
-        unused.destroy()
+        unused = Some(runtime.channels)
         runtime.channels = conn_runtime_load(reference).channels
     }
     conn_runtime_store(reference, runtime)
+    if let Some(old_channels) = unused { old_channels.destroy() }
 }
 
 fn pool_dial(config: AmqpPoolConfig, endpoint: AmqpEndpoint, tls: Option[TlsClientConfig],
     deadline_ns: i64,
 ) -> Result[ConnRuntime, AmqpPoolError] {
     let session = try pool_connect(endpoint, config, tls, deadline_ns)
-    let channels = Vec[ChannelEntry].try_owned_with_capacity(0) ?? {
+    let channels = PoolOwnedVec[ChannelEntry].create(0) catch error {
         session.destroy()
-        return Err(AmqpPoolError.OutOfMemory)
+        return Err(error)
     }
     return Ok(ConnRuntime {
-        session: Some(session), frame_max: session.frame_max, channel_max: session.channel_max as i64,
+        session: Some(session), frame_max: session.frame_max, channel_max: builtin.to[i64](session.channel_max),
         heartbeat_secs: session.heartbeat_secs, last_read_ns: monotonic_now_ns(),
         broken: false, channels: channels,
     })
@@ -1142,7 +1201,9 @@ fn pool_dial_slot(pool: AmqpPool, slot: i64, config: AmqpPoolConfig,
 fn pool_dial_deadline(config: AmqpPoolConfig, deadline_ns: i64) -> i64 {
     let deadline = pool_min_deadline(deadline_ns, pool_deadline_after(config.connect_timeout_ms))
     if let Some(tls) = config.tls {
-        if tls.deadline_ns != 0 && tls.deadline_ns < deadline as u64 { return tls.deadline_ns as i64 }
+        if tls.deadline_ns != 0 && tls.deadline_ns < builtin.bitcast[u64](deadline) {
+            return builtin.bitcast[i64](tls.deadline_ns)
+        }
     }
     return deadline
 }
@@ -1154,14 +1215,15 @@ fn pool_initial_entry(config: AmqpPoolConfig) -> ConnEntry {
     }
 }
 
-fn pool_store_dial_text(storage: ByteBuffer, value: String) -> Result[String, AmqpPoolError] {
+fn pool_store_dial_text(mut storage: Bytes, value: String) -> Result[String, AmqpPoolError] {
     let offset = storage.len()
-    try pool_text(storage, value)
-    try pool_write(storage, 0, 1)
+    try pool_text(mut storage, value)
+    try pool_write(mut storage, 0, 1)
     return Ok(unsafe { keel_bytes_borrow_cstr(storage.runtime_handle(), offset) })
 }
 
 impl AmqpPool {
+    @io
     pub fn open(config: AmqpPoolConfig) -> Result[AmqpPool, AmqpPoolError] {
         if !config.valid() {
             return Err(AmqpPoolError.Invalid("invalid AMQP pool configuration"))
@@ -1178,91 +1240,94 @@ impl AmqpPool {
         let mut size = byte_len(endpoint.host) + byte_len(endpoint.username) +
             byte_len(endpoint.password) + byte_len(endpoint.vhost) + 4
         if let Some(tls) = selected { size += byte_len(tls.hostname) + byte_len(tls.ca_file) + 2 }
-        let dial_settings = try pool_buffer(size)
-        errdefer dial_settings.destroy()
-        endpoint.host = try pool_store_dial_text(dial_settings, endpoint.host)
-        endpoint.username = try pool_store_dial_text(dial_settings, endpoint.username)
-        endpoint.password = try pool_store_dial_text(dial_settings, endpoint.password)
-        endpoint.vhost = try pool_store_dial_text(dial_settings, endpoint.vhost)
+        let mut dial_settings = try pool_buffer(size)
+        endpoint.host = try pool_store_dial_text(mut dial_settings, endpoint.host)
+        endpoint.username = try pool_store_dial_text(mut dial_settings, endpoint.username)
+        endpoint.password = try pool_store_dial_text(mut dial_settings, endpoint.password)
+        endpoint.vhost = try pool_store_dial_text(mut dial_settings, endpoint.vhost)
         if let Some(mut tls) = selected {
-            tls.hostname = try pool_store_dial_text(dial_settings, tls.hostname)
-            tls.ca_file = try pool_store_dial_text(dial_settings, tls.ca_file)
+            tls.hostname = try pool_store_dial_text(mut dial_settings, tls.hostname)
+            tls.ca_file = try pool_store_dial_text(mut dial_settings, tls.ca_file)
             selected = Some(tls)
         }
         let state_bytes = config.max_connections.saturating_mul(65536).saturating_add(65536)
-        let arena = ArenaMgr.try_create(state_bytes) ?? {
+        let arena = ArenaMgr.try_create(ByteSize.b(builtin.bitcast[u64](state_bytes))) ?? {
             return Err(AmqpPoolError.OutOfMemory)
         }
         let identity = ArenaRef[i64].try_alloc(arena) ?? {
             arena.destroy()
             return Err(AmqpPoolError.OutOfMemory)
         }
-        unsafe { ptr_store[i64](identity.address() as i64, 0, 0) }
+        unsafe { ptr_store[i64](builtin.lossy_to[i64](identity.address()), 0, 0) }
         let state_reference = ArenaRef[AmqpPoolState].try_alloc(arena) ?? {
             arena.destroy()
             return Err(AmqpPoolError.OutOfMemory)
         }
-        let conns = Vec[ConnEntry].try_owned_with_capacity(config.max_connections) ?? {
+        let conns = PoolVec[ConnEntry].alloc_in(arena, config.max_connections) catch error {
             arena.destroy()
-            return Err(AmqpPoolError.OutOfMemory)
+            return Err(error)
         }
         for _index in 0..config.max_connections {
             conns.push(pool_initial_entry(config))
         }
-        let conn_waiters = Vec[PoolWaiter].try_owned_with_capacity(0) ?? {
-            conns.destroy()
+        let conn_waiters = PoolVec[PoolWaiter].alloc_in(arena, 0) catch error {
+            conns.drop_in_place()
+            arena.destroy()
+            return Err(error)
+        }
+        let channel_waiters = PoolVec[PoolWaiter].alloc_in(arena, 0) catch error {
+            conn_waiters.drop_in_place()
+            conns.drop_in_place()
+            arena.destroy()
+            return Err(error)
+        }
+        let dial_slot = ArenaRef[Bytes].try_alloc(arena) ?? {
+            channel_waiters.drop_in_place()
+            conn_waiters.drop_in_place()
+            conns.drop_in_place()
             arena.destroy()
             return Err(AmqpPoolError.OutOfMemory)
         }
-        let channel_waiters = Vec[PoolWaiter].try_owned_with_capacity(0) ?? {
-            conn_waiters.destroy()
-            conns.destroy()
+        let gate_reference = ArenaRef[Semaphore].try_alloc(arena) ?? {
+            channel_waiters.drop_in_place()
+            conn_waiters.drop_in_place()
+            conns.drop_in_place()
             arena.destroy()
             return Err(AmqpPoolError.OutOfMemory)
         }
-        let gate_reference = ArenaRef[CoMutex].try_alloc(arena) ?? {
-            channel_waiters.destroy()
-            conn_waiters.destroy()
-            conns.destroy()
+        let share = ArenaRef[AmqpPool].try_alloc(arena) ?? {
+            channel_waiters.drop_in_place()
+            conn_waiters.drop_in_place()
+            conns.drop_in_place()
             arena.destroy()
             return Err(AmqpPoolError.OutOfMemory)
         }
-        let gate = CoMutex.try_create() ?? {
-            channel_waiters.destroy()
-            conn_waiters.destroy()
-            conns.destroy()
-            arena.destroy()
-            return Err(AmqpPoolError.OutOfMemory)
-        }
+        let dial_settings_ptr = unsafe { ptr.from_addr[*mut Bytes](dial_slot.address()) }
+        unsafe { *dial_settings_ptr = move dial_settings }
+        let gate = Semaphore.new(1)
         pool_state_store(state_reference, AmqpPoolState {
-            arena: arena, config: config, endpoint: endpoint, tls: selected, dial_settings: dial_settings,
+            arena: arena, config: config, endpoint: endpoint, tls: selected, dial_settings_ptr: dial_settings_ptr,
             phase: PoolPhase.Open, conns: conns, conn_waiters: conn_waiters,
             channel_waiters: channel_waiters, next_waiter_id: 0,
             next_connection_id: 0, active_connections: 0, active_channels: 0,
         })
-        unsafe { ptr_store[CoMutex](gate_reference.address() as i64, 0, gate) }
-        let share = ArenaRef[AmqpPool].try_alloc(arena) ?? {
-            gate.destroy()
-            channel_waiters.destroy()
-            conn_waiters.destroy()
-            conns.destroy()
-            arena.destroy()
-            return Err(AmqpPoolError.OutOfMemory)
-        }
+        unsafe { ptr_store[Semaphore](builtin.lossy_to[i64](gate_reference.address()), 0, gate) }
         let pool = AmqpPool {
             arena: arena, identity: identity, state: state_reference, gate: gate_reference,
             share: share,
         }
-        unsafe { ptr_store[AmqpPool](share.address() as i64, 0, pool) }
+        unsafe { ptr_store[AmqpPool](builtin.lossy_to[i64](share.address()), 0, pool) }
         return Ok(pool)
     }
 
+    @io
     pub fn open_plain(url: String, max_connections: i64,
         max_channels: i64,
     ) -> Result[AmqpPool, AmqpPoolError] {
         return AmqpPool.open(AmqpPoolConfig.create(url, max_connections, max_channels))
     }
 
+    @io
     pub fn open_tls(url: String, max_connections: i64, max_channels: i64,
         tls: AmqpTlsConfig,
     ) -> Result[AmqpPool, AmqpPoolError] {
@@ -1272,18 +1337,20 @@ impl AmqpPool {
 
     // Stable task token for a non-owning pool handle. The owner keeps the
     // pool alive until every task using the token has joined.
+    @io
     pub fn task_arg(self) -> AmqpPoolTaskArg {
         if !self.enter() { return AmqpPoolTaskArg { share: None } }
         defer self.leave()
         return AmqpPoolTaskArg { share: Some(self.share) }
     }
 
+    @io
     pub fn from_task_arg(token: AmqpPoolTaskArg) -> Option[AmqpPool] {
         let share = token.share ?? { return None }
         // Check the allocation generation and pin it before reading the handle.
         if !share.try_borrow_read() { return None }
         defer share.end_borrow_read()
-        let pool = unsafe { ptr_load[AmqpPool](share.address() as i64, 0) }
+        let pool = unsafe { ptr_load[AmqpPool](builtin.lossy_to[i64](share.address()), 0) }
         if !pool.enter() { return None }
         defer pool.leave()
         return Some(pool)
@@ -1321,9 +1388,9 @@ fn pool_conn_schedule(entry: ConnEntry, config: AmqpPoolConfig, now: i64) -> Con
     }
     if delay > config.max_reconnect_backoff_ms { delay = config.max_reconnect_backoff_ms }
     if delay < 0 { delay = 0 }
-    let seed = entry.generation ^ entry.attempts as u64 ^ now as u64
+    let seed = entry.generation ^ builtin.bitcast[u64](entry.attempts) ^ builtin.bitcast[u64](now)
     let jitter: i64 = if delay > 0 {
-        (pool_jitter(seed) % ((delay / 2 + 1) as u64)) as i64
+        builtin.bitcast[i64](pool_jitter(seed) % builtin.bitcast[u64](delay / 2 + 1))
     } else {
         0
     }
@@ -1362,14 +1429,14 @@ fn pool_evict_connection(mut state: AmqpPoolState, slot: i64) -> AmqpPoolState {
     return state
 }
 
-fn pool_request_index(queue: Vec[PoolWaiter], id: u64) -> i64 {
+fn pool_request_index(queue: PoolVec[PoolWaiter], id: u64) -> i64 {
     for index in 0..queue.len() {
         if queue.index_get(index).id == id { return index }
     }
     return NO_INDEX
 }
 
-fn pool_request_head(queue: Vec[PoolWaiter]) -> i64 {
+fn pool_request_head(queue: PoolVec[PoolWaiter]) -> i64 {
     for index in 0..queue.len() {
         let waiter = queue.index_get(index)
         // Provisioning and reserved grants retain their place until checkout.
@@ -1378,7 +1445,7 @@ fn pool_request_head(queue: Vec[PoolWaiter]) -> i64 {
     return NO_INDEX
 }
 
-fn pool_notify_head(queue: Vec[PoolWaiter]) -> void {
+fn pool_notify_head(queue: PoolVec[PoolWaiter]) -> void {
     let index = pool_request_head(queue)
     if index == NO_INDEX { return }
     let waiter = queue.index_get(index)
@@ -1443,12 +1510,12 @@ fn pool_next_channel_id(runtime: ConnRuntime, limit: i64) -> Option[u16] {
         let mut used = false
         for index in 0..runtime.channels.len() {
             let entry = runtime.channels.index_get(index)
-            if entry.phase != ChannelPhase.Vacant && entry.id as i64 == candidate {
+            if entry.phase != ChannelPhase.Vacant && builtin.to[i64](entry.id) == candidate {
                 used = true
                 break
             }
         }
-        if !used { return Some(candidate as u16) }
+        if !used { return Some(builtin.truncate[u16](candidate)) }
     }
     return None
 }
@@ -1463,7 +1530,7 @@ fn pool_reserve_channel(state: AmqpPoolState, connection_slot: i64) -> Result[i6
     let id = pool_next_channel_id(runtime, limit) ?? { return Err(AmqpPoolError.Exhausted) }
     let channel = ChannelRuntime {
         id: id, active: true, confirm: false, tracker: None, unread_confirms: 0,
-        returning: None, returned: None,
+        returning: None,
     }
     for index in 0..runtime.channels.len() {
         let mut entry = runtime.channels.index_get(index)
@@ -1477,7 +1544,7 @@ fn pool_reserve_channel(state: AmqpPoolState, connection_slot: i64) -> Result[i6
             return Ok(index)
         }
     }
-    if !runtime.channels.try_reserve(runtime.channels.len() + 1) {
+    if !runtime.channels.try_reserve(1) {
         return Err(AmqpPoolError.OutOfMemory)
     }
     let channel_reference = ArenaRef[ChannelRuntime].try_alloc(state.arena) ?? {
@@ -1507,12 +1574,12 @@ struct PoolAwaitOutcome {
     frame: AmqpTlsFrame,
 }
 
-fn pool_decode_broker_close(frame: AmqpTlsFrame) -> Result[AmqpPoolError, AmqpPoolError] {
-    let mut fields = PoolFields { data: frame.payload, pos: 4 }
-    let code = (try fields.number(2)) as u16
+fn pool_decode_broker_close(mut frame: AmqpTlsFrame) -> Result[AmqpPoolError, AmqpPoolError] {
+    let mut fields = PoolFields { data: frame.payload.as_slice(), pos: 4 }
+    let code = builtin.truncate[u16](try fields.number(2))
     let message = try fields.string(1)
-    let class_id = (try fields.number(2)) as u16
-    let method_id = (try fields.number(2)) as u16
+    let class_id = builtin.truncate[u16](try fields.number(2))
+    let method_id = builtin.truncate[u16](try fields.number(2))
     try fields.done()
     return Ok(AmqpPoolError.Broker(frame.channel, code, message, class_id, method_id))
 }
@@ -1520,9 +1587,8 @@ fn pool_decode_broker_close(frame: AmqpTlsFrame) -> Result[AmqpPoolError, AmqpPo
 fn pool_send_empty_method(pool: AmqpPool, connection_slot: i64, channel: u16,
     class_id: u16, method_id: u16, deadline_ns: i64,
 ) -> Result[void, AmqpPoolError] {
-    let payload = try pool_method(class_id, method_id)
-    defer payload.destroy()
-    return conn_runtime_send(pool, connection_slot, 1, channel, payload, deadline_ns)
+    let mut payload = try pool_method(class_id, method_id)
+    return conn_runtime_send(pool, connection_slot, 1, channel, mut payload, deadline_ns)
 }
 
 fn pool_retire_channel_without_close(mut state: AmqpPoolState, connection_slot: i64,
@@ -1554,13 +1620,13 @@ fn pool_read_await(pool: AmqpPool, mut state: AmqpPoolState, connection_slot: i6
 ) -> Result[PoolAwaitOutcome, AmqpPoolError] {
     while true {
         pool_state_store(pool.state, state)
-        let frame = try conn_runtime_read(pool, connection_slot, deadline_ns)
+        let mut frame = try conn_runtime_read(pool, connection_slot, deadline_ns)
         state = pool_state_load(pool.state)
-        if frame.channel == channel && pool_frame_method(frame, class_id, method_id) {
-            return Ok(PoolAwaitOutcome { state: state, frame: frame })
+        if frame.channel == channel && pool_frame_method(mut frame, class_id, method_id) {
+            return Ok(PoolAwaitOutcome { state: state, frame: move frame })
         }
         let sibling_close = frame.channel != channel &&
-            pool_frame_method(frame, CHANNEL_CLASS, CHANNEL_CLOSE)
+            pool_frame_method(mut frame, CHANNEL_CLASS, CHANNEL_CLOSE)
         let outcome = pool_dispatch_frame(pool, state, connection_slot, move frame, deadline_ns)
         state = outcome.state
         pool_state_store(pool.state, state)
@@ -1586,17 +1652,16 @@ fn pool_open_reserved_channel(pool: AmqpPool, mut state: AmqpPoolState, connecti
     let entry = runtime.channels.index_get(channel_slot)
     let channel_id = entry.id
     let generation = entry.generation
-    let open = pool_method(CHANNEL_CLASS, CHANNEL_OPEN) catch error {
+    let mut open = pool_method(CHANNEL_CLASS, CHANNEL_OPEN) catch error {
         pool_set_channel_phase(reference, channel_slot, ChannelPhase.Vacant)
         return Err(error)
     }
-    defer open.destroy()
-    pool_write(open, 0, 1) catch error {
+    pool_write(mut open, 0, 1) catch error {
         pool_set_channel_phase(reference, channel_slot, ChannelPhase.Vacant)
         return Err(error)
     }
     pool_state_store(pool.state, state)
-    try conn_runtime_send(pool, connection_slot, 1, channel_id, open, deadline_ns)
+    try conn_runtime_send(pool, connection_slot, 1, channel_id, mut open, deadline_ns)
     state = pool_state_load(pool.state)
     let awaited = pool_read_await(pool, state, connection_slot, channel_id, CHANNEL_CLASS,
         CHANNEL_OPEN_OK, deadline_ns) catch error {
@@ -1608,27 +1673,24 @@ fn pool_open_reserved_channel(pool: AmqpPool, mut state: AmqpPoolState, connecti
         }
         return Err(error)
     }
-    deferred_frame_destroy(awaited.frame)
     state = awaited.state
     let connection = state.conns.index_get(connection_slot)
     let runtime_ref = connection.runtime ?? { return Err(AmqpPoolError.Closed) }
     if confirms {
-        let confirm_select = pool_method(CONFIRM_CLASS, CONFIRM_SELECT) catch error {
+        let mut confirm_select = pool_method(CONFIRM_CLASS, CONFIRM_SELECT) catch error {
             pool_set_channel_phase(runtime_ref, channel_slot, ChannelPhase.Vacant)
             return Err(error)
         }
-        defer confirm_select.destroy()
-        pool_write(confirm_select, 0, 1) catch error {
+        pool_write(mut confirm_select, 0, 1) catch error {
             pool_set_channel_phase(runtime_ref, channel_slot, ChannelPhase.Vacant)
             return Err(error)
         }
-        try conn_runtime_send(pool, connection_slot, 1, channel_id, confirm_select, deadline_ns)
+        try conn_runtime_send(pool, connection_slot, 1, channel_id, mut confirm_select, deadline_ns)
         state = pool_state_load(pool.state)
         let confirmed = pool_read_await(pool, state, connection_slot, channel_id, CONFIRM_CLASS,
             CONFIRM_SELECT_OK, deadline_ns) catch error {
             return Err(error)
         }
-        deferred_frame_destroy(confirmed.frame)
         state = confirmed.state
         let tracker = ConfirmTracker.create(state.config.confirm_window) catch error {
             pool_set_channel_phase(runtime_ref, channel_slot, ChannelPhase.Vacant)
@@ -1648,14 +1710,9 @@ fn pool_open_reserved_channel(pool: AmqpPool, mut state: AmqpPoolState, connecti
     })
 }
 
-fn deferred_frame_destroy(frame: AmqpTlsFrame) -> void {
-    frame.destroy()
-}
-
 fn conn_runtime_destroy_value(runtime: ConnRuntime) -> void {
     if let Some(session) = runtime.session { session.destroy() }
-    let channels = runtime.channels
-    channels.destroy()
+    runtime.channels.destroy()
 }
 
 fn pool_grant(connection: ConnEntry, connection_slot: i64, channel_slot: i64,
@@ -1718,7 +1775,7 @@ fn pool_assign_cached(pool: AmqpPool, mut state: AmqpPoolState, waiter: PoolWait
     return None
 }
 
-fn pool_offer_cached(pool: AmqpPool, queue: Vec[PoolWaiter]) -> void {
+fn pool_offer_cached(pool: AmqpPool, queue: PoolVec[PoolWaiter]) -> void {
     let state = pool_state_load(pool.state)
     if state.phase != PoolPhase.Open { return }
     let index = pool_request_head(queue)
@@ -1731,7 +1788,7 @@ fn pool_offer_cached(pool: AmqpPool, queue: Vec[PoolWaiter]) -> void {
     waiter.signal.complete()
 }
 
-fn pool_take_grant(pool: AmqpPool, queue: Vec[PoolWaiter], index: i64) -> Result[Option[PoolGrant], AmqpPoolError] {
+fn pool_take_grant(pool: AmqpPool, queue: PoolVec[PoolWaiter], index: i64) -> Result[Option[PoolGrant], AmqpPoolError] {
     let mut waiter = queue.index_get(index)
     let grant = waiter.grant ?? { return Ok(None) }
     let mut state = pool_state_load(pool.state)
@@ -1758,7 +1815,7 @@ fn pool_take_grant(pool: AmqpPool, queue: Vec[PoolWaiter], index: i64) -> Result
     return Ok(None)
 }
 
-fn pool_remove_request(pool: AmqpPool, queue: Vec[PoolWaiter], id: u64) -> void {
+fn pool_remove_request(pool: AmqpPool, queue: PoolVec[PoolWaiter], id: u64) -> void {
     let index = pool_request_index(queue, id)
     let waiter = queue.remove(index) ?? { return }
     let signal = waiter.signal
@@ -1947,7 +2004,7 @@ fn pool_acquire(pool: AmqpPool, mode: PoolRequestMode, deadline_ns: i64) -> Resu
     let deadline = try pool_effective_deadline(state.config, deadline_ns)
     if state.phase != PoolPhase.Open { return Err(AmqpPoolError.Closed) }
     let queue = if mode == PoolRequestMode.Connection { state.conn_waiters } else { state.channel_waiters }
-    if !queue.try_reserve(queue.len() + 1) { return Err(AmqpPoolError.OutOfMemory) }
+    if !queue.try_reserve(1) { return Err(AmqpPoolError.OutOfMemory) }
     let signal = Completion.try_create() ?? { return Err(AmqpPoolError.OutOfMemory) }
     let id = state.next_waiter_id
     state.next_waiter_id = id.wrapping_add(1)
@@ -1998,7 +2055,7 @@ fn pool_acquire(pool: AmqpPool, mode: PoolRequestMode, deadline_ns: i64) -> Resu
         queue.set(index, parked)
         current.signal.destroy()
         pool.unlock()
-        let waited = next.wait_until(wake_deadline)
+        let waited = next.wait_until(Deadline.at_ns(wake_deadline))
         state = pool.lock()
         match waited {
             Ok(_) => {},
@@ -2013,6 +2070,7 @@ fn pool_acquire(pool: AmqpPool, mode: PoolRequestMode, deadline_ns: i64) -> Resu
 }
 
 impl AmqpPool {
+    @io
     pub fn acquire_connection(self, deadline_ns: i64) -> Result[ConnectionLease, AmqpPoolError] {
         let grant = try pool_acquire(self, PoolRequestMode.Connection, deadline_ns)
         return Ok(ConnectionLease {
@@ -2052,10 +2110,12 @@ fn pool_release_connection_lease(pool: AmqpPool, slot: i64, generation: u64,
 }
 
 impl ConnectionLease {
+    @io
     pub fn release(self) -> Result[void, AmqpPoolError] {
         return pool_release_connection_lease(self.pool, self.slot, self.generation, false)
     }
 
+    @io
     pub fn mark_broken(self) -> Result[void, AmqpPoolError] {
         return pool_release_connection_lease(self.pool, self.slot, self.generation, true)
     }
@@ -2063,6 +2123,7 @@ impl ConnectionLease {
     pub fn connection_id(self) -> u64 { return self.connection_id }
     pub fn generation(self) -> u64 { return self.generation }
 
+    @io
     pub fn is_open(self) -> bool {
         if !self.pool.enter() { return false }
         defer self.pool.leave()
@@ -2080,6 +2141,7 @@ impl ConnectionLease {
         return open
     }
 
+    @io
     pub fn channel_max(self) -> i64 {
         if !self.pool.enter() { return 0 }
         defer self.pool.leave()
@@ -2098,12 +2160,14 @@ impl ConnectionLease {
 }
 
 impl AmqpPool {
+    @io
     pub fn acquire_channel(self,
         deadline_ns: i64,
     ) -> Result[ChannelLease, AmqpPoolError] {
         return self.acquire_channel_mode(false, deadline_ns)
     }
 
+    @io
     pub fn acquire_channel_with_confirms(self,
         deadline_ns: i64,
     ) -> Result[ChannelLease, AmqpPoolError] {
@@ -2111,6 +2175,7 @@ impl AmqpPool {
     }
 
     // Scope-exit guard: release runs on both callback success and failure.
+    @io
     pub fn with_connection[R](self, deadline_ns: i64,
         use_connection: fn(ConnectionLease) -> R,
     ) -> Result[R, AmqpPoolError] {
@@ -2121,6 +2186,7 @@ impl AmqpPool {
         return Ok(use_connection(lease))
     }
 
+    @io
     pub fn with_channel[R](self, deadline_ns: i64,
         use_channel: fn(ChannelLease) -> R,
     ) -> Result[R, AmqpPoolError] {
@@ -2131,6 +2197,7 @@ impl AmqpPool {
         return Ok(use_channel(lease))
     }
 
+    @io
     pub fn with_confirm_channel[R](self, deadline_ns: i64,
         use_channel: fn(ChannelLease) -> R,
     ) -> Result[R, AmqpPoolError] {
@@ -2162,18 +2229,17 @@ fn pool_retire_channel_now(pool: AmqpPool, mut state: AmqpPoolState, connection_
     let entry = runtime.channels.index_get(channel_slot)
     if entry.phase == ChannelPhase.Vacant { return state }
     let physical_id = entry.id
-    let close = pool_method(CHANNEL_CLASS, CHANNEL_CLOSE) catch {
+    let mut close = pool_method(CHANNEL_CLASS, CHANNEL_CLOSE) catch {
         return pool_evict_connection(state, connection_slot)
     }
-    defer close.destroy()
-    pool_write(close, 200, 2) catch {
+    pool_write(mut close, 200, 2) catch {
         return pool_evict_connection(state, connection_slot)
     }
-    pool_write(close, 0, 5) catch {
+    pool_write(mut close, 0, 5) catch {
         return pool_evict_connection(state, connection_slot)
     }
     pool_state_store(pool.state, state)
-    conn_runtime_send(pool, connection_slot, 1, physical_id, close, deadline_ns) catch {
+    conn_runtime_send(pool, connection_slot, 1, physical_id, mut close, deadline_ns) catch {
         return pool_evict_connection(pool_state_load(pool.state), connection_slot)
     }
     state = pool_state_load(pool.state)
@@ -2185,7 +2251,6 @@ fn pool_retire_channel_now(pool: AmqpPool, mut state: AmqpPoolState, connection_
         if runtime.channels.index_get(channel_slot).phase == ChannelPhase.Vacant { return current }
         return pool_evict_connection(current, connection_slot)
     }
-    deferred_frame_destroy(awaited.frame)
     state = awaited.state
     return pool_retire_channel_without_close(state, connection_slot, physical_id)
 }
@@ -2251,20 +2316,19 @@ fn pool_poll_frame(pool: AmqpPool, state: AmqpPoolState, connection_slot: i64,
     return pool_dispatch_frame(pool, pool_state_load(pool.state), connection_slot, move frame, deadline_ns)
 }
 
-fn pool_dispatch_frame(pool: AmqpPool, mut state: AmqpPoolState, connection_slot: i64, frame: AmqpTlsFrame,
+fn pool_dispatch_frame(pool: AmqpPool, mut state: AmqpPoolState, connection_slot: i64, move frame: AmqpTlsFrame,
     deadline_ns: i64,
 ) -> PoolPollOutcome {
+    let mut frame = move frame
     let reference = state.conns.index_get(connection_slot).runtime ?? {
-        frame.destroy()
         return PoolPollOutcome { state: state, skipped: false, error: Some(AmqpPoolError.Closed) }
     }
-    defer frame.destroy()
     if frame.kind == 8 {
         return PoolPollOutcome { state: state, skipped: true, error: None }
     }
     if frame.channel == 0 {
-        if pool_frame_method(frame, CONNECTION_CLASS, CONNECTION_CLOSE) {
-            let error = match pool_decode_broker_close(frame) {
+        if pool_frame_method(mut frame, CONNECTION_CLASS, CONNECTION_CLOSE) {
+            let error = match pool_decode_broker_close(mut frame) {
                 Ok(value) => value,
                 Err(value) => value,
             }
@@ -2291,7 +2355,7 @@ fn pool_dispatch_frame(pool: AmqpPool, mut state: AmqpPoolState, connection_slot
         }
     }
     if channel_slot == NO_INDEX {
-        if pool_frame_method(frame, CHANNEL_CLASS, CHANNEL_CLOSE) {
+        if pool_frame_method(mut frame, CHANNEL_CLASS, CHANNEL_CLOSE) {
             pool_send_empty_method(pool, connection_slot, frame.channel, CHANNEL_CLASS,
                 CHANNEL_CLOSE_OK, deadline_ns) catch error {
                 let current = pool_evict_connection(pool_state_load(pool.state), connection_slot)
@@ -2299,8 +2363,8 @@ fn pool_dispatch_frame(pool: AmqpPool, mut state: AmqpPoolState, connection_slot
             }
             return PoolPollOutcome { state: pool_state_load(pool.state), skipped: false, error: None }
         }
-        if pool_frame_method(frame, BASIC_CLASS, BASIC_ACK) ||
-            pool_frame_method(frame, BASIC_CLASS, BASIC_NACK) {
+        if pool_frame_method(mut frame, BASIC_CLASS, BASIC_ACK) ||
+            pool_frame_method(mut frame, BASIC_CLASS, BASIC_NACK) {
             return PoolPollOutcome { state: state, skipped: false, error: None }
         }
         state = pool_evict_connection(state, connection_slot)
@@ -2310,8 +2374,8 @@ fn pool_dispatch_frame(pool: AmqpPool, mut state: AmqpPoolState, connection_slot
         }
     }
     let entry = runtime.channels.index_get(channel_slot)
-    if pool_frame_method(frame, CHANNEL_CLASS, CHANNEL_FLOW) {
-        let mut fields = PoolFields { data: frame.payload, pos: 4 }
+    if pool_frame_method(mut frame, CHANNEL_CLASS, CHANNEL_FLOW) {
+        let mut fields = PoolFields { data: frame.payload.as_slice(), pos: 4 }
         let enabled = match fields.number(1) {
             Ok(value) => value,
             Err(error) => {
@@ -2332,15 +2396,14 @@ fn pool_dispatch_frame(pool: AmqpPool, mut state: AmqpPoolState, connection_slot
         let mut channel = channel_runtime_load(entry.runtime)
         channel.active = enabled == 1
         channel_runtime_store(entry.runtime, channel)
-        let reply = pool_method(CHANNEL_CLASS, CHANNEL_FLOW_OK) catch {
+        let mut reply = pool_method(CHANNEL_CLASS, CHANNEL_FLOW_OK) catch {
             state = pool_evict_connection(state, connection_slot)
             return PoolPollOutcome {
                 state: state, skipped: false, error: Some(AmqpPoolError.OutOfMemory),
             }
         }
-        defer reply.destroy()
-        pool_write(reply, enabled, 1) catch {}
-        conn_runtime_send(pool, connection_slot, 1, frame.channel, reply, deadline_ns) catch error {
+        pool_write(mut reply, enabled, 1) catch {}
+        conn_runtime_send(pool, connection_slot, 1, frame.channel, mut reply, deadline_ns) catch error {
             state = pool_evict_connection(pool_state_load(pool.state), connection_slot)
             return PoolPollOutcome {
                 state: state, skipped: false, error: Some(error),
@@ -2348,8 +2411,8 @@ fn pool_dispatch_frame(pool: AmqpPool, mut state: AmqpPoolState, connection_slot
         }
         return PoolPollOutcome { state: pool_state_load(pool.state), skipped: false, error: None }
     }
-    if pool_frame_method(frame, CHANNEL_CLASS, CHANNEL_CLOSE) {
-        let error = match pool_decode_broker_close(frame) {
+    if pool_frame_method(mut frame, CHANNEL_CLASS, CHANNEL_CLOSE) {
+        let error = match pool_decode_broker_close(mut frame) {
             Ok(value) => value,
             Err(value) => value,
         }
@@ -2363,10 +2426,10 @@ fn pool_dispatch_frame(pool: AmqpPool, mut state: AmqpPoolState, connection_slot
             state: state, skipped: false, error: Some(error),
         }
     }
-    if pool_frame_method(frame, BASIC_CLASS, BASIC_ACK) ||
-        pool_frame_method(frame, BASIC_CLASS, BASIC_NACK) {
-        let ack = pool_frame_method(frame, BASIC_CLASS, BASIC_ACK)
-        let mut fields = PoolFields { data: frame.payload, pos: 4 }
+    if pool_frame_method(mut frame, BASIC_CLASS, BASIC_ACK) ||
+        pool_frame_method(mut frame, BASIC_CLASS, BASIC_NACK) {
+        let ack = pool_frame_method(mut frame, BASIC_CLASS, BASIC_ACK)
+        let mut fields = PoolFields { data: frame.payload.as_slice(), pos: 4 }
         let tag = match fields.number(8) {
             Ok(value) => value,
             Err(error) => {
@@ -2400,8 +2463,8 @@ fn pool_dispatch_frame(pool: AmqpPool, mut state: AmqpPoolState, connection_slot
         }
         return PoolPollOutcome { state: state, skipped: false, error: None }
     }
-    if pool_frame_method(frame, BASIC_CLASS, BASIC_RETURN) || frame.kind == 2 || frame.kind == 3 {
-        pool_dispatch_return(entry.runtime, frame) catch error {
+    if pool_frame_method(mut frame, BASIC_CLASS, BASIC_RETURN) || frame.kind == 2 || frame.kind == 3 {
+        pool_dispatch_return(entry.runtime, mut frame) catch error {
             state = pool_evict_connection(state, connection_slot)
             return PoolPollOutcome { state: state, skipped: false, error: Some(error) }
         }
@@ -2422,26 +2485,26 @@ fn pool_return_seqno(value: String) -> Result[u64, AmqpPoolError] {
     let mut seqno: u64 = 0
     for index in 0..byte_len(value) {
         let digit = byte_at(value, index) - 48
-        if digit < 0 || digit > 9 || seqno > (18446744073709551615 - digit as u64) / 10 {
+        if digit < 0 || digit > 9 || seqno > (18446744073709551615 - builtin.bitcast[u64](digit)) / 10 {
             return Err(AmqpPoolError.Protocol("invalid publisher confirm message-id"))
         }
-        seqno = seqno * 10 + digit as u64
+        seqno = seqno * 10 + builtin.bitcast[u64](digit)
     }
     return Ok(seqno)
 }
 
-fn pool_return_header(mut pending: PoolPendingReturn, data: ByteBuffer) -> Result[PoolPendingReturn, AmqpPoolError] {
-    let mut fields = PoolFields { data: data, pos: 0 }
+fn pool_return_header(mut pending: PoolPendingReturn, mut data: Bytes) -> Result[PoolPendingReturn, AmqpPoolError] {
+    let mut fields = PoolFields { data: data.as_slice(), pos: 0 }
     let class_id = try fields.number(2)
     let weight = try fields.number(2)
     let size = try fields.number(8)
     let flags = try fields.number(2)
-    if class_id != BASIC_CLASS as u64 || weight != 0 || (flags & 3) != 0 || (flags & 128) == 0 {
+    if class_id != builtin.to[u64](BASIC_CLASS) || weight != 0 || (flags & 3) != 0 || (flags & 128) == 0 {
         return Err(AmqpPoolError.Protocol("invalid Basic.Return content header"))
     }
     for index in 0..14 {
         let bit = 15 - index
-        if (flags & ((1 as u64) << (bit as u64))) == 0 { continue }
+        if (flags & (builtin.bitcast[u64](1) << builtin.bitcast[u64](bit))) == 0 { continue }
         if bit == 7 { pending.seqno = try pool_return_seqno(try fields.string(1)) }
         else if bit == 13 { try fields.skip_string(4) }
         else if bit == 12 || bit == 11 { try fields.advance(1) }
@@ -2454,22 +2517,24 @@ fn pool_return_header(mut pending: PoolPendingReturn, data: ByteBuffer) -> Resul
     return Ok(pending)
 }
 
-fn pool_dispatch_return(reference: ArenaRef[ChannelRuntime], frame: AmqpTlsFrame) -> Result[void, AmqpPoolError] {
+fn pool_dispatch_return(reference: ArenaRef[ChannelRuntime], mut frame: AmqpTlsFrame) -> Result[void, AmqpPoolError] {
     let mut channel = channel_runtime_load(reference)
-    if pool_frame_method(frame, BASIC_CLASS, BASIC_RETURN) {
-        if channel.returning != None || channel.tracker == None {
+    if pool_frame_method(mut frame, BASIC_CLASS, BASIC_RETURN) {
+        let missing_tracker = match channel.tracker {
+            None => true,
+            Some(_) => false,
+        }
+        if channel.returning != None || missing_tracker {
             return Err(AmqpPoolError.Protocol("unexpected AMQP Basic.Return"))
         }
-        let storage = try pool_buffer(frame.payload.len())
-        errdefer storage.destroy()
-        let mut fields = PoolFields { data: frame.payload, pos: 4 }
-        let code = (try fields.number(2)) as u16
-        let text = try fields.owned_shortstr(storage)
-        let exchange = try fields.owned_shortstr(storage)
-        let routing_key = try fields.owned_shortstr(storage)
+        let mut fields = PoolFields { data: frame.payload.as_slice(), pos: 4 }
+        let code = builtin.truncate[u16](try fields.number(2))
+        let text = try fields.string(1)
+        let exchange = try fields.string(1)
+        let routing_key = try fields.string(1)
         try fields.done()
         channel.returning = Some(PoolPendingReturn {
-            storage: storage, seqno: 0, remaining: None,
+            seqno: 0, remaining: None,
             metadata: ReturnedPublish {
                 reply_code: code, reply_text: text, exchange: exchange, routing_key: routing_key, body_size: 0,
             },
@@ -2482,75 +2547,37 @@ fn pool_dispatch_return(reference: ArenaRef[ChannelRuntime], frame: AmqpTlsFrame
         return Err(AmqpPoolError.Protocol("unexpected AMQP content frame"))
     }
     if let Some(remaining) = pending.remaining {
-        let size = frame.payload.len() as u64
+        let size = builtin.bitcast[u64](frame.payload.len())
         if frame.kind != 3 || size == 0 || size > remaining {
             return Err(AmqpPoolError.Protocol("unexpected Basic.Return body frame"))
         }
         pending.remaining = Some(remaining - size)
     } else {
         if frame.kind != 2 { return Err(AmqpPoolError.Protocol("expected Basic.Return content header")) }
-        pending = try pool_return_header(pending, frame.payload)
+        pending = try pool_return_header(pending, mut frame.payload)
     }
-    if pending.remaining != Some(0 as u64) {
+    if pending.remaining != Some(builtin.bitcast[u64](0)) {
         channel.returning = Some(pending)
         channel_runtime_store(reference, channel)
         return Ok(void)
     }
 
     let tracker = channel.tracker ?? { return Err(AmqpPoolError.ChannelClosed(channel.id)) }
-    let recorded = match channel.returned {
-        Some(value) => value,
-        None => {
-            let value = Vec[PoolRecordedReturn].try_owned_with_capacity(1) ?? {
-                return Err(AmqpPoolError.OutOfMemory)
-            }
-            channel.returned = Some(value)
-            channel_runtime_store(reference, channel)
-            value
-        },
-    }
-    if !recorded.try_reserve(recorded.len() + 1) { return Err(AmqpPoolError.OutOfMemory) }
     if !tracker.record_return(pending.seqno, pending.metadata) {
         return Err(AmqpPoolError.Protocol("Basic.Return message-id does not match a pending publish"))
     }
-    recorded.push(PoolRecordedReturn { seqno: pending.seqno, storage: pending.storage })
     channel.returning = None
     channel_runtime_store(reference, channel)
     return Ok(void)
 }
 
 fn pool_clear_returns(mut channel: ChannelRuntime) -> ChannelRuntime {
-    if let Some(pending) = channel.returning {
-        let storage = pending.storage
-        storage.destroy()
-    }
     channel.returning = None
-    if let Some(recorded) = channel.returned {
-        for index in 0..recorded.len() {
-            let storage = recorded.index_get(index).storage
-            storage.destroy()
-        }
-        recorded.destroy()
-    }
-    channel.returned = None
     return channel
 }
 
-fn pool_materialize_return(channel: ChannelRuntime, mut result: PublishConfirmation) -> PublishConfirmation {
-    let mut metadata = result.returned ?? { return result }
-    let recorded = channel.returned ?? { return result }
-    for index in 0..recorded.len() {
-        if recorded.index_get(index).seqno != result.seqno { continue }
-        metadata.reply_text = metadata.reply_text + ""
-        metadata.exchange = metadata.exchange + ""
-        metadata.routing_key = metadata.routing_key + ""
-        result.returned = Some(metadata)
-        if let Some(entry) = recorded.remove(index) {
-            let storage = entry.storage
-            storage.destroy()
-        }
-        break
-    }
+fn pool_materialize_return(channel: ChannelRuntime, result: PublishConfirmation) -> PublishConfirmation {
+    let _channel = channel
     return result
 }
 
@@ -2683,6 +2710,7 @@ fn pool_poll_for_lease(lease: ChannelLease, state: AmqpPoolState, deadline: i64)
 }
 
 impl ChannelLease {
+    @io
     pub fn release(self) -> Result[void, AmqpPoolError] {
         return pool_release_channel_lease(self.pool, self.connection_slot,
             self.connection_generation, self.channel_slot, self.generation, false, false)
@@ -2693,6 +2721,7 @@ impl ChannelLease {
             self.connection_generation, self.channel_slot, self.generation, false, true) catch {}
     }
 
+    @io
     pub fn mark_broken(self) -> Result[void, AmqpPoolError] {
         return pool_release_channel_lease(self.pool, self.connection_slot,
             self.connection_generation, self.channel_slot, self.generation, true, false)
@@ -2703,6 +2732,7 @@ impl ChannelLease {
     pub fn generation(self) -> u64 { return self.generation }
     pub fn confirms(self) -> bool { return self.confirms }
 
+    @io
     pub fn is_open(self) -> bool {
         if !self.pool.enter() { return false }
         defer self.pool.leave()
@@ -2728,28 +2758,30 @@ impl ChannelLease {
         return open
     }
 
-    pub fn publish(self, exchange: String, routing_key: String, body: ByteBuffer,
+    @io
+    pub fn publish(self, exchange: String, routing_key: String, mut body: Bytes,
         content_type: String, mandatory: bool,
     ) -> Result[u64, AmqpPoolError] {
         if !self.confirms {
             return Err(AmqpPoolError.Invalid("publisher confirms are not enabled for this channel"))
         }
-        return self.publish_internal(exchange, routing_key, body, content_type, mandatory, true)
+        return self.publish_internal(exchange, routing_key, mut body, content_type, mandatory, true)
     }
 
+    @io
     pub fn publish_unconfirmed(self, exchange: String, routing_key: String,
-        body: ByteBuffer, content_type: String,
+        mut body: Bytes, content_type: String,
     ) -> Result[void, AmqpPoolError] {
         if self.confirms {
             return Err(AmqpPoolError.Invalid("confirm channel requires tracked publication"))
         }
-        let _ = self.publish_internal(exchange, routing_key, body, content_type, false, false) catch error {
+        let _ = self.publish_internal(exchange, routing_key, mut body, content_type, false, false) catch error {
             return Err(error)
         }
         return Ok(void)
     }
 
-    fn publish_internal(self, exchange: String, routing_key: String, body: ByteBuffer,
+    fn publish_internal(self, exchange: String, routing_key: String, mut body: Bytes,
         content_type: String, mandatory: bool, confirm: bool,
     ) -> Result[u64, AmqpPoolError] {
         if !self.pool.enter() { return Err(AmqpPoolError.Closed) }
@@ -2786,28 +2818,26 @@ impl ChannelLease {
             return Err(AmqpPoolError.Invalid("channel confirm mode does not match the lease"))
         }
 
-        let method = try pool_method(BASIC_CLASS, BASIC_PUBLISH)
-        defer method.destroy()
-        try pool_write(method, 0, 2)
-        try pool_shortstr(method, exchange)
-        try pool_shortstr(method, routing_key)
-        try pool_write(method, if mandatory { 1 } else { 0 }, 1)
-        let header = try pool_buffer(32)
-        defer header.destroy()
-        try pool_write(header, BASIC_CLASS as u64, 2)
-        try pool_write(header, 0, 2)
-        try pool_write(header, body.len() as u64, 8)
-        let flags = (if content_type == "" { 0 as u64 } else { 32768 }) |
-            (if mandatory { 128 as u64 } else { 0 })
-        try pool_write(header, flags, 2)
-        if content_type != "" { try pool_shortstr(header, content_type) }
+        let mut method = try pool_method(BASIC_CLASS, BASIC_PUBLISH)
+        try pool_write(mut method, 0, 2)
+        try pool_shortstr(mut method, exchange)
+        try pool_shortstr(mut method, routing_key)
+        try pool_write(mut method, if mandatory { 1 } else { 0 }, 1)
+        let mut header = try pool_buffer(32)
+        try pool_write(mut header, builtin.to[u64](BASIC_CLASS), 2)
+        try pool_write(mut header, 0, 2)
+        try pool_write(mut header, builtin.bitcast[u64](body.len()), 8)
+        let flags: u64 = (if content_type == "" { 0 } else { 32768 }) |
+            (if mandatory { 128 } else { 0 })
+        try pool_write(mut header, flags, 2)
+        if content_type != "" { try pool_shortstr(mut header, content_type) }
 
         let mut seqno: u64 = 0
         if confirm {
             let mut tracker = channel.tracker ?? {
                 return Err(AmqpPoolError.Invalid("confirm tracker is missing"))
             }
-            if mandatory { try pool_shortstr(header, fmt_u64(tracker.next_publish_seqno())) }
+            if mandatory { try pool_shortstr(mut header, fmt_u64(tracker.next_publish_seqno())) }
             seqno = tracker.reserve(mandatory) catch error {
                 channel.tracker = Some(tracker)
                 channel_runtime_store(entry.runtime, channel)
@@ -2817,14 +2847,14 @@ impl ChannelLease {
             channel.unread_confirms += 1
             channel_runtime_store(entry.runtime, channel)
         }
-        conn_runtime_send(self.pool, self.connection_slot, 1, self.channel_id, method, operation_deadline) catch error {
+        conn_runtime_send(self.pool, self.connection_slot, 1, self.channel_id, mut method, operation_deadline) catch error {
             state = pool_state_load(self.pool.state)
             if state.phase != PoolPhase.Closed && confirm { pool_fail_channel_tracker(entry.runtime) }
             state = pool_evict_connection(state, self.connection_slot)
             pool_state_store(self.pool.state, state)
             return Err(error)
         }
-        conn_runtime_send(self.pool, self.connection_slot, 2, self.channel_id, header, operation_deadline) catch error {
+        conn_runtime_send(self.pool, self.connection_slot, 2, self.channel_id, mut header, operation_deadline) catch error {
             state = pool_state_load(self.pool.state)
             if state.phase != PoolPhase.Closed && confirm { pool_fail_channel_tracker(entry.runtime) }
             state = pool_evict_connection(state, self.connection_slot)
@@ -2835,15 +2865,14 @@ impl ChannelLease {
         let mut offset = 0
         while offset < body.len() {
             let end = if body.len() - offset > limit { offset + limit } else { body.len() }
-            let chunk = body.slice_owned(offset, end) catch error {
+            let mut chunk = body.slice_copy(offset, end) catch error {
                 state = pool_state_load(self.pool.state)
                 if state.phase != PoolPhase.Closed && confirm { pool_fail_channel_tracker(entry.runtime) }
                 state = pool_evict_connection(state, self.connection_slot)
                 pool_state_store(self.pool.state, state)
                 return Err(pool_bytes(error))
             }
-            defer chunk.destroy()
-            conn_runtime_send(self.pool, self.connection_slot, 3, self.channel_id, chunk, operation_deadline) catch error {
+            conn_runtime_send(self.pool, self.connection_slot, 3, self.channel_id, mut chunk, operation_deadline) catch error {
                 state = pool_state_load(self.pool.state)
                 if state.phase != PoolPhase.Closed && confirm { pool_fail_channel_tracker(entry.runtime) }
                 state = pool_evict_connection(state, self.connection_slot)
@@ -2855,6 +2884,7 @@ impl ChannelLease {
         return Ok(seqno)
     }
 
+    @io
     pub fn poll(self, deadline_ns: i64) -> Result[void, AmqpPoolError] {
         if !self.confirms {
             return Err(AmqpPoolError.Invalid("publisher confirms are not enabled for this channel"))
@@ -2874,6 +2904,7 @@ impl ChannelLease {
         return Err(AmqpPoolError.Closed)
     }
 
+    @io
     pub fn wait_for_seqno(self, seqno: u64,
         deadline_ns: i64,
     ) -> Result[PublishConfirmation, AmqpPoolError] {
@@ -2894,7 +2925,7 @@ impl ChannelLease {
             let runtime = conn_runtime_load(reference)
             let entry = runtime.channels.index_get(self.channel_slot)
             let mut channel = channel_runtime_load(entry.runtime)
-            let mut tracker = channel.tracker ?? {
+            let tracker = channel.tracker ?? {
                 self.pool.unlock()
                 return Err(AmqpPoolError.ChannelClosed(self.channel_id))
             }
@@ -2918,6 +2949,7 @@ impl ChannelLease {
         return Err(AmqpPoolError.Closed)
     }
 
+    @io
     pub fn wait_for_all(self,
         deadline_ns: i64,
     ) -> Result[Vec[PublishConfirmation], AmqpPoolError] {
@@ -2940,7 +2972,7 @@ impl ChannelLease {
             }
             let mut channel = found.runtime
             // Once every publish has settled, each unread sequence yields one result.
-            let results = Vec[PublishConfirmation].try_owned_with_capacity(channel.unread_confirms) ?? {
+            let mut results = Vec[PublishConfirmation].try_with_capacity(channel.unread_confirms) catch {
                 self.pool.unlock()
                 return Err(AmqpPoolError.OutOfMemory)
             }
@@ -2951,11 +2983,12 @@ impl ChannelLease {
             channel.unread_confirms -= results.len()
             channel_runtime_store(found.entry.runtime, channel)
             self.pool.unlock()
-            return Ok(results)
+            return Ok(move results)
         }
         return Err(AmqpPoolError.Closed)
     }
 
+    @io
     pub fn next_publish_seqno(self) -> u64 {
         if !self.pool.enter() { return 0 }
         defer self.pool.leave()
@@ -2963,14 +2996,15 @@ impl ChannelLease {
         let value: u64 = match pool_lease_channel(state, self) {
             Some(found) => match found.runtime.tracker {
                 Some(tracker) => tracker.next_publish_seqno(),
-                None => 0 as u64,
+                None => 0,
             },
-            None => 0 as u64,
+            None => 0,
         }
         self.pool.unlock()
         return value
     }
 
+    @io
     pub fn inflight(self) -> i64 {
         if !self.pool.enter() { return 0 }
         defer self.pool.leave()
@@ -2986,6 +3020,7 @@ impl ChannelLease {
         return value
     }
 
+    @io
     pub fn is_active(self) -> bool {
         if !self.pool.enter() { return false }
         defer self.pool.leave()
@@ -3000,7 +3035,7 @@ impl ChannelLease {
 }
 
 impl AmqpPool {
-    fn count_waiters(self, queue: Vec[PoolWaiter]) -> i64 {
+    fn count_waiters(self, queue: PoolVec[PoolWaiter]) -> i64 {
         let mut count = 0
         for index in 0..queue.len() {
             if !queue.index_get(index).provisioning { count += 1 }
@@ -3008,6 +3043,7 @@ impl AmqpPool {
         return count
     }
 
+    @io
     pub fn stats(self) -> AmqpPoolStats {
         if !self.enter() {
             return AmqpPoolStats {
@@ -3039,6 +3075,7 @@ impl AmqpPool {
 
     // Stop all checkouts, wake every waiter, and release every socket
     // immediately. Existing leases become stale and release as no-ops.
+    @io
     pub fn close(self) -> Result[void, AmqpPoolError] {
         if !self.enter() { return Ok(void) }
         defer self.leave()
@@ -3054,6 +3091,7 @@ impl AmqpPool {
     // Stop new checkouts and drain active leases up to the absolute deadline.
     // Resources still active at the deadline are invalidated and aborted so
     // the call always returns.
+    @io
     pub fn drain(self,
         deadline_ns: i64,
     ) -> Result[void, AmqpPoolError] {
@@ -3105,6 +3143,7 @@ impl AmqpPool {
         return Ok(void)
     }
 
+    @io
     pub fn destroy(self) -> Result[void, AmqpPoolError] {
         self.close() catch error { return Err(error) }
         let identity = self.identity
@@ -3114,27 +3153,31 @@ impl AmqpPool {
         }
         defer identity.end_borrow_write()
         let state = self.lock()
-        let users = unsafe { ptr_load[i64](identity.address() as i64, 0) }
+        let users = unsafe { ptr_load[i64](builtin.lossy_to[i64](identity.address()), 0) }
         self.unlock()
         if users != 0 { return Err(AmqpPoolError.Busy) }
+        let mut channel_vecs = Vec[PoolOwnedVec[ChannelEntry]].new()
         for slot in 0..state.conns.len() {
             if let Some(reference) = state.conns.index_get(slot).runtime {
                 let runtime = conn_runtime_load(reference)
-                runtime.channels.destroy()
+                channel_vecs.push(runtime.channels)
             }
         }
-        let dial_settings = state.dial_settings
+        let dial_settings_ptr = state.dial_settings_ptr
         let channel_waiters = state.channel_waiters
         let conn_waiters = state.conn_waiters
         let conns = state.conns
         let arena = self.arena
         let gate = self.mutex()
-        dial_settings.destroy()
-        channel_waiters.destroy()
-        conn_waiters.destroy()
-        conns.destroy()
+        unsafe { builtin.drop_in_place[Bytes](*dial_settings_ptr) }
+        channel_waiters.drop_in_place()
+        conn_waiters.drop_in_place()
+        conns.drop_in_place()
         gate.destroy()
         arena.destroy()
+        for index in 0..channel_vecs.len() {
+            channel_vecs.index_get(index).destroy()
+        }
         return Ok(void)
     }
 }

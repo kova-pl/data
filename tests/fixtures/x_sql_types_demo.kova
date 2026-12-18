@@ -1,15 +1,17 @@
 //! Exact SQL values and unified driver scanning.
 
-import x.sql.{Decimal, DecimalErr, DecimalRounding, Date, Time, Timestamp, TemporalErr, Uuid, UuidErr, SqlScanner, SqlRow, SqlRowView, SqlValue, ScanErr, Null}
+import x.sql.{Decimal, DecimalErr, DecimalRounding, Date, Time, SqlTimestamp, TemporalErr, Uuid, UuidErr, SqlScanner, SqlRow, SqlRowView, SqlValue, ScanErr, Null}
 import x.sqlite.{SqliteDb}
 import x.mysql.{MysqlClient, MysqlConfig, MysqlParam, MysqlRows}
 import x.pg.{PgClient, PgConfig, PgErrorKind, PgParam, PgRows}
-import std.bytes.{ByteBuffer, Bytes}
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
 import std.collections.{Vec}
 import std.encoding.{ByteString, hex_decode}
 import std.net.{NetErr, TcpListener, TcpStream}
 import std.task.{TaskMgr, monotonic_now_ns}
 import std.text.{repeat}
+import std.time.{Deadline}
 
 fn decimal(text: String) -> Decimal {
     return Decimal.parse(text) catch { assert_msg(false, "invalid test decimal"); return Decimal.from_i64(0) }
@@ -64,13 +66,12 @@ fn check_decimal() -> Result[void, DecimalErr] {
     assert(match decimal(repeat("9", 128)).div_scale(decimal("1"), 1, half) { Err(DecimalErr.Overflow) => true, _ => false })
 
     let original = decimal("-12345678901234567890.000")
-    let bytes = try original.to_bytes()
-    defer bytes.destroy()
+    let mut bytes = try original.to_bytes()
     assert(bytes.len() == 14)
-    let decoded = try Decimal.from_bytes(bytes)
+    let decoded = try Decimal.from_bytes(bytes.as_slice())
     assert(decoded.eq(original) && decoded.scale() == original.scale())
     bytes.set(2, 255) catch { assert_msg(false, "set decimal byte") }
-    assert(match Decimal.from_bytes(bytes) { Err(DecimalErr.InvalidEncoding) => true, _ => false })
+    assert(match Decimal.from_bytes(bytes.as_slice()) { Err(DecimalErr.InvalidEncoding) => true, _ => false })
     return Ok(void)
 }
 
@@ -99,59 +100,59 @@ fn check_temporal() -> Result[void, TemporalErr] {
     assert(match Time.parse("00:00:60") { Err(TemporalErr.InvalidTime) => true, _ => false })
     assert(match Time.parse("12:00:00.1234567890") { Err(TemporalErr.InvalidSyntax) => true, _ => false })
 
-    let east = try Timestamp.parse("2024-02-29T01:02:03.123456789+08:00")
-    let west = try Timestamp.parse("2024-02-28T11:32:03.123456789-05:30")
-    let utc = try Timestamp.parse("2024-02-28t17:02:03.123456789z")
+    let east = try SqlTimestamp.parse("2024-02-29T01:02:03.123456789+08:00")
+    let west = try SqlTimestamp.parse("2024-02-28T11:32:03.123456789-05:30")
+    let utc = try SqlTimestamp.parse("2024-02-28t17:02:03.123456789z")
     assert(east.eq(west) && west.eq(utc))
     assert(east.offset_seconds() == Some(builtin.truncate[i32](28800)) && west.offset_seconds() == Some(-builtin.truncate[i32](19800)))
     assert(east.date().eq(leap) && east.time().hour() == 1)
     assert(east.to_utc().to_string() == "2024-02-28T17:02:03.123456789Z")
     assert((try utc.with_offset(-19800)).to_string() == "2024-02-28T11:32:03.123456789-05:30")
-    assert(utc.cmp(try Timestamp.parse("2024-02-28T17:02:03.123456788Z")) > 0)
-    let unknown = try Timestamp.parse("1970-01-01T00:00:00-00:00")
+    assert(utc.cmp(try SqlTimestamp.parse("2024-02-28T17:02:03.123456788Z")) > 0)
+    let unknown = try SqlTimestamp.parse("1970-01-01T00:00:00-00:00")
     assert(unknown.offset_seconds() == None && unknown.to_string() == "1970-01-01T00:00:00-00:00")
-    assert(match Timestamp.parse("2024-01-01T00:00:00+24:00") { Err(TemporalErr.InvalidOffset) => true, _ => false })
-    assert(match Timestamp.parse("2024-01-01T00:00:00.1234567890Z") { Err(TemporalErr.InvalidSyntax) => true, _ => false })
-    assert(match Timestamp.parse("2023-02-29T00:00:00Z") { Err(TemporalErr.InvalidDate) => true, _ => false })
+    assert(match SqlTimestamp.parse("2024-01-01T00:00:00+24:00") { Err(TemporalErr.InvalidOffset) => true, _ => false })
+    assert(match SqlTimestamp.parse("2024-01-01T00:00:00.1234567890Z") { Err(TemporalErr.InvalidSyntax) => true, _ => false })
+    assert(match SqlTimestamp.parse("2023-02-29T00:00:00Z") { Err(TemporalErr.InvalidDate) => true, _ => false })
 
-    let leap_second = try Timestamp.parse("2017-01-01T07:59:60.123456789+08:00")
+    let leap_second = try SqlTimestamp.parse("2017-01-01T07:59:60.123456789+08:00")
     assert(leap_second.is_leap_second() && leap_second.time().second() == 59)
     assert(leap_second.to_utc().to_string() == "2016-12-31T23:59:60.123456789Z")
     assert((try leap_second.with_offset(-19800)).to_string() == "2016-12-31T18:29:60.123456789-05:30")
-    assert(leap_second.cmp(try Timestamp.parse("2016-12-31T23:59:59.999999999Z")) > 0)
-    assert(leap_second.cmp(try Timestamp.parse("2017-01-01T00:00:00Z")) < 0)
+    assert(leap_second.cmp(try SqlTimestamp.parse("2016-12-31T23:59:59.999999999Z")) > 0)
+    assert(leap_second.cmp(try SqlTimestamp.parse("2017-01-01T00:00:00Z")) < 0)
     assert(leap_second.to_unix_seconds() == 1483228799)
-    assert(match Timestamp.parse("2017-12-31T23:59:60Z") { Err(TemporalErr.InvalidTime) => true, _ => false })
+    assert(match SqlTimestamp.parse("2017-12-31T23:59:60Z") { Err(TemporalErr.InvalidTime) => true, _ => false })
 
-    let before = Timestamp.from_unix_nanos(-1)
+    let before = SqlTimestamp.from_unix_nanos(-1)
     assert(before.to_unix_seconds() == -1 && before.nanosecond() == 999999999)
     assert(before.to_string() == "1969-12-31T23:59:59.999999999Z")
     assert(try before.to_unix_millis() == -1)
     let minimum = -9223372036854775807 - 1
     let maximum = 9223372036854775807
-    assert(try Timestamp.from_unix_nanos(minimum).to_unix_nanos() == minimum)
-    assert(try Timestamp.from_unix_micros(minimum).to_unix_micros() == minimum)
-    assert(try Timestamp.from_unix_millis(maximum).to_unix_millis() == maximum)
-    assert(match Timestamp.from_unix_seconds(maximum).to_unix_nanos() { Err(TemporalErr.Overflow) => true, _ => false })
-    let earliest = try Timestamp.from_unix_seconds(minimum).with_offset(-1439 * 60)
-    let latest = try Timestamp.from_unix_seconds(maximum).with_offset(1439 * 60)
-    assert((try Timestamp.from_date_time(earliest.date(), earliest.time(), earliest.offset_seconds())).eq(earliest))
-    assert((try Timestamp.from_date_time(latest.date(), latest.time(), latest.offset_seconds())).eq(latest))
-    assert((try Timestamp.parse(earliest.to_string())).eq(earliest))
-    assert((try Timestamp.parse(latest.to_string())).eq(latest))
+    assert(try SqlTimestamp.from_unix_nanos(minimum).to_unix_nanos() == minimum)
+    assert(try SqlTimestamp.from_unix_micros(minimum).to_unix_micros() == minimum)
+    assert(try SqlTimestamp.from_unix_millis(maximum).to_unix_millis() == maximum)
+    assert(match SqlTimestamp.from_unix_seconds(maximum).to_unix_nanos() { Err(TemporalErr.Overflow) => true, _ => false })
+    let earliest = try SqlTimestamp.from_unix_seconds(minimum).with_offset(-1439 * 60)
+    let latest = try SqlTimestamp.from_unix_seconds(maximum).with_offset(1439 * 60)
+    assert((try SqlTimestamp.from_date_time(earliest.date(), earliest.time(), earliest.offset_seconds())).eq(earliest))
+    assert((try SqlTimestamp.from_date_time(latest.date(), latest.time(), latest.offset_seconds())).eq(latest))
+    assert((try SqlTimestamp.parse(earliest.to_string())).eq(earliest))
+    assert((try SqlTimestamp.parse(latest.to_string())).eq(latest))
 
-    let year_10000 = Timestamp.from_unix_seconds(253402300800)
+    let year_10000 = SqlTimestamp.from_unix_seconds(253402300800)
     assert(year_10000.to_string() == "+10000-01-01T00:00:00Z")
-    assert((try Timestamp.parse(year_10000.to_string())).eq(year_10000))
-    let expanded = try Timestamp.parse("+10000-02-29T23:59:59.123456789+08:00")
+    assert((try SqlTimestamp.parse(year_10000.to_string())).eq(year_10000))
+    let expanded = try SqlTimestamp.parse("+10000-02-29T23:59:59.123456789+08:00")
     assert(expanded.to_string() == "+10000-02-29T23:59:59.123456789+08:00")
-    assert((try Timestamp.parse(expanded.to_string())).eq(expanded))
-    let negative = try Timestamp.parse("-0001-12-31T23:59:59.999999999-05:30")
+    assert((try SqlTimestamp.parse(expanded.to_string())).eq(expanded))
+    let negative = try SqlTimestamp.parse("-0001-12-31T23:59:59.999999999-05:30")
     assert(negative.date().year() == -1)
     assert(negative.to_string() == "-0001-12-31T23:59:59.999999999-05:30")
-    assert((try Timestamp.parse(negative.to_string())).eq(negative))
-    assert(match Timestamp.parse("+10000-02-30T00:00:00Z") { Err(TemporalErr.InvalidDate) => true, _ => false })
-    assert(match Timestamp.parse("-0001-01-01 00:00:00Z") { Err(TemporalErr.InvalidSyntax) => true, _ => false })
+    assert((try SqlTimestamp.parse(negative.to_string())).eq(negative))
+    assert(match SqlTimestamp.parse("+10000-02-30T00:00:00Z") { Err(TemporalErr.InvalidDate) => true, _ => false })
+    assert(match SqlTimestamp.parse("-0001-01-01 00:00:00Z") { Err(TemporalErr.InvalidSyntax) => true, _ => false })
     return Ok(void)
 }
 
@@ -160,15 +161,13 @@ fn check_uuid() -> Result[void, UuidErr] {
     assert(random.version() == 4 && random.variant() == 2 && random.timestamp_ms() == None)
     assert((try Uuid.parse(random.to_string())).eq(random))
     let bytes = try random.to_bytes()
-    defer bytes.destroy()
     assert(bytes.len() == 16 && ((bytes.at(6) ?? 0) >> 4) == 4 && ((bytes.at(8) ?? 0) >> 6) == 2)
-    assert((try Uuid.from_bytes(bytes)).eq(random))
+    assert((try Uuid.from_bytes(bytes.as_slice())).eq(random))
 
     let known = try Uuid.parse("00112233-4455-6677-8899-AABBCCDDEEFF")
     assert(known.to_string() == "00112233-4455-6677-8899-aabbccddeeff")
     assert((try Uuid.parse("00112233445566778899aabbccddeeff")).eq(known))
     let known_bytes = try known.to_bytes()
-    defer known_bytes.destroy()
     assert(known_bytes.at(0) == Some(builtin.truncate[u8](0)) && known_bytes.at(15) == Some(builtin.truncate[u8](255)))
     assert(Uuid.nil().is_nil() && !known.is_nil())
 
@@ -177,7 +176,6 @@ fn check_uuid() -> Result[void, UuidErr] {
     assert(first.timestamp_ms() == Some(0x010203040506) && next.version() == 7 && first.variant() == 2)
     assert(first.cmp(next) < 0)
     let ordered = try first.to_bytes()
-    defer ordered.destroy()
     assert(ordered.at(0) == Some(builtin.truncate[u8](1)) && ordered.at(5) == Some(builtin.truncate[u8](6)))
     let mut live = try Uuid.v7()
     let mut i = 0
@@ -220,8 +218,8 @@ impl SqlRow for DemoSqlRow {
 pub struct DemoId { value: i64, }
 
 impl SqlScanner for DemoId {
-    pub fn scan_value(value: SqlValue) -> Result[DemoId, ScanErr] {
-        return match value {
+    pub fn scan_value(move value: SqlValue) -> Result[DemoId, ScanErr] {
+        return match move value {
             SqlValue.Int(id) => Ok(DemoId { value: id }),
             _ => Err(ScanErr.TypeMismatch),
         }
@@ -235,10 +233,10 @@ fn check_scanner() -> Result[void, ScanErr] {
     assert((try row.scan[DemoId](0)).value == 42)
     assert(try row.get_i64(0) == 42)
     assert((try row.get_timestamp(1)).to_string() == "1970-01-01T00:00:00.000001Z")
-    let expanded = Timestamp.from_unix_seconds(253402300800)
-    let scanned = try Timestamp.scan_value(SqlValue.Text(expanded.to_string()))
+    let expanded = SqlTimestamp.from_unix_seconds(253402300800)
+    let scanned = try SqlTimestamp.scan_value(SqlValue.Text(expanded.to_string()))
     assert(scanned.eq(expanded) && scanned.to_string() == "+10000-01-01T00:00:00Z")
-    assert((try Timestamp.scan_value(SqlValue.Text("+10000-01-01 08:00:00+08:00"))).eq(expanded))
+    assert((try SqlTimestamp.scan_value(SqlValue.Text("+10000-01-01 08:00:00+08:00"))).eq(expanded))
     assert((try row.get_null_i64(0)).value() == Some(42))
     assert((try row.scan[Null[DemoId]](2)).is_null())
     assert((try row.get_null_decimal(2)).unwrap_or(decimal("3.14")).eq(decimal("3.14")))
@@ -262,7 +260,7 @@ fn check_sqlite_row(db: SqliteDb) -> Result[void, ScanErr] {
     assert(row.column_count() == 11 && row.column_index("id") == Some(4))
     assert(row.column_name(-1) == None && rows.sql_row(1) == None)
     assert((try row.get_decimal(0)).eq(decimal("12345678901234567890123456789.123456789")))
-    assert((try row.scan[Timestamp](1)).to_utc().to_string() == "2024-02-29T15:01:02.123456789Z")
+    assert((try row.scan[SqlTimestamp](1)).to_utc().to_string() == "2024-02-29T15:01:02.123456789Z")
     assert((try row.get_date(2)).to_string() == "2000-02-29")
     assert((try row.get_time(3)).nanosecond() == 1)
     assert((try row.scan[Uuid](4)).to_string() == "00112233-4455-6677-8899-aabbccddeeff")
@@ -293,165 +291,152 @@ fn check_sqlite() -> Result[void, ScanErr] {
     return Ok(void)
 }
 
-fn wire_bytes() -> ByteBuffer {
-    return Bytes.owned_with_capacity(64) catch { assert_msg(false, "allocate wire buffer"); return wire_bytes() }
+fn wire_bytes() -> Bytes {
+    return Bytes.try_with_capacity(64) catch { assert_msg(false, "allocate wire buffer"); return wire_bytes() }
 }
 
-fn wire_byte(out: ByteBuffer, value: u8) -> void {
+fn wire_byte(mut out: Bytes, value: u8) -> void {
     out.push_byte(value) catch { assert_msg(false, "write wire byte") }
 }
 
-fn wire_append(out: ByteBuffer, bytes: ByteBuffer) -> void {
+fn wire_append(mut out: Bytes, bytes: []u8) -> void {
     out.append_bytes(bytes) catch { assert_msg(false, "append wire bytes") }
 }
 
-fn wire_text(out: ByteBuffer, text: String) -> void {
+fn wire_text(mut out: Bytes, text: String) -> void {
     out.append_str(text) catch { assert_msg(false, "append wire text") }
 }
 
-fn wire_word(out: ByteBuffer, value: u64, mut width: i64, little: bool) -> void {
+fn wire_word(mut out: Bytes, value: u64, mut width: i64, little: bool) -> void {
     let mut i = 0
     while width > 0 {
         width -= 1
         let shift = if little { i * 8 } else { width * 8 }
-        wire_byte(out, builtin.truncate[u8](value >> builtin.bitcast[u64](shift)))
+        wire_byte(mut out, builtin.truncate[u8](value >> builtin.bitcast[u64](shift)))
         i += 1
     }
 }
 
-fn wire_read_word(bytes: ByteBuffer, width: i64, little: bool) -> i64 {
+fn wire_read_word(bytes: []u8, width: i64, little: bool) -> i64 {
     let mut value = 0
     let mut i = 0
     while i < width {
         let index = if little { width - i - 1 } else { i }
-        value = value * 256 + (bytes.at(index) ?? 0) as i64
+        let b: u8 = if index >= 0 && index < bytes.len() { bytes[index] } else { 0 }
+        value = value * 256 + builtin.to[i64](b)
         i += 1
     }
     return value
 }
 
-fn wire_send(peer: TcpStream, out: ByteBuffer) -> Result[void, NetErr] {
+fn wire_send(peer: TcpStream, move data: Bytes) -> Result[void, NetErr] {
+    let out = move data
     let mut pos = 0
     while pos < out.len() {
-        let part = out.slice_owned(pos, out.len()) catch { return Err(NetErr.OutOfMemory) }
-        defer part.destroy()
-        let count = try peer.send_bytes(part)
+        let mut part = Bytes.try_with_capacity(out.len() - pos) catch { return Err(NetErr.OutOfMemory) }
+        part.append_bytes(out.as_slice()[pos..out.len()]) catch { return Err(NetErr.OutOfMemory) }
+        let count = try peer.send_bytes(mut part)
         if count <= 0 { return Err(NetErr.IoFailed) }
         pos += count
     }
     return Ok(void)
 }
 
-fn wire_read(peer: TcpStream, size: i64) -> Result[ByteBuffer, NetErr] {
+fn wire_read(peer: TcpStream, size: i64) -> Result[Bytes, NetErr] {
     if size < 0 || size > 4096 { return Err(NetErr.IoFailed) }
-    let bytes = wire_bytes()
-    wire_read_into(peer, bytes, size) catch error {
-        bytes.destroy()
-        return Err(error)
-    }
-    return Ok(bytes)
-}
-
-fn wire_read_into(peer: TcpStream, out: ByteBuffer, size: i64) -> Result[void, NetErr] {
+    let mut out = wire_bytes()
     while out.len() < size {
-        let part = try peer.recv_bytes(size - out.len())
-        defer part.destroy()
+        let part = try peer.recv_bytes(ByteSize.b(builtin.bitcast[u64](size - out.len())))
         if part.is_empty() { return Err(NetErr.IoFailed) }
-        wire_append(out, part)
+        wire_append(mut out, part.as_slice())
     }
-    return Ok(void)
+    return Ok(move out)
 }
 
-fn pg_frame(out: ByteBuffer, tag: u8, body: ByteBuffer) -> void {
-    wire_byte(out, tag)
-    wire_word(out, builtin.bitcast[u64](body.len() + 4), 4, false)
-    wire_append(out, body)
+fn pg_frame(mut out: Bytes, tag: u8, body: []u8) -> void {
+    wire_byte(mut out, tag)
+    wire_word(mut out, builtin.bitcast[u64](body.len() + 4), 4, false)
+    wire_append(mut out, body)
 }
 
-fn pg_front(peer: TcpStream, tag: u8) -> Result[ByteBuffer, NetErr] {
+fn pg_front(peer: TcpStream, tag: u8) -> Result[Bytes, NetErr] {
     let actual = try wire_read(peer, 1)
-    defer actual.destroy()
     if actual.at(0) != Some(tag) { return Err(NetErr.IoFailed) }
     let length = try wire_read(peer, 4)
-    defer length.destroy()
-    return wire_read(peer, wire_read_word(length, 4, false) - 4)
+    return wire_read(peer, wire_read_word(length.as_slice(), 4, false) - 4)
 }
 
 fn pg_expect(peer: TcpStream, tag: u8) -> Result[void, NetErr] {
-    let bytes = try pg_front(peer, tag)
-    bytes.destroy()
+    let _bytes = try pg_front(peer, tag)
     return Ok(void)
 }
 
 fn pg_mock_reply(peer: TcpStream, binary: bool) -> Result[void, NetErr] {
-    let out = wire_bytes()
-    let body = wire_bytes()
-    let field = wire_bytes()
-    defer out.destroy()
-    defer body.destroy()
-    defer field.destroy()
+    let mut out = wire_bytes()
+    let mut body = wire_bytes()
+    let mut field = wire_bytes()
     if binary {
-        pg_frame(out, 49, body)
-        pg_frame(out, 50, body)
+        pg_frame(mut out, 49, body.as_slice())
+        pg_frame(mut out, 50, body.as_slice())
     }
     let names = ["amount", "day", "clock", "instant", "civil", "id", "missing", "flag", "count", "ratio", "blob", "invalid"]
     let types = [1700, 1082, 1083, 1184, 1114, 2950, 1700, 16, 20, 701, 17, 1700]
     let texts = ["-12345678901234567890.123456", "2000-02-29", "12:34:56.123456",
         "1999-12-31 18:29:59.999999-05:30", "2000-01-01 00:00:00.000001",
         "00112233-4455-6677-8899-aabbccddeeff", "", "t", "-9223372036854775808", "2.5", "\\x00ff", "NaN"]
-    wire_word(body, 12, 2, false)
+    wire_word(mut body, 12, 2, false)
     for i in 0..12 {
-        wire_text(body, names[i]); wire_byte(body, 0)
-        wire_word(body, 0, 4, false); wire_word(body, 0, 2, false)
-        wire_word(body, builtin.bitcast[u64](types[i]), 4, false)
-        wire_word(body, 0xffff, 2, false); wire_word(body, 0xffffffff, 4, false)
-        wire_word(body, if binary { 1 } else { 0 }, 2, false)
+        wire_text(mut body, names[i]); wire_byte(mut body, 0)
+        wire_word(mut body, 0, 4, false); wire_word(mut body, 0, 2, false)
+        wire_word(mut body, builtin.bitcast[u64](types[i]), 4, false)
+        wire_word(mut body, 0xffff, 2, false); wire_word(mut body, 0xffffffff, 4, false)
+        wire_word(mut body, if binary { 1 } else { 0 }, 2, false)
     }
-    pg_frame(out, 84, body)
+    pg_frame(mut out, 84, body.as_slice())
     body.clear()
-    wire_word(body, 12, 2, false)
+    wire_word(mut body, 12, 2, false)
     for i in 0..12 {
         if i == 6 {
-            wire_word(body, 0xffffffff, 4, false)
+            wire_word(mut body, 0xffffffff, 4, false)
             continue
         }
         field.clear()
-        if binary { pg_mock_binary_field(field, i) } else { wire_text(field, texts[i]) }
-        wire_word(body, builtin.bitcast[u64](field.len()), 4, false)
-        wire_append(body, field)
+        if binary { pg_mock_binary_field(mut field, i) } else { wire_text(mut field, texts[i]) }
+        wire_word(mut body, builtin.bitcast[u64](field.len()), 4, false)
+        wire_append(mut body, field.as_slice())
     }
-    pg_frame(out, 68, body)
+    pg_frame(mut out, 68, body.as_slice())
     body.clear()
-    wire_text(body, "SELECT 1"); wire_byte(body, 0)
-    pg_frame(out, 67, body)
+    wire_text(mut body, "SELECT 1"); wire_byte(mut body, 0)
+    pg_frame(mut out, 67, body.as_slice())
     body.clear()
-    wire_byte(body, 73)
-    pg_frame(out, 90, body)
-    return wire_send(peer, out)
+    wire_byte(mut body, 73)
+    pg_frame(mut out, 90, body.as_slice())
+    return wire_send(peer, move out)
 }
 
-fn pg_mock_binary_field(out: ByteBuffer, index: i64) -> void {
+fn pg_mock_binary_field(mut out: Bytes, index: i64) -> void {
     match index {
         0 => {
             let numeric = [7, 4, 0x4000, 6, 1234, 5678, 9012, 3456, 7890, 1234, 5600]
-            for i in 0..11 { wire_word(out, builtin.bitcast[u64](numeric[i]), 2, false) }
+            for i in 0..11 { wire_word(mut out, builtin.bitcast[u64](numeric[i]), 2, false) }
         },
-        1 => { wire_word(out, 59, 4, false) },
-        2 => { wire_word(out, 45296123456, 8, false) },
-        3 => { wire_word(out, 0xffffffffffffffff, 8, false) },
-        4 => { wire_word(out, 1, 8, false) },
+        1 => { wire_word(mut out, 59, 4, false) },
+        2 => { wire_word(mut out, 45296123456, 8, false) },
+        3 => { wire_word(mut out, 0xffffffffffffffff, 8, false) },
+        4 => { wire_word(mut out, 1, 8, false) },
         5 => {
-            wire_word(out, 0x0011223344556677, 8, false)
-            wire_word(out, 0x8899aabbccddeeff, 8, false)
+            wire_word(mut out, 0x0011223344556677, 8, false)
+            wire_word(mut out, 0x8899aabbccddeeff, 8, false)
         },
-        7 => { wire_byte(out, 1) },
-        8 => { wire_word(out, 0x8000000000000000, 8, false) },
-        9 => { wire_word(out, 0x4004000000000000, 8, false) },
-        10 => { wire_word(out, 0x00ff, 2, false) },
+        7 => { wire_byte(mut out, 1) },
+        8 => { wire_word(mut out, 0x8000000000000000, 8, false) },
+        9 => { wire_word(mut out, 0x4004000000000000, 8, false) },
+        10 => { wire_word(mut out, 0x00ff, 2, false) },
         11 => {
-            wire_word(out, 1, 2, false); wire_word(out, 0, 2, false)
-            wire_word(out, 0, 2, false); wire_word(out, 0, 2, false)
-            wire_word(out, 10000, 2, false)
+            wire_word(mut out, 1, 2, false); wire_word(mut out, 0, 2, false)
+            wire_word(mut out, 0, 2, false); wire_word(mut out, 0, 2, false)
+            wire_word(mut out, 10000, 2, false)
         },
         _ => { assert(false) },
     }
@@ -459,41 +444,35 @@ fn pg_mock_binary_field(out: ByteBuffer, index: i64) -> void {
 
 fn pg_mock(peer: TcpStream) -> Result[void, NetErr] {
     let length = try wire_read(peer, 4)
-    defer length.destroy()
-    let startup = try wire_read(peer, wire_read_word(length, 4, false) - 4)
-    defer startup.destroy()
-    assert(wire_read_word(startup, 4, false) == 196608)
-    let expected = wire_bytes()
-    defer expected.destroy()
-    wire_word(expected, 196608, 4, false)
-    wire_text(expected, "user"); wire_byte(expected, 0); wire_text(expected, "test"); wire_byte(expected, 0)
-    wire_text(expected, "database"); wire_byte(expected, 0); wire_text(expected, "test"); wire_byte(expected, 0)
-    wire_text(expected, "application_name"); wire_byte(expected, 0); wire_text(expected, "keel"); wire_byte(expected, 0)
-    wire_text(expected, "client_encoding"); wire_byte(expected, 0); wire_text(expected, "UTF8"); wire_byte(expected, 0)
-    wire_text(expected, "DateStyle"); wire_byte(expected, 0); wire_text(expected, "ISO"); wire_byte(expected, 0)
-    wire_byte(expected, 0)
-    assert(startup.eq(expected))
-    let out = wire_bytes()
-    let body = wire_bytes()
-    defer out.destroy()
-    defer body.destroy()
-    wire_word(body, 0, 4, false)
-    pg_frame(out, 82, body)
+    let startup = try wire_read(peer, wire_read_word(length.as_slice(), 4, false) - 4)
+    assert(wire_read_word(startup.as_slice(), 4, false) == 196608)
+    let mut expected = wire_bytes()
+    wire_word(mut expected, 196608, 4, false)
+    wire_text(mut expected, "user"); wire_byte(mut expected, 0); wire_text(mut expected, "test"); wire_byte(mut expected, 0)
+    wire_text(mut expected, "database"); wire_byte(mut expected, 0); wire_text(mut expected, "test"); wire_byte(mut expected, 0)
+    wire_text(mut expected, "application_name"); wire_byte(mut expected, 0); wire_text(mut expected, "keel"); wire_byte(mut expected, 0)
+    wire_text(mut expected, "client_encoding"); wire_byte(mut expected, 0); wire_text(mut expected, "UTF8"); wire_byte(mut expected, 0)
+    wire_text(mut expected, "DateStyle"); wire_byte(mut expected, 0); wire_text(mut expected, "ISO"); wire_byte(mut expected, 0)
+    wire_byte(mut expected, 0)
+    assert(startup.eq(expected.as_slice()))
+    let mut out = wire_bytes()
+    let mut body = wire_bytes()
+    wire_word(mut body, 0, 4, false)
+    pg_frame(mut out, 82, body.as_slice())
     body.clear()
-    wire_text(body, "DateStyle")
-    wire_byte(body, 0)
-    wire_text(body, "ISO, MDY")
-    wire_byte(body, 0)
-    pg_frame(out, 83, body)
+    wire_text(mut body, "DateStyle")
+    wire_byte(mut body, 0)
+    wire_text(mut body, "ISO, MDY")
+    wire_byte(mut body, 0)
+    pg_frame(mut out, 83, body.as_slice())
     body.clear()
-    wire_byte(body, 73)
-    pg_frame(out, 90, body)
-    try wire_send(peer, out)
+    wire_byte(mut body, 73)
+    pg_frame(mut out, 90, body.as_slice())
+    try wire_send(peer, move out)
     try pg_expect(peer, 81)
     try pg_mock_reply(peer, false)
     try pg_expect(peer, 80)
     let bind = try pg_front(peer, 66)
-    defer bind.destroy()
     assert(bind.len() == 10 && bind.at(7) == Some(builtin.truncate[u8](1)) && bind.at(9) == Some(builtin.truncate[u8](1)))
     try pg_expect(peer, 68)
     try pg_expect(peer, 69)
@@ -504,26 +483,22 @@ fn pg_mock(peer: TcpStream) -> Result[void, NetErr] {
 
 fn pg_bad_datestyle_mock(peer: TcpStream) -> Result[void, NetErr] {
     let length = try wire_read(peer, 4)
-    defer length.destroy()
-    let startup = try wire_read(peer, wire_read_word(length, 4, false) - 4)
-    defer startup.destroy()
-    assert(wire_read_word(startup, 4, false) == 196608)
-    let out = wire_bytes()
-    let body = wire_bytes()
-    defer out.destroy()
-    defer body.destroy()
-    wire_word(body, 0, 4, false)
-    pg_frame(out, 82, body)
+    let startup = try wire_read(peer, wire_read_word(length.as_slice(), 4, false) - 4)
+    assert(wire_read_word(startup.as_slice(), 4, false) == 196608)
+    let mut out = wire_bytes()
+    let mut body = wire_bytes()
+    wire_word(mut body, 0, 4, false)
+    pg_frame(mut out, 82, body.as_slice())
     body.clear()
-    wire_text(body, "DateStyle")
-    wire_byte(body, 0)
-    wire_text(body, "SQL, DMY")
-    wire_byte(body, 0)
-    pg_frame(out, 83, body)
+    wire_text(mut body, "DateStyle")
+    wire_byte(mut body, 0)
+    wire_text(mut body, "SQL, DMY")
+    wire_byte(mut body, 0)
+    pg_frame(mut out, 83, body.as_slice())
     body.clear()
-    wire_byte(body, 73)
-    pg_frame(out, 90, body)
-    return wire_send(peer, out)
+    wire_byte(mut body, 73)
+    pg_frame(mut out, 90, body.as_slice())
+    return wire_send(peer, move out)
 }
 
 fn check_pg_datestyle() -> Result[void, ScanErr] {
@@ -536,7 +511,7 @@ fn check_pg_datestyle() -> Result[void, ScanErr] {
         defer peer.close()
         pg_bad_datestyle_mock(peer) catch { assert_msg(false, "PG DateStyle fixture") }
     }) catch { return Err(ScanErr.DriverError) }
-    let rejected = match PgClient.connect("127.0.0.1", listener.port, PgConfig.create("test", "test", "")) {
+    let rejected = match PgClient.connect("127.0.0.1", builtin.to[i64](listener.port), PgConfig.create("test", "test", "")) {
         Err(error) => error.kind == PgErrorKind.Protocol && error.message == "PostgreSQL DateStyle must be ISO",
         Ok(client) => {
             client.close() catch {}
@@ -544,7 +519,7 @@ fn check_pg_datestyle() -> Result[void, ScanErr] {
         },
     }
     assert(rejected)
-    assert(mgr.join(monotonic_now_ns() + 5000000000))
+    assert(mgr.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)))
     return Ok(void)
 }
 
@@ -557,7 +532,7 @@ fn check_pg_rows(rows: PgRows, binary: bool) -> Result[void, ScanErr] {
     assert((try row.get_time(2)).to_string() == "12:34:56.123456")
     let instant = try row.get_timestamp(3)
     assert(instant.to_utc().to_string() == "1999-12-31T23:59:59.999999Z")
-    assert(instant.offset_seconds() == Some((if binary { 0 } else { -19800 }) as i32))
+    assert(instant.offset_seconds() == Some(builtin.truncate[i32](if binary { 0 } else { -19800 })))
     assert((try row.get_timestamp(4)).to_string() == "2000-01-01T00:00:00.000001Z")
     assert((try row.get_uuid(5)).to_string() == "00112233-4455-6677-8899-aabbccddeeff")
     assert((try row.scan[Null[Decimal]](6)).is_null())
@@ -583,45 +558,41 @@ fn check_pg() -> Result[void, ScanErr] {
         defer peer.close()
         pg_mock(peer) catch { assert_msg(false, "PG wire fixture") }
     }) catch { return Err(ScanErr.DriverError) }
-    let client = PgClient.connect("127.0.0.1", listener.port, PgConfig.create("test", "test", ""))
+    let client = PgClient.connect("127.0.0.1", builtin.to[i64](listener.port), PgConfig.create("test", "test", ""))
         catch { return Err(ScanErr.DriverError) }
     assert(client.parameter("DateStyle") == Some("ISO, MDY"))
     let text = client.query("SELECT text_values") catch { return Err(ScanErr.DriverError) }
     defer text.destroy()
     try check_pg_rows(text, false)
-    let params = Vec[PgParam].with_capacity(0)
-    defer params.destroy()
-    let binary = client.query_binary("SELECT binary_values", params) catch { return Err(ScanErr.DriverError) }
+    let mut params = Vec[PgParam].with_capacity(0)
+    let binary = client.query_binary("SELECT binary_values", mut params) catch { return Err(ScanErr.DriverError) }
     defer binary.destroy()
     try check_pg_rows(binary, true)
     client.close() catch { return Err(ScanErr.DriverError) }
-    assert(mgr.join(monotonic_now_ns() + 5000000000))
+    assert(mgr.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)))
     return Ok(void)
 }
 
-fn mysql_mock_packet(out: ByteBuffer, sequence: u8, body: ByteBuffer) -> void {
-    wire_word(out, builtin.bitcast[u64](body.len()), 3, true)
-    wire_byte(out, sequence)
-    wire_append(out, body)
+fn mysql_mock_packet(mut out: Bytes, sequence: u8, body: []u8) -> void {
+    wire_word(mut out, builtin.bitcast[u64](body.len()), 3, true)
+    wire_byte(mut out, sequence)
+    wire_append(mut out, body)
 }
 
-fn mysql_mock_read(peer: TcpStream, sequence: u8) -> Result[ByteBuffer, NetErr] {
+fn mysql_mock_read(peer: TcpStream, sequence: u8) -> Result[Bytes, NetErr] {
     let header = try wire_read(peer, 4)
-    defer header.destroy()
     if header.at(3) != Some(sequence) { return Err(NetErr.IoFailed) }
-    return wire_read(peer, wire_read_word(header, 3, true))
+    return wire_read(peer, wire_read_word(header.as_slice(), 3, true))
 }
 
 fn mysql_mock_command(peer: TcpStream, opcode: u8) -> Result[void, NetErr] {
     let body = try mysql_mock_read(peer, 0)
-    defer body.destroy()
     if body.at(0) != Some(opcode) { return Err(NetErr.IoFailed) }
     return Ok(void)
 }
 
 fn mysql_mock_set_time_zone(peer: TcpStream, expected: String) -> Result[void, NetErr] {
     let request = try mysql_mock_read(peer, 0)
-    defer request.destroy()
     let sql = ByteString.from_str(expected)
     if request.at(0) != Some(builtin.truncate[u8](3)) || request.len() != sql.len() + 1 { return Err(NetErr.IoFailed) }
     let mut i = 0
@@ -633,135 +604,127 @@ fn mysql_mock_set_time_zone(peer: TcpStream, expected: String) -> Result[void, N
 }
 
 fn mysql_mock_ok(peer: TcpStream) -> Result[void, NetErr] {
-    let out = wire_bytes()
-    let body = wire_bytes()
-    defer out.destroy()
-    defer body.destroy()
-    mysql_mock_hex(body, "00000002000000")
-    mysql_mock_packet(out, 1, body)
-    return wire_send(peer, out)
+    let mut out = wire_bytes()
+    let mut body = wire_bytes()
+    mysql_mock_hex(mut body, "00000002000000")
+    mysql_mock_packet(mut out, 1, body.as_slice())
+    return wire_send(peer, move out)
 }
 
-fn mysql_mock_hex(out: ByteBuffer, text: String) -> void {
+fn mysql_mock_hex(mut out: Bytes, text: String) -> void {
     let bytes = hex_decode(text) catch { assert_msg(false, "MySQL fixture hex"); return }
-    for i in 0..bytes.len() { wire_byte(out, bytes.at(i) ?? 0) }
+    for i in 0..bytes.len() { wire_byte(mut out, bytes.at(i) ?? 0) }
 }
 
-fn mysql_mock_field(out: ByteBuffer, value: String) -> void {
-    wire_byte(out, builtin.truncate[u8](value.len))
-    wire_text(out, value)
+fn mysql_mock_field(mut out: Bytes, value: String) -> void {
+    wire_byte(mut out, builtin.truncate[u8](value.len()))
+    wire_text(mut out, value)
 }
 
-fn mysql_mock_columns(out: ByteBuffer, first_sequence: u8) -> void {
-    let body = wire_bytes()
-    defer body.destroy()
+fn mysql_mock_columns(mut out: Bytes, first_sequence: u8) -> void {
+    let mut body = wire_bytes()
     let names = ["amount", "day", "clock", "instant", "civil", "id", "missing", "flag", "count", "ratio", "text", "invalid", "id_text"]
     let types = [246, 10, 11, 7, 12, 254, 246, 1, 8, 5, 253, 10, 253]
     for i in 0..13 {
         body.clear()
-        wire_word(body, 0, 4, true)
-        mysql_mock_field(body, names[i])
-        wire_byte(body, 0); wire_byte(body, 12)
-        wire_word(body, if i == 5 { 63 } else { 45 }, 2, true)
-        wire_word(body, 80, 4, true)
-        wire_byte(body, builtin.truncate[u8](types[i]))
-        wire_word(body, 0, 2, true)
-        wire_byte(body, if i == 0 || i == 2 || i == 3 || i == 4 { 6 } else { 0 })
-        wire_word(body, 0, 2, true)
-        mysql_mock_packet(out, first_sequence + builtin.truncate[u8](i), body)
+        wire_word(mut body, 0, 4, true)
+        mysql_mock_field(mut body, names[i])
+        wire_byte(mut body, 0); wire_byte(mut body, 12)
+        wire_word(mut body, if i == 5 { 63 } else { 45 }, 2, true)
+        wire_word(mut body, 80, 4, true)
+        wire_byte(mut body, builtin.truncate[u8](types[i]))
+        wire_word(mut body, 0, 2, true)
+        wire_byte(mut body, if i == 0 || i == 2 || i == 3 || i == 4 { 6 } else { 0 })
+        wire_word(mut body, 0, 2, true)
+        mysql_mock_packet(mut out, first_sequence + builtin.truncate[u8](i), body.as_slice())
     }
     body.clear()
-    mysql_mock_hex(body, "fe00000200")
-    mysql_mock_packet(out, first_sequence + 13, body)
+    mysql_mock_hex(mut body, "fe00000200")
+    mysql_mock_packet(mut out, first_sequence + 13, body.as_slice())
 }
 
-fn mysql_mock_binary_field(out: ByteBuffer, index: i64) -> void {
+fn mysql_mock_binary_field(mut out: Bytes, index: i64) -> void {
     match index {
-        0 => { mysql_mock_field(out, "-12345678901234567890123456789.123456") },
-        1 => { mysql_mock_hex(out, "04d007021d") },
+        0 => { mysql_mock_field(mut out, "-12345678901234567890123456789.123456") },
+        1 => { mysql_mock_hex(mut out, "04d007021d") },
         2 => {
-            mysql_mock_hex(out, "0c00000000000c2238")
-            wire_word(out, 123456, 4, true)
+            mysql_mock_hex(mut out, "0c00000000000c2238")
+            wire_word(mut out, 123456, 4, true)
         },
         3 => {
-            mysql_mock_hex(out, "0be807021d170102")
-            wire_word(out, 123456, 4, true)
+            mysql_mock_hex(mut out, "0be807021d170102")
+            wire_word(mut out, 123456, 4, true)
         },
         4 => {
-            mysql_mock_hex(out, "0be8070301000000")
-            wire_word(out, 1, 4, true)
+            mysql_mock_hex(mut out, "0be8070301000000")
+            wire_word(mut out, 1, 4, true)
         },
-        5 => { mysql_mock_hex(out, "1000112233445566778899aabbccddeeff") },
-        7 => { wire_byte(out, 1) },
-        8 => { wire_word(out, 0x8000000000000000, 8, true) },
-        9 => { wire_word(out, 0x4004000000000000, 8, true) },
-        10 => { mysql_mock_field(out, "hello") },
-        11 => { wire_byte(out, 0) },
-        12 => { mysql_mock_field(out, "00112233445566778899aabbccddeeff") },
+        5 => { mysql_mock_hex(mut out, "1000112233445566778899aabbccddeeff") },
+        7 => { wire_byte(mut out, 1) },
+        8 => { wire_word(mut out, 0x8000000000000000, 8, true) },
+        9 => { wire_word(mut out, 0x4004000000000000, 8, true) },
+        10 => { mysql_mock_field(mut out, "hello") },
+        11 => { wire_byte(mut out, 0) },
+        12 => { mysql_mock_field(mut out, "00112233445566778899aabbccddeeff") },
         _ => { assert(false) },
     }
 }
 
 fn mysql_mock_reply(peer: TcpStream, binary: bool) -> Result[void, NetErr] {
-    let out = wire_bytes()
-    let body = wire_bytes()
-    defer out.destroy()
-    defer body.destroy()
-    wire_byte(body, 13)
-    mysql_mock_packet(out, 1, body)
-    mysql_mock_columns(out, 2)
+    let mut out = wire_bytes()
+    let mut body = wire_bytes()
+    wire_byte(mut body, 13)
+    mysql_mock_packet(mut out, 1, body.as_slice())
+    mysql_mock_columns(mut out, 2)
     body.clear()
-    if binary { mysql_mock_hex(body, "000001") } // header and the NULL bitmap for column 6
+    if binary { mysql_mock_hex(mut body, "000001") } // header and the NULL bitmap for column 6
     let texts = ["-12345678901234567890123456789.123456", "2000-02-29", "12:34:56.123456",
         "2024-02-29 23:01:02.123456", "2024-03-01 00:00:00.000001", "", "", "1",
         "-9223372036854775808", "2.5", "hello", "0000-00-00", "00112233445566778899aabbccddeeff"]
     for i in 0..13 {
         if i == 6 {
-            if !binary { wire_byte(body, 251) }
+            if !binary { wire_byte(mut body, 251) }
         } else if binary {
-            mysql_mock_binary_field(body, i)
+            mysql_mock_binary_field(mut body, i)
         } else if i == 5 {
-            mysql_mock_hex(body, "1000112233445566778899aabbccddeeff")
+            mysql_mock_hex(mut body, "1000112233445566778899aabbccddeeff")
         } else {
-            mysql_mock_field(body, texts[i])
+            mysql_mock_field(mut body, texts[i])
         }
     }
-    mysql_mock_packet(out, 16, body)
+    mysql_mock_packet(mut out, 16, body.as_slice())
     body.clear()
-    mysql_mock_hex(body, "fe00000200")
-    mysql_mock_packet(out, 17, body)
-    return wire_send(peer, out)
+    mysql_mock_hex(mut body, "fe00000200")
+    mysql_mock_packet(mut out, 17, body.as_slice())
+    return wire_send(peer, move out)
 }
 
 fn mysql_mock(peer: TcpStream) -> Result[void, NetErr] {
-    let out = wire_bytes()
-    let body = wire_bytes()
-    defer out.destroy()
-    defer body.destroy()
-    mysql_mock_hex(body, "0a")
-    wire_text(body, "8.4.0")
-    mysql_mock_hex(body, "0001000000")
-    wire_text(body, "12345678")
-    mysql_mock_hex(body, "00098a2d02002f001500000000000000000000")
-    wire_text(body, "abcdefghijkl"); wire_byte(body, 0)
-    wire_text(body, "mysql_native_password"); wire_byte(body, 0)
-    mysql_mock_packet(out, 0, body)
-    try wire_send(peer, out)
-    let login = try mysql_mock_read(peer, 1)
-    defer login.destroy()
-    out.clear(); body.clear()
-    mysql_mock_hex(body, "00000002000000")
-    mysql_mock_packet(out, 2, body)
-    try wire_send(peer, out)
+    let mut out = wire_bytes()
+    let mut body = wire_bytes()
+    mysql_mock_hex(mut body, "0a")
+    wire_text(mut body, "8.4.0")
+    mysql_mock_hex(mut body, "0001000000")
+    wire_text(mut body, "12345678")
+    mysql_mock_hex(mut body, "00098a2d02002f001500000000000000000000")
+    wire_text(mut body, "abcdefghijkl"); wire_byte(mut body, 0)
+    wire_text(mut body, "mysql_native_password"); wire_byte(mut body, 0)
+    mysql_mock_packet(mut out, 0, body.as_slice())
+    try wire_send(peer, move out)
+    let _login = try mysql_mock_read(peer, 1)
+    out = wire_bytes(); body.clear()
+    mysql_mock_hex(mut body, "00000002000000")
+    mysql_mock_packet(mut out, 2, body.as_slice())
+    try wire_send(peer, move out)
 
     try mysql_mock_command(peer, 3)
     try mysql_mock_reply(peer, false)
     try mysql_mock_command(peer, 22)
-    out.clear(); body.clear()
-    mysql_mock_hex(body, "00010000000d000000000000")
-    mysql_mock_packet(out, 1, body)
-    mysql_mock_columns(out, 2)
-    try wire_send(peer, out)
+    out = wire_bytes(); body.clear()
+    mysql_mock_hex(mut body, "00010000000d000000000000")
+    mysql_mock_packet(mut out, 1, body.as_slice())
+    mysql_mock_columns(mut out, 2)
+    try wire_send(peer, move out)
     try mysql_mock_command(peer, 23)
     try mysql_mock_reply(peer, true)
     try mysql_mock_set_time_zone(peer, "SET time_zone = '+08:00'")
@@ -822,15 +785,14 @@ fn check_mysql() -> Result[void, ScanErr] {
         defer peer.close()
         mysql_mock(peer) catch { assert_msg(false, "MySQL wire fixture") }
     }) catch { return Err(ScanErr.DriverError) }
-    let mut client = MysqlClient.connect("127.0.0.1", listener.port, MysqlConfig.create("test", "test", ""))
+    let mut client = MysqlClient.connect("127.0.0.1", builtin.to[i64](listener.port), MysqlConfig.create("test", "test", ""))
         catch error { error.destroy(); return Err(ScanErr.DriverError) }
     let text = client.query("SELECT text_values") catch error { error.destroy(); return Err(ScanErr.DriverError) }
     defer text.destroy()
     try check_mysql_rows(text)
     let mut stmt = client.prepare("SELECT binary_values") catch error { error.destroy(); return Err(ScanErr.DriverError) }
-    let params = Vec[MysqlParam].with_capacity(0)
-    defer params.destroy()
-    let binary = stmt.query(params) catch error { error.destroy(); return Err(ScanErr.DriverError) }
+    let mut params = Vec[MysqlParam].with_capacity(0)
+    let binary = stmt.query(mut params) catch error { error.destroy(); return Err(ScanErr.DriverError) }
     defer binary.destroy()
     try check_mysql_rows(binary)
     client.set_time_zone_offset(28800) catch error { error.destroy(); return Err(ScanErr.DriverError) }
@@ -839,7 +801,7 @@ fn check_mysql() -> Result[void, ScanErr] {
     let text_offset = client.query("SELECT text_values") catch error { error.destroy(); return Err(ScanErr.DriverError) }
     defer text_offset.destroy()
     try check_mysql_offset_rows(text_offset)
-    let binary_offset = stmt.query(params) catch error { error.destroy(); return Err(ScanErr.DriverError) }
+    let binary_offset = stmt.query(mut params) catch error { error.destroy(); return Err(ScanErr.DriverError) }
     defer binary_offset.destroy()
     try check_mysql_offset_rows(binary_offset)
     stmt.close() catch error { error.destroy(); return Err(ScanErr.DriverError) }
@@ -854,7 +816,7 @@ fn check_mysql() -> Result[void, ScanErr] {
     let row = utc.sql_row(0) ?? { return Err(ScanErr.IndexOutOfBounds) }
     assert((try row.get_timestamp(3)).to_string() == "2024-02-29T23:01:02.123456Z")
     client.close() catch error { error.destroy(); return Err(ScanErr.DriverError) }
-    assert(mgr.join(monotonic_now_ns() + 5000000000))
+    assert(mgr.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)))
     return Ok(void)
 }
 

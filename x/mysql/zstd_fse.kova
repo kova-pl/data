@@ -5,7 +5,6 @@ package x.mysql
 import types
 import packet
 
-import std.bytes.{ByteBuffer}
 import std.encoding.{ByteString}
 
 fn mysql_zstd_error() -> MysqlError { return mysql_protocol("invalid MySQL zstd frame") }
@@ -20,20 +19,19 @@ fn mysql_zstd_log2(mut value: i64) -> i64 {
 }
 
 struct MysqlZstdBits {
-    input: ByteBuffer,
     start: i64,
     remaining: i64,
 }
 
 impl MysqlZstdBits {
-    fn open(input: ByteBuffer, start: i64, end: i64) -> Result[MysqlZstdBits, MysqlError] {
+    fn open(input: []u8, start: i64, end: i64) -> Result[MysqlZstdBits, MysqlError] {
         if end <= start || end > input.len() { return Err(mysql_zstd_error()) }
-        let marker = mysql_zstd_log2((input.at(end - 1) ?? 0) as i64)
+        let marker = mysql_zstd_log2(builtin.to[i64](input[end - 1]))
         if marker < 0 { return Err(mysql_zstd_error()) }
-        return Ok(MysqlZstdBits { input: input, start: start, remaining: (end - start - 1) * 8 + marker })
+        return Ok(MysqlZstdBits { start: start, remaining: (end - start - 1) * 8 + marker })
     }
 
-    fn peek(self, width: i64) -> u32 {
+    fn peek(self, input: []u8, width: i64) -> u32 {
         let count = if width < self.remaining { width } else { self.remaining }
         let mut bit = self.remaining - count
         let mut read = 0
@@ -41,7 +39,7 @@ impl MysqlZstdBits {
         while read < count {
             let offset = bit % 8
             let take = if count - read < 8 - offset { count - read } else { 8 - offset }
-            let byte = (self.input.at(self.start + bit / 8) ?? 0) as u32
+            let byte = builtin.to[u32](input[self.start + bit / 8])
             value |= ((byte >> builtin.truncate[u32](offset)) & ((1 << builtin.truncate[u32](take)) - 1)) << builtin.truncate[u32](read)
             bit += take
             read += take
@@ -49,11 +47,11 @@ impl MysqlZstdBits {
         return value << builtin.truncate[u32](width - count)
     }
 
-    fn take(mut self, width: i64) -> Result[i64, MysqlError] {
+    fn take(mut self, input: []u8, width: i64) -> Result[i64, MysqlError] {
         if width > self.remaining { return Err(mysql_zstd_error()) }
-        let value = self.peek(width)
+        let value = self.peek(input, width)
         self.remaining -= width
-        return Ok(value as i64)
+        return Ok(builtin.to[i64](value))
     }
 }
 
@@ -77,7 +75,11 @@ impl MysqlFseTable {
 
     fn get(self, index: i64) -> MysqlFseEntry {
         let value = self.entries.get(index) ?? 0
-        return MysqlFseEntry { symbol: (value & 255) as i64, bits: ((value >> 8) & 255) as i64, base: (value >> 16) as i64 }
+        return MysqlFseEntry {
+            symbol: builtin.to[i64](value & 255),
+            bits: builtin.to[i64]((value >> 8) & 255),
+            base: builtin.to[i64](value >> 16),
+        }
     }
 
     fn rle(mut self, code: i64) -> void {
@@ -100,7 +102,7 @@ impl MysqlFseTable {
         let step = (size >> 1) + (size >> 3) + 3
         let mut position = 0
         for symbol in 0..symbols {
-            let count = (counts.get(symbol) ?? 0) as i64
+            let count = builtin.to[i64](counts.get(symbol) ?? 0)
             for i in 0..(if count > 0 { count } else { 0 }) {
                 self.entries.replace(position, builtin.truncate[u32](symbol))
                 position = (position + step) & (size - 1)
@@ -109,8 +111,8 @@ impl MysqlFseTable {
         }
         if position != 0 { return Err(mysql_zstd_error()) }
         for index in 0..size {
-            let symbol = (self.entries.get(index) ?? 0) as i64
-            let count = (counts.get(symbol) ?? 0) as i64
+            let symbol = builtin.to[i64](self.entries.get(index) ?? 0)
+            let count = builtin.to[i64](counts.get(symbol) ?? 0)
             let rank = if count < 0 { 1 } else { count }
             let bits = log - mysql_zstd_log2(rank)
             let base = (rank << bits) - size
@@ -124,15 +126,15 @@ impl MysqlFseTable {
     fn predefined(mut self, counts: MysqlList[i16], distribution: ByteString, log: i64) -> Result[void, MysqlError] {
         for i in 0..distribution.len() {
             let count = distribution.at(i) ?? 0
-            counts.replace(i, if count == 255 { -1 } else { count as i16 })
+            counts.replace(i, if count == 255 { -1 } else { builtin.to[i16](count) })
         }
         return self.build(counts, distribution.len(), log)
     }
 
-    fn parse(mut self, counts: MysqlList[i16], input: ByteBuffer, start: i64, end: i64, max_symbol: i64,
+    fn parse(mut self, counts: MysqlList[i16], input: []u8, start: i64, end: i64, max_symbol: i64,
              max_log: i64) -> Result[i64, MysqlError] {
         let mut stream = MysqlBits { bytes: input, bit: start * 8, end: end * 8 }
-        let log = (try stream.take(4)) as i64 + 5
+        let log = builtin.to[i64](try stream.take(4)) + 5
         if log > max_log { return Err(mysql_zstd_error()) }
         let mut remaining = 1 << log
         let mut symbol = 0
@@ -141,9 +143,9 @@ impl MysqlFseTable {
             if symbol > max_symbol { return Err(mysql_zstd_error()) }
             let width = mysql_zstd_log2(remaining + 1)
             let short = (1 << (width + 1)) - (remaining + 2)
-            let mut encoded = (try stream.take(width)) as i64
+            let mut encoded = builtin.to[i64](try stream.take(width))
             if encoded >= short {
-                encoded += ((try stream.take(1)) as i64) << width
+                encoded += builtin.to[i64](try stream.take(1)) << width
                 if encoded >= (1 << width) { encoded -= short }
             }
             let count = encoded - 1
@@ -152,7 +154,7 @@ impl MysqlFseTable {
             if count == 0 {
                 let mut extra = 3
                 while extra == 3 {
-                    extra = (try stream.take(2)) as i64
+                    extra = builtin.to[i64](try stream.take(2))
                     if extra > max_symbol + 1 - symbol { return Err(mysql_zstd_error()) }
                     for i in 0..extra { counts.replace(symbol + i, 0) }
                     symbol += extra

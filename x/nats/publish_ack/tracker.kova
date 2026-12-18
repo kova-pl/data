@@ -51,15 +51,15 @@ impl PubAckTracker {
         if max_inflight < 1 || max_inflight > 4611686018427387903 {
             return Err(PubAckError.Invalid("invalid JetStream publish window"))
         }
-        let entries = Vec[PubAckEntry].try_owned_with_capacity(0) ?? {
+        let entries = Vec[PubAckEntry].try_with_capacity(0) catch {
             return Err(PubAckError.OutOfMemory)
         }
         return Ok(PubAckTracker {
-            entries: entries, window: max_inflight, pending: 0, next_seq: 1, failure: None,
+            entries: move entries, window: max_inflight, pending: 0, next_seq: 1, failure: None,
         })
     }
 
-    pub fn destroy(self) -> void { self.entries.destroy() }
+    pub fn destroy(move self) -> void { let _ = move self }
     pub fn next_publish_seqno(self) -> i64 { return self.next_seq }
     pub fn inflight(self) -> i64 { return self.pending }
     pub fn failure(self) -> Option[PubAckError] { return self.failure }
@@ -92,8 +92,10 @@ impl PubAckTracker {
         }
         let seq = self.next_seq
         let count = self.entries.len()
-        if count == self.entries.capacity() && !self.entries.try_reserve(count + 1) {
-            return Err(PubAckError.OutOfMemory)
+        if count == self.entries.capacity() {
+            self.entries.try_reserve(1) catch {
+                return Err(PubAckError.OutOfMemory)
+            }
         }
         self.entries.push(PubAckEntry {
             seq: seq, inbox: inbox, expectation: expectation, outcome: None,
@@ -117,7 +119,7 @@ impl PubAckTracker {
         if entry.outcome != None {
             return Err(PubAckError.Protocol("JetStream publish reservation already settled"))
         }
-        self.entries.remove(index)
+        let _ = self.entries.remove(index)
         self.pending -= 1
         if self.next_seq == seq + 1 { self.next_seq = seq }
         return Ok(void)
@@ -199,7 +201,7 @@ impl PubAckTracker {
 
     // None means the publish is still pending. A token must match both its
     // sequence and inbox; consumed sequences are unknown.
-    pub fn take(self, seq: i64, inbox: String) -> Result[Option[PubAckOutcome], PubAckError] {
+    pub fn take(mut self, seq: i64, inbox: String) -> Result[Option[PubAckOutcome], PubAckError] {
         let index = self.index_of_seq(seq) ?? {
             return Err(PubAckError.UnknownSequence(seq))
         }
@@ -211,15 +213,15 @@ impl PubAckTracker {
             Some(tracked) => Some(tracked.outcome),
             None => None,
         }
-        if outcome != None { self.entries.remove(index) }
+        if outcome != None { let _ = self.entries.remove(index) }
         return Ok(outcome)
     }
 
     // Take the earliest settled entry in publish order, skipping pending ones.
-    pub fn take_next(self) -> Option[TrackedPubAck] {
+    pub fn take_next(mut self) -> Option[TrackedPubAck] {
         for index in 0..self.entries.len() {
             if let Some(result) = self.entries.iter_get(index).track() {
-                self.entries.remove(index)
+                let _ = self.entries.remove(index)
                 return Some(result)
             }
         }
@@ -227,22 +229,21 @@ impl PubAckTracker {
     }
 
     // Called after every pending acknowledgement has settled.
-    pub fn take_all(self) -> Result[Vec[TrackedPubAck], PubAckError] {
+    pub fn take_all(mut self) -> Result[Vec[TrackedPubAck], PubAckError] {
         if self.pending > 0 {
             return Err(PubAckError.Protocol("JetStream publish acks still pending"))
         }
-        let results = Vec[TrackedPubAck].try_owned_with_capacity(self.entries.len()) ?? {
+        let mut results = Vec[TrackedPubAck].try_with_capacity(self.entries.len()) catch {
             return Err(PubAckError.OutOfMemory)
         }
         for index in 0..self.entries.len() {
             let result = self.entries.iter_get(index).track() ?? {
-                results.destroy()
                 return Err(PubAckError.Protocol("JetStream publish ack result missing"))
             }
             results.push(result)
         }
         self.entries.clear()
-        return Ok(results)
+        return Ok(move results)
     }
 }
 

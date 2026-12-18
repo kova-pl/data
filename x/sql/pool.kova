@@ -3,9 +3,10 @@
 package x.sql
 
 import pool_state
+import std.bytes.bytesize.{ByteSize}
 import std.collections.{Vec}
 import std.mem.{ArenaMgr, ArenaRef}
-import std.sync.{CoMutex}
+import std.sync.{Semaphore}
 import std.task.{is_canceled, monotonic_now_ns}
 
 pub enum RecycleAction { Keep, Discard, }
@@ -103,7 +104,7 @@ pub struct PoolStats {
 }
 
 pub struct Pooled[C, E] {
-    pool_id: ArenaRef[i64],
+    pool_id: PoolIdentity,
     slot_index: i64,
     generation: u64,
     wait_ns: i64,
@@ -116,7 +117,7 @@ impl[C, E] Pooled[C, E] {
 // Stage1 collects type names globally. Qualify the name here so drivers
 // can also import std.net, which exposes its own ConnPool.
 pub struct SqlConnPool[C, E] {
-    identity: ArenaRef[i64],
+    identity: PoolIdentity,
     state: i64,
     max_size: i64,
 }
@@ -124,22 +125,22 @@ pub struct SqlConnPool[C, E] {
 // The public constructor checks the trait bound. These callbacks type-check
 // the associated connection and error types after the manager is specialized.
 fn manager_connect[C, E, M](address: i64) -> Result[C, E] {
-    let manager = unsafe { ptr_load[M](address, 0) }
+    let manager = unsafe { *ptr.from_addr[*mut M](builtin.lossy_to[usize](address)) }
     return manager.connect()
 }
 
 fn manager_broken[C, M](address: i64, conn: C) -> bool {
-    let manager = unsafe { ptr_load[M](address, 0) }
+    let manager = unsafe { *ptr.from_addr[*mut M](builtin.lossy_to[usize](address)) }
     return manager.is_broken(conn)
 }
 
 fn manager_recycle[C, M](address: i64, conn: C) -> RecycleAction {
-    let manager = unsafe { ptr_load[M](address, 0) }
+    let manager = unsafe { *ptr.from_addr[*mut M](builtin.lossy_to[usize](address)) }
     return manager.recycle(conn)
 }
 
 fn manager_close[C, M](address: i64, conn: C) -> void {
-    let manager = unsafe { ptr_load[M](address, 0) }
+    let manager = unsafe { *ptr.from_addr[*mut M](builtin.lossy_to[usize](address)) }
     manager.close(conn)
 }
 
@@ -152,14 +153,16 @@ pub fn sql_pool_open[C, E, M: ConnManager](manager: M, config: PoolConfig) -> Re
 
 fn open_sql_pool[C, E, M](manager: M, config: PoolConfig) -> Result[SqlConnPool[C, E], PoolErr[E]] {
     if !config.valid() { return Err(PoolErr[E].InvalidConfig) }
+    if !unsafe { keel_rt_audit_allow_alloc() } { return Err(PoolErr[E].OutOfMemory) }
     let budget = sizeof[M]().checked_add(4096) ?? { return Err(PoolErr[E].OutOfMemory) }
-    let arena = ArenaMgr.try_create(budget) ?? { return Err(PoolErr[E].OutOfMemory) }
+    let arena = ArenaMgr.try_create(ByteSize.b(builtin.bitcast[u64](budget))) ?? { return Err(PoolErr[E].OutOfMemory) }
     let stored = ArenaRef[M].try_alloc(arena) ?? {
         arena.destroy()
         return Err(PoolErr[E].OutOfMemory)
     }
     let address = builtin.lossy_to[i64](stored.address())
-    unsafe { ptr_store[M](address, 0, manager) }
+    let mgr_ptr = unsafe { ptr.from_addr[*mut M](stored.address()) }
+    unsafe { *mgr_ptr = manager }
 
     let ops = ManagerOps[C, E] {
         context: address,
@@ -190,21 +193,31 @@ impl[C, E] SqlConnPool[C, E] {
             arena.destroy()
             return Err(PoolErr[E].OutOfMemory)
         }
-        let slots = Vec[PoolSlot[C]].try_owned_with_capacity(config.max_size) ?? {
+        let slots_ref = ArenaRef[Vec[PoolSlot[C]]].try_alloc(arena) ?? {
             arena.destroy()
             return Err(PoolErr[E].OutOfMemory)
         }
-        let waiters = Vec[PoolWaiter].try_owned_with_capacity(0) ?? {
-            slots.destroy()
+        let waiters_ref = ArenaRef[Vec[PoolWaiter]].try_alloc(arena) ?? {
             arena.destroy()
             return Err(PoolErr[E].OutOfMemory)
         }
-        let gate = CoMutex.try_create() ?? {
-            slots.destroy()
-            waiters.destroy()
+        if !unsafe { keel_rt_audit_allow_alloc() } {
             arena.destroy()
             return Err(PoolErr[E].OutOfMemory)
         }
+        let mut slots = Vec[PoolSlot[C]].try_with_capacity(config.max_size) catch {
+            arena.destroy()
+            return Err(PoolErr[E].OutOfMemory)
+        }
+        if !unsafe { keel_rt_audit_allow_alloc() } {
+            arena.destroy()
+            return Err(PoolErr[E].OutOfMemory)
+        }
+        let waiters = Vec[PoolWaiter].try_with_capacity(0) catch {
+            arena.destroy()
+            return Err(PoolErr[E].OutOfMemory)
+        }
+        let gate = Semaphore.new(1)
         for i in 0..config.max_size {
             slots.push(PoolSlot[C] {
                 conn: None, phase: SlotPhase.Vacant, generation: 0, in_flight_wire: false, created_at_ns: 0,
@@ -212,22 +225,26 @@ impl[C, E] SqlConnPool[C, E] {
                 next: if i + 1 == config.max_size { NO_SLOT } else { i + 1 }, previous: NO_SLOT,
             })
         }
+        let slots_ptr = pool_vec_init[PoolSlot[C]](slots_ref.address(), move slots)
+        let waiters_ptr = pool_vec_init[PoolWaiter](waiters_ref.address(), move waiters)
+        let counters_addr = builtin.lossy_to[i64](counters.address())
+        let opened_at = if config.observed() { monotonic_now_ns() } else { 0 }
         let state = SqlPoolState[C, E] {
-            identity: identity, arena: arena, gate: gate, counters_address: builtin.lossy_to[i64](counters.address()),
-            config: config, manager: ops,
-            opened_at_ns: if config.observed() { monotonic_now_ns() } else { 0 },
-            slots: slots, waiters: waiters,
+            identity: identity, arena: arena, gate: gate, counters_address: counters_addr,
+            config: config, opened_at_ns: opened_at, manager: ops,
+            slots_ptr: slots_ptr, waiters_ptr: waiters_ptr,
         }
         state.update(PoolCounters {
             phase: PoolPhase.Open, active: 0, idle: 0, waiting: 0, next_waiter_id: 0,
             free_head: 0, idle_head: NO_SLOT, revision: 0,
         })
         let address = builtin.lossy_to[i64](reference.address())
+        let state_ptr = unsafe { ptr.from_addr[*mut SqlPoolState[C, E]](reference.address()) }
         unsafe {
             ptr_store[i64](builtin.lossy_to[i64](identity.address()), 0, 0)
-            ptr_store[SqlPoolState[C, E]](address, 0, state)
+            *state_ptr = state
         }
-        let pool = SqlConnPool[C, E] { identity: identity, state: address, max_size: config.max_size }
+        let pool = SqlConnPool[C, E] { identity: pool_id_pack(identity), state: address, max_size: config.max_size }
         for i in 0..config.min_idle {
             let started = state.observed_time()
             state.prewarm() catch error {
@@ -242,13 +259,15 @@ impl[C, E] SqlConnPool[C, E] {
     // Pin the generation while registering a user. The count then prevents
     // destruction across waits and I/O without holding a runtime borrow.
     fn enter(self) -> Result[SqlPoolState[C, E], PoolErr[E]] {
-        if !self.identity.try_borrow_read() {
-            if self.identity.is_valid() { return Err(PoolErr[E].Busy) }
+        let id = pool_id_unpack(self.identity)
+        if !id.try_borrow_read() {
+            if id.is_valid() { return Err(PoolErr[E].Busy) }
             return Err(PoolErr[E].Closed)
         }
-        defer self.identity.end_borrow_read()
-        let _ = unsafe { keel_atomic_i64_fetch_add(self.identity.address(), 1, POOL_ACQ_REL_ORDER) }
-        return Ok(unsafe { ptr_load[SqlPoolState[C, E]](self.state, 0) })
+        defer id.end_borrow_read()
+        let _ = unsafe { keel_atomic_i64_fetch_add(id.address(), 1, POOL_ACQ_REL_ORDER) }
+        let state_ptr = unsafe { ptr.from_addr[*mut SqlPoolState[C, E]](builtin.lossy_to[usize](self.state)) }
+        return Ok(unsafe { *state_ptr })
     }
 
     @io
@@ -294,6 +313,13 @@ impl[C, E] SqlConnPool[C, E] {
         }
         state.finish(lease.slot_index, slot, SqlRecycleReason.Explicit)
         return Ok(void)
+    }
+
+    @io
+    pub fn observer(self) -> Option[SqlObserver] {
+        let state = self.enter() catch { return None }
+        defer state.leave()
+        return state.config.observer
     }
 
     @io
@@ -367,24 +393,28 @@ impl[C, E] SqlConnPool[C, E] {
     @io
     pub fn destroy(self) -> Result[void, PoolErr[E]] {
         try self.close()
-        if !self.identity.try_borrow_write() {
-            if self.identity.is_valid() { return Err(PoolErr[E].Busy) }
+        let id = pool_id_unpack(self.identity)
+        if !id.try_borrow_write() {
+            if id.is_valid() { return Err(PoolErr[E].Busy) }
             return Ok(void)
         }
-        defer self.identity.end_borrow_write()
-        if unsafe { keel_atomic_i64_load(self.identity.address(), POOL_ACQUIRE_ORDER) } != 0 {
+        defer id.end_borrow_write()
+        if unsafe { keel_atomic_i64_load(id.address(), POOL_ACQUIRE_ORDER) } != 0 {
             return Err(PoolErr[E].Busy)
         }
-        let state = unsafe { ptr_load[SqlPoolState[C, E]](self.state, 0) }
-        let slots = state.slots
-        let waiters = state.waiters
+        let state_ptr = unsafe { ptr.from_addr[*mut SqlPoolState[C, E]](builtin.lossy_to[usize](self.state)) }
+        let state = unsafe { *state_ptr }
         let arena = state.arena
-        slots.destroy()
-        waiters.destroy()
+        pool_vec_drop[PoolSlot[C]](state.slots_ptr)
+        pool_vec_drop[PoolWaiter](state.waiters_ptr)
         state.gate.destroy()
         arena.destroy()
         return Ok(void)
     }
+}
+
+fn pool_invoke_conn[C, E, R](use_conn: fn(C) -> R, conn: C) -> Result[R, PoolErr[E]] {
+    return Ok(use_conn(conn))
 }
 
 // The lease cannot be released, discarded, or used concurrently during the call.
@@ -395,8 +425,7 @@ pub fn sql_pool_with_conn[C, E, R](pool: SqlConnPool[C, E], lease: Pooled[C, E],
     defer state.leave()
     let conn = try state.checkout_wire(lease)
     defer state.checkin(lease.slot_index)
-    // Keep the enclosing Result so R can be void.
-    let result: Result[R, PoolErr[E]] = Ok(use_conn(conn))
+    let result = pool_invoke_conn[C, E, R](use_conn, conn)
     if !is_canceled() { state.set_wire(lease.slot_index, false) }
     return move result
 }

@@ -3,6 +3,7 @@
 package x.redis
 
 import endpoint
+import std.bytes.bytesize.{ByteSize}
 import std.collections.{Vec}
 import std.mem.{ArenaMgr, ArenaRef, UnsafeCell}
 import std.tls.{TlsClientConfig}
@@ -32,9 +33,9 @@ pub struct RedisSentinelConfig {
 }
 
 impl RedisSentinelConfig {
-    pub fn create(sentinels: Vec[RedisEndpoint], master_name: String) -> RedisSentinelConfig {
+    pub fn create(move sentinels: Vec[RedisEndpoint], master_name: String) -> RedisSentinelConfig {
         return RedisSentinelConfig {
-            sentinels: sentinels, master_name: master_name,
+            sentinels: move sentinels, master_name: master_name,
             sentinel_auth: None, master_auth: None,
             sentinel_tls: None, master_tls: None, retry: RedisSentinelRetry.Safe,
         }
@@ -46,27 +47,35 @@ struct RedisSentinelState {
     preferred: i64,
 }
 
-// Serialize calls. Keep the endpoint vector and configuration strings alive
-// through close. Send commands that are independent of connection-local state.
+// Serialize calls. Send commands that are independent of connection-local state.
 pub struct RedisSentinelClient {
     reference: ArenaRef[usize],
     arena: ArenaMgr,
-    config: RedisSentinelConfig,
+    config_ptr: *mut RedisSentinelConfig,
     state: UnsafeCell[RedisSentinelState],
 }
 
 impl RedisSentinelClient {
     @io
-    pub fn connect(config: RedisSentinelConfig) -> Result[RedisSentinelClient, RedisErr] {
+    pub fn connect(move config: RedisSentinelConfig) -> Result[RedisSentinelClient, RedisErr] {
         if config.sentinels.is_empty() || config.master_name == "" { return Err(RedisErr.Protocol) }
-        let arena = ArenaMgr.try_create(4096) ?? { return Err(RedisErr.OutOfMemory) }
+        let arena = ArenaMgr.try_create(ByteSize.b(4096)) ?? { return Err(RedisErr.OutOfMemory) }
         let reference = ArenaRef[usize].try_alloc(arena) ?? {
             arena.destroy()
             return Err(RedisErr.OutOfMemory)
         }
+        let config_ref = ArenaRef[RedisSentinelConfig].try_alloc(arena) ?? {
+            arena.destroy()
+            return Err(RedisErr.OutOfMemory)
+        }
+        redis_zero_bytes(config_ref.address(), sizeof[RedisSentinelConfig]())
+        let config_ptr = unsafe { ptr.from_addr[*mut RedisSentinelConfig](config_ref.address()) }
+        unsafe { *config_ptr = move config }
         let initial = RedisSentinelState { master: None, preferred: 0 }
-        let state = with (mem: arena) { UnsafeCell[RedisSentinelState].create(initial) }
-        let client = RedisSentinelClient { reference: reference, arena: arena, config: config, state: state }
+        let state = with (mem: arena) { UnsafeCell[RedisSentinelState].new(initial) }
+        let client = RedisSentinelClient {
+            reference: reference, arena: arena, config_ptr: config_ptr, state: state,
+        }
         client.refresh_master() catch error {
             client.close()
             return Err(error)
@@ -76,7 +85,9 @@ impl RedisSentinelClient {
 
     fn discover_at(self, address: RedisEndpoint) -> Result[Option[RedisClient], RedisErr] {
         let target = (try self.master_address(address)) ?? { return Ok(None) }
-        let master = try sentinel_connect(target, self.config.master_auth, self.config.master_tls)
+        let master_auth = unsafe { (*self.config_ptr).master_auth }
+        let master_tls = unsafe { (*self.config_ptr).master_tls }
+        let master = try sentinel_connect(target, master_auth, master_tls)
         sentinel_check_role(master) catch error {
             master.close()
             return Err(error)
@@ -85,15 +96,20 @@ impl RedisSentinelClient {
     }
 
     fn master_address(self, address: RedisEndpoint) -> Result[Option[RedisEndpoint], RedisErr] {
-        let sentinel = try sentinel_connect(address, self.config.sentinel_auth, self.config.sentinel_tls)
+        let sentinel_auth = unsafe { (*self.config_ptr).sentinel_auth }
+        let sentinel_tls = unsafe { (*self.config_ptr).sentinel_tls }
+        let master_name = unsafe { (*self.config_ptr).master_name }
+        let sentinel = try sentinel_connect(address, sentinel_auth, sentinel_tls)
         defer sentinel.close()
-        let reply = try sentinel.request("SENTINEL", text_args("get-master-addr-by-name", self.config.master_name, ""), 2)
-        defer reply.destroy()
-        if reply.data() == RedisValue.Null { return Ok(None) }
-        let parts = try redis_array(reply)
+        let raw_reply = try sentinel.request("SENTINEL", text_args("get-master-addr-by-name", master_name, ""), 2)
+        let reply = raw_reply.data()
+        if let RedisValue.Null = reply { return Ok(None) }
+        let mut parts = try redis_array(move reply)
         if parts.len() != 2 { return Err(RedisErr.Protocol) }
-        let host = try redis_text(parts.get(0) ?? RedisValue.Null)
-        let port = try redis_text(parts.get(1) ?? RedisValue.Null)
+        let host_val = parts.remove(0) ?? RedisValue.Null
+        let port_val = parts.remove(0) ?? RedisValue.Null
+        let host = try redis_text(move host_val)
+        let port = try redis_text(move port_val)
         let endpoint = RedisEndpoint.create(host, try redis_length(port))
         if !endpoint.valid() { return Err(RedisErr.Protocol) }
         return Ok(Some(endpoint))
@@ -110,11 +126,11 @@ impl RedisSentinelClient {
         if !self.reference.is_valid() { return Err(RedisErr.Closed) }
         let state = self.state.get()
         if let Some(client) = state.master { return Ok(client) }
-        let count = self.config.sentinels.len()
+        let count = unsafe { (*self.config_ptr).sentinels.len() }
         let mut last = RedisErr.Server("Sentinels did not resolve the requested master")
         for i in 0..count {
             let index = (state.preferred + i) % count
-            let address = self.config.sentinels.get(index) ?? { continue }
+            let address = unsafe { (*self.config_ptr).sentinels.index_get(index) }
             let discovered = self.discover_at(address) catch error {
                 last = error
                 continue
@@ -137,20 +153,21 @@ impl RedisSentinelClient {
     }
 
     @io
-    pub fn command(self, args: Vec[RedisArg]) -> Result[RedisValue, RedisErr] {
-        return self.command_with_retry(args, self.config.retry)
+    pub fn command(self, mut args: Vec[RedisArg]) -> Result[RedisValue, RedisErr] {
+        let retry = unsafe { (*self.config_ptr).retry }
+        return self.command_with_retry(mut args, retry)
     }
 
     // At most one replay. A broken connection leaves execution of the original
     // command uncertain. The caller owns a successful reply.
     @io
-    pub fn command_with_retry(self, args: Vec[RedisArg], retry: RedisSentinelRetry) -> Result[RedisValue, RedisErr] {
+    pub fn command_with_retry(self, mut args: Vec[RedisArg], retry: RedisSentinelRetry) -> Result[RedisValue, RedisErr] {
         let master = try self.master()
-        let reply = master.command(args) catch error {
+        let reply = master.command(mut args) catch error {
             if master.is_open() && !redis_has_error_code(error, "READONLY") { return Err(error) }
             self.forget_master()
             let replay = match retry {
-                RedisSentinelRetry.Safe => sentinel_safe_command(args),
+                RedisSentinelRetry.Safe => sentinel_safe_command(mut args),
                 RedisSentinelRetry.Never => false,
                 RedisSentinelRetry.Always => true,
             }
@@ -159,19 +176,20 @@ impl RedisSentinelClient {
                 return Err(error)
             }
             let new_master = try self.master()
-            let retried = new_master.command(args) catch retry_error {
+            let retried = new_master.command(mut args) catch retry_error {
                 if !new_master.is_open() || redis_has_error_code(retry_error, "READONLY") { self.forget_master() }
                 return Err(retry_error)
             }
-            return Ok(retried)
+            return Ok(move retried)
         }
-        return Ok(reply)
+        return Ok(move reply)
     }
 
     @io
     pub fn close(self) -> void {
         if !self.reference.is_valid() { return }
         self.forget_master()
+        unsafe { builtin.drop_in_place[RedisSentinelConfig](*self.config_ptr) }
         self.arena.destroy()
     }
 
@@ -205,16 +223,19 @@ fn sentinel_connect(endpoint: RedisEndpoint, auth: Option[RedisAuth],
 
 fn sentinel_check_role(client: RedisClient) -> Result[void, RedisErr] {
     let reply = try client.request("ROLE", text_args("", "", ""), 0)
-    defer reply.destroy()
-    let role = try redis_array(reply)
-    if try redis_text(role.get(0) ?? RedisValue.Null) != "master" {
+    let mut role = try redis_array(move reply)
+    if role.is_empty() {
+        return Err(RedisErr.Server("Sentinel endpoint is not a Redis master"))
+    }
+    let first = role.remove(0) ?? RedisValue.Null
+    if try redis_text(move first) != "master" {
         return Err(RedisErr.Server("Sentinel endpoint is not a Redis master"))
     }
     return Ok(void)
 }
 
-fn sentinel_safe_command(args: Vec[RedisArg]) -> bool {
-    let name = redis_command_name(args)
+fn sentinel_safe_command(mut args: Vec[RedisArg]) -> bool {
+    let name = redis_command_name(mut args)
     for command in ["PING", "GET", "MGET", "EXISTS", "TYPE", "TTL", "PTTL", "STRLEN",
                     "HGET", "HMGET", "HGETALL", "HEXISTS", "HLEN", "LLEN", "LRANGE",
                     "SCARD", "SISMEMBER", "SMEMBERS", "ZCARD", "ZSCORE", "ZRANGE"] {

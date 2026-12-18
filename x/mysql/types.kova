@@ -2,7 +2,9 @@
 
 package x.mysql
 
-import std.bytes.{ByteBuffer, Bytes}
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.mem.{ArenaMgr, ArenaRef}
 import std.text.{byte_address}
 import std.net.{NetErr}
 import std.tls.{TlsErr}
@@ -69,8 +71,8 @@ pub struct MysqlError {
 }
 
 struct MysqlDiagnostic {
-    state: Option[ByteBuffer],
-    message: Option[ByteBuffer],
+    state: Option[MysqlBuf],
+    message: Option[MysqlBuf],
 }
 
 impl MysqlError {
@@ -112,7 +114,7 @@ pub enum MysqlParam {
     Uint(u64),
     Float(f64),
     Text(String),
-    Blob(ByteBuffer),
+    Blob(Bytes),
 }
 
 pub struct MysqlExecResult {
@@ -138,43 +140,186 @@ fn mysql_memory() -> MysqlError { return mysql_error(MysqlErrorKind.OutOfMemory,
 fn mysql_busy() -> MysqlError { return mysql_error(MysqlErrorKind.Busy, "MySQL connection has an operation in progress") }
 fn mysql_closed() -> MysqlError { return mysql_error(MysqlErrorKind.Closed, "MySQL handle is closed") }
 
-fn mysql_bytes(capacity: i64) -> Result[ByteBuffer, MysqlError] {
-    let bytes = Bytes.owned_with_capacity(capacity) catch { return Err(mysql_memory()) }
+@no_suspend
+extern "C" fn keel_rt_audit_allow_alloc() -> bool
+
+fn mysql_zero_bytes(addr: usize, count: i64) -> void {
+    let raw = builtin.lossy_to[i64](addr)
+    let mut b = 0
+    while b < count {
+        unsafe { ptr_store[u8](raw, b, 0) }
+        b += 1
+    }
+}
+
+fn mysql_bytes(capacity: i64) -> Result[Bytes, MysqlError] {
+    if !unsafe { keel_rt_audit_allow_alloc() } { return Err(mysql_memory()) }
+    let bytes = Bytes.try_with_capacity(capacity) catch { return Err(mysql_memory()) }
     return Ok(bytes)
+}
+
+struct MysqlBufSlot {
+    arena: ArenaMgr,
+    bytes: Bytes,
+}
+
+// Copyable handle owning a Bytes buffer in a dedicated ArenaMgr slot.
+// Call destroy() once after all borrowed views are no longer needed.
+struct MysqlBuf {
+    slot: ArenaRef[MysqlBufSlot],
+}
+
+impl MysqlBuf {
+    fn from_bytes(move bytes: Bytes) -> Result[MysqlBuf, MysqlError] {
+        let arena = ArenaMgr.try_create(ByteSize.b(256)) ?? { return Err(mysql_memory()) }
+        let slot = ArenaRef[MysqlBufSlot].try_alloc(arena) ?? {
+            arena.destroy()
+            return Err(mysql_memory())
+        }
+        mysql_zero_bytes(slot.address(), sizeof[MysqlBufSlot]())
+        let p = unsafe { ptr.from_addr[*mut MysqlBufSlot](slot.address()) }
+        unsafe { *p = MysqlBufSlot { arena: arena, bytes: move bytes } }
+        return Ok(MysqlBuf { slot: slot })
+    }
+
+    fn create(capacity: i64) -> Result[MysqlBuf, MysqlError] {
+        let bytes = try mysql_bytes(capacity)
+        return MysqlBuf.from_bytes(move bytes)
+    }
+
+    fn ptr(self) -> *mut MysqlBufSlot {
+        return unsafe { ptr.from_addr[*mut MysqlBufSlot](self.slot.address()) }
+    }
+
+    fn len(self) -> i64 {
+        let p = self.ptr()
+        return unsafe { (*p).bytes.len() }
+    }
+
+    fn at(self, index: i64) -> Option[u8] {
+        let p = self.ptr()
+        return unsafe { (*p).bytes.at(index) }
+    }
+
+    fn set(self, index: i64, byte: u8) -> Result[void, MysqlError] {
+        let p = self.ptr()
+        unsafe { (*p).bytes.set(index, byte) } catch { return Err(mysql_protocol("invalid MySQL buffer index")) }
+        return Ok(void)
+    }
+
+    fn as_mut_ptr(self) -> *mut u8 {
+        let p = self.ptr()
+        return unsafe { (*p).bytes.as_mut_ptr() }
+    }
+
+    fn push_byte(self, byte: u8) -> Result[void, MysqlError] {
+        let p = self.ptr()
+        unsafe { (*p).bytes.push_byte(byte) } catch { return Err(mysql_memory()) }
+        return Ok(void)
+    }
+
+    fn set_len(self, length: i64) -> void {
+        let p = self.ptr()
+        unsafe { (*p).bytes.set_len(length) }
+    }
+
+    fn clear(self) -> void {
+        let p = self.ptr()
+        unsafe { (*p).bytes.clear() }
+    }
+
+    fn append_slice(self, data: []u8) -> Result[void, MysqlError] {
+        let p = self.ptr()
+        unsafe { (*p).bytes.append(data) } catch { return Err(mysql_memory()) }
+        return Ok(void)
+    }
+
+    fn is_empty(self) -> bool {
+        return self.len() == 0
+    }
+
+    fn append_to(self, mut out: Bytes) -> Result[void, MysqlError] {
+        let n = self.len()
+        if n == 0 { return Ok(void) }
+        out.try_reserve(builtin.lossy_to[usize](n)) catch { return Err(mysql_memory()) }
+        let p = self.ptr()
+        for i in 0..n {
+            out.push_byte(unsafe { (*p).bytes.at(i) } ?? 0) catch { return Err(mysql_memory()) }
+        }
+        return Ok(void)
+    }
+
+    fn copy_range_to(self, mut out: Bytes, start: i64, count: i64) -> Result[void, MysqlError] {
+        if count <= 0 { return Ok(void) }
+        out.try_reserve(builtin.lossy_to[usize](count)) catch { return Err(mysql_memory()) }
+        let p = self.ptr()
+        for i in start..(start + count) {
+            out.push_byte(unsafe { (*p).bytes.at(i) } ?? 0) catch { return Err(mysql_memory()) }
+        }
+        return Ok(void)
+    }
+
+    fn try_reserve(self, additional: i64) -> Result[void, MysqlError] {
+        if !unsafe { keel_rt_audit_allow_alloc() } { return Err(mysql_memory()) }
+        let p = self.ptr()
+        unsafe { (*p).bytes.try_reserve(builtin.lossy_to[usize](additional)) } catch { return Err(mysql_memory()) }
+        return Ok(void)
+    }
+
+    fn copy_bytes(self) -> Result[Bytes, MysqlError] {
+        if !unsafe { keel_rt_audit_allow_alloc() } { return Err(mysql_memory()) }
+        let p = self.ptr()
+        let out = unsafe { (*p).bytes.evacuate() } catch { return Err(mysql_memory()) }
+        return Ok(out)
+    }
+
+    fn slice_copy(self, start: i64, end: i64) -> Result[Bytes, MysqlError] {
+        if !unsafe { keel_rt_audit_allow_alloc() } { return Err(mysql_memory()) }
+        let p = self.ptr()
+        let out = unsafe { (*p).bytes.slice_copy(start, end) } catch { return Err(mysql_memory()) }
+        return Ok(out)
+    }
+
+    fn destroy(self) -> void {
+        let p = self.ptr()
+        let arena = unsafe { (*p).arena }
+        unsafe { builtin.drop_in_place[Bytes]((*p).bytes) }
+        arena.destroy()
+    }
 }
 
 // The native typed load/store intrinsics take integer addresses. A leading
 // NUL provides an empty C string at the aligned base of the backing buffer.
-extern "c" fn strchr(text: *mut u8, byte: i32) -> String
-pub extern "c" fn keel_bytes_valid_text(handle: i64) -> i32
+extern "C" fn strchr(text: *mut u8, byte: i32) -> String
+pub extern "C" fn keel_bytes_valid_text(handle: i64) -> i32
 
 // Add a terminator outside the logical byte range. The returned view borrows
 // the buffer, which must remain alive and unchanged while the view is used.
-fn mysql_text_view(bytes: ByteBuffer) -> Result[Option[String], MysqlError] {
+fn mysql_text_view(mut bytes: Bytes) -> Result[Option[String], MysqlError] {
     let first = bytes.at(0) ?? { return Ok(Some("")) }
     let handle = bytes.runtime_handle()
     if unsafe { keel_bytes_valid_text(handle) } == 0 { return Ok(None) }
     let length = bytes.len()
     bytes.push_byte(0) catch { return Err(mysql_memory()) }
     bytes.set_len(length)
-    let text = unsafe { strchr(bytes.as_mut_ptr(), first as i32) }
+    let text = unsafe { strchr(bytes.as_mut_ptr(), builtin.to[i32](first)) }
     return Ok(Some(text))
 }
 
 const MYSQL_STORAGE_PREFIX: i64 = 16
 
-fn mysql_storage_data(bytes: ByteBuffer) -> i64 {
+fn mysql_storage_data(bytes: MysqlBuf) -> i64 {
     let data = bytes.as_mut_ptr()
     return byte_address(unsafe { strchr(data, 0) }) + MYSQL_STORAGE_PREFIX
 }
 
 struct MysqlList[T] {
-    bytes: ByteBuffer,
+    bytes: MysqlBuf,
 }
 
 impl[T] MysqlList[T] {
     fn create(capacity: i64) -> Result[MysqlList[T], MysqlError] {
-        let bytes = try mysql_bytes(MYSQL_STORAGE_PREFIX + capacity * sizeof[T]())
+        let bytes = try MysqlBuf.create(MYSQL_STORAGE_PREFIX + capacity * sizeof[T]())
         // This cannot grow: the allocation above includes the prefix.
         bytes.push_byte(0) catch {
             bytes.destroy()
@@ -197,7 +342,7 @@ impl[T] MysqlList[T] {
 
     fn push(self, value: T) -> Result[void, MysqlError] {
         let stride = sizeof[T]()
-        self.bytes.reserve(stride) catch { return Err(mysql_memory()) }
+        try self.bytes.try_reserve(stride)
         let index = self.len()
         unsafe { ptr_store[T](mysql_storage_data(self.bytes), index, value) }
         self.bytes.set_len(MYSQL_STORAGE_PREFIX + (index + 1) * stride)
@@ -208,16 +353,15 @@ impl[T] MysqlList[T] {
 }
 
 struct MysqlValue {
-    bytes: ByteBuffer,
+    bytes: MysqlBuf,
     text: Option[String],
 }
 
-fn mysql_value(bytes: ByteBuffer) -> Result[MysqlValue, MysqlError] {
-    let text = mysql_text_view(bytes) catch error {
-        bytes.destroy()
-        return Err(error)
-    }
-    return Ok(MysqlValue { bytes: bytes, text: text })
+fn mysql_value(move bytes: Bytes) -> Result[MysqlValue, MysqlError] {
+    let mut owned = move bytes
+    let text = try mysql_text_view(mut owned)
+    let buf = try MysqlBuf.from_bytes(move owned)
+    return Ok(MysqlValue { bytes: buf, text: text })
 }
 
 struct MysqlColumn {
@@ -269,11 +413,12 @@ impl MysqlRows {
         return self.cells.get(row * self.col_count() + col) ?? None
     }
 
-    // Borrows a cell until its containing result set is destroyed.
+    // Returns an owned copy of a cell's bytes.
     @io
-    pub fn get_bytes(self, row: i64, col: i64) -> Option[ByteBuffer] {
+    pub fn get_bytes(self, row: i64, col: i64) -> Option[Bytes] {
         let value = self.cell(row, col) ?? { return None }
-        return Some(value.bytes)
+        let copy = value.bytes.copy_bytes() catch { return None }
+        return Some(copy)
     }
 
     @io
@@ -285,7 +430,10 @@ impl MysqlRows {
     @io
     pub fn is_null(self, row: i64, col: i64) -> bool {
         if row < 0 || row >= self.count || col < 0 || col >= self.col_count() { return false }
-        return self.cell(row, col) == None
+        return match self.cell(row, col) {
+            None => true,
+            Some(_) => false,
+        }
     }
 
     @io

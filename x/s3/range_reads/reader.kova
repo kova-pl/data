@@ -7,7 +7,7 @@ import errors
 import types
 import wire
 
-import std.bytes.{ByteBuffer}
+import std.bytes.{Bytes}
 import std.fmt.{fmt_i64}
 
 import x.s3.{S3Client, stream_client_tls}
@@ -23,7 +23,8 @@ pub struct RangeReader {
     window_end: i64,
     config: RangeReaderConfig,
     cancel: Option[CancelToken],
-    current: Option[ByteBuffer],
+    has_current: bool,
+    current: Bytes,
     current_pos: i64,
     position: i64,
     state: RangeState,
@@ -104,7 +105,8 @@ fn range_reader(client: S3Client, bucket: String, key: String, object_size: i64,
         window_end: end,
         config: effective,
         cancel: cancel,
-        current: None,
+        has_current: false,
+        current: Bytes.new(),
         current_pos: 0,
         position: start,
         state: if canceled { RangeState.Canceled } else if done { RangeState.Completed } else { RangeState.Open },
@@ -210,24 +212,28 @@ fn range_open_suffix(client: S3Client, bucket: String, key: String, suffix_len: 
 }
 
 impl RangeReader {
+    @io
     pub fn create(client: S3Client, bucket: String, key: String,
         config: RangeReaderConfig,
     ) -> Result[RangeReader, RangeError] {
         return range_open_head(client, bucket, key, config, None)
     }
 
+    @io
     pub fn create_with_cancel(client: S3Client, bucket: String, key: String,
         config: RangeReaderConfig, cancel: CancelToken,
     ) -> Result[RangeReader, RangeError] {
         return range_open_head(client, bucket, key, config, Some(cancel))
     }
 
+    @io
     pub fn create_suffix(client: S3Client, bucket: String, key: String, suffix_len: i64,
         config: RangeReaderConfig,
     ) -> Result[RangeReader, RangeError] {
         return range_open_suffix(client, bucket, key, suffix_len, config, None)
     }
 
+    @io
     pub fn create_suffix_with_cancel(client: S3Client, bucket: String, key: String,
         suffix_len: i64, config: RangeReaderConfig, cancel: CancelToken,
     ) -> Result[RangeReader, RangeError] {
@@ -235,6 +241,7 @@ impl RangeReader {
     }
 
     // Skips the HEAD when the caller already has pinned object metadata.
+    @io
     pub fn open_known(client: S3Client, bucket: String, key: String, object_size: i64,
         etag: String, config: RangeReaderConfig, cancel: Option[CancelToken],
     ) -> Result[RangeReader, RangeError] {
@@ -257,6 +264,7 @@ impl RangeReader {
         return Ok(range_reader(client, bucket, key, object_size, etag, config, cancel))
     }
 
+    @io
     pub fn resume(client: S3Client, bucket: String, key: String, object_size: i64,
         etag: String, offset: i64, config: RangeReaderConfig,
     ) -> Result[RangeReader, RangeError] {
@@ -269,6 +277,7 @@ impl RangeReader {
         return RangeReader.open_known(client, bucket, key, object_size, etag, adjusted, None)
     }
 
+    @io
     pub fn resume_with_cancel(client: S3Client, bucket: String, key: String,
         object_size: i64, etag: String, offset: i64, config: RangeReaderConfig,
         cancel: CancelToken,
@@ -312,17 +321,17 @@ impl RangeReader {
         if unread > 0 {
             self.position -= unread
         }
-        if self.current != None {
+        if self.has_current {
             self.released_buffers += 1
         }
-        if let Some(data) = self.current { data.destroy() }
-        self.current = None
+        self.current = Bytes.new()
+        self.has_current = false
         self.current_pos = 0
     }
 
     fn buffered(self) -> i64 {
-        if let Some(data) = self.current {
-            return data.len() - self.current_pos
+        if self.has_current {
+            return self.current.len() - self.current_pos
         }
         return 0
     }
@@ -362,33 +371,26 @@ impl RangeReader {
         return if remaining < self.config.chunk_size { remaining } else { self.config.chunk_size }
     }
 
-    // The caller owns each returned chunk and must destroy it.
+    // The caller owns each returned chunk.
+    @io
     pub fn read_chunk(mut self) -> Result[Option[RangeChunk], RangeError] {
         try self.check_open()
-        if self.current != None {
-            let buffered = match self.current {
-                Some(data) => data,
-                None => { return Ok(None) },
-            }
+        if self.has_current {
             let position = self.current_pos
-            let start = self.position - buffered.len() + position
-            let chunk = if position == 0 {
-                buffered
-            } else {
-                buffered.slice_owned(position, buffered.len()) catch e {
-                    return Err(RangeError.Bytes(e))
-                }
+            let start = self.position - self.current.len() + position
+            let chunk = self.current.slice_copy(position, self.current.len()) catch e {
+                return Err(RangeError.Bytes(e))
             }
-            self.current = None
+            self.current = Bytes.new()
+            self.has_current = false
             self.current_pos = 0
             if position != 0 {
-                buffered.destroy()
                 self.released_buffers += 1
             }
             let index = self.chunks_read
             self.chunks_read += 1
             self.maybe_complete()
-            return Ok(Some(RangeChunk { data: chunk, offset: start, index: index }))
+            return Ok(Some(RangeChunk { data: move chunk, offset: start, index: index }))
         }
         if self.position >= self.window_end {
             self.finish_eof()
@@ -396,52 +398,49 @@ impl RangeReader {
         }
         let count = self.next_count()
         let chunk = try self.fetch_chunk(count)
+        let chunk_len = chunk.len()
         let index = self.chunks_read
         self.chunks_read += 1
         self.maybe_complete()
         return Ok(Some(RangeChunk {
-            data: chunk,
-            offset: self.position - chunk.len(),
+            data: move chunk,
+            offset: self.position - chunk_len,
             index: index,
         }))
     }
 
-    pub fn read_into(mut self, dst: ByteBuffer, max_bytes: i64) -> Result[i64, RangeError] {
+    @io
+    pub fn read_into(mut self, mut dst: Bytes, max_bytes: i64) -> Result[i64, RangeError] {
         if max_bytes < 0 {
             return Err(RangeError.Invalid("read size must be nonnegative"))
         }
         if max_bytes == 0 { return Ok(0) }
         try self.check_open()
-        if self.current == None {
+        if !self.has_current {
             if self.position >= self.window_end {
                 self.finish_eof()
                 return Ok(0)
             }
             let count = self.next_count()
             let chunk = try self.fetch_chunk(count)
-            self.current = Some(chunk)
+            self.current = move chunk
+            self.has_current = true
             self.current_pos = 0
         }
-        let source = match self.current {
-            Some(data) => data,
-            None => { return Ok(0) },
-        }
-        let available = source.len() - self.current_pos
+        let available = self.current.len() - self.current_pos
         let take = if max_bytes < available { max_bytes } else { available }
-        let part = source.slice(self.current_pos, self.current_pos + take) catch e {
+        dst.append_bytes(self.current.as_slice()[self.current_pos..self.current_pos + take]) catch e {
             return Err(RangeError.Bytes(e))
         }
-        defer part.destroy()
-        dst.append_bytes(part) catch e { return Err(RangeError.Bytes(e)) }
         self.current_pos += take
-        if self.current_pos == source.len() {
+        if self.current_pos == self.current.len() {
             self.release_current()
         }
         self.maybe_complete()
         return Ok(take)
     }
 
-    fn fetch_chunk(mut self, count: i64) -> Result[ByteBuffer, RangeError] {
+    fn fetch_chunk(mut self, count: i64) -> Result[Bytes, RangeError] {
         if count <= 0 {
             self.finish_eof()
             return Err(RangeError.Closed)
@@ -465,8 +464,8 @@ impl RangeReader {
         let result = fetch_range(self.client, request, self.cancel)
         self.active_transfers = 0
         self.transfers_closed += 1
-        let fetched = match result {
-            Ok(value) => value,
+        let fetched = match move result {
+            Ok(move value) => move value,
             Err(error) => {
                 if range_cancel_requested(self.cancel) {
                     self.mark_canceled()
@@ -476,7 +475,6 @@ impl RangeReader {
             },
         }
         if range_cancel_requested(self.cancel) {
-            fetched.destroy()
             self.mark_canceled()
             return Err(RangeError.Canceled)
         }
@@ -485,10 +483,9 @@ impl RangeReader {
         let fetched_end = fetched.end
         let total = fetched.total
         let response_etag = fetched.etag
-        let body = fetched.body
+        let body = move fetched.body
         if status == 206 {
             if start != self.position || fetched_end != end || total != self.object_size {
-                body.destroy()
                 if total != self.object_size {
                     self.mutations += 1
                 }
@@ -498,35 +495,32 @@ impl RangeReader {
         } else if status == 200 {
             if self.position != 0 || count != self.object_size || start != 0 ||
             fetched_end + 1 != self.object_size {
-                body.destroy()
                 self.state = RangeState.Failed
                 return Err(RangeError.Protocol("unexpected full response for a partial reader"))
             }
         } else {
-            body.destroy()
             self.state = RangeState.Failed
             return Err(RangeError.Protocol("unexpected range response status"))
         }
         if response_etag != self.etag {
-            body.destroy()
             self.mutations += 1
             self.state = RangeState.Failed
             return Err(RangeError.Mutation("object ETag changed during range read"))
         }
         if body.len() != count {
             let actual = body.len()
-            body.destroy()
             self.state = RangeState.Failed
             return Err(RangeError.Protocol("range body length mismatch for " + fmt_i64(actual) + " bytes"))
         }
         self.position += count
         self.bytes_read += count
-        if body.len() > self.peak_buffered { self.peak_buffered = body.len() }
+        let body_len = body.len()
+        if body_len > self.peak_buffered { self.peak_buffered = body_len }
         if self.position >= self.window_end { self.eof = true }
-        return Ok(body)
+        return Ok(move body)
     }
 
-    fn fail_fetch(mut self, error: RangeError) -> Result[ByteBuffer, RangeError] {
+    fn fail_fetch(mut self, error: RangeError) -> Result[Bytes, RangeError] {
         self.failed_transfers += 1
         match error {
             RangeError.Canceled => {
@@ -586,7 +580,5 @@ impl RangeReader {
         if self.state == RangeState.Open { self.state = RangeState.Closed }
     }
 
-    pub fn destroy(self) -> void {
-        if let Some(data) = self.current { data.destroy() }
-    }
+    pub fn destroy(move self) -> void {}
 }

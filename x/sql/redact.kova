@@ -2,7 +2,7 @@
 
 package x.sql
 
-import std.bytes.{Bytes, ByteBuffer, BytesErr}
+import std.bytes.{Bytes, BytesErr}
 import std.text.{byte_address, byte_at}
 
 struct SqlRedactInput {
@@ -24,8 +24,8 @@ fn hook_word(ch: i64) -> bool {
 }
 
 fn hook_match(sql: SqlRedactInput, start: i64, end: i64, keyword: String) -> bool {
-    if end - start != keyword.len { return false }
-    for i in 0..keyword.len {
+    if end - start != keyword.len() { return false }
+    for i in 0..keyword.len() {
         let ch = sql.at(start + i)
         if (if ch >= 97 && ch <= 122 { ch - 32 } else { ch }) != byte_at(keyword, i) { return false }
     }
@@ -41,7 +41,7 @@ fn hook_sensitive(sql: SqlRedactInput, start: i64, end: i64) -> bool {
     return false
 }
 
-fn hook_copy(out: ByteBuffer, sql: SqlRedactInput, start: i64, end: i64) -> Result[void, BytesErr] {
+fn hook_copy(mut out: Bytes, sql: SqlRedactInput, start: i64, end: i64) -> Result[void, BytesErr] {
     for i in start..end { try out.push_byte(builtin.truncate[u8](sql.at(i))) }
     return Ok(void)
 }
@@ -148,7 +148,7 @@ fn hook_named_bind_end(sql: SqlRedactInput, mut at: i64) -> i64 {
     return at
 }
 
-fn hook_redact(out: ByteBuffer, sql: SqlRedactInput, numbers: bool) -> Result[void, BytesErr] {
+fn hook_redact(mut out: Bytes, sql: SqlRedactInput, numbers: bool) -> Result[void, BytesErr] {
     let mut at = 0
     let mut sensitive_key = false
     let mut sensitive_value = false
@@ -224,7 +224,7 @@ fn hook_redact(out: ByteBuffer, sql: SqlRedactInput, numbers: bool) -> Result[vo
         }
         if hook_digit(ch) || (ch == 46 && hook_digit(next)) {
             at = hook_number_end(sql, start)
-            if numbers { try out.append_str("?") } else { try hook_copy(out, sql, start, at) }
+            if numbers { try out.append_str("?") } else { try hook_copy(mut out, sql, start, at) }
             continue
         }
         if hook_word(ch) {
@@ -247,21 +247,20 @@ fn hook_redact(out: ByteBuffer, sql: SqlRedactInput, numbers: bool) -> Result[vo
             }
             if (first && hook_match(sql, start, at, "AUTH")) ||
                 (account_ddl && hook_match(sql, start, at, "IDENTIFIED")) {
-                try hook_copy(out, sql, start, at)
+                try hook_copy(mut out, sql, start, at)
                 return out.append_str(" ?")
             }
             sensitive_key = hook_sensitive(sql, start, at)
         }
-        try hook_copy(out, sql, start, at)
+        try hook_copy(mut out, sql, start, at)
     }
     return Ok(void)
 }
 
 // Invalid UTF-8 and allocation failure yield a constant redaction.
 pub fn sql_redact_statement(statement: String, numbers: bool) -> String {
-    let sql = SqlRedactInput { address: byte_address(statement), length: statement.len }
-    let out = Bytes.owned_with_capacity(sql.length) catch { return "?" }
-    defer out.destroy()
-    hook_redact(out, sql, numbers) catch { return "?" }
+    let sql = SqlRedactInput { address: byte_address(statement), length: statement.len() }
+    let mut out = Bytes.try_with_capacity(sql.length) catch { return "?" }
+    hook_redact(mut out, sql, numbers) catch { return "?" }
     return out.to_str() catch { "?" }
 }

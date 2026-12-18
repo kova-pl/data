@@ -11,7 +11,7 @@ import tracker
 import x.nats.tls.{NatsTlsConfig}
 import x.nats.{NatsConfig}
 
-import std.bytes.{BytesErr, ByteBuffer}
+import std.bytes.{BytesErr, Bytes}
 import std.collections.{Vec}
 import std.task.{monotonic_now_ns}
 import std.text.scan.{byte_at, byte_len}
@@ -28,43 +28,49 @@ pub struct JetStreamPublisher {
 }
 
 impl JetStreamPublisher {
+    @io
     pub fn connect(host: String, port: i64,
         config: NatsConfig,
     ) -> Result[JetStreamPublisher, PubAckError] {
         return JetStreamPublisher.connect_with_window(host, port, config, 1024)
     }
 
+    @io
     pub fn connect_with_window(host: String, port: i64, config: NatsConfig,
         max_inflight: i64,
     ) -> Result[JetStreamPublisher, PubAckError] {
         let connection = try JsConnection.connect(host, port, config)
-        return js_publisher(connection, max_inflight)
+        return js_publisher(move connection, max_inflight)
     }
 
+    @io
     pub fn connect_tls(host: String, port: i64, config: NatsConfig,
         tls_config: NatsTlsConfig,
     ) -> Result[JetStreamPublisher, PubAckError] {
         return JetStreamPublisher.connect_tls_with_window(host, port, config, tls_config, 1024)
     }
 
+    @io
     pub fn connect_tls_with_window(host: String, port: i64, config: NatsConfig,
         tls_config: NatsTlsConfig, max_inflight: i64,
     ) -> Result[JetStreamPublisher, PubAckError] {
         let connection = try JsConnection.connect_tls(host, port, config, tls_config)
-        return js_publisher(connection, max_inflight)
+        return js_publisher(move connection, max_inflight)
     }
 
+    @io
     pub fn connect_url(url: String, config: NatsConfig,
         tls: Option[NatsTlsConfig],
     ) -> Result[JetStreamPublisher, PubAckError] {
         return JetStreamPublisher.connect_url_with_window(url, config, tls, 1024)
     }
 
+    @io
     pub fn connect_url_with_window(url: String, config: NatsConfig,
         tls: Option[NatsTlsConfig], max_inflight: i64,
     ) -> Result[JetStreamPublisher, PubAckError] {
         let connection = try JsConnection.connect_url(url, config, tls)
-        return js_publisher(connection, max_inflight)
+        return js_publisher(move connection, max_inflight)
     }
 
     pub fn is_open(self) -> bool {
@@ -76,24 +82,26 @@ impl JetStreamPublisher {
 
     // Reserves one correlation slot and writes the publish. Use wait_for or
     // wait_all to drive broker replies. WindowFull leaves the sequence intact.
-    pub fn publish(mut self, subject: String, payload: ByteBuffer,
+    @io
+    pub fn publish(mut self, subject: String, mut payload: Bytes,
         options: PublishOptions,
     ) -> Result[PublishToken, PubAckError] {
-        return self.publish_until(subject, payload, options, 0)
+        return self.publish_until(subject, mut payload, options, 0)
     }
 
-    fn publish_until(mut self, subject: String, payload: ByteBuffer,
+    @io
+    fn publish_until(mut self, subject: String, mut payload: Bytes,
         options: PublishOptions, deadline_ns: i64,
     ) -> Result[PublishToken, PubAckError] {
         try self.connection.check_write_deadline(deadline_ns)
         if !self.is_open() { return Err(self.js_closed_error()) }
-        try self.connection.validate_publish(subject, payload, options)
+        try self.connection.validate_publish(subject, payload.len(), options)
         try self.tracker.check_capacity()
         let inbox = try self.connection.next_inbox_subject()
         let seq = self.tracker.reserve(inbox, options.expectation()) catch error {
             return Err(error)
         }
-        self.connection.write_publish(subject, inbox, payload, options, deadline_ns) catch error {
+        self.connection.write_publish(subject, inbox, mut payload, options, deadline_ns) catch error {
             if self.connection.can_release_write_reservation() {
                 self.tracker.release(seq, inbox) catch release_error {
                     self.fail(release_error)
@@ -109,16 +117,18 @@ impl JetStreamPublisher {
 
     // deadline_ns is absolute monotonic time in nanoseconds; zero waits
     // without a deadline.
-    pub fn publish_sync(mut self, subject: String, payload: ByteBuffer,
+    @io
+    pub fn publish_sync(mut self, subject: String, mut payload: Bytes,
         options: PublishOptions, deadline_ns: i64,
     ) -> Result[PubAck, PubAckError] {
-        let token = try self.publish_until(subject, payload, options, deadline_ns)
+        let token = try self.publish_until(subject, mut payload, options, deadline_ns)
         return self.wait_for(token, deadline_ns)
     }
 
     // Read one server event. An expired deadline before the next frame leaves
     // every pending correlation in place, so a later wait can resume. A zero
     // deadline reads without a time limit.
+    @io
     pub fn poll(mut self, deadline_ns: i64) -> Result[void, PubAckError] {
         if let Some(error) = self.tracker.failure() { return Err(error) }
         try js_check_deadline(deadline_ns)
@@ -129,8 +139,11 @@ impl JetStreamPublisher {
             self.fail(error)
             return Err(error)
         }
-        defer message.destroy()
-        if js_no_responders(message.headers) {
+        let no_resp = match message.headers {
+            Some(block) => js_no_responders(block.as_slice()),
+            None => false,
+        }
+        if no_resp {
             self.tracker.settle_error(message.subject, PubAckError.NoResponders) catch error {
                 self.fail(error)
                 return Err(error)
@@ -166,6 +179,7 @@ impl JetStreamPublisher {
 
     // deadline_ns is absolute monotonic time in nanoseconds; zero waits
     // without a deadline. The token stays pending across a TimedOut result.
+    @io
     pub fn wait_for(mut self, token: PublishToken,
         deadline_ns: i64,
     ) -> Result[PubAck, PubAckError] {
@@ -188,6 +202,7 @@ impl JetStreamPublisher {
     // and terminal transport failures remain typed in the returned outcomes.
     // An error is returned only while entries are still pending. A zero
     // deadline waits without a time limit.
+    @io
     pub fn wait_all(mut self,
         deadline_ns: i64,
     ) -> Result[Vec[TrackedPubAck], PubAckError] {
@@ -199,6 +214,7 @@ impl JetStreamPublisher {
         return self.tracker.take_all()
     }
 
+    @io
     pub fn close(mut self) -> void {
         if self.closed { return }
         self.closed = true
@@ -206,14 +222,13 @@ impl JetStreamPublisher {
         self.connection.close()
     }
 
+    @io
     pub fn destroy(mut self) -> void {
-        let mut tracker = self.tracker
         if !self.closed {
             self.closed = true
-            tracker.fail(PubAckError.Closed)
+            self.tracker.fail(PubAckError.Closed)
         }
         self.connection.destroy()
-        tracker.destroy()
     }
 
     fn js_closed_error(self) -> PubAckError {
@@ -221,6 +236,7 @@ impl JetStreamPublisher {
         return PubAckError.Closed
     }
 
+    @io
     fn fail(mut self, error: PubAckError) -> void {
         self.tracker.fail(error)
         if !self.closed {
@@ -230,16 +246,17 @@ impl JetStreamPublisher {
     }
 }
 
-fn js_publisher(connection: JsConnection,
+@io
+fn js_publisher(move connection: JsConnection,
     max_inflight: i64,
 ) -> Result[JetStreamPublisher, PubAckError] {
     let tracker = PubAckTracker.create(max_inflight) catch error {
-        let mut failed = connection
+        let mut failed = move connection
         failed.destroy()
         return Err(error)
     }
     return Ok(JetStreamPublisher {
-        connection: connection, tracker: tracker, closed: false,
+        connection: move connection, tracker: move tracker, closed: false,
     })
 }
 
@@ -260,18 +277,14 @@ fn js_outcome(outcome: PubAckOutcome) -> Result[PubAck, PubAckError] {
     }
 }
 
-fn js_no_responders(headers: Option[ByteBuffer]) -> bool {
-    let block = match headers {
-        Some(value) => value,
-        None => { return false },
-    }
+fn js_no_responders(block: []u8) -> bool {
     let status = "NATS/1.0 503"
     let end = byte_len(status)
     if block.len() <= end { return false }
     for i in 0..end {
-        if block.at(i) != Some(byte_at(status, i) as u8) { return false }
+        if block[i] != builtin.truncate[u8](byte_at(status, i)) { return false }
     }
-    let separator = block.at(end) ?? 0
+    let separator = block[end]
     return separator == 32 || separator == 13
 }
 

@@ -6,7 +6,7 @@ import decimal
 import temporal
 import uuid
 
-import std.bytes.{ByteBuffer}
+import std.bytes.{Bytes}
 import std.text.{byte_at, byte_slice}
 
 pub enum ScanErr {
@@ -28,13 +28,18 @@ pub struct Null[T] {
 }
 
 impl[T] Null[T] {
-    pub fn some(value: T) -> Null[T] { return Null[T] { value: Some(value) } }
+    pub fn some(move value: T) -> Null[T] { return Null[T] { value: Some(move value) } }
     pub fn none() -> Null[T] { return Null[T] { value: None } }
-    pub fn from_option(value: Option[T]) -> Null[T] { return Null[T] { value: value } }
-    pub fn is_null(self) -> bool { return self.value == None }
+    pub fn from_option(move value: Option[T]) -> Null[T] { return Null[T] { value: move value } }
+    pub fn is_null(self) -> bool { return match self.value { None => true, Some(_) => false } }
     pub fn valid(self) -> bool { return !self.is_null() }
-    pub fn value(self) -> Option[T] { return self.value }
-    pub fn unwrap_or(self, default: T) -> T { return self.value ?? default }
+    pub fn value(move self) -> Option[T] { return move self.value }
+    pub fn unwrap_or(move self, move default: T) -> T {
+        return match move self.value {
+            Some(move v) => move v,
+            None => move default,
+        }
+    }
 }
 
 // Text and bytes can borrow the underlying driver result, which must outlive
@@ -45,21 +50,21 @@ pub enum SqlValue {
     Int(i64),
     Float(f64),
     Text(String),
-    Bytes(ByteBuffer),
+    Bytes(Bytes),
     Decimal(Decimal),
     Date(Date),
     Time(Time),
-    Timestamp(Timestamp),
+    Timestamp(SqlTimestamp),
     Uuid(Uuid),
 }
 
 pub trait SqlScanner {
-    fn scan_value(value: SqlValue) -> Result[Self, ScanErr]
+    fn scan_value(move value: SqlValue) -> Result[Self, ScanErr]
 }
 
 impl SqlScanner for i64 {
-    pub fn scan_value(value: SqlValue) -> Result[i64, ScanErr] {
-        return match value {
+    pub fn scan_value(move value: SqlValue) -> Result[i64, ScanErr] {
+        return match move value {
             SqlValue.Int(number) => Ok(number),
             SqlValue.Null => Err(ScanErr.NullValue),
             _ => Err(ScanErr.TypeMismatch),
@@ -68,8 +73,8 @@ impl SqlScanner for i64 {
 }
 
 impl SqlScanner for f64 {
-    pub fn scan_value(value: SqlValue) -> Result[f64, ScanErr] {
-        return match value {
+    pub fn scan_value(move value: SqlValue) -> Result[f64, ScanErr] {
+        return match move value {
             SqlValue.Float(number) => Ok(number),
             SqlValue.Null => Err(ScanErr.NullValue),
             _ => Err(ScanErr.TypeMismatch),
@@ -78,8 +83,8 @@ impl SqlScanner for f64 {
 }
 
 impl SqlScanner for bool {
-    pub fn scan_value(value: SqlValue) -> Result[bool, ScanErr] {
-        return match value {
+    pub fn scan_value(move value: SqlValue) -> Result[bool, ScanErr] {
+        return match move value {
             SqlValue.Bool(flag) => Ok(flag),
             SqlValue.Int(number) => {
                 if number == 0 || number == 1 { Ok(number == 1) } else { Err(ScanErr.TypeMismatch) }
@@ -91,8 +96,8 @@ impl SqlScanner for bool {
 }
 
 impl SqlScanner for String {
-    pub fn scan_value(value: SqlValue) -> Result[String, ScanErr] {
-        return match value {
+    pub fn scan_value(move value: SqlValue) -> Result[String, ScanErr] {
+        return match move value {
             SqlValue.Text(text) => Ok(text),
             SqlValue.Null => Err(ScanErr.NullValue),
             _ => Err(ScanErr.TypeMismatch),
@@ -100,10 +105,10 @@ impl SqlScanner for String {
     }
 }
 
-impl SqlScanner for ByteBuffer {
-    pub fn scan_value(value: SqlValue) -> Result[ByteBuffer, ScanErr] {
-        return match value {
-            SqlValue.Bytes(bytes) => Ok(bytes),
+impl SqlScanner for Bytes {
+    pub fn scan_value(move value: SqlValue) -> Result[Bytes, ScanErr] {
+        return match move value {
+            SqlValue.Bytes(move bytes) => Ok(move bytes),
             SqlValue.Null => Err(ScanErr.NullValue),
             _ => Err(ScanErr.TypeMismatch),
         }
@@ -111,8 +116,8 @@ impl SqlScanner for ByteBuffer {
 }
 
 impl SqlScanner for Decimal {
-    pub fn scan_value(value: SqlValue) -> Result[Decimal, ScanErr] {
-        return match value {
+    pub fn scan_value(move value: SqlValue) -> Result[Decimal, ScanErr] {
+        return match move value {
             SqlValue.Decimal(number) => Ok(number),
             SqlValue.Int(number) => Ok(Decimal.from_i64(number)),
             SqlValue.Text(text) => {
@@ -126,8 +131,8 @@ impl SqlScanner for Decimal {
 }
 
 impl SqlScanner for Date {
-    pub fn scan_value(value: SqlValue) -> Result[Date, ScanErr] {
-        return match value {
+    pub fn scan_value(move value: SqlValue) -> Result[Date, ScanErr] {
+        return match move value {
             SqlValue.Date(date) => Ok(date),
             SqlValue.Text(text) => {
                 let date = Date.parse(text) catch error { return Err(ScanErr.Temporal(error)) }
@@ -140,8 +145,8 @@ impl SqlScanner for Date {
 }
 
 impl SqlScanner for Time {
-    pub fn scan_value(value: SqlValue) -> Result[Time, ScanErr] {
-        return match value {
+    pub fn scan_value(move value: SqlValue) -> Result[Time, ScanErr] {
+        return match move value {
             SqlValue.Time(time) => Ok(time),
             SqlValue.Text(text) => {
                 let time = Time.parse(text) catch error { return Err(ScanErr.Temporal(error)) }
@@ -153,37 +158,37 @@ impl SqlScanner for Time {
     }
 }
 
-fn sql_timestamp_text(text: String) -> Result[Timestamp, TemporalErr] {
+fn sql_timestamp_text(text: String) -> Result[SqlTimestamp, TemporalErr] {
     // SQL engines commonly send civil datetimes with a space and no offset.
     // Interpret zone-less datetimes as UTC for deterministic scans.
-    if text.len < 19 { return Err(TemporalErr.InvalidSyntax) }
+    if text.len() < 19 { return Err(TemporalErr.InvalidSyntax) }
     let mut split = 0
-    while split < text.len {
+    while split < text.len() {
         let ch = byte_at(text, split)
         if ch == 32 || ch == 84 || ch == 116 { break }
         split += 1
     }
-    if split > text.len - 9 { return Err(TemporalErr.InvalidSyntax) }
+    if split > text.len() - 9 { return Err(TemporalErr.InvalidSyntax) }
     let mut zone = split + 9
-    while zone < text.len {
+    while zone < text.len() {
         let ch = byte_at(text, zone)
         if ch == 43 || ch == 45 || ch == 90 || ch == 122 { break }
         zone += 1
     }
-    if zone == text.len {
+    if zone == text.len() {
         let date = try Date.parse(byte_slice(text, 0, split))
-        let time = try Time.parse(byte_slice(text, split + 1, text.len))
-        return Timestamp.from_date_time(date, time, Some(0))
+        let time = try Time.parse(byte_slice(text, split + 1, text.len()))
+        return SqlTimestamp.from_date_time(date, time, Some(0))
     }
     let rfc = if byte_at(text, split) == 32 {
-        byte_slice(text, 0, split) + "T" + byte_slice(text, split + 1, text.len)
+        byte_slice(text, 0, split) + "T" + byte_slice(text, split + 1, text.len())
     } else { text }
-    return Timestamp.parse(rfc)
+    return SqlTimestamp.parse(rfc)
 }
 
-impl SqlScanner for Timestamp {
-    pub fn scan_value(value: SqlValue) -> Result[Timestamp, ScanErr] {
-        return match value {
+impl SqlScanner for SqlTimestamp {
+    pub fn scan_value(move value: SqlValue) -> Result[SqlTimestamp, ScanErr] {
+        return match move value {
             SqlValue.Timestamp(timestamp) => Ok(timestamp),
             SqlValue.Text(text) => {
                 let timestamp = sql_timestamp_text(text) catch error { return Err(ScanErr.Temporal(error)) }
@@ -196,11 +201,11 @@ impl SqlScanner for Timestamp {
 }
 
 impl SqlScanner for Uuid {
-    pub fn scan_value(value: SqlValue) -> Result[Uuid, ScanErr] {
-        let parsed = match value {
+    pub fn scan_value(move value: SqlValue) -> Result[Uuid, ScanErr] {
+        let parsed = match move value {
             SqlValue.Uuid(uuid) => { return Ok(uuid) },
             SqlValue.Text(text) => Uuid.parse(text),
-            SqlValue.Bytes(bytes) => Uuid.from_bytes(bytes),
+            SqlValue.Bytes(move bytes) => Uuid.from_bytes(bytes.as_slice()),
             SqlValue.Null => { return Err(ScanErr.NullValue) },
             _ => { return Err(ScanErr.TypeMismatch) },
         }
@@ -210,19 +215,23 @@ impl SqlScanner for Uuid {
 }
 
 impl[T: SqlScanner] SqlScanner for Null[T] {
-    pub fn scan_value(value: SqlValue) -> Result[Null[T], ScanErr] {
-        if let SqlValue.Null = value { return Ok(Null[T].none()) }
-        return Ok(Null[T].some(try T.scan_value(value)))
+    pub fn scan_value(move value: SqlValue) -> Result[Null[T], ScanErr] {
+        return match move value {
+            SqlValue.Null => Ok(Null[T].none()),
+            move other => Ok(Null[T].some(try T.scan_value(move other))),
+        }
     }
 }
 
-pub fn sql_scan_optional[T: SqlScanner](value: SqlValue) -> Result[Option[T], ScanErr] {
-    if let SqlValue.Null = value { return Ok(None) }
-    return Ok(Some(try T.scan_value(value)))
+pub fn sql_scan_optional[T: SqlScanner](move value: SqlValue) -> Result[Option[T], ScanErr] {
+    return match move value {
+        SqlValue.Null => Ok(None),
+        move other => Ok(Some(try T.scan_value(move other))),
+    }
 }
 
-pub fn sql_scan_value[T: SqlScanner](value: SqlValue) -> Result[T, ScanErr] {
-    return T.scan_value(value)
+pub fn sql_scan_value[T: SqlScanner](move value: SqlValue) -> Result[T, ScanErr] {
+    return T.scan_value(move value)
 }
 
 // Indices are zero-based. Column names match exactly, with the first match
@@ -277,7 +286,7 @@ impl[R: SqlRow] SqlRowView[R] {
     @io
     pub fn get_string(self, index: i64) -> Result[String, ScanErr] { return self.scan[String](index) }
     @io
-    pub fn get_bytes(self, index: i64) -> Result[ByteBuffer, ScanErr] { return self.scan[ByteBuffer](index) }
+    pub fn get_bytes(self, index: i64) -> Result[Bytes, ScanErr] { return self.scan[Bytes](index) }
     @io
     pub fn get_decimal(self, index: i64) -> Result[Decimal, ScanErr] { return self.scan[Decimal](index) }
     @io
@@ -285,7 +294,7 @@ impl[R: SqlRow] SqlRowView[R] {
     @io
     pub fn get_time(self, index: i64) -> Result[Time, ScanErr] { return self.scan[Time](index) }
     @io
-    pub fn get_timestamp(self, index: i64) -> Result[Timestamp, ScanErr] { return self.scan[Timestamp](index) }
+    pub fn get_timestamp(self, index: i64) -> Result[SqlTimestamp, ScanErr] { return self.scan[SqlTimestamp](index) }
     @io
     pub fn get_uuid(self, index: i64) -> Result[Uuid, ScanErr] { return self.scan[Uuid](index) }
 
@@ -298,7 +307,7 @@ impl[R: SqlRow] SqlRowView[R] {
     @io
     pub fn get_null_string(self, index: i64) -> Result[Null[String], ScanErr] { return self.scan[Null[String]](index) }
     @io
-    pub fn get_null_bytes(self, index: i64) -> Result[Null[ByteBuffer], ScanErr] { return self.scan[Null[ByteBuffer]](index) }
+    pub fn get_null_bytes(self, index: i64) -> Result[Null[Bytes], ScanErr] { return self.scan[Null[Bytes]](index) }
     @io
     pub fn get_null_decimal(self, index: i64) -> Result[Null[Decimal], ScanErr] { return self.scan[Null[Decimal]](index) }
     @io
@@ -306,7 +315,7 @@ impl[R: SqlRow] SqlRowView[R] {
     @io
     pub fn get_null_time(self, index: i64) -> Result[Null[Time], ScanErr] { return self.scan[Null[Time]](index) }
     @io
-    pub fn get_null_timestamp(self, index: i64) -> Result[Null[Timestamp], ScanErr] { return self.scan[Null[Timestamp]](index) }
+    pub fn get_null_timestamp(self, index: i64) -> Result[Null[SqlTimestamp], ScanErr] { return self.scan[Null[SqlTimestamp]](index) }
     @io
     pub fn get_null_uuid(self, index: i64) -> Result[Null[Uuid], ScanErr] { return self.scan[Null[Uuid]](index) }
 }

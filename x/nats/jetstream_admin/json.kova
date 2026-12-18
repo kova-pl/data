@@ -6,7 +6,7 @@ import std.bytes.{BytesErr}
 import std.collections.{Vec}
 import std.json.{JsonCursor, JsonDecodeErr}
 import std.text.scan.{byte_at, byte_len}
-import std.time.{DateTime}
+import std.time.civil.{Timestamp}
 import x.nats.{NatsError}
 import x.nats.tls.{NatsTlsError}
 
@@ -88,29 +88,29 @@ fn js_subject_valid(subject: String) -> bool {
     return true
 }
 
-fn js_subjects_valid(subjects: Vec[String]) -> bool {
+fn js_subjects_valid(subjects: []String) -> bool {
     if subjects.len() > JS_ARRAY_LIMIT { return false }
     for i in 0..subjects.len() {
-        let subject = subjects.iter_get(i)
+        let subject = subjects[i]
         if !js_subject_valid(subject) { return false }
         for j in 0..i {
-            if subjects.iter_get(j) == subject { return false }
+            if subjects[j] == subject { return false }
         }
     }
     return true
 }
 
 fn js_vec[T]() -> Result[Vec[T], JsError] {
-    return Ok(Vec[T].try_owned_with_capacity(0) ?? { return Err(JsError.OutOfMemory) })
+    return Ok(Vec[T].try_with_capacity(0) catch { return Err(JsError.OutOfMemory) })
 }
 
-fn js_push[T](values: Vec[T], value: T) -> Result[void, JsError] {
+fn js_push[T](mut values: Vec[T], move value: T) -> Result[void, JsError] {
     let count = values.len()
     if count >= JS_ARRAY_LIMIT { return Err(JsError.InvalidResponse("JetStream array exceeds limit")) }
-    if count == values.capacity() && !values.try_reserve(if count == 0 { 8 } else { count * 2 }) {
-        return Err(JsError.OutOfMemory)
+    if count == values.capacity() {
+        values.try_reserve(1) catch { return Err(JsError.OutOfMemory) }
     }
-    values.push(value)
+    values.push(move value)
     return Ok(void)
 }
 
@@ -141,7 +141,7 @@ fn js_string(cursor: JsonCursor, field: String, bound: i64) -> Result[String, Js
 
 fn js_timestamp(cursor: JsonCursor, field: String) -> Result[String, JsError] {
     let value = try js_string(cursor, field, 35)
-    DateTime.parse_rfc3339(value) catch { return Err(JsError.InvalidResponse("invalid " + field)) }
+    let _ = Timestamp.parse_rfc3339(value) catch { return Err(JsError.InvalidResponse("invalid " + field)) }
     return Ok(value)
 }
 
@@ -158,17 +158,16 @@ fn js_array_start(cursor: JsonCursor) -> Result[void, JsError] {
 }
 
 fn js_strings(cursor: JsonCursor, bound: i64) -> Result[Vec[String], JsError] {
-    let values = try js_vec[String]()
-    errdefer values.destroy()
-    try js_read_strings(cursor, bound, values)
-    return Ok(values)
+    let mut values = try js_vec[String]()
+    try js_read_strings(cursor, bound, mut values)
+    return Ok(move values)
 }
 
-fn js_read_strings(cursor: JsonCursor, bound: i64, values: Vec[String]) -> Result[void, JsError] {
+fn js_read_strings(cursor: JsonCursor, bound: i64, mut values: Vec[String]) -> Result[void, JsError] {
     try js_array_start(cursor)
     while try js_array_more(cursor) {
         let value = try js_string(cursor, "array element", bound)
-        try js_push(values, value)
+        try js_push(mut values, value)
     }
     return Ok(void)
 }
@@ -183,9 +182,7 @@ impl JsObject {
         return Ok(JsObject { fields: try js_vec[String]() })
     }
 
-    fn destroy(self) -> void { self.fields.destroy() }
-
-    fn next(self, cursor: JsonCursor) -> Result[Option[String], JsError] {
+    fn next(mut self, cursor: JsonCursor) -> Result[Option[String], JsError] {
         let found = cursor.next_object_field() catch error { return Err(JsError.Json(error)) }
         let key = found ?? { return Ok(None) }
         if byte_len(key) > 255 || self.fields.len() >= 256 {
@@ -194,14 +191,14 @@ impl JsObject {
         for i in 0..self.fields.len() {
             if self.fields.iter_get(i) == key { return Err(JsError.InvalidResponse("duplicate field " + key)) }
         }
-        try js_push(self.fields, key)
+        let copy_key = key
+        try js_push(mut self.fields, copy_key)
         return Ok(Some(key))
     }
 }
 
 fn js_read_error(cursor: JsonCursor) -> Result[JsApiError, JsError] {
-    let object = try JsObject.read(cursor)
-    defer object.destroy()
+    let mut object = try JsObject.read(cursor)
     let mut code = 0
     let mut err_code = 0
     let mut description: Option[String] = None
@@ -222,8 +219,7 @@ fn js_read_error(cursor: JsonCursor) -> Result[JsApiError, JsError] {
 // missing success fields and is independent of the order of JSON keys.
 pub fn parse_js_api_error(source: String) -> Result[Option[JsApiError], JsError] {
     let cursor = try js_json(source)
-    let object = try JsObject.read(cursor)
-    defer object.destroy()
+    let mut object = try JsObject.read(cursor)
     let mut api_error: Option[JsApiError] = None
     while let Some(key) = try object.next(cursor) {
         if key == "error" && !cursor.is_null() {

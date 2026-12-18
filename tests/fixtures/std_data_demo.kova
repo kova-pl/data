@@ -4,6 +4,7 @@ import std.iter
 import std.json
 import x.sql
 import std.collections.{Vec}
+import std.mem.{ArenaMgr, ArenaRef, ByteSize}
 
 fn require(label: String, passed: bool) -> void {
     if !passed { println("FAIL: " + label) }
@@ -11,13 +12,14 @@ fn require(label: String, passed: bool) -> void {
 }
 
 fn test_iter() -> Result[void, IterErr] {
-    let range = IntRange.create(1, 9)
+    let mut range = IntRange.create(1, 9)
     require("range starts at its inclusive bound", range.next() == Some(1))
-    let chunks = try chunk_sum(take(skip(range.iter(), 1), 3), 2)
+    let base = range.iter()
+    let chunks = try chunk_sum(base.skip(1).take(3), 2)
     let output: []mut i64 = [0, 0, 0, 0, 0, 0, 0]
     require("chunk_sum emits a short final chunk", (try try_collect(chunks, output)) == 2 &&
         output[0] == 7 && output[1] == 5)
-    require("take leaves the next value unread", range.next() == Some(6))
+    require("take leaves the next value unread", (try base.next()) == Some(6))
     require("range ends at its exclusive bound", IntRange.create(9, 9).next() == None)
 
     let merged = kmerge_sorted([
@@ -28,13 +30,13 @@ fn test_iter() -> Result[void, IterErr] {
         output[0] == -3 && output[1] == 1 && output[2] == 2 && output[3] == 2 &&
         output[4] == 2 && output[5] == 3 && output[6] == 4)
     require("empty merge is exhausted", (try kmerge_sorted([]).next()) == None)
-    let skipped = skip(IntRange.create(1, 2).iter(), 5)
+    let skipped = IntRange.create(1, 2).iter().skip(5)
     require("skip stops at exhaustion", (try skipped.next()) == None)
-    let unchanged = skip(IntRange.create(9, 10).iter(), -1)
+    let unchanged = IntRange.create(9, 10).iter().skip(-1)
     require("negative skip leaves the stream intact", (try unchanged.next()) == Some(9))
-    let untaken = IntRange.create(1, 2)
-    let empty = take(untaken.iter(), 0)
-    require("zero take reads no source values", (try empty.next()) == None && untaken.next() == Some(1))
+    let untaken = IntRange.create(1, 2).iter()
+    let empty = untaken.take(0)
+    require("zero take reads no source values", (try empty.next()) == None && (try untaken.next()) == Some(1))
 
     let fallible = IntIter.from_results([Ok(10), Err(IterErr.InvalidChunkSize), Ok(30)])
     require("try_collect stops on the first source error", match try_collect(fallible, output) {
@@ -150,40 +152,51 @@ struct TestDbAudit {
 }
 
 struct TestDbDriver {
-    audit: Vec[TestDbAudit],
-    in_tx: Vec[bool],
-    pending: Vec[i64],
+    audit_ptr: *mut TestDbAudit,
+    in_tx_ptr: *mut [6]bool,
+    pending_ptr: *mut [6]i64,
 }
 
 impl DbDriver for TestDbDriver {
     fn connect(self) -> Result[i64, DbErr] {
-        let mut audit = self.audit[0]
+        let mut audit = unsafe { *self.audit_ptr }
         if audit.fault == TestDbFault.Connect { return Err(DbErr.DriverError) }
         let handle = audit.opened
         audit.opened += 1
-        let _ = self.audit.set(0, audit)
+        unsafe { *self.audit_ptr = audit }
         return Ok(handle)
     }
 
     fn disconnect(self, connection: i64) -> void {
-        let mut audit = self.audit[0]
+        let mut audit = unsafe { *self.audit_ptr }
         audit.disconnected += 1
-        let _ = self.audit.set(0, audit)
-        let _ = self.pending.set(connection, 0)
-        let _ = self.in_tx.set(connection, false)
+        let mut pending = unsafe { *self.pending_ptr }
+        let mut in_tx = unsafe { *self.in_tx_ptr }
+        pending[connection] = 0
+        in_tx[connection] = false
+        unsafe {
+            *self.audit_ptr = audit
+            *self.pending_ptr = pending
+            *self.in_tx_ptr = in_tx
+        }
     }
 
     fn begin(self, connection: i64) -> Result[void, DbErr] {
-        if self.audit[0].fault == TestDbFault.Begin { return Err(DbErr.DriverError) }
-        require("driver begins only on an idle connection", !self.in_tx[connection] && self.pending[connection] == 0)
-        let _ = self.in_tx.set(connection, true)
+        let audit = unsafe { *self.audit_ptr }
+        if audit.fault == TestDbFault.Begin { return Err(DbErr.DriverError) }
+        let mut in_tx = unsafe { *self.in_tx_ptr }
+        let pending = unsafe { *self.pending_ptr }
+        require("driver begins only on an idle connection", !in_tx[connection] && pending[connection] == 0)
+        in_tx[connection] = true
+        unsafe { *self.in_tx_ptr = in_tx }
         return Ok(void)
     }
 
     fn exec(self, connection: i64, query: SqlQuery) -> Result[i64, DbErr] {
-        if self.audit[0].fault == TestDbFault.Execute { return Err(DbErr.ConnectionLost) }
+        let mut audit = unsafe { *self.audit_ptr }
+        if audit.fault == TestDbFault.Execute { return Err(DbErr.ConnectionLost) }
         require("driver gets placeholders and parameter slots", query.sql == "INSERT INTO orders VALUES ($1, $2)" &&
-            query.params.len == 2)
+            query.params.len() == 2)
         require("unescaped SQL metacharacters are bound as data", match query.params[0] {
             SqlParam.Text(value) => value == "O'Reilly; DROP TABLE orders; --",
             _ => false,
@@ -192,48 +205,63 @@ impl DbDriver for TestDbDriver {
             SqlParam.Signed(value) => value == 7,
             _ => false,
         })
-        if self.in_tx[connection] {
-            let _ = self.pending.set(connection, self.pending[connection] + 1)
+        let in_tx = unsafe { *self.in_tx_ptr }
+        if in_tx[connection] {
+            let mut pending = unsafe { *self.pending_ptr }
+            pending[connection] += 1
+            unsafe { *self.pending_ptr = pending }
         } else {
-            let mut audit = self.audit[0]
             audit.changed_rows += 1
-            let _ = self.audit.set(0, audit)
+            unsafe { *self.audit_ptr = audit }
         }
         return Ok(1)
     }
 
     fn commit(self, connection: i64) -> Result[void, DbErr] {
-        let mut audit = self.audit[0]
+        let mut audit = unsafe { *self.audit_ptr }
         if audit.fault == TestDbFault.Commit { return Err(DbErr.DriverError) }
+        let mut pending = unsafe { *self.pending_ptr }
+        let mut in_tx = unsafe { *self.in_tx_ptr }
         audit.committed += 1
-        audit.changed_rows += self.pending[connection]
-        let _ = self.audit.set(0, audit)
-        let _ = self.pending.set(connection, 0)
-        let _ = self.in_tx.set(connection, false)
+        audit.changed_rows += pending[connection]
+        pending[connection] = 0
+        in_tx[connection] = false
+        unsafe {
+            *self.audit_ptr = audit
+            *self.pending_ptr = pending
+            *self.in_tx_ptr = in_tx
+        }
         return Ok(void)
     }
 
     fn rollback(self, connection: i64) -> Result[void, DbErr] {
-        let mut audit = self.audit[0]
+        let mut audit = unsafe { *self.audit_ptr }
         audit.rollback_attempts += 1
-        let _ = self.audit.set(0, audit)
+        unsafe { *self.audit_ptr = audit }
         if audit.fault == TestDbFault.Rollback { return Err(DbErr.DriverError) }
-        let _ = self.pending.set(connection, 0)
-        let _ = self.in_tx.set(connection, false)
+        let mut pending = unsafe { *self.pending_ptr }
+        let mut in_tx = unsafe { *self.in_tx_ptr }
+        pending[connection] = 0
+        in_tx[connection] = false
+        unsafe {
+            *self.pending_ptr = pending
+            *self.in_tx_ptr = in_tx
+        }
         return Ok(void)
     }
 }
 
-fn set_test_db_fault(audit: Vec[TestDbAudit], fault: TestDbFault) {
-    let mut state = audit[0]
+fn set_test_db_fault(audit_ptr: *mut TestDbAudit, fault: TestDbFault) {
+    let mut state = unsafe { *audit_ptr }
     state.fault = fault
-    let _ = audit.set(0, state)
+    unsafe { *audit_ptr = state }
 }
 
 const ORDER_CUSTOMER: String = "O'Reilly; DROP TABLE orders; --"
 
 fn insert_order(txn: DbTx) -> Result[i64, DbErr] {
-    return txn.exec(sql"INSERT INTO orders VALUES ({ORDER_CUSTOMER}, {7})")
+    let params = [SqlParam.Text(ORDER_CUSTOMER), SqlParam.Signed(7)]
+    return txn.exec(SqlQuery.new("INSERT INTO orders VALUES ($1, $2)", params))
 }
 
 fn implicit_rollback(pool: DbPool) -> Result[void, DbErr] {
@@ -245,14 +273,15 @@ fn implicit_rollback(pool: DbPool) -> Result[void, DbErr] {
 
 fn test_queries() -> Result[void, DbErr] {
     let input = "O'Reilly; DROP TABLE orders; --"
-    let query = sql"SELECT '$9; O''Reilly' WHERE name = {input} AND id = {7}; "
+    let params = [SqlParam.Text(input), SqlParam.Signed(7)]
+    let query = SqlQuery.new("SELECT '$9; O''Reilly' WHERE name = $1 AND id = $2; ", params)
     require("validate two real placeholders and quoted metacharacters", (try sql_validate_query(query)) == 2)
-    let stacked = sql"SELECT 1; SELECT 2"
+    let stacked = SqlQuery.raw("SELECT 1; SELECT 2")
     require("stacked statements rejected", match sql_validate_query(stacked) {
         Err(error) => error == DbErr.InvalidQuery,
         Ok(_) => false,
     })
-    let commented = sql"SELECT 1 -- trailing comment"
+    let commented = SqlQuery.raw("SELECT 1 -- trailing comment")
     require("ambiguous statement text rejected", match sql_validate_query(commented) {
         Err(error) => error == DbErr.InvalidQuery,
         Ok(_) => false,
@@ -272,19 +301,21 @@ fn test_queries() -> Result[void, DbErr] {
 
 fn test_sql() -> Result[void, DbErr] {
     try test_queries()
-    let audit = Vec[TestDbAudit].with_capacity(1)
-    defer audit.destroy()
-    audit.push(TestDbAudit { opened: 0, disconnected: 0, committed: 0, rollback_attempts: 0,
-        changed_rows: 0, fault: TestDbFault.Healthy })
-    let in_tx = Vec[bool].with_capacity(6)
-    defer in_tx.destroy()
-    let pending = Vec[i64].with_capacity(6)
-    defer pending.destroy()
-    for _ in 0..6 {
-        in_tx.push(false)
-        pending.push(0)
+    let arena = ArenaMgr.create(ByteSize.b(1024))
+    defer arena.destroy()
+    let audit_slot = ArenaRef[TestDbAudit].try_alloc(arena) ?? { return Err(DbErr.OutOfMemory) }
+    let in_tx_slot = ArenaRef[[6]bool].try_alloc(arena) ?? { return Err(DbErr.OutOfMemory) }
+    let pending_slot = ArenaRef[[6]i64].try_alloc(arena) ?? { return Err(DbErr.OutOfMemory) }
+    let audit = unsafe { ptr.from_addr[*mut TestDbAudit](audit_slot.address()) }
+    let in_tx = unsafe { ptr.from_addr[*mut [6]bool](in_tx_slot.address()) }
+    let pending = unsafe { ptr.from_addr[*mut [6]i64](pending_slot.address()) }
+    unsafe {
+        *audit = TestDbAudit { opened: 0, disconnected: 0, committed: 0, rollback_attempts: 0,
+            changed_rows: 0, fault: TestDbFault.Healthy }
+        *in_tx = [false; 6]
+        *pending = [0; 6]
     }
-    let driver = TestDbDriver { audit: audit, in_tx: in_tx, pending: pending }
+    let driver = TestDbDriver { audit_ptr: audit, in_tx_ptr: in_tx, pending_ptr: pending }
     require("invalid pool size rejected", match db_pool_open(driver, 0) {
         Err(error) => error == DbErr.InvalidPoolSize,
         Ok(_) => false,
@@ -292,7 +323,7 @@ fn test_sql() -> Result[void, DbErr] {
     let pool = try db_pool_open(driver, 2)
     defer { pool.destroy() catch { require("pool destruction", false) } }
     require("empty pool opens connections on demand", pool.stats().max_connections == 2 &&
-        pool.active() == 0 && pool.idle() == 0 && audit[0].opened == 0)
+        pool.active() == 0 && pool.idle() == 0 && unsafe { (*audit).opened } == 0)
     let first = try pool.acquire()
     let second = try pool.acquire()
     require("pool reaches its connection limit", pool.active() == 2 && pool.idle() == 0)
@@ -310,7 +341,7 @@ fn test_sql() -> Result[void, DbErr] {
     })
     try pool.release(first)
     let reused = try pool.acquire()
-    require("pool reuses released connections", audit[0].opened == 2)
+    require("pool reuses released connections", unsafe { (*audit).opened } == 2)
     require("old lease cannot release a reused connection", match pool.release(first) {
         Err(error) => error == DbErr.InvalidLease,
         Ok(_) => false,
@@ -321,31 +352,32 @@ fn test_sql() -> Result[void, DbErr] {
         Ok(_) => false,
     })
     try other.destroy()
+    let exec_params = [SqlParam.Text(ORDER_CUSTOMER), SqlParam.Signed(7)]
     require("a manually leased connection can execute",
-        (try pool.exec(reused, sql"INSERT INTO orders VALUES ({ORDER_CUSTOMER}, {7})")) == 1)
+        (try pool.exec(reused, SqlQuery.new("INSERT INTO orders VALUES ($1, $2)", exec_params))) == 1)
     try pool.release(reused)
     try pool.release(second)
     require("released leases become idle", pool.active() == 0 && pool.idle() == 2)
 
     let committed = try DbTx.begin(pool)
-    require("transaction command must use the explicit API", match committed.exec(sql"COMMIT") {
+    require("transaction command must use the explicit API", match committed.exec(SqlQuery.raw("COMMIT")) {
         Err(error) => error == DbErr.InvalidQuery,
         Ok(_) => false,
     })
-    require("transaction exec buffers a change", (try insert_order(committed)) == 1 && audit[0].changed_rows == 1)
+    require("transaction exec buffers a change", (try insert_order(committed)) == 1 && unsafe { (*audit).changed_rows } == 1)
     try committed.commit()
     committed.close()
-    require("commit keeps work and releases its lease", audit[0].changed_rows == 2 && audit[0].committed == 1 &&
-        audit[0].rollback_attempts == 0 && pool.active() == 0 && pool.idle() == 2)
+    require("commit keeps work and releases its lease", unsafe { (*audit).changed_rows } == 2 && unsafe { (*audit).committed } == 1 &&
+        unsafe { (*audit).rollback_attempts } == 0 && pool.active() == 0 && pool.idle() == 2)
 
     let rolled_back = try DbTx.begin(pool)
     try insert_order(rolled_back)
     try rolled_back.rollback()
     rolled_back.close()
-    require("explicit rollback runs once", audit[0].rollback_attempts == 1 && audit[0].changed_rows == 2)
+    require("explicit rollback runs once", unsafe { (*audit).rollback_attempts } == 1 && unsafe { (*audit).changed_rows } == 2)
     try implicit_rollback(pool)
     require("deferred close rolls back and releases uncommitted work",
-        audit[0].rollback_attempts == 2 && audit[0].changed_rows == 2 && pool.active() == 0)
+        unsafe { (*audit).rollback_attempts } == 2 && unsafe { (*audit).changed_rows } == 2 && pool.active() == 0)
     require("closed transaction rejects additional work", match insert_order(rolled_back) {
         Err(error) => error == DbErr.TransactionClosed,
         Ok(_) => false,
@@ -357,7 +389,7 @@ fn test_sql() -> Result[void, DbErr] {
     dirty.close()
     dirty.close()
     require("rollback failure discards the connection once",
-        audit[0].rollback_attempts == 3 && audit[0].disconnected == 1 && pool.active() == 0 && pool.idle() == 1)
+        unsafe { (*audit).rollback_attempts } == 3 && unsafe { (*audit).disconnected } == 1 && pool.active() == 0 && pool.idle() == 1)
     set_test_db_fault(audit, TestDbFault.Healthy)
     let disconnected = try DbTx.begin(pool)
     try insert_order(disconnected)
@@ -368,7 +400,7 @@ fn test_sql() -> Result[void, DbErr] {
     })
     disconnected.close()
     require("lost connection is discarded without rollback",
-        audit[0].disconnected == 2 && audit[0].rollback_attempts == 3 && pool.active() == 0 && pool.idle() == 0)
+        unsafe { (*audit).disconnected } == 2 && unsafe { (*audit).rollback_attempts } == 3 && pool.active() == 0 && pool.idle() == 0)
     set_test_db_fault(audit, TestDbFault.Connect)
     require("connection failure preserves pool stats", match pool.acquire() {
         Err(error) => error == DbErr.DriverError && pool.active() == 0 && pool.idle() == 0,
@@ -376,7 +408,7 @@ fn test_sql() -> Result[void, DbErr] {
     })
     set_test_db_fault(audit, TestDbFault.Begin)
     require("begin failure discards the reserved connection", match DbTx.begin(pool) {
-        Err(error) => error == DbErr.DriverError && audit[0].disconnected == 3 && pool.active() == 0,
+        Err(error) => error == DbErr.DriverError && unsafe { (*audit).disconnected } == 3 && pool.active() == 0,
         Ok(_) => false,
     })
     set_test_db_fault(audit, TestDbFault.Healthy)
@@ -384,7 +416,7 @@ fn test_sql() -> Result[void, DbErr] {
     try insert_order(uncertain)
     set_test_db_fault(audit, TestDbFault.Commit)
     require("commit failure discards the connection", match uncertain.commit() {
-        Err(error) => error == DbErr.DriverError && audit[0].disconnected == 4 && pool.active() == 0,
+        Err(error) => error == DbErr.DriverError && unsafe { (*audit).disconnected } == 4 && pool.active() == 0,
         Ok(_) => false,
     })
     set_test_db_fault(audit, TestDbFault.Healthy)
@@ -393,7 +425,7 @@ fn test_sql() -> Result[void, DbErr] {
     try pool.close()
     try pool.close()
     require("closed pool disconnected all physical connections",
-        audit[0].opened == 5 && audit[0].disconnected == 5 && pool.active() == 0 && pool.idle() == 0)
+        unsafe { (*audit).opened } == 5 && unsafe { (*audit).disconnected } == 5 && pool.active() == 0 && pool.idle() == 0)
     require("closed pool does not acquire connections", match pool.acquire() {
         Err(error) => error == DbErr.PoolClosed,
         Ok(_) => false,

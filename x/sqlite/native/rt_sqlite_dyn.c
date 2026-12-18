@@ -74,6 +74,10 @@ STUB1(int32_t, reset, stmt, KEEL_SQLITE_UNAVAILABLE)
 STUB1(int32_t, clear_bindings, stmt, KEEL_SQLITE_UNAVAILABLE)
 STUB1(int32_t, finalize, stmt, KEEL_SQLITE_UNAVAILABLE)
 STUB1(int32_t, column_count, stmt, 0)
+STUB2(int64_t, column_name_len, stmt, col, -1)
+STUB2(int64_t, column_bytes_len, stmt, col, -1)
+SQLITE_WASM_ABI int64_t keel_sqlite_alloc_state(int64_t bytes) { (void)bytes; return 0; }
+SQLITE_WASM_ABI void keel_sqlite_free_state(int64_t address, int64_t bytes) { (void)address; (void)bytes; }
 COLUMN_STUB(name)
 STUB2(int32_t, column_type, stmt, col, 0)
 STUB2(int64_t, column_int64, stmt, col, 0)
@@ -1448,6 +1452,10 @@ static int32_t copy_column(sqlite_db_t* db, const void* data, size_t size, bool 
         return -1;
     }
     int64_t length = (int64_t)size + text;
+    if (length > 0 && !keel_rt_audit_allow_alloc()) {
+        record(db, KEEL_SQLITE_NOMEM, NULL);
+        return -1;
+    }
     if (length > keel_bytes_capacity(buffer) && !keel_bytes_reserve(buffer, length - keel_bytes_len(buffer))) {
         record(db, KEEL_SQLITE_NOMEM, NULL);
         return -1;
@@ -1496,6 +1504,33 @@ static int32_t column_blob_into(sqlite_statement_t* stmt, int64_t col, int64_t b
     return copy_column(stmt->db, data, (size_t)size, false, buffer);
 }
 
+static int64_t column_name_len(sqlite_statement_t* stmt, int64_t col) {
+    if (!column_valid(stmt, col, false)) return -1;
+    const char* name = sqlite.sqlite3_column_name(stmt->native, (int)col);
+    if (name) return (int64_t)strlen(name) + 1;
+    record(stmt->db, KEEL_SQLITE_NOMEM, NULL);
+    return -1;
+}
+
+static int64_t column_bytes_len(sqlite_statement_t* stmt, int64_t col) {
+    if (!column_valid(stmt, col, true)) return -1;
+    int size = sqlite.sqlite3_column_bytes(stmt->native, (int)col);
+    if (size < 0) return -1;
+    return (int64_t)size;
+}
+
+STMT_CALL(int64_t, column_name_len, (int64_t handle, int64_t col), -1,
+          column_name_len(stmt, col))
+STMT_CALL(int64_t, column_bytes_len, (int64_t handle, int64_t col), -1,
+          column_bytes_len(stmt, col))
+int64_t keel_sqlite_alloc_state(int64_t bytes) {
+    if (bytes <= 0) return 0;
+    return (int64_t)(uintptr_t)sqlite_audit_calloc((size_t)bytes);
+}
+void keel_sqlite_free_state(int64_t address, int64_t bytes) {
+    if (!address || bytes <= 0) return;
+    sqlite_audit_free((void*)(uintptr_t)address, (size_t)bytes);
+}
 STMT_CALL(int32_t, column_name_into, (int64_t handle, int64_t col, int64_t buffer), -1,
           column_name_into(stmt, col, buffer))
 STMT_CALL(int32_t, column_text_into, (int64_t handle, int64_t col, int64_t buffer), -1,
@@ -1555,6 +1590,9 @@ static int read_blob(sqlite_db_t* db, sqlite_blob_t* blob, int64_t offset, int64
     }
     if (!blob_range_valid(blob, offset, size)) {
         return record(db, KEEL_SQLITE_RANGE, "SQLite BLOB read out of range");
+    }
+    if (size > 0 && !keel_rt_audit_allow_alloc()) {
+        return record(db, KEEL_SQLITE_NOMEM, NULL);
     }
     if (size > keel_bytes_capacity(buffer) && !keel_bytes_reserve(buffer, size - keel_bytes_len(buffer))) {
         return record(db, KEEL_SQLITE_NOMEM, NULL);

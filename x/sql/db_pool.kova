@@ -3,6 +3,8 @@
 package x.sql
 
 import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.mem.{ArenaMgr, ArenaRef}
 import std.task.{is_canceled}
 
 // Drivers bind query.params through the protocol and discard outstanding
@@ -10,7 +12,7 @@ import std.task.{is_canceled}
 // state unknown. Return Canceled if cancellation interrupted the exchange.
 // Success and ordinary driver errors require a synchronized session. Callbacks
 // can run concurrently on different connections.
-pub trait DbDriver {
+pub trait DbDriver: NoDrop {
     @io
     fn connect(self) -> Result[i64, DbErr]
     @io
@@ -54,11 +56,17 @@ impl ConnManager for DbDriverManager {
     fn close(self, conn: i64) -> void { self.driver.disconnect(conn) }
 }
 
-pub struct DbPool {
-    inner: SqlConnPool[i64, DbErr],
+struct DbPoolExtra {
+    arena: ArenaMgr,
     driver: dyn DbDriver,
     observer: Option[SqlObserver],
     system: String,
+}
+
+pub struct DbPool {
+    inner: SqlConnPool[i64, DbErr],
+    extra_addr: usize,
+    parent_trace: Option[SqlTraceContext],
 }
 
 pub struct DbConn {
@@ -89,10 +97,43 @@ fn open_db_pool[M: ConnManager](driver: dyn DbDriver, manager: M, config: DbPool
     let inner = sql_pool_open[i64, DbErr, M](manager, config) catch error {
         return Err(db_pool_error(error))
     }
-    return Ok(DbPool { inner: inner, driver: driver, observer: config.observer, system: config.driver })
+    let extra_arena = ArenaMgr.try_create(ByteSize.b(1024)) ?? {
+        inner.destroy() catch {}
+        return Err(DbErr.OutOfMemory)
+    }
+    let extra_slot = ArenaRef[DbPoolExtra].try_alloc(extra_arena) ?? {
+        extra_arena.destroy()
+        inner.destroy() catch {}
+        return Err(DbErr.OutOfMemory)
+    }
+    let extra_addr = extra_slot.address()
+    let extra_ptr = unsafe { ptr.from_addr[*mut DbPoolExtra](extra_addr) }
+    unsafe {
+        *extra_ptr = DbPoolExtra {
+            arena: extra_arena,
+            driver: driver,
+            observer: config.observer,
+            system: config.driver,
+        }
+    }
+    return Ok(DbPool { inner: inner, extra_addr: extra_addr, parent_trace: None })
 }
 
 impl DbPool {
+    fn load_extra(self) -> DbPoolExtra {
+        let extra_ptr = unsafe { ptr.from_addr[*mut DbPoolExtra](self.extra_addr) }
+        return unsafe { *extra_ptr }
+    }
+
+    fn effective_observer(self) -> Option[SqlObserver] {
+        let extra = self.load_extra()
+        let observer = extra.observer ?? { return None }
+        if let Some(parent) = self.parent_trace {
+            return Some(observer.with_parent(parent))
+        }
+        return Some(observer)
+    }
+
     // The driver and its backing resources must outlive the pool.
     @io
     pub fn open(driver: dyn DbDriver, config: DbPoolConfig) -> Result[DbPool, DbErr] {
@@ -109,9 +150,7 @@ impl DbPool {
     // Use a request-local pool handle with the same physical pool. Only
     // execution and transaction events from this copy inherit the parent.
     pub fn with_trace_parent(self, parent: SqlTraceContext) -> DbPool {
-        let mut pool = self
-        if let Some(observer) = self.observer { pool.observer = Some(observer.with_parent(parent)) }
-        return pool
+        return DbPool { inner: self.inner, extra_addr: self.extra_addr, parent_trace: Some(parent) }
     }
 
     @io
@@ -156,21 +195,21 @@ impl DbPool {
 
     fn exec_lease(self, lease: Pooled[i64, DbErr], query: SqlQuery, transaction: bool) -> Result[i64, DbErr] {
         let statement = query.sql
-        let param_count = query.params.len
+        let param_count = query.params.len()
         // The caller retains its parameter storage until exec returns. Keep
         // the descriptor local and load it only at the synchronous calls that
         // use it, so no live query view crosses a pool or observer wait.
-        let pending = Bytes.owned_with_capacity(sizeof[SqlQuery]()) catch { return Err(DbErr.OutOfMemory) }
-        defer pending.destroy()
+        let mut pending = Bytes.try_with_capacity(sizeof[SqlQuery]()) catch { return Err(DbErr.OutOfMemory) }
         let storage = unsafe { pending.as_mut_ptr() as *mut SqlQuery }
         unsafe { *storage = query }
-        let observer = self.observer ?? { return self.run_exec(lease, pending, transaction) }
-        let event = observer.start(self.system, "exec", statement, param_count, Some(lease.pool_wait_ns()))
+        let observer = self.effective_observer() ?? { return self.run_exec(lease, mut pending, transaction) }
+        let system = self.load_extra().system
+        let event = observer.start(system, "exec", statement, param_count, Some(lease.pool_wait_ns()))
         return sql_finish_exec[i64, DbErr](
-            observer, event, self.run_exec(lease, pending, transaction), |affected| Some(affected), db_hook_error)
+            observer, event, self.run_exec(lease, mut pending, transaction), |affected| Some(affected), db_hook_error)
     }
 
-    fn run_exec(self, lease: Pooled[i64, DbErr], pending: Bytes, transaction: bool) -> Result[i64, DbErr] {
+    fn run_exec(self, lease: Pooled[i64, DbErr], mut pending: Bytes, transaction: bool) -> Result[i64, DbErr] {
         let state = self.inner.enter() catch error { return Err(db_lease_error(error, transaction)) }
         defer state.leave()
         let slot = state.checkout(lease) catch error { return Err(db_lease_error(error, transaction)) }
@@ -181,11 +220,12 @@ impl DbPool {
             }
         }
         if slot.in_flight_wire { return Err(DbErr.ConnectionLost) }
-        let _count = try sql_validate_query(load_pending_query(pending))
+        let _count = try sql_validate_query(load_pending_query(mut pending))
         if is_canceled() { return Err(DbErr.Canceled) }
 
         state.set_wire(lease.slot_index, true)
-        let affected = self.driver.exec(db_slot_handle(slot), load_pending_query(pending)) catch error {
+        let driver = self.load_extra().driver
+        let affected = driver.exec(db_slot_handle(slot), load_pending_query(mut pending)) catch error {
             broken = error == DbErr.ConnectionLost
             if !broken && error != DbErr.Canceled && !is_canceled() { state.set_wire(lease.slot_index, false) }
             return Err(error)
@@ -195,20 +235,21 @@ impl DbPool {
     }
 
     fn control(self, lease: Pooled[i64, DbErr], connection: i64, action: DbTxAction) -> Result[void, DbErr] {
-        if let Some(observer) = self.observer {
+        if let Some(observer) = self.effective_observer() {
             let sql = match action {
                 DbTxAction.Begin => "BEGIN",
                 DbTxAction.Commit => "COMMIT",
                 DbTxAction.Rollback => "ROLLBACK",
             }
-            let start = observer.start(self.system, "exec", sql, 0, Some(lease.pool_wait_ns()))
+            let system = self.load_extra().system
+            let start = observer.start(system, "exec", sql, 0, Some(lease.pool_wait_ns()))
             return sql_finish_exec_status[DbErr](observer, start, self.control_raw(connection, action), db_hook_error)
         }
         return self.control_raw(connection, action)
     }
 
     fn control_raw(self, connection: i64, action: DbTxAction) -> Result[void, DbErr] {
-        let driver = self.driver
+        let driver = self.load_extra().driver
         return match action {
             DbTxAction.Begin => driver.begin(connection),
             DbTxAction.Commit => driver.commit(connection),
@@ -224,7 +265,10 @@ impl DbPool {
 
     @io
     pub fn destroy(self) -> Result[void, DbErr] {
+        let was_valid = pool_id_unpack(self.inner.identity).is_valid()
+        let extra_arena: Option[ArenaMgr] = if was_valid { Some(self.load_extra().arena) } else { None }
         self.inner.destroy() catch error { return Err(db_pool_error(error)) }
+        if let Some(arena) = extra_arena { arena.destroy() }
         return Ok(void)
     }
 
@@ -232,7 +276,7 @@ impl DbPool {
     pub fn teardown(self) -> Result[void, DbErr] { return self.destroy() }
 }
 
-fn load_pending_query(pending: Bytes) -> SqlQuery {
+fn load_pending_query(mut pending: Bytes) -> SqlQuery {
     let storage = unsafe { pending.as_mut_ptr() as *mut SqlQuery }
     return unsafe { *storage }
 }
@@ -325,8 +369,9 @@ impl DbTx {
     fn finish_control(self, handle: i64, action: DbTxAction) -> Result[void, DbErr] {
         if action == DbTxAction.Rollback {
             let previous = sql_begin_cleanup()
-            defer sql_end_cleanup(previous)
-            return self.pool.control(self.lease, handle, action)
+            let result = self.pool.control(self.lease, handle, action)
+            sql_end_cleanup(previous)
+            return result
         }
         return self.pool.control(self.lease, handle, action)
     }
@@ -388,4 +433,4 @@ fn db_hook_error(error: DbErr) -> SqlHookError {
     return SqlHookError { kind: kind, message: "database execution failed" }
 }
 
-fn _sql_query_cgu_anchor() -> SqlQuery { return sql"SELECT 1" }
+fn _sql_query_cgu_anchor() -> SqlQuery { return SqlQuery.raw("SELECT 1") }

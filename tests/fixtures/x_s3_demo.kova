@@ -3,15 +3,17 @@
 // RC2 resolves the monotonic clock extern from the first imported declaration.
 import std.task.{TaskMgr, monotonic_now_ns}
 import x.s3
-import std.crypto.{sha256_hex, sha256_hex_bytes_buf, hmac_sha256_hex_bytes}
-import std.bytes.{Bytes, ByteBuffer}
+import std.crypto.{sha256_hex, sha256_hex_bytes, hmac_sha256_hex_bytes}
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
 import std.encoding.{ByteString, hex_decode}
 import std.fmt.{fmt_i64}
 import std.net.{TcpStream, NetErr, tcp_listen_loopback}
 import std.sync.{Channel}
 import std.text.{parse_i64, split_once, to_lower, trim_ascii}
 import std.url.{Url}
-import std.time.{UtcDateTime, parse_rfc3339}
+import std.time.{Deadline}
+import std.time.civil.{Timestamp}
 import std.text.scan.{ends_with, starts_with, byte_len, byte_slice, find_byte_offset}
 
 fn require(ok: bool, label: String) -> void {
@@ -28,7 +30,7 @@ fn aws_config() -> S3Config {
 
 fn signing() -> Result[void, S3Error] {
     let client = try S3Client.create(aws_config())
-    let now = parse_rfc3339("2013-05-24T00:00:00Z") catch { return Err(S3Error.Invalid("fixture date")) }
+    let now = Timestamp.parse_rfc3339("2013-05-24T00:00:00Z") catch { return Err(S3Error.Invalid("fixture date")) }
     let fields = [S3Param { name: "Range", value: " \tbytes=0-9  " }]
     let empty = sha256_hex("")
     let signed = try client.sign_request("GET", "examplebucket", "test.txt", [], fields, empty, now)
@@ -57,32 +59,29 @@ fn signing() -> Result[void, S3Error] {
     return Ok(void)
 }
 
-fn own(text: String) -> ByteBuffer {
-    return Bytes.owned_from_str(text) catch { require(false, "fixture allocation"); return own("") }
+fn own(text: String) -> Bytes {
+    return Bytes.from_str(text) catch { require(false, "fixture allocation"); return own("") }
 }
 
-fn add(out: ByteBuffer, ch: u8) -> void {
+fn add(mut out: Bytes, ch: u8) -> void {
     out.push_byte(ch) catch { require(false, "fixture append") }
 }
 
-fn receive(stream: TcpStream, out: ByteBuffer, count: i64) -> Result[void, NetErr] {
+fn receive(stream: TcpStream, mut out: Bytes, count: i64) -> Result[void, NetErr] {
     while out.len() < count {
-        let chunk = try stream.recv_owned_bytes(count - out.len())
-        defer chunk.destroy()
+        let chunk = try stream.recv_bytes(ByteSize.b(builtin.lossy_to[u64](count - out.len())))
         if chunk.is_empty() { return Err(NetErr.IoFailed) }
-        out.append_bytes(chunk) catch { return Err(NetErr.OutOfMemory) }
+        out.append_bytes(chunk.as_slice()) catch { return Err(NetErr.OutOfMemory) }
     }
     return Ok(void)
 }
 
 fn read_head(stream: TcpStream) -> Result[String, NetErr] {
-    let out = own("")
-    defer out.destroy()
+    let mut out = own("")
     let end = own("\r\n\r\n")
-    defer end.destroy()
-    while !out.ends_with(end) {
+    while !out.ends_with(end.as_slice()) {
         if out.len() == 4096 { return Err(NetErr.IoFailed) }
-        try receive(stream, out, out.len() + 1)
+        try receive(stream, mut out, out.len() + 1)
     }
     return Ok(out.to_str() catch { return Err(NetErr.IoFailed) })
 }
@@ -126,11 +125,11 @@ fn field(headers: String, name: String) -> String {
     return ""
 }
 
-fn verify_auth(method: String, path: String, query: String, headers: String, payload: ByteBuffer) -> void {
+fn verify_auth(method: String, path: String, query: String, headers: String, payload: []u8) -> void {
     let host = field(headers, "host")
     let date = field(headers, "x-amz-date")
     require(byte_len(date) == 16 && field(headers, "x-amz-security-token") == "temporary+/=", "live date and session token")
-    let hash = sha256_hex_bytes_buf(payload)
+    let hash = sha256_hex_bytes(ByteString.from_slice(payload))
     require(field(headers, "x-amz-content-sha256") == hash, "live binary payload hash")
     let kind = field(headers, "content-type")
     let names = (if kind == "" { "" } else { "content-type;" }) +
@@ -164,9 +163,8 @@ fn mock_exchange(stream: TcpStream, index: i64) -> Result[void, NetErr] {
     let (target, version) = split_once(rest, " ") ?? { return Err(NetErr.IoFailed) }
     require(version == "HTTP/1.1", "HTTP request version")
     let headers = byte_slice(head, first_end + 2, byte_len(head))
-    let payload = own("")
-    defer payload.destroy()
-    try receive(stream, payload, parse_i64(field(headers, "content-length")) ?? 0)
+    let mut payload = own("")
+    try receive(stream, mut payload, parse_i64(field(headers, "content-length")) ?? 0)
 
     let bucket = "/gateway/bucket"
     let object = bucket + "/dir//a%20%2B%25"
@@ -177,7 +175,7 @@ fn mock_exchange(stream: TcpStream, index: i64) -> Result[void, NetErr] {
         verify_presign(method, url, query)
         return respond(stream, "200 OK", "", "")
     }
-    verify_auth(method, path, query, headers, payload)
+    verify_auth(method, path, query, headers, payload.as_slice())
     if index >= 15 {
         require(method == "GET" && path == object && query == "", "S3 error fixture target")
         if index == 15 {
@@ -199,8 +197,8 @@ fn mock_exchange(stream: TcpStream, index: i64) -> Result[void, NetErr] {
         "partNumber=2&" + id, id, "uploads=", id, id]
     require(method == methods[index] && path == paths[index] && query == queries[index], "unexpected S3 mock request " + fmt_i64(index))
     if index == 0 {
-        require(payload.len() == 3 && payload.at(0) == Some(builtin.truncate[u8](0)) && payload.at(1) == Some(builtin.truncate[u8](255)) &&
-            payload.at(2) == Some(builtin.truncate[u8](10)), "object PUT preserves arbitrary bytes")
+        require(payload.len() == 3 && payload.at(0) == Some(builtin.lossy_to[u8](0)) && payload.at(1) == Some(builtin.lossy_to[u8](255)) &&
+            payload.at(2) == Some(builtin.lossy_to[u8](10)), "object PUT preserves arbitrary bytes")
         require(field(headers, "content-type") == "application/octet-stream", "PUT content type")
         return respond(stream, "200 OK", "ETag: \"object\"\r\n", "")
     }
@@ -210,11 +208,10 @@ fn mock_exchange(stream: TcpStream, index: i64) -> Result[void, NetErr] {
     if index == 2 {
         try send_text(stream, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n" +
             "eTAG: \"object\"\r\nContent-Type: application/octet-stream\r\n\r\n2;ext=yes\r\n")
-        let data = own("")
-        defer data.destroy()
-        add(data, 0)
-        add(data, 255)
-        require((try stream.send_bytes(data)) == 2, "mock binary write")
+        let mut data = own("")
+        add(mut data, 0)
+        add(mut data, 255)
+        require((try stream.send_bytes(mut data)) == 2, "mock binary write")
         return send_text(stream, "\r\n1\r\n\n\r\n0\r\nx-mock: trailer\r\n\r\n")
     }
     if index == 3 {
@@ -233,7 +230,7 @@ fn mock_exchange(stream: TcpStream, index: i64) -> Result[void, NetErr] {
     }
     if index == 7 || index == 8 {
         let number = fmt_i64(index - 6)
-        require(payload.len() == 1 && payload.at(0) == Some(builtin.truncate[u8](index + 42)), "multipart part bytes")
+        require(payload.len() == 1 && payload.at(0) == Some(builtin.lossy_to[u8](index + 42)), "multipart part bytes")
         return respond(stream, "200 OK", "ETag: \"part" + number + "&\"\r\n", "")
     }
     if index == 9 {
@@ -249,7 +246,7 @@ fn mock_exchange(stream: TcpStream, index: i64) -> Result[void, NetErr] {
 fn s3_serve(port: Channel) -> Result[void, NetErr] {
     let mut listener = try tcp_listen_loopback()
     defer listener.close()
-    port.send(listener.port) catch { return Err(NetErr.IoFailed) }
+    port.send(builtin.to[i64](listener.port)) catch { return Err(NetErr.IoFailed) }
     for index in 0..19 {
         let mut stream = try listener.accept()
         defer stream.close()
@@ -258,14 +255,9 @@ fn s3_serve(port: Channel) -> Result[void, NetErr] {
     return Ok(void)
 }
 
-fn keel_vthread_entry(entry: i64, arg: i64) -> void {
-    let port = Channel.from_task_arg(arg) ?? { require(false, "S3 mock channel"); return }
-    s3_serve(port) catch { require(false, "S3 mock I/O") }
-}
-
 fn send_presigned(method: String, raw: String) -> Result[void, S3Error] {
     let url = Url.parse(raw) catch { return Err(S3Error.Invalid("fixture URL")) }
-    let mut stream = TcpStream.connect(url.host, url.port ?? 80) catch e { return Err(S3Error.Network(e)) }
+    let mut stream = TcpStream.connect(url.host, builtin.lossy_to[u16](url.port ?? 80)) catch e { return Err(S3Error.Network(e)) }
     defer stream.close()
     send_text(stream, method + " " + url.request_target() + " HTTP/1.1\r\nHost: " + url.authority() +
         "\r\nContent-Length: 0\r\n\r\n") catch e { return Err(S3Error.Network(e)) }
@@ -279,43 +271,38 @@ fn live(port: i64) -> Result[void, S3Error] {
     config.session_token = Some("temporary+/=")
     let client = try S3Client.create(config)
     let key = "dir//a +%"
-    let data = own("")
-    defer data.destroy()
-    add(data, 0)
-    add(data, 255)
-    add(data, 10)
-    require((try client.put_object("bucket", key, data, "application/octet-stream")) == "\"object\"", "PUT ETag")
+    let mut data = own("")
+    add(mut data, 0)
+    add(mut data, 255)
+    add(mut data, 10)
+    require((try client.put_object("bucket", key, mut data, "application/octet-stream")) == "\"object\"", "PUT ETag")
     let metadata = try client.head_object("bucket", key)
     require(metadata.content_length == 3 && metadata.etag == "\"object\"" && metadata.content_type == "application/octet-stream", "HEAD metadata")
     let object = try client.get_object("bucket", key)
-    defer object.destroy()
-    require(object.status == 200 && object.body.eq(data) && object.etag == metadata.etag && object.content_type == metadata.content_type,
+    require(object.status == 200 && object.body.eq(data.as_slice()) && object.etag == metadata.etag && object.content_type == metadata.content_type,
         "chunked GET body and metadata")
     let first = try client.list_objects_v2("bucket", "dir/", None, 1)
-    defer first.destroy()
-    let entry = first.objects.iter_get(0)
-    require(first.is_truncated && first.next_continuation_token == Some("next+/=") && first.objects.len() == 1 &&
-        entry.key == "dir/a &" && entry.size == 3 && entry.etag == "\"object\"", "first LIST page")
+    {
+        let entry = first.objects.as_slice()[0]
+        require(first.is_truncated && first.next_continuation_token == Some("next+/=") && first.objects.len() == 1 &&
+            entry.key == "dir/a &" && entry.size == 3 && entry.etag == "\"object\"", "first LIST page")
+    }
     let final = try client.list_objects_v2("bucket", "dir/", first.next_continuation_token, 1)
-    defer final.destroy()
     require(!final.is_truncated && final.next_continuation_token == None && final.objects.len() == 1 &&
-        final.objects.iter_get(0).key == "dir/雪&", "second LIST page")
+        final.objects.as_slice()[0].key == "dir/雪&", "second LIST page")
     try client.delete_object("bucket", key)
     let upload = try client.create_multipart_upload("bucket", key, "application/octet-stream")
     require(upload == "upload+&/", "XML-decoded upload ID")
-    let a = own("1")
-    defer a.destroy()
-    let b = own("2")
-    defer b.destroy()
-    let first_part = try client.upload_part("bucket", key, upload, 1, a)
-    let second_part = try client.upload_part("bucket", key, upload, 2, b)
-    let parts = [first_part, second_part]
-    let done = try client.complete_multipart_upload("bucket", key, upload, parts)
+    let mut a = own("1")
+    let mut b = own("2")
+    let first_part = try client.upload_part("bucket", key, upload, 1, mut a)
+    let second_part = try client.upload_part("bucket", key, upload, 2, mut b)
+    let done = try client.complete_multipart_upload("bucket", key, upload, [first_part, second_part])
     require(done.key == key && done.bucket == "bucket" && done.etag == "\"complete\"" &&
         done.location == "http://mock/object", "parsed multipart completion")
     let aborted = try client.create_multipart_upload("bucket", key, "")
     try client.abort_multipart_upload("bucket", key, aborted)
-    match client.complete_multipart_upload("bucket", key, upload, parts) {
+    match client.complete_multipart_upload("bucket", key, upload, [first_part, second_part]) {
         Ok(_) => { require(false, "embedded S3 error accepted") },
         Err(error) => {
             match error {
@@ -326,11 +313,11 @@ fn live(port: i64) -> Result[void, S3Error] {
             }
         },
     }
-    let now = UtcDateTime.from_unix_secs(1369353600)
+    let now = Timestamp.from_secs(1369353600)
     try send_presigned("GET", try client.presign_get("bucket", key, 300, now))
     try send_presigned("PUT", try client.presign_put("bucket", key, 300, now))
     match client.get_object("bucket", key) {
-        Ok(object) => { object.destroy(); require(false, "HTTP 404 returned an object") },
+        Ok(_) => { require(false, "HTTP 404 returned an object") },
         Err(error) => {
             match error {
                 S3Error.Service(status, code, message) => {
@@ -349,7 +336,7 @@ fn live(port: i64) -> Result[void, S3Error] {
 
 fn reject_s3_response(client: S3Client, key: String, expected: String) -> Result[void, S3Error] {
     match client.get_object("bucket", key) {
-        Ok(object) => { object.destroy(); require(false, "invalid S3 response returned an object") },
+        Ok(_) => { require(false, "invalid S3 response returned an object") },
         Err(error) => {
             match error {
                 S3Error.Protocol(message) => { require(message == expected, "unexpected S3 framing error: " + message) },
@@ -366,7 +353,7 @@ fn main() -> i64 {
     defer port.destroy()
     let manager = TaskMgr.isolated(1, 2)
     defer manager.destroy()
-    manager.spawn(1, port.task_arg()) catch { require(false, "start S3 mock") }
+    manager.spawn(move || { s3_serve(port) catch { require(false, "S3 mock I/O") } }) catch { require(false, "start S3 mock") }
     let ready = port.recv() catch { require(false, "receive S3 mock port"); 0 }
     live(ready) catch e {
         match e {
@@ -377,7 +364,7 @@ fn main() -> i64 {
         }
         require(false, "S3 live fixture")
     }
-    require(manager.join(monotonic_now_ns() + 5000000000) && manager.completed() == 1, "join S3 mock")
+    require(manager.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)) && manager.completed() == 1, "join S3 mock")
     println("x.s3 PASS")
     return 0
 }

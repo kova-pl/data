@@ -4,7 +4,7 @@ package x.sqlite
 
 import ffi
 
-import std.bytes.{Bytes, ByteBuffer}
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 
 pub enum SqliteErrorKind {
@@ -88,7 +88,7 @@ pub enum SqliteValue {
     Int(i64),
     Float(f64),
     Text(String),
-    Blob(ByteBuffer),
+    Blob(Bytes),
 }
 
 pub struct SqliteExecResult {
@@ -98,24 +98,26 @@ pub struct SqliteExecResult {
 
 // TEXT and column names own NUL-terminated buffers for the Keel String ABI.
 // BLOB buffers retain their exact byte length, including embedded zeros.
-enum SqliteCell {
-    Null,
-    Int(i64),
-    Float(f64),
-    Text(ByteBuffer),
-    Blob(ByteBuffer),
+// kind: 0=Null, 1=Int, 2=Float, 3=Text, 4=Blob.
+struct SqliteCellSlot {
+    kind: i32,
+    i_val: i64,
+    f_val: f64,
+    handle: i64,
 }
 
 struct SqliteColumns {
-    names: Vec[ByteBuffer],
-    cells: Vec[SqliteCell],
+    names: Vec[Bytes],
+    name_handles: Vec[i64],
+    blobs: Vec[Bytes],
+    cells: Vec[SqliteCellSlot],
 }
 
 // Owns a snapshot independent of its statement, connection, and memory scope.
-// Column names, Text strings, and Blob buffers borrow the snapshot. Destroy the
-// owning SqliteRows once, after the last use of those views.
+// Column names and Text strings borrow the snapshot. Destroy the owning
+// SqliteRows once, after the last use of those views.
 pub struct SqliteRows {
-    columns: Option[SqliteColumns],
+    columns_addr: i64,
     count: i64,
     result: SqliteExecResult,
 }
@@ -123,22 +125,41 @@ pub struct SqliteRows {
 impl SqliteRows {
     fn empty() -> SqliteRows {
         return SqliteRows {
-            columns: None, count: 0,
+            columns_addr: 0, count: 0,
             result: SqliteExecResult { affected_rows: 0, last_insert_rowid: 0 },
         }
     }
 
+    fn alloc_columns(move cols: SqliteColumns) -> Option[SqliteRows] {
+        let addr = unsafe { keel_sqlite_alloc_state(sizeof[SqliteColumns]()) }
+        if addr == 0 { return None }
+        let storage = unsafe { ptr.from_addr[*mut SqliteColumns](builtin.lossy_to[usize](addr)) }
+        unsafe { *storage = move cols }
+        return Some(SqliteRows {
+            columns_addr: addr, count: 0,
+            result: SqliteExecResult { affected_rows: 0, last_insert_rowid: 0 },
+        })
+    }
+
+    fn cols_ptr(self) -> *mut SqliteColumns {
+        return unsafe { ptr.from_addr[*mut SqliteColumns](builtin.lossy_to[usize](self.columns_addr)) }
+    }
+
     pub fn row_count(self) -> i64 { return self.count }
     pub fn col_count(self) -> i64 {
-        let columns = self.columns ?? { return 0 }
-        return columns.names.len()
+        if self.columns_addr == 0 { return 0 }
+        let p = self.cols_ptr()
+        return unsafe { (*p).names.len() }
     }
 
     @io
     pub fn col_name(self, col: i64) -> Option[String] {
-        let columns = self.columns ?? { return None }
-        let name = columns.names.get(col) ?? { return None }
-        return Some(unsafe { keel_sqlite_text_view(name.runtime_handle()) })
+        if self.columns_addr == 0 { return None }
+        let p = self.cols_ptr()
+        let width = unsafe { (*p).name_handles.len() }
+        if col < 0 || col >= width { return None }
+        let handle = unsafe { (*p).name_handles.index_get(col) }
+        return Some(unsafe { keel_sqlite_text_view(handle) })
     }
 
     pub fn affected_rows(self) -> i64 { return self.result.affected_rows }
@@ -148,15 +169,32 @@ impl SqliteRows {
     pub fn get(self, row: i64, col: i64) -> Option[SqliteValue] {
         let width = self.col_count()
         if row < 0 || row >= self.count || col < 0 || col >= width { return None }
-        let columns = self.columns ?? { return None }
-        let cell = columns.cells.get(row * width + col) ?? { return None }
-        return Some(match cell {
-            SqliteCell.Null => SqliteValue.Null,
-            SqliteCell.Int(value) => SqliteValue.Int(value),
-            SqliteCell.Float(value) => SqliteValue.Float(value),
-            SqliteCell.Text(value) => SqliteValue.Text(unsafe { keel_sqlite_text_view(value.runtime_handle()) }),
-            SqliteCell.Blob(value) => SqliteValue.Blob(value),
-        })
+        if self.columns_addr == 0 { return None }
+        let p = self.cols_ptr()
+        let idx = row * width + col
+        let count = unsafe { (*p).cells.len() }
+        if idx < 0 || idx >= count { return None }
+        let cell = unsafe { (*p).cells.index_get(idx) }
+        return match cell.kind {
+            0 => Some(SqliteValue.Null),
+            1 => Some(SqliteValue.Int(cell.i_val)),
+            2 => Some(SqliteValue.Float(cell.f_val)),
+            3 => Some(SqliteValue.Text(unsafe { keel_sqlite_text_view(cell.handle) })),
+            4 => {
+                let len = unsafe { keel_bytes_len(cell.handle) }
+                let cap = if len > 0 { len } else { 1 }
+                let mut copy = Bytes.try_with_capacity(cap) catch { return None }
+                if len > 0 {
+                    let src = unsafe { ptr_load[i64](cell.handle, 0) }
+                    for i in 0..len {
+                        let byte = unsafe { ptr_load[u8](src, i) }
+                        copy.push_byte(byte) catch { return None }
+                    }
+                }
+                Some(SqliteValue.Blob(move copy))
+            },
+            _ => None,
+        }
     }
 
     @io
@@ -180,31 +218,15 @@ impl SqliteRows {
     }
 
     @io
-    pub fn get_bytes(self, row: i64, col: i64) -> Option[ByteBuffer] {
-        return match self.get(row, col) { Some(SqliteValue.Blob(blob)) => Some(blob), _ => None }
+    pub fn get_bytes(self, row: i64, col: i64) -> Option[Bytes] {
+        return match self.get(row, col) { Some(SqliteValue.Blob(move blob)) => Some(move blob), _ => None }
     }
 
+    @io
     pub fn destroy(self) -> void {
-        let columns = self.columns ?? { return }
-        let names = columns.names
-        let cells = columns.cells
-        let mut i = 0
-        while i < names.len() {
-            if let Some(name) = names.get(i) { name.destroy() }
-            i += 1
-        }
-        i = 0
-        while i < cells.len() {
-            if let Some(cell) = cells.get(i) {
-                match cell {
-                    SqliteCell.Text(text) => { text.destroy() },
-                    SqliteCell.Blob(blob) => { blob.destroy() },
-                    _ => {},
-                }
-            }
-            i += 1
-        }
-        names.destroy()
-        cells.destroy()
+        if self.columns_addr == 0 { return }
+        let p = self.cols_ptr()
+        unsafe { builtin.drop_in_place[SqliteColumns](*p) }
+        unsafe { keel_sqlite_free_state(self.columns_addr, sizeof[SqliteColumns]()) }
     }
 }

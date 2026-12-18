@@ -1,6 +1,6 @@
 import x.pg.{PgParam}
 import x.pg.query.{PgBuildError, PgBuiltinType, PgConflictTarget, PgDelete, PgInsert, PgOp, PgQueryBuilder, PgSelect, PgUpdate}
-import std.mem.{ArenaMgr}
+import std.mem.{ArenaMgr, ByteSize}
 
 fn upsert(q: PgQueryBuilder) -> Result[void, PgBuildError] {
     let audit = q.param(PgParam.Text("upsert"))
@@ -21,12 +21,12 @@ fn upsert(q: PgQueryBuilder) -> Result[void, PgBuildError] {
         conflict: Some(action),
         returning: Some(q.list([q.name("id"), q.alias(audit, "action")])),
     })
-    let query = try q.build(q.with_ctes(false, [q.cte("audit", [], q.select(PgSelect { projection: audit }))], statement))
+    let mut query = try q.build(q.with_ctes(false, [q.cte("audit", [], q.select(PgSelect { projection: audit }))], statement))
     assert_eq(query.sql, "WITH \"audit\" AS (SELECT $1) INSERT INTO \"app\".\"jobs\" AS \"j\" (\"id\", \"payload\", \"attempts\") VALUES ($2, $3, DEFAULT), ($4, $5, DEFAULT) ON CONFLICT (\"id\") DO UPDATE SET \"payload\" = \"excluded\".\"payload\", \"attempts\" = $6 WHERE (\"j\".\"attempts\" < $7) RETURNING \"id\", $8 AS \"action\"")
     assert_eq(query.params.len(), 8)
     let numbers = [0, 7, 0, 9, 0, 1, 5, 0]
     for i in 0..8 {
-        match query.params.get(i) {
+        match query.params.remove(0) {
             Some(PgParam.Int(value)) => { assert(numbers[i] != 0); assert_eq(value, numbers[i]) },
             Some(PgParam.Json(value)) => {
                 assert(i == 2 || i == 4)
@@ -47,7 +47,7 @@ fn upsert(q: PgQueryBuilder) -> Result[void, PgBuildError] {
 fn insert_select(q: PgQueryBuilder) -> Result[void, PgBuildError] {
     let ids = q.cast(q.param(PgParam.Text("{7,9}")), q.array_type(q.builtin_type(PgBuiltinType.BigInt)))
     let states = q.cast(q.param(PgParam.Text("{ready,done}")), q.array_type(q.builtin_type(PgBuiltinType.Text)))
-    let query = try q.build(q.insert(PgInsert {
+    let mut query = try q.build(q.insert(PgInsert {
         target: q.name("jobs"),
         columns: Some(q.identifiers(["id", "state"])),
         source: q.select(PgSelect {
@@ -61,7 +61,7 @@ fn insert_select(q: PgQueryBuilder) -> Result[void, PgBuildError] {
     assert_eq(query.params.len(), 2)
     let expected = ["{7,9}", "{ready,done}"]
     for i in 0..2 {
-        match query.params.get(i) {
+        match query.params.remove(0) {
             Some(PgParam.Text(value)) => assert_eq(value, expected[i]),
             _ => assert_msg(false, "expected text-encoded array parameter"),
         }
@@ -82,7 +82,7 @@ fn update_and_delete(q: PgQueryBuilder) -> Result[void, PgBuildError] {
     let matched = q.binary(q.qualified(["j", "id"]), PgOp.Eq, q.qualified(["n", "id"]))
     let selected = q.binary(q.qualified(["n", "region"]), PgOp.Eq, q.param(PgParam.Text("west")))
     let predicate = q.all_of([matched, selected])
-    let update = try q.build(q.update(PgUpdate {
+    let mut update = try q.build(q.update(PgUpdate {
         target: jobs,
         source: Some(names),
         assignments: q.list([q.assign("state", q.param(PgParam.Text("done"))), q.assign("claim", q.param(PgParam.Null))]),
@@ -91,20 +91,20 @@ fn update_and_delete(q: PgQueryBuilder) -> Result[void, PgBuildError] {
     }))
     assert_eq(update.sql, "UPDATE \"jobs\" AS \"j\" SET \"state\" = $1, \"claim\" = $2 FROM \"names\" AS \"n\" WHERE ((\"j\".\"id\" = \"n\".\"id\") AND (\"n\".\"region\" = $3)) RETURNING \"j\".\"id\"")
     assert_eq(update.params.len(), 3)
-    match update.params.get(0) {
+    match update.params.remove(0) {
         Some(PgParam.Text(value)) => assert_eq(value, "done"),
         _ => assert_msg(false, "incorrect UPDATE value"),
     }
-    match update.params.get(1) {
+    match update.params.remove(0) {
         Some(PgParam.Null) => {},
         _ => assert_msg(false, "expected NULL parameter"),
     }
-    match update.params.get(2) {
+    match update.params.remove(0) {
         Some(PgParam.Text(value)) => assert_eq(value, "west"),
         _ => assert_msg(false, "incorrect UPDATE predicate parameter"),
     }
 
-    let delete = try q.build(q.delete(PgDelete {
+    let mut delete = try q.build(q.delete(PgDelete {
         target: jobs,
         source: Some(names),
         predicate: Some(predicate),
@@ -112,7 +112,7 @@ fn update_and_delete(q: PgQueryBuilder) -> Result[void, PgBuildError] {
     }))
     assert_eq(delete.sql, "DELETE FROM \"jobs\" AS \"j\" USING \"names\" AS \"n\" WHERE ((\"j\".\"id\" = \"n\".\"id\") AND (\"n\".\"region\" = $1)) RETURNING \"j\".\"id\"")
     assert_eq(delete.params.len(), 1)
-    match delete.params.get(0) {
+    match delete.params.remove(0) {
         Some(PgParam.Text(value)) => assert_eq(value, "west"),
         _ => assert_msg(false, "incorrect DELETE predicate parameter"),
     }
@@ -127,7 +127,7 @@ fn run(arena: ArenaMgr) -> Result[void, PgBuildError] {
 }
 
 fn main() -> void {
-    let arena = ArenaMgr.create(2 * 1024 * 1024)
+    let arena = ArenaMgr.create(ByteSize.b(2 * 1024 * 1024))
     defer arena.destroy()
     run(arena) catch { assert_msg(false, "DML fixture failed to build") }
 }
