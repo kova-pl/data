@@ -217,7 +217,7 @@ fn sqlite_cell(value: SqliteValue) -> Result[String, Observation] {
     return match value {
         SqliteValue.Null => Ok("{\"kind\":\"null\"}"),
         SqliteValue.Int(value) => Ok(int_value(value)),
-        SqliteValue.Float(value) => Ok(scalar("double", try sqlite_float_text(value))),
+        SqliteValue.Float(value) => Ok(scalar("double", sqlite_float_text(value)?)),
         SqliteValue.Text(value) => Ok(scalar("text", value)),
         SqliteValue.Blob(value) => Ok(scalar("bytes_b64", base64_encode_bytes(ByteString.from_bytes(value)))),
     }
@@ -248,7 +248,7 @@ fn sqlite_rows_value(rows: SqliteRows) -> Result[String, Observation] {
         values.begin_array()
         col = 0
         while col < rows.col_count() {
-            values.elem_raw(try sqlite_cell(rows.get(row, col) ?? SqliteValue.Null))
+            values.elem_raw(sqlite_cell(rows.get(row, col) ?? SqliteValue.Null)?)
             col += 1
         }
         values.end_array()
@@ -280,11 +280,11 @@ fn sqlite_read_params(step: String, params: Vec[SqliteValue]) -> Result[void, Ob
         if !params.try_reserve(params.len() + 1) { return Err(sqlite_oom()) }
         let value = if kind == "null" { SqliteValue.Null }
         else if kind == "int" { SqliteValue.Int(parse_i64(text) ?? { return Err(invalid) }) }
-        else if kind == "float" { SqliteValue.Float(try sqlite_parse_float(text, invalid)) }
+        else if kind == "float" { SqliteValue.Float(sqlite_parse_float(text, invalid)?) }
         else if kind == "text" { SqliteValue.Text(text) }
         else if kind == "bytes_b64" {
             let encoded = replace_all(replace_all(text, "\r", ""), "\n", "")
-            SqliteValue.Blob(try sqlite_decode_blob(encoded, invalid))
+            SqliteValue.Blob(sqlite_decode_blob(encoded, invalid)?)
         } else {
             return Err(invalid)
         }
@@ -299,14 +299,14 @@ fn sqlite_run_prepared(stmt: SqliteStmt, params: Vec[SqliteValue], query: bool) 
         stmt.reset() catch {}
         stmt.clear_bindings() catch {}
     }
-    let count = try stmt.parameter_count()
+    let count = stmt.parameter_count()?
     for index in 0..count {
         let value = params.get(index) ?? {
             // The Go oracle reports missing positional arguments without a SQLite code.
             return Err(SqliteError { kind: SqliteErrorKind.Io, code: 0, extended_code: 0,
                 message: "missing SQLite argument" })
         }
-        try stmt.bind(index + 1, value)
+        stmt.bind(index + 1, value)?
     }
     return stmt.collect(query)
 }
@@ -335,7 +335,7 @@ fn sqlite_prepare_loop(db: SqliteDb, sql: String, params: Vec[SqliteValue],
             let columns = stmt.column_count() catch error { return Err(sqlite_failure(error)) }
             query = columns > 0
         }
-        value = try sqlite_prepared_value(stmt, params, query)
+        value = sqlite_prepared_value(stmt, params, query)?
         i += 1
     }
     return Ok(value)
@@ -352,7 +352,7 @@ fn sqlite_parameterized(session: SqliteSession, op: String, sql: String,
         defer rows.destroy()
         return sqlite_rows_value(rows)
     }
-    try sqlite_read_params(step, params)
+    sqlite_read_params(step, params)?
     if op == "sqlite.prepare_loop" {
         return sqlite_prepare_loop(session.db, sql, params, get_int(step, "iterations") ?? 0, resources)
     }
@@ -377,7 +377,7 @@ fn sqlite_command(db: SqliteDb, op: String, step: String) -> Result[void, Observ
     else if op == "sqlite.begin_immediate" { "BEGIN IMMEDIATE" }
     else if op == "sqlite.commit" { "COMMIT" }
     else if op == "sqlite.rollback" { "ROLLBACK" }
-    else { try sqlite_savepoint_sql(op, step) }
+    else { sqlite_savepoint_sql(op, step)? }
     let _result = db.exec(sql) catch error { return Err(sqlite_failure(error)) }
     return Ok(void)
 }
@@ -435,7 +435,7 @@ fn sqlite_value(session: SqliteSession, op: String, step: String, resources: Res
         op == "sqlite.stmt_exec" || op == "sqlite.stmt_query" {
         return sqlite_parameterized(session, op, sql, step, resources)
     }
-    try sqlite_command(db, op, step)
+    sqlite_command(db, op, step)?
     return Ok(void_value())
 }
 
@@ -455,7 +455,7 @@ fn sqlite_marker(dir: String, name: String) -> Result[String, Observation] {
 }
 
 fn sqlite_wait(session: SqliteSession, name: String) -> Result[void, Observation] {
-    let marker = try sqlite_marker(session.sync_dir, name)
+    let marker = sqlite_marker(session.sync_dir, name)?
     let fs = OsFs.open(session.sync_dir) catch {
         return Err(failed("transport_error", "cannot open SQLite synchronization directory"))
     }
@@ -471,7 +471,7 @@ fn sqlite_wait(session: SqliteSession, name: String) -> Result[void, Observation
 }
 
 fn sqlite_signal(session: SqliteSession, name: String) -> Result[void, Observation] {
-    let marker = try sqlite_marker(session.sync_dir, name)
+    let marker = sqlite_marker(session.sync_dir, name)?
     // Exclusive creation publishes the empty marker atomically.
     let file = unsafe { fopen(session.sync_dir + "/" + marker, "wx") }
     if file == 0 {
@@ -611,7 +611,7 @@ fn sqlite_stream_rows(stmt: SqliteStmt, columns: String, count: i64, limit: i64)
         defer row.destroy()
         json.begin_array()
         for col in 0..count {
-            json.elem_raw(try sqlite_cell(row.get(0, col) ?? SqliteValue.Null))
+            json.elem_raw(sqlite_cell(row.get(0, col) ?? SqliteValue.Null)?)
         }
         json.end_array()
         rows += 1
@@ -639,10 +639,10 @@ fn sqlite_stream_value(db: SqliteDb, step: String, resources: ResourceAudit) -> 
     columns.end_array()
     let names = columns.finish()
     let limit = get_int(step, "reset_after_rows") ?? 0
-    let first = try sqlite_stream_rows(stmt, names, count, limit)
+    let first = sqlite_stream_rows(stmt, names, count, limit)?
     let value = if first.done { first.value } else {
         stmt.reset() catch error { return Err(sqlite_failure(error)) }
-        let replay = try sqlite_stream_rows(stmt, names, count, 0)
+        let replay = sqlite_stream_rows(stmt, names, count, 0)?
         "{\"kind\":\"array\",\"items\":[" + first.value + "," + replay.value + "]}"
     }
     closed = true

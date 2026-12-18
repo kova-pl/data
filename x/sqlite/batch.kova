@@ -38,10 +38,10 @@ impl SqliteStmt {
         if batch_rows < 1 || batch_rows > 65536 {
             return Err(sqlite_error(SqliteErrorKind.Misuse, 21, "SQLite batch size must be 1..65536"))
         }
-        let stmt = try self.require_open()
+        let stmt = self.require_open()?
         let pair = ArrowPair.create() catch error { return Err(sqlite_columnar_error(error)) }
         defer pair.destroy()
-        try self.db.check(unsafe { keel_sqlite_start_batch_scan(stmt, schema.fields.len()) })
+        self.db.check(unsafe { keel_sqlite_start_batch_scan(stmt, schema.fields.len()) })?
         let mut fields = schema.fields.clone()
         self.scan_batch_stream(stmt, mut fields, batch_rows, pair, sink) catch error {
             SqliteCursor { db: self.db, stmt: stmt }.abort_rows()
@@ -53,7 +53,7 @@ impl SqliteStmt {
 
     fn scan_batch_stream(self, stmt: i64, mut fields: Vec[FieldSpec], capacity: i64,
         pair: ArrowPair, sink: SqliteBatchSink) -> Result[void, SqliteError] {
-        while try self.scan_next_batch(stmt, mut fields, capacity, pair, sink) {}
+        while self.scan_next_batch(stmt, mut fields, capacity, pair, sink)? {}
         return self.db.check(unsafe { keel_sqlite_finish_rows(stmt) })
     }
 
@@ -63,16 +63,16 @@ impl SqliteStmt {
         if native == 0 { return Err(self.db.memory()) }
         let mut published = false
         defer { if !published { unsafe { keel_sqlite_batch_destroy(native) } } }
-        try sqlite_batch_configure(native, mut fields)
+        sqlite_batch_configure(native, mut fields)?
         let status = unsafe { keel_sqlite_scan_batch(stmt, native) }
-        let more = try SqliteCursor { db: self.db, stmt: stmt }.step_result(status)
+        let more = SqliteCursor { db: self.db, stmt: stmt }.step_result(status)?
         if unsafe { keel_sqlite_batch_publish(native, pair.schema(), pair.array()) } == 0 {
             return Ok(false)
         }
         published = true
         let batch = import_batch_trusted(pair.schema(), pair.array()) catch error { return Err(sqlite_columnar_error(error)) }
         defer batch.destroy()
-        try sink(batch)
+        sink(batch)?
         return Ok(more)
     }
 
@@ -81,7 +81,7 @@ impl SqliteStmt {
     // Use reset() between executions, as with the other bind methods.
     @io
     pub fn bind_batch_row(self, batch: RecordBatch, row: i64) -> Result[void, SqliteError] {
-        let stmt = try self.require_open()
+        let stmt = self.require_open()?
         let count = unsafe { keel_sqlite_bind_parameter_count(stmt) } as i64
         if count < 0 { return Err(sqlite_closed()) }
         if count != batch.num_columns() || row < 0 || row >= batch.num_rows() {

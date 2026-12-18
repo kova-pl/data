@@ -48,12 +48,12 @@ const PG_NOTIFICATION_LIMIT: i64 = 256
 
 fn pg_notification(mut body: Bytes) -> Result[PgNotification, PgError] {
     if body.len() > 65536 { return Err(pg_limit()) }
-    let pid = try pg_uint_at(mut body, 0, 4)
-    let channel_end = try pg_cstring_end(mut body, 4)
-    let payload_end = try pg_cstring_end(mut body, channel_end + 1)
+    let pid = pg_uint_at(mut body, 0, 4)?
+    let channel_end = pg_cstring_end(mut body, 4)?
+    let payload_end = pg_cstring_end(mut body, channel_end + 1)?
     if channel_end == 4 || payload_end + 1 != body.len() { return Err(pg_protocol("invalid NotificationResponse")) }
-    let channel = try pg_owned_text(mut body, 4, channel_end)
-    let payload = try pg_owned_text(mut body, channel_end + 1, payload_end)
+    let channel = pg_owned_text(mut body, 4, channel_end)?
+    let payload = pg_owned_text(mut body, channel_end + 1, payload_end)?
     let ch_text = channel.text
     let pl_text = payload.text
     return Ok(PgNotification {
@@ -169,11 +169,11 @@ impl PgAuthScratch {
 }
 
 fn pg_session(wire: PgWire) -> Result[PgSlot, PgError] {
-    let settings = try pg_vec[PgSettingSlot](8)
-    let settings_bytes = try pg_vec[Bytes](16)
-    let prepared = try pg_vec[PgPreparedSlot](0)
-    let prepared_bytes = try pg_vec[Bytes](0)
-    let notifications = try pg_vec[PgNotification](0)
+    let settings = pg_vec[PgSettingSlot](8)?
+    let settings_bytes = pg_vec[Bytes](16)?
+    let prepared = pg_vec[PgPreparedSlot](0)?
+    let prepared_bytes = pg_vec[Bytes](0)?
+    let notifications = pg_vec[PgNotification](0)?
     let arena = ArenaMgr.try_create(ByteSize.b(4096)) ?? {
         return Err(pg_memory())
     }
@@ -249,13 +249,13 @@ fn pg_dial(host: String, port: i64) -> Result[TcpStream, PgError] {
 impl PgClient {
     @io
     pub fn connect(host: String, port: i64, config: PgConfig) -> Result[PgClient, PgError] {
-        let tcp = try pg_dial(host, port)
+        let tcp = pg_dial(host, port)?
         return PgClient.open(PgWire.Tcp(tcp), config)
     }
 
     @io
     pub fn connect_tls(host: String, port: i64, config: PgConfig, tls_cfg: TlsClientConfig) -> Result[PgClient, PgError] {
-        let mut tcp = try pg_dial(host, port)
+        let mut tcp = pg_dial(host, port)?
         pg_ssl_request(PgWire.Tcp(tcp)) catch error {
             tcp.close()
             return Err(error)
@@ -323,8 +323,8 @@ impl PgClient {
 
 impl PgConn {
     fn terminate(self) -> Result[void, PgError] {
-        let mut out = try pg_bytes(5)
-        try pg_empty_message(mut out, 88)
+        let mut out = pg_bytes(5)?
+        pg_empty_message(mut out, 88)?
         let deadline = monotonic_now_ns().checked_add(2000000000) ?? 1
         return self.wire.write_until(mut out, deadline)
     }
@@ -381,7 +381,7 @@ impl PgConn {
     }
 
     fn startup(self, wire: PgWire, config: PgConfig) -> Result[void, PgError] {
-        try pg_startup(wire, config)
+        pg_startup(wire, config)?
         let mut scratch: Option[PgAuthScratch] = None
         defer {
             if let Some(auth_scratch) = scratch { auth_scratch.arena.destroy() }
@@ -389,25 +389,25 @@ impl PgConn {
         let mut auth = PgAuthStep.Initial
         let mut count = 0
         while count < 256 {
-            let mut message = try self.reader.message(wire)
+            let mut message = self.reader.message(wire)?
             count += 1
             if message.body.len() > 65536 { return Err(pg_limit()) }
-            if message.tag == 69 { return Err(try pg_fields(mut message.body)) }
+            if message.tag == 69 { return Err(pg_fields(mut message.body)?) }
             if message.tag == 82 {
-                if (try pg_uint_at(mut message.body, 0, 4)) == 10 && scratch == None { scratch = Some(try pg_auth_scratch(auth)) }
+                if (pg_uint_at(mut message.body, 0, 4)?) == 10 && scratch == None { scratch = Some(pg_auth_scratch(auth)?) }
                 if let Some(auth_scratch) = scratch {
-                    if try auth_scratch.step(wire, mut message.body, config) { auth = PgAuthStep.Authenticated }
+                    if auth_scratch.step(wire, mut message.body, config)? { auth = PgAuthStep.Authenticated }
                 } else {
-                    auth = try pg_auth(wire, mut message.body, config, auth)
+                    auth = pg_auth(wire, mut message.body, config, auth)?
                 }
             } else if message.tag != 78 {
                 if let PgAuthStep.Authenticated = auth {
                     match message.tag {
-                        83 => { try self.update_parameter(mut message.body) },
-                        75 => { try self.update_key(mut message.body) },
-                        65 => { try self.accept_notification(mut message.body) },
+                        83 => { self.update_parameter(mut message.body)? },
+                        75 => { self.update_key(mut message.body)? },
+                        65 => { self.accept_notification(mut message.body)? },
                         90 => {
-                            try self.update_ready(mut message.body)
+                            self.update_ready(mut message.body)?
                             return Ok(void)
                         },
                         _ => { return Err(pg_protocol("unexpected startup message")) },
@@ -433,11 +433,11 @@ impl PgConn {
 
     fn update_parameter(self, mut body: Bytes) -> Result[void, PgError] {
         if body.len() > 8192 { return Err(pg_limit()) }
-        let end = try pg_cstring_end(mut body, 0)
-        let stop = try pg_cstring_end(mut body, end + 1)
+        let end = pg_cstring_end(mut body, 0)?
+        let stop = pg_cstring_end(mut body, end + 1)?
         if end == 0 || stop + 1 != body.len() { return Err(pg_protocol("invalid ParameterStatus")) }
-        let name = try pg_owned_text(mut body, 0, end)
-        try self.store_setting(move name, mut body, end + 1, stop)
+        let name = pg_owned_text(mut body, 0, end)?
+        self.store_setting(move name, mut body, end + 1, stop)?
         let index = self.setting_index("DateStyle") ?? { return Ok(void) }
         let slot = unsafe { (*self.settings_ptr).index_get(index) }
         if !starts_with(slot.value, "ISO") {
@@ -451,15 +451,15 @@ impl PgConn {
         let index = self.setting_index(name_text)
         let count = unsafe { (*self.settings_ptr).len() }
         if index == None && count == 128 { return Err(pg_limit()) }
-        let value = try pg_owned_text(mut body, start, stop)
+        let value = pg_owned_text(mut body, start, stop)?
         let value_text = value.text
         if let Some(i) = index {
             let old = unsafe { (*self.settings_ptr).index_get(i) }
-            try self.retain_setting_bytes(move value.bytes)
+            self.retain_setting_bytes(move value.bytes)?
             let _ = unsafe { (*self.settings_ptr).set(i, PgSettingSlot { name: old.name, value: value_text }) }
         } else {
-            try self.retain_setting_bytes(move name.bytes)
-            try self.retain_setting_bytes(move value.bytes)
+            self.retain_setting_bytes(move name.bytes)?
+            self.retain_setting_bytes(move value.bytes)?
             unsafe {
                 if (*self.settings_ptr).len() == (*self.settings_ptr).capacity() {
                     let add = if (*self.settings_ptr).len() == 0 { 8 } else { (*self.settings_ptr).len() }
@@ -475,8 +475,8 @@ impl PgConn {
         if body.len() != 8 { return Err(pg_protocol("invalid BackendKeyData")) }
         let mut state = self.state.get()
         state.backend_key = Some(PgBackendKey {
-            process_id: try pg_uint_at(mut body, 0, 4),
-            secret_key: try pg_uint_at(mut body, 4, 4),
+            process_id: pg_uint_at(mut body, 0, 4)?,
+            secret_key: pg_uint_at(mut body, 4, 4)?,
         })
         self.state.set(state)
         return Ok(void)
@@ -484,13 +484,13 @@ impl PgConn {
 
     fn update_ready(self, mut body: Bytes) -> Result[void, PgError] {
         let mut state = self.state.get()
-        state.status = try pg_ready(mut body)
+        state.status = pg_ready(mut body)?
         self.state.set(state)
         return Ok(void)
     }
 
     fn accept_notification(self, mut body: Bytes) -> Result[void, PgError] {
-        let notice = try pg_notification(mut body)
+        let notice = pg_notification(mut body)?
         // Drop the oldest entry on overflow. Keep the remaining FIFO order.
         if unsafe { (*self.notifications_ptr).len() } == PG_NOTIFICATION_LIMIT {
             let _ = unsafe { (*self.notifications_ptr).remove(0) }

@@ -75,7 +75,7 @@ fn send(stream: TcpStream, text: String) -> Result[void, NetErr] {
             return Err(NetErr.OutOfMemory)
         }
         defer part.destroy()
-        let count = try stream.send_bytes(part)
+        let count = stream.send_bytes(part)?
         if count <= 0 { return Err(NetErr.IoFailed) }
         offset += count
     }
@@ -106,7 +106,7 @@ fn line(stream: TcpStream) -> Result[String, NetErr] {
     let out = bytes("")
     defer out.destroy()
     while out.len() < 8192 {
-        let part = try exact(stream, 1)
+        let part = exact(stream, 1)?
         defer part.destroy()
         let ch = part.at(0) ?? { return Err(NetErr.IoFailed) }
         if ch == 10 as u8 {
@@ -122,21 +122,21 @@ fn line(stream: TcpStream) -> Result[String, NetErr] {
 }
 
 fn eof(stream: TcpStream, label: String) -> Result[void, NetErr] {
-    let data = try stream.recv_owned_bytes(1)
+    let data = stream.recv_owned_bytes(1)?
     defer data.destroy()
     require(data.is_empty(), label)
     return Ok(void)
 }
 
 fn handshake(stream: TcpStream) -> Result[void, NetErr] {
-    try send(stream, "INFO {\"server_id\":\"kv-bucket\",\"headers\":true," +
+    send(stream, "INFO {\"server_id\":\"kv-bucket\",\"headers\":true," +
         "\"max_payload\":1048576,\"tls_required\":false}\r\n",
-    )
-    let connect = try line(stream)
+    )?
+    let connect = line(stream)?
     require(starts_with(connect, "CONNECT {"), "NATS CONNECT")
-    require(try line(stream) == "PING", "client handshake PING")
-    try send(stream, "+OK\r\nPONG\r\n")
-    let sub = try line(stream)
+    require(line(stream)? == "PING", "client handshake PING")
+    send(stream, "+OK\r\nPONG\r\n")?
+    let sub = line(stream)?
     require(starts_with(sub, "SUB _INBOX.") && sub.ends_with(".* 1"),
         "single wildcard request subscription",
     )
@@ -157,7 +157,7 @@ impl Request {
 }
 
 fn request(stream: TcpStream) -> Result[Request, NetErr] {
-    let pub_line = try line(stream)
+    let pub_line = line(stream)?
     let fields = split_vec(pub_line, " ")
     defer fields.destroy()
     if fields.len() != 4 || fields.iter_get(0) != "PUB" {
@@ -168,7 +168,7 @@ fn request(stream: TcpStream) -> Result[Request, NetErr] {
     if size < 0 || size > 1048576 {
         return Err(NetErr.IoFailed)
     }
-    let payload = try exact(stream, size)
+    let payload = exact(stream, size)?
     let terminator = exact(stream, 2) catch error {
         payload.destroy()
         return Err(error)
@@ -192,7 +192,7 @@ fn reply(stream: TcpStream, request: Request, body: String) -> Result[void, NetE
 fn expect_request(stream: TcpStream, subject: String,
     body: String,
 ) -> Result[Request, NetErr] {
-    let request = try request(stream)
+    let request = request(stream)?
     require(request.subject == subject, "request subject " + subject)
     let actual = request.payload.to_str() catch { return Err(NetErr.IoFailed) }
     require(actual == body, "request body for " + subject)
@@ -200,11 +200,11 @@ fn expect_request(stream: TcpStream, subject: String,
 }
 
 fn broker(listener: TcpListener) -> Result[void, NetErr] {
-    let mut manager = try listener.accept()
+    let mut manager = listener.accept()?
     defer manager.close()
-    try handshake(manager)
+    handshake(manager)?
 
-    let create = try request(manager)
+    let create = request(manager)?
     require(create.subject == "$JS.API.STREAM.CREATE.KV_alpha", "bucket create subject")
     let encoded = create.payload.to_str() catch { return Err(NetErr.IoFailed) }
     require(path_string(encoded, "$.name") == Some("KV_alpha"), "stream name mapping")
@@ -217,31 +217,31 @@ fn broker(listener: TcpListener) -> Result[void, NetErr] {
     require(path_bool(encoded, "$.allow_rollup_hdrs") == Some(true), "rollup enabled")
     require(path_bool(encoded, "$.deny_delete") == Some(true), "delete denied")
     require(path_bool(encoded, "$.allow_direct") == Some(true), "direct reads enabled")
-    try reply(manager, create, BUCKET_STATUS)
+    reply(manager, create, BUCKET_STATUS)?
     create.destroy()
 
-    let info = try expect_request(manager, "$JS.API.STREAM.INFO.KV_alpha", "")
-    try reply(manager, info, BUCKET_STATUS)
+    let info = expect_request(manager, "$JS.API.STREAM.INFO.KV_alpha", "")?
+    reply(manager, info, BUCKET_STATUS)?
     info.destroy()
 
-    let absent = try expect_request(manager, "$JS.API.STREAM.INFO.KV_missing", "")
-    try reply(manager, absent, STREAM_NOT_FOUND)
+    let absent = expect_request(manager, "$JS.API.STREAM.INFO.KV_missing", "")?
+    reply(manager, absent, STREAM_NOT_FOUND)?
     absent.destroy()
 
-    let open_info = try expect_request(manager, "$JS.API.STREAM.INFO.KV_alpha", "")
-    try reply(manager, open_info, BUCKET_STATUS)
+    let open_info = expect_request(manager, "$JS.API.STREAM.INFO.KV_alpha", "")?
+    reply(manager, open_info, BUCKET_STATUS)?
     open_info.destroy()
 
-    let mut data = try listener.accept()
+    let mut data = listener.accept()?
     defer data.close()
-    try handshake(data)
+    handshake(data)?
 
-    let remove = try expect_request(manager, "$JS.API.STREAM.DELETE.KV_alpha", "")
-    try reply(manager, remove, "{\"success\":true}")
+    let remove = expect_request(manager, "$JS.API.STREAM.DELETE.KV_alpha", "")?
+    reply(manager, remove, "{\"success\":true}")?
     remove.destroy()
 
-    try eof(manager, "manager connection released")
-    try eof(data, "bucket data connection released")
+    eof(manager, "manager connection released")?
+    eof(data, "bucket data connection released")?
     return Ok(void)
 }
 

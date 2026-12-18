@@ -28,9 +28,9 @@ impl PgResponse {
 
     fn next(mut self, notifications: bool) -> Result[PgMessage, PgError] {
         while self.frames_left > 0 {
-            let mut message = try self.conn.reader.message(self.conn.wire)
-            try self.count_frame(message.body.len())
-            if !try self.side_message(mut message, notifications) { return Ok(move message) }
+            let mut message = self.conn.reader.message(self.conn.wire)?
+            self.count_frame(message.body.len())?
+            if !self.side_message(mut message, notifications)? { return Ok(move message) }
         }
         return Err(pg_limit())
     }
@@ -46,23 +46,23 @@ impl PgResponse {
         if message.tag != 78 && message.tag != 83 && (notifications || message.tag != 65) {
             return Ok(false)
         }
-        if message.tag == 83 { try self.conn.update_parameter(mut message.body) }
-        if message.tag == 65 { try self.conn.accept_notification(mut message.body) }
+        if message.tag == 83 { self.conn.update_parameter(mut message.body)? }
+        if message.tag == 65 { self.conn.accept_notification(mut message.body)? }
         return Ok(true)
     }
 
     fn checked_message(mut self) -> Result[PgMessage, PgError] {
-        let message = try self.message()
+        let message = self.message()?
         return pg_check_error(move message)
     }
 
     fn checked_message_with_notifications(mut self) -> Result[PgMessage, PgError] {
-        let message = try self.next(true)
+        let message = self.next(true)?
         return pg_check_error(move message)
     }
 
     fn ready(mut self) -> Result[void, PgError] {
-        let mut message = try self.checked_message()
+        let mut message = self.checked_message()?
         if message.tag != 90 { return Err(pg_protocol("expected PostgreSQL ReadyForQuery")) }
         return self.conn.update_ready(mut message.body)
     }
@@ -70,20 +70,20 @@ impl PgResponse {
     // A server error at Sync can follow successful command results. Keep
     // that diagnostic even if the connection fails while reaching ReadyForQuery.
     fn sync_ready(mut self) -> Result[Option[PgError], PgError] {
-        let mut message = try self.message()
+        let mut message = self.message()?
         if message.tag == 69 {
-            let error = try pg_fields(mut message.body)
+            let error = pg_fields(mut message.body)?
             self.drain_ready() catch { self.conn.disconnect(false) }
             return Ok(Some(error))
         }
         if message.tag != 90 { return Err(pg_protocol("expected PostgreSQL ReadyForQuery")) }
-        try self.conn.update_ready(mut message.body)
+        self.conn.update_ready(mut message.body)?
         return Ok(None)
     }
 
     fn drain_ready(mut self) -> Result[void, PgError] {
         while true {
-            let mut message = try self.message()
+            let mut message = self.message()?
             if message.tag == 90 { return self.conn.update_ready(mut message.body) }
         }
         return Err(pg_protocol("missing PostgreSQL ReadyForQuery"))
@@ -96,9 +96,9 @@ impl PgResponse {
 
     fn query_result(mut self, move out: Bytes, mode: PgQueryMode) -> Result[PgRows, PgError] {
         let mut req = move out
-        try self.conn.wire.write_all(mut req)
+        self.conn.wire.write_all(mut req)?
         let rows = self.result_set(mode) catch error {
-            try self.recover(error)
+            self.recover(error)?
             return Err(error)
         }
         return Ok(rows)
@@ -106,7 +106,7 @@ impl PgResponse {
 
     fn result_set(mut self, mode: PgQueryMode) -> Result[PgRows, PgError] {
         let mut collector = PgRowCollector {
-            rows: try PgRows.create(),
+            rows: PgRows.create()?,
             phase: if mode == PgQueryMode.Prepared { 1 } else { 0 },
             described: false,
             completed: false,
@@ -130,7 +130,7 @@ impl PgResponse {
 fn pg_check_error(move raw: PgMessage) -> Result[PgMessage, PgError] {
     let mut message = move raw
     if message.tag != 69 { return Ok(move message) }
-    return Err(try pg_fields(mut message.body))
+    return Err(pg_fields(mut message.body)?)
 }
 
 struct PgRowCollector {
@@ -146,7 +146,7 @@ impl PgRowCollector {
         match message.tag {
             90 => {
                 if extended || self.described || !self.completed { return Err(pg_protocol("query missing command completion")) }
-                try conn.update_ready(mut message.body)
+                conn.update_ready(mut message.body)?
                 self.phase = 4
             },
             49 => {
@@ -166,21 +166,21 @@ impl PgRowCollector {
             84 => {
                 if self.described || (extended && self.phase != 2) { return Err(pg_protocol("unexpected RowDescription")) }
                 self.rows.clear()
-                try pg_describe(mut message.body, Some(self.rows))
+                pg_describe(mut message.body, Some(self.rows))?
                 self.phase = 3
                 self.described = true
                 self.completed = false
             },
             68 => {
                 if !self.described { return Err(pg_protocol("DataRow without RowDescription")) }
-                try pg_data_row(mut message.body, self.rows)
+                pg_data_row(mut message.body, self.rows)?
                 self.rows.inc_row_count()
             },
             67 => {
                 if extended && self.phase != 3 { return Err(pg_protocol("unexpected CommandComplete")) }
                 if !self.described { self.rows.clear() }
-                let tag = try pg_owned_cstring(mut message.body)
-                try self.rows.set_tag(move tag)
+                let tag = pg_owned_cstring(mut message.body)?
+                self.rows.set_tag(move tag)?
                 self.described = false
                 self.completed = true
             },

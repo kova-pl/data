@@ -62,7 +62,7 @@ fn send(peer: TcpStream, move out: Bytes) -> Result[void, NetErr] {
     let mut i = 0
     while i < out.len() {
         let mut data = out.slice_copy(i, out.len()) catch { return Err(NetErr.OutOfMemory) }
-        let sent = try peer.send_bytes(mut data)
+        let sent = peer.send_bytes(mut data)?
         if sent <= 0 { return Err(NetErr.IoFailed) }
         i += sent
     }
@@ -72,22 +72,22 @@ fn send(peer: TcpStream, move out: Bytes) -> Result[void, NetErr] {
 fn read(peer: TcpStream, count: i64) -> Result[Bytes, NetErr] {
     let mut out = buf("")
     while out.len() < count {
-        let part = try peer.recv_bytes(ByteSize.b(builtin.lossy_to[u64](count - out.len())))
+        let part = peer.recv_bytes(ByteSize.b(builtin.lossy_to[u64](count - out.len())))?
         if part.is_empty() { return Err(NetErr.IoFailed) }
         out.append_bytes(part.as_slice()) catch { return Err(NetErr.OutOfMemory) }
     }
     return Ok(move out)
 }
 fn front(peer: TcpStream, tag: u8) -> Result[Bytes, NetErr] {
-    let mut header = try read(peer, 5)
+    let mut header = read(peer, 5)?
     let actual = header.at(0) ?? 0
-    let body = try read(peer, read_uint(mut header, 1, 4) as i64 - 4)
+    let body = read(peer, read_uint(mut header, 1, 4) as i64 - 4)?
     if actual != tag && (actual == 88 || actual == 102) { return Err(NetErr.IoFailed) }
     require(actual == tag, "frontend message tag")
     return Ok(move body)
 }
 fn expect(peer: TcpStream, tag: u8, move expected: Bytes) -> Result[void, NetErr] {
-    let body = try front(peer, tag)
+    let body = front(peer, tag)?
     require(body.eq(expected.as_slice()), "frontend message payload")
     return Ok(void)
 }
@@ -98,9 +98,9 @@ fn expect_sql(peer: TcpStream, sql: String) -> Result[void, NetErr] {
 }
 
 fn startup(peer: TcpStream) -> Result[void, NetErr] {
-    let mut len_buf = try read(peer, 4)
+    let mut len_buf = read(peer, 4)?
     let length = read_uint(mut len_buf, 0, 4) as i64
-    let mut payload = try read(peer, length - 4)
+    let mut payload = read(peer, length - 4)?
     require(read_uint(mut payload, 0, 4) == 196608, "startup version 3.0")
     let mut out = buf("")
     let mut body = buf("")
@@ -142,7 +142,7 @@ fn notice(mut out: Bytes, payload: String) -> void {
     frame(mut out, 65, mut body)
 }
 fn complete(peer: TcpStream, sql: String, tag: String, status: String) -> Result[void, NetErr] {
-    try expect_sql(peer, sql)
+    expect_sql(peer, sql)?
     let mut out = buf("")
     command(mut out, tag)
     let mut st = buf(status)
@@ -152,7 +152,7 @@ fn complete(peer: TcpStream, sql: String, tag: String, status: String) -> Result
 
 fn prepare(peer: TcpStream, name: String, sql: String, typed: bool) -> Result[String, NetErr] {
     let mut body = buf("")
-    let parse = try front(peer, 80)
+    let parse = front(peer, 80)?
     let end = parse.index_of_byte(0, 0) ?? { return Err(NetErr.IoFailed) }
     let name_bytes = parse.slice_copy(0, end) catch { return Err(NetErr.OutOfMemory) }
     let actual = name_bytes.to_str() catch { return Err(NetErr.IoFailed) }
@@ -161,8 +161,8 @@ fn prepare(peer: TcpStream, name: String, sql: String, typed: bool) -> Result[St
     require(parse.eq(body.as_slice()), "Parse payload")
     let mut desc = buf("")
     put(mut desc, 83); cstr(mut desc, actual)
-    try expect(peer, 68, move desc)
-    try expect(peer, 83, buf(""))
+    expect(peer, 68, move desc)?
+    expect(peer, 83, buf(""))?
     let mut out = buf("")
     let mut empty = buf("")
     frame(mut out, 49, mut empty)
@@ -176,15 +176,15 @@ fn prepare(peer: TcpStream, name: String, sql: String, typed: bool) -> Result[St
     if typed { column(mut out, "data", 17) } else { frame(mut out, 110, mut empty) }
     let mut ready_i = buf("I")
     frame(mut out, 90, mut ready_i)
-    try send(peer, move out)
+    send(peer, move out)?
     return Ok(actual)
 }
 fn target(peer: TcpStream, tag: u8, name: String) -> Result[void, NetErr] {
     let mut body = buf("")
     put(mut body, 83)
     cstr(mut body, name)
-    try expect(peer, tag, move body)
-    try expect(peer, 83, buf(""))
+    expect(peer, tag, move body)?
+    expect(peer, 83, buf(""))?
     let mut out = buf("")
     let mut empty = buf("")
     frame(mut out, 51, mut empty)
@@ -197,35 +197,35 @@ fn bind_value(mut body: Bytes, value: String) -> void {
     append(mut body, value)
 }
 fn expect_execute(peer: TcpStream, move body: Bytes) -> Result[void, NetErr] {
-    try expect(peer, 66, move body)
+    expect(peer, 66, move body)?
     let mut desc = buf("")
     put(mut desc, 80); put(mut desc, 0)
-    try expect(peer, 68, move desc)
+    expect(peer, 68, move desc)?
     let mut exec = buf("")
     put(mut exec, 0); word(mut exec, 0, 4)
     return expect(peer, 69, move exec)
 }
 
 fn prepared_peer(peer: TcpStream) -> Result[void, NetErr] {
-    let _named = try prepare(peer, "example", PREPARED_SQL, true)
+    let _named = prepare(peer, "example", PREPARED_SQL, true)?
     let mut body = buf("")
     put(mut body, 0); cstr(mut body, "example"); word(mut body, 0, 2); word(mut body, 7, 2)
     bind_value(mut body, "true"); bind_value(mut body, "-9223372036854775808"); bind_value(mut body, "3.125")
     bind_value(mut body, "text"); bind_value(mut body, "\\x00ff"); bind_value(mut body, "{\"value\":3}")
     word(mut body, 0xffffffff, 4); word(mut body, 0, 2)
-    try expect_execute(peer, move body)
-    try expect(peer, 83, buf(""))
+    expect_execute(peer, move body)?
+    expect(peer, 83, buf(""))?
     let mut out = buf("")
     let mut empty = buf("")
     frame(mut out, 50, mut empty)
     row(mut out, "data", 17, "\\x00ff")
     let mut ready_i = buf("I")
     frame(mut out, 90, mut ready_i)
-    try send(peer, move out)
-    try target(peer, 67, "example")
-    let cached = try prepare(peer, "", "SELECT 9", false)
-    try target(peer, 67, cached)
-    let fresh = try prepare(peer, "", "SELECT 9", false)
+    send(peer, move out)?
+    target(peer, 67, "example")?
+    let cached = prepare(peer, "", "SELECT 9", false)?
+    target(peer, 67, cached)?
+    let fresh = prepare(peer, "", "SELECT 9", false)?
     require(fresh != cached, "cache allocates a fresh statement after clear")
     return Ok(void)
 }
@@ -233,7 +233,7 @@ fn prepared_peer(peer: TcpStream) -> Result[void, NetErr] {
 fn batch_query(peer: TcpStream, sql: String, value: Option[String]) -> Result[void, NetErr] {
     let mut parse = buf("")
     put(mut parse, 0); cstr(mut parse, sql); word(mut parse, 0, 2)
-    try expect(peer, 80, move parse)
+    expect(peer, 80, move parse)?
     let mut bind = buf("")
     word(mut bind, 0, 4)
     word(mut bind, if value == None { 0 } else { 1 }, 2)
@@ -243,10 +243,10 @@ fn batch_query(peer: TcpStream, sql: String, value: Option[String]) -> Result[vo
 }
 
 fn batch_peer(peer: TcpStream) -> Result[void, NetErr] {
-    try batch_query(peer, "SELECT $1::int8", Some("7"))
-    try batch_query(peer, "SELECT $1::int8", Some("invalid"))
-    try batch_query(peer, "SELECT 9", None)
-    try expect(peer, 83, buf(""))
+    batch_query(peer, "SELECT $1::int8", Some("7"))?
+    batch_query(peer, "SELECT $1::int8", Some("invalid"))?
+    batch_query(peer, "SELECT 9", None)?
+    expect(peer, 83, buf(""))?
     let mut out = buf("")
     let mut empty = buf("")
     frame(mut out, 49, mut empty); frame(mut out, 50, mut empty)
@@ -265,8 +265,8 @@ fn reject(mut out: Bytes, code: String) -> void {
 }
 
 fn deferred_sync_peer(peer: TcpStream, send_ready: bool) -> Result[void, NetErr] {
-    try batch_query(peer, DEFERRED_INSERT, None)
-    try expect(peer, 83, buf(""))
+    batch_query(peer, DEFERRED_INSERT, None)?
+    expect(peer, 83, buf(""))?
     let mut out = buf("")
     let mut empty = buf("")
     frame(mut out, 49, mut empty); frame(mut out, 50, mut empty); frame(mut out, 110, mut empty)
@@ -274,26 +274,26 @@ fn deferred_sync_peer(peer: TcpStream, send_ready: bool) -> Result[void, NetErr]
     reject(mut out, "23503")
     let mut ready_i = buf("I")
     if send_ready { frame(mut out, 90, mut ready_i) }
-    try send(peer, move out)
+    send(peer, move out)?
     if send_ready { return complete(peer, "SELECT 1", "SELECT 1", "I") }
     return Ok(void)
 }
 
 fn async_peer(peer: TcpStream) -> Result[void, NetErr] {
-    try expect_sql(peer, "LISTEN \"a\"\"b\"")
+    expect_sql(peer, "LISTEN \"a\"\"b\"")?
     let mut out = buf("")
     command(mut out, "LISTEN")
     notice(mut out, "queued")
     let mut ready_i = buf("I")
     frame(mut out, 90, mut ready_i)
     notice(mut out, "socket")
-    try send(peer, move out)
-    try expect_sql(peer, "SELECT 1")
+    send(peer, move out)?
+    expect_sql(peer, "SELECT 1")?
     let mut out2 = buf("")
     notice(mut out2, "drain")
     row(mut out2, "?column?", 23, "1")
     frame(mut out2, 90, mut ready_i)
-    try send(peer, move out2)
+    send(peer, move out2)?
     return complete(peer, "UNLISTEN \"a\"\"b\"", "UNLISTEN", "I")
 }
 
@@ -301,17 +301,17 @@ fn copy_peer(peer: TcpStream) -> Result[void, NetErr] {
     let mut format = buf("")
     put(mut format, 0); word(mut format, 1, 2); word(mut format, 0, 2)
     let mut out = buf("")
-    try expect_sql(peer, "COPY logs FROM STDIN")
+    expect_sql(peer, "COPY logs FROM STDIN")?
     frame(mut out, 71, mut format)
-    try send(peer, move out)
-    try expect(peer, 100, buf(COPY_INPUT))
-    try expect(peer, 100, buf("another\n"))
-    try expect(peer, 99, buf(""))
+    send(peer, move out)?
+    expect(peer, 100, buf(COPY_INPUT))?
+    expect(peer, 100, buf("another\n"))?
+    expect(peer, 99, buf(""))?
     let mut out2 = buf("")
     let mut ready_i = buf("I")
     command(mut out2, "COPY 2"); frame(mut out2, 90, mut ready_i)
-    try send(peer, move out2)
-    try expect_sql(peer, "COPY logs TO STDOUT")
+    send(peer, move out2)?
+    expect_sql(peer, "COPY logs TO STDOUT")?
     let mut out3 = buf("")
     let mut copy_in = buf(COPY_INPUT)
     let mut another = buf("another\n")
@@ -324,34 +324,34 @@ fn copy_peer(peer: TcpStream) -> Result[void, NetErr] {
 
 fn script(peer: TcpStream, plan: i64) -> Result[void, NetErr] {
     if plan == 3 {
-        let mut request = try read(peer, 16)
+        let mut request = read(peer, 16)?
         require(read_uint(mut request, 0, 4) == 16 && read_uint(mut request, 4, 4) == 80877102 &&
             read_uint(mut request, 8, 4) == 42 && read_uint(mut request, 12, 4) == 0xff102030, "v3 CancelRequest fields")
         return Ok(void)
     }
-    try startup(peer)
+    startup(peer)?
     if plan == 4 {
-        try deferred_sync_peer(peer, true)
-        try deferred_sync_peer(peer, true)
+        deferred_sync_peer(peer, true)?
+        deferred_sync_peer(peer, true)?
         return deferred_sync_peer(peer, false)
     }
     if plan == 1 {
-        try prepared_peer(peer)
-        try batch_peer(peer)
-        try complete(peer, "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE", "BEGIN", "T")
-        try complete(peer, "SAVEPOINT \"a\"\"b\"", "SAVEPOINT", "T")
-        try complete(peer, "SAVEPOINT \"nested\"", "SAVEPOINT", "T")
-        try complete(peer, "ROLLBACK TO SAVEPOINT \"nested\"", "ROLLBACK", "T")
-        try complete(peer, "RELEASE SAVEPOINT \"a\"\"b\"", "RELEASE", "T")
-        try expect_sql(peer, "SELECT rejected")
+        prepared_peer(peer)?
+        batch_peer(peer)?
+        complete(peer, "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE", "BEGIN", "T")?
+        complete(peer, "SAVEPOINT \"a\"\"b\"", "SAVEPOINT", "T")?
+        complete(peer, "SAVEPOINT \"nested\"", "SAVEPOINT", "T")?
+        complete(peer, "ROLLBACK TO SAVEPOINT \"nested\"", "ROLLBACK", "T")?
+        complete(peer, "RELEASE SAVEPOINT \"a\"\"b\"", "RELEASE", "T")?
+        expect_sql(peer, "SELECT rejected")?
         let mut out = buf("")
         let mut ready_e = buf("E")
         reject(mut out, "40001"); frame(mut out, 90, mut ready_e)
-        try send(peer, move out)
-        try complete(peer, "ROLLBACK", "ROLLBACK", "I")
-        try complete(peer, "DISCARD ALL", "DISCARD ALL", "I")
-        try async_peer(peer)
-        try copy_peer(peer)
+        send(peer, move out)?
+        complete(peer, "ROLLBACK", "ROLLBACK", "I")?
+        complete(peer, "DISCARD ALL", "DISCARD ALL", "I")?
+        async_peer(peer)?
+        copy_peer(peer)?
     }
     return expect(peer, 88, buf(""))
 }
@@ -440,16 +440,16 @@ fn check_rows(rows: PgRows, mut binary: Bytes) -> Result[void, PgError] {
 }
 
 fn check_batch(client: PgClient, mut invalid: Vec[Option[String]]) -> Result[void, PgError] {
-    let batch = try PgBatch.create()
+    let batch = PgBatch.create()?
     defer batch.destroy()
     let mut input = Vec[PgParam].try_with_capacity(1) catch {
         return Err(PgError { kind: PgErrorKind.OutOfMemory, sqlstate: "", message: "batch input allocation failed" })
     }
     input.push(PgParam.Int(7))
-    try batch.queue_typed("SELECT $1::int8", mut input)
-    try batch.queue_params("SELECT $1::int8", mut invalid)
-    try batch.queue("SELECT 9")
-    let result = try client.send_batch(batch)
+    batch.queue_typed("SELECT $1::int8", mut input)?
+    batch.queue_params("SELECT $1::int8", mut invalid)?
+    batch.queue("SELECT 9")?
+    let result = client.send_batch(batch)?
     defer result.destroy()
     require(result.len() == 3, "one batch item per query")
     require(match result.get(0) { Some(PgBatchItem.Rows(rows)) => rows.get_i64(0, 0) == Some(7), _ => false }, "batch first result")
@@ -460,11 +460,11 @@ fn check_batch(client: PgClient, mut invalid: Vec[Option[String]]) -> Result[voi
 }
 
 fn check_deferred_sync(port: i64) -> Result[void, PgError] {
-    let client = try PgClient.connect("127.0.0.1", port, config())
+    let client = PgClient.connect("127.0.0.1", port, config())?
     defer { client.close() catch {} }
-    let batch = try PgBatch.create()
+    let batch = PgBatch.create()?
     defer batch.destroy()
-    try batch.queue(DEFERRED_INSERT)
+    batch.queue(DEFERRED_INSERT)?
     match client.send_batch(batch) {
         Err(error) => {
             require(error.kind == PgErrorKind.Server && error.sqlstate == "23503" && error.message == "rejected",
@@ -476,7 +476,7 @@ fn check_deferred_sync(port: i64) -> Result[void, PgError] {
         },
     }
     require(client.is_open() && client.transaction_status() == PgTxStatus.Idle, "batch drained ReadyForQuery")
-    try client.ping()
+    client.ping()?
 
     let mut params = Vec[Option[String]].new()
     for exchange in 0..2 {
@@ -486,7 +486,7 @@ fn check_deferred_sync(port: i64) -> Result[void, PgError] {
             require(client.is_open() == (exchange == 0), "extended query closes only when ReadyForQuery is missing")
             if exchange == 0 {
                 require(client.transaction_status() == PgTxStatus.Idle, "extended query drained ReadyForQuery")
-                try client.ping()
+                client.ping()?
             }
             continue
         }
@@ -497,14 +497,14 @@ fn check_deferred_sync(port: i64) -> Result[void, PgError] {
 }
 
 fn check_async(client: PgClient) -> Result[void, PgError] {
-    try client.listen("a\"b")
-    let first = try client.wait_notification()
+    client.listen("a\"b")?
+    let first = client.wait_notification()?
     defer first.destroy()
-    let second = try client.wait_notification()
+    let second = client.wait_notification()?
     defer second.destroy()
     require(first.process_id == 42 && first.channel == "a\"b" && first.payload == "queued" &&
         second.payload == "socket", "queued and incoming notifications")
-    try client.ping()
+    client.ping()?
     let mut drained = client.drain_notifications()
     require(drained.len() == 1, "drained queue count")
     let n = drained.remove(0) ?? { assert(false); return Ok(void) }
@@ -527,22 +527,22 @@ fn copy_matches(mut output: Vec[Bytes], mut input: Vec[Bytes], index: i64) -> bo
 }
 
 fn exercise(port: i64, mut values: Inputs) -> Result[PgStmt, PgError] {
-    let client = try PgClient.connect("127.0.0.1", port, config())
+    let client = PgClient.connect("127.0.0.1", port, config())?
     defer { client.close() catch {} }
-    let stmt = try client.prepare("example", PREPARED_SQL)
-    let rows = try stmt.query_typed(mut values.typed)
+    let stmt = client.prepare("example", PREPARED_SQL)?
+    let rows = stmt.query_typed(mut values.typed)?
     defer rows.destroy()
-    try check_rows(rows, mut values.binary)
-    try stmt.close()
-    let _cached = try client.prepare_cached("SELECT 9")
-    let hit = try client.prepare_cached("SELECT 9")
-    try client.clear_statement_cache()
+    check_rows(rows, mut values.binary)?
+    stmt.close()?
+    let _cached = client.prepare_cached("SELECT 9")?
+    let hit = client.prepare_cached("SELECT 9")?
+    client.clear_statement_cache()?
     require(match hit.exec_typed(mut values.typed) { Err(error) => error.kind == PgErrorKind.Closed, Ok(_) => false }, "cache hit invalidated")
-    let cache = try client.prepare_cached("SELECT 9")
-    try check_batch(client, mut values.text)
-    try client.begin_tx(PgTxOptions { isolation: PgIsolationLevel.Serializable, read_only: true, deferrable: true })
-    try client.savepoint("a\"b"); try client.savepoint("nested")
-    try client.rollback_to("nested"); try client.release_savepoint("a\"b")
+    let cache = client.prepare_cached("SELECT 9")?
+    check_batch(client, mut values.text)?
+    client.begin_tx(PgTxOptions { isolation: PgIsolationLevel.Serializable, read_only: true, deferrable: true })?
+    client.savepoint("a\"b")?; client.savepoint("nested")?
+    client.rollback_to("nested")?; client.release_savepoint("a\"b")?
     require(client.transaction_status() == PgTxStatus.InTransaction, "transaction status before reset")
     client.exec("SELECT rejected") catch error {
         if error.kind == PgErrorKind.OutOfMemory { return Err(error) }
@@ -550,16 +550,16 @@ fn exercise(port: i64, mut values: Inputs) -> Result[PgStmt, PgError] {
         ""
     }
     require(client.transaction_status() == PgTxStatus.FailedTransaction, "failed transaction status")
-    try client.reset_session()
+    client.reset_session()?
     require(match cache.exec_typed(mut values.typed) { Err(error) => error.kind == PgErrorKind.Closed, Ok(_) => false },
         "DISCARD ALL invalidates cached statement handles")
     require(client.transaction_status() == PgTxStatus.Idle, "transaction status after reset")
-    try check_async(client)
-    require(try client.copy_from("COPY logs FROM STDIN", mut values.chunks) == "COPY 2", "COPY IN tag")
-    let mut output = try client.copy_to("COPY logs TO STDOUT")
+    check_async(client)?
+    require(client.copy_from("COPY logs FROM STDIN", mut values.chunks)? == "COPY 2", "COPY IN tag")
+    let mut output = client.copy_to("COPY logs TO STDOUT")?
     require(output.len() == 2, "COPY OUT chunk count")
     require(copy_matches(mut output, mut values.chunks, 0) && copy_matches(mut output, mut values.chunks, 1), "COPY OUT bytes")
-    try client.close()
+    client.close()?
     require(!client.is_open() && match client.ping() { Err(e) => e.kind == PgErrorKind.Closed, Ok(_) => false },
         "closed client copy returns Closed")
     return Ok(cache)

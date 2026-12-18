@@ -76,11 +76,11 @@ fn amqp_negotiate_limit(first: i64, second: i64) -> i64 {
 
 fn amqp_broker_error(channel: u16, mut payload: Bytes) -> Result[AmqpError, AmqpError] {
     let mut fields = AmqpFields { data: payload.as_slice(), pos: 4 }
-    let code = builtin.truncate[u16](try fields.number(2))
-    let message = try fields.string(1)
-    let class_id = builtin.truncate[u16](try fields.number(2))
-    let method_id = builtin.truncate[u16](try fields.number(2))
-    try fields.done()
+    let code = builtin.truncate[u16](fields.number(2)?)
+    let message = fields.string(1)?
+    let class_id = builtin.truncate[u16](fields.number(2)?)
+    let method_id = builtin.truncate[u16](fields.number(2)?)
+    fields.done()?
     return Ok(AmqpError.Broker(channel, code, message, class_id, method_id))
 }
 
@@ -119,7 +119,7 @@ impl AmqpClient {
     }
 
     fn connection_frame(mut self, method: u16) -> Result[AmqpFrame, AmqpError] {
-        let frame = try self.wire.next_frame()
+        let frame = self.wire.next_frame()?
         if frame.channel == 0 && frame.is_method(10, method) { return Ok(move frame) }
         if frame.channel == 0 && frame.is_method(10, 50) { return self.remote_connection_close(move frame) }
         return Err(AmqpError.Protocol("unexpected AMQP connection method"))
@@ -127,72 +127,72 @@ impl AmqpClient {
 
     fn remote_connection_close[T](mut self, move frame: AmqpFrame) -> Result[T, AmqpError] {
         let mut frame = move frame
-        let error = try amqp_broker_error(frame.channel, mut frame.payload)
-        let mut reply = try amqp_method(10, 51)
-        try self.wire.send_frame(1, 0, mut reply)
+        let error = amqp_broker_error(frame.channel, mut frame.payload)?
+        let mut reply = amqp_method(10, 51)?
+        self.wire.send_frame(1, 0, mut reply)?
         return Err(error)
     }
 
     fn handshake(mut self, config: AmqpConfig) -> Result[void, AmqpError] {
-        let mut protocol = try amqp_buffer(8)
-        try amqp_text(mut protocol, "AMQP")
-        try amqp_write(mut protocol, 0x00000901, 4)
-        try self.wire.send(mut protocol)
-        try self.start(config)
-        try self.tune(config)
+        let mut protocol = amqp_buffer(8)?
+        amqp_text(mut protocol, "AMQP")?
+        amqp_write(mut protocol, 0x00000901, 4)?
+        self.wire.send(mut protocol)?
+        self.start(config)?
+        self.tune(config)?
         return self.open_vhost(config.vhost)
     }
 
     fn start(mut self, config: AmqpConfig) -> Result[void, AmqpError] {
-        let frame = try self.connection_frame(10)
+        let frame = self.connection_frame(10)?
         let mut fields = frame.fields()
-        let version = try fields.number(2)
+        let version = fields.number(2)?
         if version != 9 { return Err(AmqpError.Protocol("expected AMQP 0-9-1 Start")) }
-        try fields.skip_string(4)
-        let mechanisms = try fields.string(4)
-        let locales = try fields.string(4)
-        try fields.done()
+        fields.skip_string(4)?
+        let mechanisms = fields.string(4)?
+        let locales = fields.string(4)?
+        fields.done()?
         if !contains(" " + mechanisms + " ", " PLAIN ") || !contains(" " + locales + " ", " en_US ") {
             return Err(AmqpError.Protocol("broker did not offer PLAIN and en_US"))
         }
-        let mut reply = try amqp_method(10, 11)
+        let mut reply = amqp_method(10, 11)?
         let capabilities = "capabilities"
         let cancel_notify = "consumer_cancel_notify"
         let capabilities_size = 1 + byte_len(cancel_notify) + 2
-        try amqp_write(mut reply, builtin.bitcast[u64](1 + byte_len(capabilities) + 1 + 4 + capabilities_size), 4)
-        try amqp_shortstr(mut reply, capabilities)
-        try amqp_write(mut reply, 70, 1) // 'F': field table
-        try amqp_write(mut reply, builtin.bitcast[u64](capabilities_size), 4)
-        try amqp_shortstr(mut reply, cancel_notify)
-        try amqp_write(mut reply, 116, 1) // 't': boolean
-        try amqp_write(mut reply, 1, 1)
-        try amqp_shortstr(mut reply, "PLAIN")
-        try amqp_write(mut reply, builtin.bitcast[u64](2 + byte_len(config.user) + byte_len(config.password)), 4)
-        try amqp_write(mut reply, 0, 1)
-        try amqp_text(mut reply, config.user)
-        try amqp_write(mut reply, 0, 1)
-        try amqp_text(mut reply, config.password)
-        try amqp_shortstr(mut reply, "en_US")
+        amqp_write(mut reply, builtin.bitcast[u64](1 + byte_len(capabilities) + 1 + 4 + capabilities_size), 4)?
+        amqp_shortstr(mut reply, capabilities)?
+        amqp_write(mut reply, 70, 1)? // 'F': field table
+        amqp_write(mut reply, builtin.bitcast[u64](capabilities_size), 4)?
+        amqp_shortstr(mut reply, cancel_notify)?
+        amqp_write(mut reply, 116, 1)? // 't': boolean
+        amqp_write(mut reply, 1, 1)?
+        amqp_shortstr(mut reply, "PLAIN")?
+        amqp_write(mut reply, builtin.bitcast[u64](2 + byte_len(config.user) + byte_len(config.password)), 4)?
+        amqp_write(mut reply, 0, 1)?
+        amqp_text(mut reply, config.user)?
+        amqp_write(mut reply, 0, 1)?
+        amqp_text(mut reply, config.password)?
+        amqp_shortstr(mut reply, "en_US")?
         if reply.len() > 4096 - 8 { return Err(AmqpError.FrameTooLarge) }
         return self.wire.send_frame(1, 0, mut reply)
     }
 
     fn tune(mut self, config: AmqpConfig) -> Result[void, AmqpError] {
-        let frame = try self.connection_frame(30)
+        let frame = self.connection_frame(30)?
         let mut fields = frame.fields()
-        let offered_channels = builtin.bitcast[i64](try fields.number(2))
-        let offered_frame = builtin.bitcast[i64](try fields.number(4))
-        let offered_heartbeat = builtin.bitcast[i64](try fields.number(2))
-        try fields.done()
+        let offered_channels = builtin.bitcast[i64](fields.number(2)?)
+        let offered_frame = builtin.bitcast[i64](fields.number(4)?)
+        let offered_heartbeat = builtin.bitcast[i64](fields.number(2)?)
+        fields.done()?
         if offered_frame != 0 && offered_frame < 4096 { return Err(AmqpError.Protocol("broker frame_max is below 4096")) }
         let channel_max = amqp_negotiate_limit(builtin.to[i64](config.channel_max), offered_channels)
         let frame_max = amqp_negotiate_limit(config.frame_max, offered_frame)
         let heartbeat = amqp_negotiate_limit(builtin.to[i64](config.heartbeat_secs), offered_heartbeat)
-        let mut reply = try amqp_method(10, 31)
-        try amqp_write(mut reply, builtin.bitcast[u64](channel_max), 2)
-        try amqp_write(mut reply, builtin.bitcast[u64](frame_max), 4)
-        try amqp_write(mut reply, builtin.bitcast[u64](heartbeat), 2)
-        try self.wire.send_frame(1, 0, mut reply)
+        let mut reply = amqp_method(10, 31)?
+        amqp_write(mut reply, builtin.bitcast[u64](channel_max), 2)?
+        amqp_write(mut reply, builtin.bitcast[u64](frame_max), 4)?
+        amqp_write(mut reply, builtin.bitcast[u64](heartbeat), 2)?
+        self.wire.send_frame(1, 0, mut reply)?
         self.channel_max = if channel_max == 0 { builtin.truncate[u16](65535) } else { builtin.truncate[u16](channel_max) }
         self.wire.frame_max = frame_max
         self.wire.heartbeat_secs = heartbeat
@@ -200,13 +200,13 @@ impl AmqpClient {
     }
 
     fn open_vhost(mut self, vhost: String) -> Result[void, AmqpError] {
-        let mut open = try amqp_method(10, 40)
-        try amqp_shortstr(mut open, vhost)
-        try amqp_write(mut open, 0, 2)
-        try self.wire.send_frame(1, 0, mut open)
-        let frame = try self.connection_frame(41)
+        let mut open = amqp_method(10, 40)?
+        amqp_shortstr(mut open, vhost)?
+        amqp_write(mut open, 0, 2)?
+        self.wire.send_frame(1, 0, mut open)?
+        let frame = self.connection_frame(41)?
         let mut fields = frame.fields()
-        try fields.skip_string(1)
+        fields.skip_string(1)?
         return fields.done()
     }
 
@@ -223,12 +223,12 @@ impl AmqpClient {
     }
 
     fn close_exchange(mut self) -> Result[void, AmqpError] {
-        let mut close = try amqp_method(10, 50)
-        try amqp_write(mut close, 200, 2)
-        try amqp_shortstr(mut close, "")
-        try amqp_write(mut close, 0, 4)
-        try self.wire.send_frame(1, 0, mut close)
-        let frame = try self.expect_method(0, 10, 51)
+        let mut close = amqp_method(10, 50)?
+        amqp_write(mut close, 200, 2)?
+        amqp_shortstr(mut close, "")?
+        amqp_write(mut close, 0, 4)?
+        self.wire.send_frame(1, 0, mut close)?
+        let frame = self.expect_method(0, 10, 51)?
         return frame.fields().done()
     }
 

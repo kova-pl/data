@@ -58,7 +58,7 @@ impl AmqpConfirmChannel {
     pub fn is_active(self) -> bool { return self.active }
 
     fn send(mut self, kind: i64, channel: u16, mut payload: Bytes, deadline_ns: i64) -> Result[void, ConfirmError] {
-        try check_confirm_deadline(deadline_ns)
+        check_confirm_deadline(deadline_ns)?
         if deadline_ns == 0 {
             return Ok(self.session.send_frame(kind, channel, mut payload) catch e {
                 return Err(confirm_session_error(e))
@@ -95,13 +95,13 @@ impl AmqpConfirmChannel {
             }
         }) catch {
             scope.destroy()
-            try check_confirm_deadline(deadline_ns)
+            check_confirm_deadline(deadline_ns)?
             return Err(ConfirmError.Closed)
         }
         scope.join() catch {}
         scope.destroy()
         let write = (unsafe { ptr_load[Option[ConfirmWrite]](builtin.lossy_to[i64](slot_addr), 0) }) ?? {
-            try check_confirm_deadline(deadline_ns)
+            check_confirm_deadline(deadline_ns)?
             return Err(ConfirmError.Closed)
         }
         self.session = write.session
@@ -115,33 +115,33 @@ impl AmqpConfirmChannel {
     }
 
     fn select(mut self, nowait: bool, deadline_ns: i64) -> Result[void, ConfirmError] {
-        try check_confirm_deadline(deadline_ns)
-        let mut method = try confirm_buffer(5)
-        try confirm_method(mut method, 20, 10)
-        try confirm_write(mut method, 0, 1)
-        try self.send(1, self.channel, mut method, deadline_ns)
-        try self.expect_method(20, 11, deadline_ns)
+        check_confirm_deadline(deadline_ns)?
+        let mut method = confirm_buffer(5)?
+        confirm_method(mut method, 20, 10)?
+        confirm_write(mut method, 0, 1)?
+        self.send(1, self.channel, mut method, deadline_ns)?
+        self.expect_method(20, 11, deadline_ns)?
         method.set_len(0)
-        try confirm_method(mut method, 85, 10)
-        try confirm_write(mut method, if nowait { 1 } else { 0 }, 1)
-        try self.send(1, self.channel, mut method, deadline_ns)
-        if !nowait { try self.expect_method(85, 11, deadline_ns) }
+        confirm_method(mut method, 85, 10)?
+        confirm_write(mut method, if nowait { 1 } else { 0 }, 1)?
+        self.send(1, self.channel, mut method, deadline_ns)?
+        if !nowait { self.expect_method(85, 11, deadline_ns)? }
         return Ok(void)
     }
 
     fn expect_method(mut self, class_id: u16, method_id: u16, deadline_ns: i64) -> Result[void, ConfirmError] {
         while true {
-            let mut frame = try self.read_frame(deadline_ns)
+            let mut frame = self.read_frame(deadline_ns)?
             if frame.channel == self.channel && frame.is_method(class_id, method_id) {
                 let mut fields = ConfirmFields { data: frame.payload.as_slice(), pos: 4 }
-                if class_id == 20 { try fields.skip_string(4) }
-                try fields.done()
+                if class_id == 20 { fields.skip_string(4)? }
+                fields.done()?
                 return Ok(void)
             }
             if frame.kind != 8 && !frame.is_method(20, 40) {
                 return Err(ConfirmError.Protocol("unexpected AMQP method while opening confirms channel"))
             }
-            try self.dispatch(mut frame, deadline_ns)
+            self.dispatch(mut frame, deadline_ns)?
         }
         return Err(ConfirmError.Closed)
     }
@@ -155,26 +155,26 @@ impl AmqpConfirmChannel {
     ) -> Result[u64, ConfirmError] {
         if let Some(error) = self.tracker.failure { return Err(error) }
         if !self.active { return Err(ConfirmError.ChannelPaused) }
-        try self.tracker.check_capacity()
-        let mut method = try confirm_buffer(32)
-        let mut header = try confirm_buffer(32)
-        try publish_method(mut method, exchange, routing_key, mandatory)
-        try publish_header(mut header, body.len(), content_type, mandatory, self.next_publish_seqno())
+        self.tracker.check_capacity()?
+        let mut method = confirm_buffer(32)?
+        let mut header = confirm_buffer(32)?
+        publish_method(mut method, exchange, routing_key, mandatory)?
+        publish_header(mut header, body.len(), content_type, mandatory, self.next_publish_seqno())?
 
-        let seqno = try self.tracker.reserve(mandatory)
+        let seqno = self.tracker.reserve(mandatory)?
         self.send_publish(mut method, mut header, mut body) catch e { self.fail(e); return Err(e) }
         return Ok(seqno)
     }
 
     fn send_publish(mut self, mut method: Bytes, mut header: Bytes, mut body: Bytes) -> Result[void, ConfirmError] {
-        try self.send(1, self.channel, mut method, 0)
-        try self.send(2, self.channel, mut header, 0)
+        self.send(1, self.channel, mut method, 0)?
+        self.send(2, self.channel, mut header, 0)?
         let limit = self.session.frame_max() - 8
         let mut offset = 0
         while offset < body.len() {
             let end = if body.len() - offset > limit { offset + limit } else { body.len() }
             let mut part = body.slice_copy(offset, end) catch e { return Err(ConfirmError.Bytes(e)) }
-            try self.send(3, self.channel, mut part, 0)
+            self.send(3, self.channel, mut part, 0)?
             offset = end
         }
         return Ok(void)
@@ -186,7 +186,7 @@ impl AmqpConfirmChannel {
     @io
     pub fn poll(mut self, deadline_ns: i64) -> Result[void, ConfirmError] {
         if let Some(error) = self.tracker.failure { return Err(error) }
-        try check_confirm_deadline(deadline_ns)
+        check_confirm_deadline(deadline_ns)?
         let mut frame = self.read_frame(deadline_ns) catch e { self.fail(e); return Err(e) }
         self.dispatch(mut frame, deadline_ns) catch e { self.fail(e); return Err(e) }
         return Ok(void)
@@ -199,7 +199,7 @@ impl AmqpConfirmChannel {
         while true {
             match self.tracker.check_capacity() {
                 Ok(_) => { return Ok(void) },
-                Err(ConfirmError.WindowFull) => { try self.poll(deadline_ns) },
+                Err(ConfirmError.WindowFull) => { self.poll(deadline_ns)? },
                 Err(e) => { return Err(e) },
             }
         }
@@ -211,9 +211,9 @@ impl AmqpConfirmChannel {
     @io
     pub fn wait_for_seqno(mut self, seqno: u64, deadline_ns: i64) -> Result[PublishConfirmation, ConfirmError] {
         while true {
-            if let Some(result) = try self.tracker.take(seqno) { return Ok(result) }
+            if let Some(result) = self.tracker.take(seqno)? { return Ok(result) }
             self.poll(deadline_ns) catch e {
-                if let Some(result) = try self.tracker.take(seqno) { return Ok(result) }
+                if let Some(result) = self.tracker.take(seqno)? { return Ok(result) }
                 return Err(e)
             }
         }
@@ -266,7 +266,7 @@ impl AmqpConfirmChannel {
             unsafe { (*out_ptr).push(ConfirmRead { session: current, frame: move frame }) }
         }) catch {
             scope.destroy()
-            try check_confirm_deadline(deadline_ns)
+            check_confirm_deadline(deadline_ns)?
             return Err(ConfirmError.Closed)
         }
         scope.join() catch {}
@@ -275,7 +275,7 @@ impl AmqpConfirmChannel {
         let read = match read_opt {
             Some(move r) => r,
             None => {
-                try check_confirm_deadline(deadline_ns)
+                check_confirm_deadline(deadline_ns)?
                 return Err(ConfirmError.Closed)
             },
         }
@@ -294,9 +294,9 @@ impl AmqpConfirmChannel {
         if frame.channel != self.channel { return Err(ConfirmError.Protocol("unexpected AMQP channel")) }
         if frame.is_method(20, 20) { return self.channel_flow(mut frame, deadline_ns) }
         if frame.is_method(20, 40) {
-            let error = try confirm_broker_close(mut frame)
-            let mut reply = try confirm_buffer(4)
-            try confirm_method(mut reply, 20, 41)
+            let error = confirm_broker_close(mut frame)?
+            let mut reply = confirm_buffer(4)?
+            confirm_method(mut reply, 20, 41)?
             self.send(1, self.channel, mut reply, deadline_ns) catch {}
             return Err(error)
         }
@@ -314,7 +314,7 @@ impl AmqpConfirmChannel {
             return Ok(void)
         }
         if frame.is_method(60, 50) {
-            self.returning = Some(try PendingReturn.parse(mut frame))
+            self.returning = Some(PendingReturn.parse(mut frame)?)
             return Ok(void)
         }
         let ack = frame.is_method(60, 80)
@@ -322,9 +322,9 @@ impl AmqpConfirmChannel {
             return Err(ConfirmError.Protocol("unexpected AMQP publisher confirmation frame"))
         }
         let mut fields = ConfirmFields { data: frame.payload.as_slice(), pos: 4 }
-        let tag = try fields.number(8)
-        let flags = try fields.number(1)
-        try fields.done()
+        let tag = fields.number(8)?
+        let flags = fields.number(1)?
+        fields.done()?
         if flags > (if ack { 1 } else { 3 }) {
             return Err(ConfirmError.Protocol("invalid AMQP publisher confirmation flags"))
         }
@@ -334,13 +334,13 @@ impl AmqpConfirmChannel {
 
     fn channel_flow(mut self, mut frame: AmqpTlsFrame, deadline_ns: i64) -> Result[void, ConfirmError] {
         let mut fields = ConfirmFields { data: frame.payload.as_slice(), pos: 4 }
-        let enabled = try fields.number(1)
-        try fields.done()
+        let enabled = fields.number(1)?
+        fields.done()?
         if enabled > 1 { return Err(ConfirmError.Protocol("invalid Channel.Flow flag")) }
-        let mut reply = try confirm_buffer(4)
-        try confirm_method(mut reply, 20, 21)
-        try confirm_write(mut reply, enabled, 1)
-        try self.send(1, self.channel, mut reply, deadline_ns)
+        let mut reply = confirm_buffer(4)?
+        confirm_method(mut reply, 20, 21)?
+        confirm_write(mut reply, enabled, 1)?
+        self.send(1, self.channel, mut reply, deadline_ns)?
         self.active = enabled == 1
         return Ok(void)
     }

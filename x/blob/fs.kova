@@ -76,7 +76,7 @@ fn blob_fs_lock(root: i64) -> Result[void, BlobErr] {
         let reactor = Reactor.create()
         defer reactor.destroy()
         while status == -6 {
-            try blob_sleep(reactor, 1000000)
+            blob_sleep(reactor, 1000000)?
             status = unsafe { keel_blob_fs_try_lock(root) }
         }
     }
@@ -140,7 +140,7 @@ fn blob_fs_read_into(file: FsFile, offset: i64, mut dst: Bytes, max_bytes: i64) 
 }
 
 fn blob_fs_read_bytes(file: FsFile, offset: i64, count: i64) -> Result[Bytes, BlobErr] {
-    let mut buffer = try blob_fs_buffer(count)
+    let mut buffer = blob_fs_buffer(count)?
     if count == 0 { return Ok(move buffer) }
     let got = unsafe { keel_blob_fs_read(file.handle, offset, buffer.as_mut_ptr(), count) }
     if got < 0 { return Err(blob_fs_error(got)) }
@@ -149,7 +149,7 @@ fn blob_fs_read_bytes(file: FsFile, offset: i64, count: i64) -> Result[Bytes, Bl
 }
 
 fn blob_fs_file_text(file: FsFile, offset: i64, count: i64) -> Result[String, BlobErr] {
-    let mut buffer = try blob_fs_read_bytes(file, offset, count)
+    let mut buffer = blob_fs_read_bytes(file, offset, count)?
     if buffer.len() != count { return Err(BlobErr.Corrupt) }
     return blob_fs_text(mut buffer)
 }
@@ -159,7 +159,7 @@ fn blob_fs_key_size(file: FsFile) -> i64 {
 }
 
 fn blob_fs_file_etag(file: FsFile) -> Result[String, BlobErr] {
-    let mut buffer = try blob_fs_buffer(32)
+    let mut buffer = blob_fs_buffer(32)?
     unsafe { keel_blob_fs_file_etag(file.handle, buffer.as_mut_ptr()) }
     buffer.set_len(32)
     return blob_fs_text(mut buffer)
@@ -193,10 +193,10 @@ impl BlobReadSource for FsReadSource {
 fn blob_fs_get_reader(fs: FsBlob, key: String, max_bytes: i64) -> Result[BlobReader, BlobErr] {
     if max_bytes < 0 { return Err(BlobErr.Corrupt) }
     if !blob_valid_key(key) { return Err(BlobErr.PermissionDenied) }
-    let file = try blob_fs_open_file(fs, key)
+    let file = blob_fs_open_file(fs, key)?
     errdefer blob_fs_close_file(file)
     if file.size > max_bytes { return Err(BlobErr.Corrupt) }
-    let etag = try blob_fs_file_etag(file)
+    let etag = blob_fs_file_etag(file)?
     return Ok(blob_reader(FsReadSource { file: file }, blob_copy_text(key), etag, file.size))
 }
 
@@ -216,15 +216,15 @@ impl BlobUploadStage for FsUpload {
 
     @io
     fn commit(self) -> Result[String, BlobErr] {
-        let mut buffer = try blob_fs_buffer(32)
+        let mut buffer = blob_fs_buffer(32)?
         unsafe { keel_blob_fs_stage_etag(self.handle, buffer.as_mut_ptr()) }
         buffer.set_len(32)
-        let etag = try blob_fs_text(mut buffer)
+        let etag = blob_fs_text(mut buffer)?
 
         let synced = unsafe { keel_blob_fs_stage_sync(self.handle) }
         if synced < 0 { return Err(blob_fs_error(synced)) }
         let root = unsafe { keel_blob_fs_stage_root(self.handle) }
-        try blob_fs_lock(root)
+        blob_fs_lock(root)?
         defer { unsafe { keel_blob_fs_unlock(root) } }
         let status = match self.expected {
             Some(expected) => {
@@ -264,15 +264,15 @@ fn blob_fs_list_legacy(root: i64, parent: i64, name: String, key: String, prefix
        !unsafe { keel_blob_fs_has_record(root, blob_fs_record_name(key)) } {
         let fd = unsafe { keel_blob_fs_dir_file(dir) }
         if fd >= 0 {
-            let file = try blob_fs_file_info(fd)
+            let file = blob_fs_file_info(fd)?
             defer blob_fs_close_file(file)
-            let etag = try blob_fs_file_etag(file)
+            let etag = blob_fs_file_etag(file)?
             entries.push(BlobEntry { key: key, size: file.size, etag: etag })
         } else if fd != -1 && fd != -3 {
             return Err(blob_fs_error(fd))
         }
     }
-    let mut name_buf = try blob_fs_buffer(255)
+    let mut name_buf = blob_fs_buffer(255)?
     while true {
         let size = unsafe { keel_blob_fs_next_dir(handle, name_buf.as_mut_ptr()) }
         if size < 0 { return Err(blob_fs_error(size)) }
@@ -282,7 +282,7 @@ fn blob_fs_list_legacy(root: i64, parent: i64, name: String, key: String, prefix
         if !blob_valid_key(child) { continue }
         let path = if key == "" { child } else { key + "/" + child }
         if path.len() <= 4095 && (starts_with(path, prefix) || starts_with(prefix, path + "/")) {
-            try blob_fs_list_legacy(root, dir, child, path, prefix, mut entries)
+            blob_fs_list_legacy(root, dir, child, path, prefix, mut entries)?
         }
     }
     return Ok(void)
@@ -292,22 +292,22 @@ fn blob_fs_list_records(fs: FsBlob, prefix: String, mut entries: Vec[BlobEntry])
     let handle = unsafe { keel_blob_fs_open_dir(fs.root, ".") }
     if handle < 0 { return Err(blob_fs_error(handle)) }
     defer { unsafe { keel_blob_fs_close_dir(handle) } }
-    let mut name_buf = try blob_fs_buffer(255)
+    let mut name_buf = blob_fs_buffer(255)?
     while true {
         if is_canceled() { return Err(BlobErr.Canceled) }
         let size = unsafe { keel_blob_fs_next_record(handle, name_buf.as_mut_ptr()) }
         if size < 0 { return Err(blob_fs_error(size)) }
         if size == 0 { return Ok(void) }
         name_buf.set_len(size)
-        let name = try blob_fs_text(mut name_buf)
+        let name = blob_fs_text(mut name_buf)?
         let fd = unsafe { keel_blob_fs_record_file(fs.root, fs.read_slots, name) }
         if fd == -1 || fd == -3 { continue }
-        let file = try blob_fs_file_info(fd)
+        let file = blob_fs_file_info(fd)?
         defer blob_fs_close_file(file)
-        let key = try blob_fs_file_text(file, 40, blob_fs_key_size(file))
+        let key = blob_fs_file_text(file, 40, blob_fs_key_size(file))?
         if !blob_valid_key(key) || blob_fs_record_name(key) != name { return Err(BlobErr.Corrupt) }
         if starts_with(key, prefix) {
-            let etag = try blob_fs_file_etag(file)
+            let etag = blob_fs_file_etag(file)?
             entries.push(BlobEntry { key: key, size: file.size, etag: etag })
         }
     }
@@ -359,7 +359,7 @@ impl BlobOperator for FsBlob {
     pub fn read_range_into(self, key: String, offset: i64, mut dst: Bytes, max_bytes: i64) -> Result[usize, BlobErr] {
         if !blob_valid_key(key) { return Err(BlobErr.PermissionDenied) }
         if offset < 0 || max_bytes < 0 || max_bytes > dst.len() { return Err(BlobErr.Corrupt) }
-        let file = try blob_fs_open_file(self, key)
+        let file = blob_fs_open_file(self, key)?
         defer blob_fs_close_file(file)
         return blob_fs_read_into(file, offset, mut dst, max_bytes)
     }
@@ -368,7 +368,7 @@ impl BlobOperator for FsBlob {
     pub fn read_range(self, key: String, offset: i64, max_bytes: i64) -> Result[Bytes, BlobErr] {
         if !blob_valid_key(key) { return Err(BlobErr.PermissionDenied) }
         if offset < 0 || max_bytes < 0 { return Err(BlobErr.Corrupt) }
-        let file = try blob_fs_open_file(self, key)
+        let file = blob_fs_open_file(self, key)?
         defer blob_fs_close_file(file)
         return blob_fs_range_bytes(file, offset, max_bytes)
     }
@@ -376,11 +376,11 @@ impl BlobOperator for FsBlob {
     @io
     pub fn stat(self, key: String) -> Result[BlobStat, BlobErr] {
         if !blob_valid_key(key) { return Err(BlobErr.PermissionDenied) }
-        let file = try blob_fs_open_file(self, key)
+        let file = blob_fs_open_file(self, key)?
         defer blob_fs_close_file(file)
-        let etag = try blob_fs_file_etag(file)
+        let etag = blob_fs_file_etag(file)?
         let type_start = 40 + blob_fs_key_size(file)
-        let content_type = try blob_fs_file_text(file, type_start, file.start - type_start)
+        let content_type = blob_fs_file_text(file, type_start, file.start - type_start)?
         return Ok(BlobStat { key: blob_copy_text(key), size: file.size, etag: etag, content_type: content_type })
     }
 
@@ -396,7 +396,7 @@ impl BlobOperator for FsBlob {
 
     @io
     pub fn read(self, key: String, max_bytes: i64) -> Result[Bytes, BlobErr] {
-        let mut reader = try blob_fs_get_reader(self, key, max_bytes)
+        let mut reader = blob_fs_get_reader(self, key, max_bytes)?
         let res = reader.read_all(max_bytes)
         reader.close()
         return res
@@ -409,7 +409,7 @@ impl BlobOperator for FsBlob {
 
     @io
     pub fn put_with(self, key: String, mut data: Bytes, opts: PutOpts) -> Result[String, BlobErr] {
-        let mut writer = try blob_fs_open_writer(self.root, key, opts.content_type, opts)
+        let mut writer = blob_fs_open_writer(self.root, key, opts.content_type, opts)?
         writer.write_part(mut data) catch err {
             writer.abort()
             return Err(err)
@@ -435,7 +435,7 @@ impl BlobOperator for FsBlob {
         let root = unsafe { keel_blob_fs_dup_root(self.root) }
         if root < 0 { return Err(blob_fs_error(root)) }
         defer { unsafe { keel_blob_fs_close(root) } }
-        try blob_fs_lock(root)
+        blob_fs_lock(root)?
         let status = unsafe { keel_blob_fs_delete(root, key, blob_fs_record_name(key)) }
         if status < 0 { return Err(blob_fs_error(status)) }
         return Ok(void)
@@ -445,8 +445,8 @@ impl BlobOperator for FsBlob {
     pub fn list_prefix(self, prefix: String) -> Result[Vec[BlobEntry], BlobErr] {
         if !blob_valid_prefix(prefix) { return Err(BlobErr.PermissionDenied) }
         let mut entries = Vec[BlobEntry].new()
-        try blob_fs_list_records(self, prefix, mut entries)
-        try blob_fs_list_legacy(self.root, self.root, ".", "", prefix, mut entries)
+        blob_fs_list_records(self, prefix, mut entries)?
+        blob_fs_list_legacy(self.root, self.root, ".", "", prefix, mut entries)?
         blob_sort_entries(mut entries)
         return Ok(move entries)
     }

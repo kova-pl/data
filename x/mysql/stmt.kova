@@ -23,10 +23,10 @@ impl MysqlStmt {
     @io
     pub fn query(self, mut params: Vec[MysqlParam]) -> Result[MysqlRows, MysqlError] {
         let slot = self.slot ?? { return Err(mysql_closed()) }
-        let conn = try slot.acquire()
+        let conn = slot.acquire()?
         defer slot.release()
-        let wire = try conn.wire()
-        let state = try conn.statement(self)
+        let wire = conn.wire()?
+        let state = conn.statement(self)?
         if params.len() != self.params { return Err(mysql_protocol("wrong MySQL statement parameter count")) }
         let rows = self.execute(conn, wire, state, mut params) catch error {
             conn.on_error(error.kind)
@@ -37,7 +37,7 @@ impl MysqlStmt {
 
     @io
     pub fn exec(self, mut params: Vec[MysqlParam]) -> Result[MysqlExecResult, MysqlError] {
-        let rows = try self.query(mut params)
+        let rows = self.query(mut params)?
         defer rows.destroy()
         return Ok(rows.result)
     }
@@ -45,10 +45,10 @@ impl MysqlStmt {
     @io
     pub fn close(mut self) -> Result[void, MysqlError] {
         let slot = self.slot ?? { return Err(mysql_closed()) }
-        let conn = try slot.acquire()
+        let conn = slot.acquire()?
         defer slot.release()
-        let wire = try conn.wire()
-        let state = try conn.statement(self)
+        let wire = conn.wire()?
+        let state = conn.statement(self)?
         conn.close_statement(wire, self.index, state) catch error {
             conn.on_error(error.kind)
             return Err(error)
@@ -60,10 +60,10 @@ impl MysqlStmt {
     @io
     pub fn reset(self) -> Result[void, MysqlError] {
         let slot = self.slot ?? { return Err(mysql_closed()) }
-        let conn = try slot.acquire()
+        let conn = slot.acquire()?
         defer slot.release()
-        let wire = try conn.wire()
-        let state = try conn.statement(self)
+        let wire = conn.wire()?
+        let state = conn.statement(self)?
         mysql_reset_stmt(conn, wire, state.id) catch error {
             conn.on_error(error.kind)
             return Err(error)
@@ -77,10 +77,10 @@ impl MysqlStmt {
     @io
     pub fn send_long_data(self, param_index: u16, mut chunk: Bytes) -> Result[void, MysqlError] {
         let slot = self.slot ?? { return Err(mysql_closed()) }
-        let conn = try slot.acquire()
+        let conn = slot.acquire()?
         defer slot.release()
-        let wire = try conn.wire()
-        let mut state = try conn.statement(self)
+        let wire = conn.wire()?
+        let mut state = conn.statement(self)?
         if builtin.to[i64](param_index) >= self.params { return Err(mysql_protocol("invalid MySQL parameter index")) }
         if conn.reader.limit <= 7 { return Err(mysql_limit()) }
         let has_long = match state.long_data {
@@ -88,7 +88,7 @@ impl MysqlStmt {
             Some(_) => true,
         }
         if !has_long {
-            state.long_data = Some(try mysql_long_data_bitmap(self.params))
+            state.long_data = Some(mysql_long_data_bitmap(self.params)?)
             conn.replace_statement(self.index, Some(state))
         }
         let bits = state.long_data ?? { return Err(mysql_protocol("missing MySQL parameter bitmap")) }
@@ -107,46 +107,46 @@ impl MysqlStmt {
 
     fn execute(self, conn: MysqlConn, wire: MysqlWire, state: MysqlStatementState,
         mut params: Vec[MysqlParam]) -> Result[MysqlRows, MysqlError] {
-        try self.send_execute(conn, wire, state, mut params)
+        self.send_execute(conn, wire, state, mut params)?
         return conn.single_result(wire, true)
     }
 
     fn send_execute(self, conn: MysqlConn, wire: MysqlWire, state: MysqlStatementState,
         mut params: Vec[MysqlParam]) -> Result[void, MysqlError] {
-        let mut out = try mysql_bytes(128)
-        try mysql_put(mut out, 23)
-        try mysql_uint(mut out, builtin.to[u64](state.id), 4)
-        try mysql_put(mut out, 0) // No server-side cursor.
-        try mysql_uint(mut out, 1, 4) // Iteration count.
-        if self.params > 0 { try mysql_bind(mut out, params.as_slice(), state.long_data, conn.reader.limit) }
-        try conn.command(wire, mut out)
+        let mut out = mysql_bytes(128)?
+        mysql_put(mut out, 23)?
+        mysql_uint(mut out, builtin.to[u64](state.id), 4)?
+        mysql_put(mut out, 0)? // No server-side cursor.
+        mysql_uint(mut out, 1, 4)? // Iteration count.
+        if self.params > 0 { mysql_bind(mut out, params.as_slice(), state.long_data, conn.reader.limit)? }
+        conn.command(wire, mut out)?
         conn.clear_long_data(self.index, state)
         return Ok(void)
     }
 }
 
 fn mysql_stmt_packet(opcode: u8, id: u32) -> Result[Bytes, MysqlError] {
-    let mut out = try mysql_bytes(5)
-    try mysql_write_stmt_header(mut out, opcode, id)
+    let mut out = mysql_bytes(5)?
+    mysql_write_stmt_header(mut out, opcode, id)?
     return Ok(out)
 }
 
 fn mysql_write_stmt_header(mut out: Bytes, opcode: u8, id: u32) -> Result[void, MysqlError] {
-    try mysql_put(mut out, opcode)
+    mysql_put(mut out, opcode)?
     return mysql_uint(mut out, builtin.to[u64](id), 4)
 }
 
 fn mysql_reset_stmt(conn: MysqlConn, wire: MysqlWire, id: u32) -> Result[void, MysqlError] {
-    let mut out = try mysql_stmt_packet(0x1a, id)
+    let mut out = mysql_stmt_packet(0x1a, id)?
     return conn.command_ok(wire, mut out)
 }
 
 fn mysql_long_data_bitmap(params: i64) -> Result[MysqlBuf, MysqlError] {
     let count = (params + 7) / 8
-    let mut bits = try mysql_bytes(count)
+    let mut bits = mysql_bytes(count)?
     let mut index = 0
     while index < count {
-        try mysql_put(mut bits, 0)
+        mysql_put(mut bits, 0)?
         index += 1
     }
     return MysqlBuf.from_bytes(move bits)
@@ -161,19 +161,19 @@ fn mysql_send_long_data(conn: MysqlConn, wire: MysqlWire, id: u32, param: u16,
     mut chunk: Bytes) -> Result[void, MysqlError] {
     let limit = if conn.reader.limit < mysql_packet_size() { conn.reader.limit } else { mysql_packet_size() - 1 }
     let capacity = if chunk.len() < limit - 7 { chunk.len() } else { limit - 7 }
-    let mut out = try mysql_bytes(capacity + 7)
+    let mut out = mysql_bytes(capacity + 7)?
     let mut offset = 0
     while true {
         let end = if chunk.len() - offset < capacity { chunk.len() } else { offset + capacity }
         out.clear()
-        try mysql_write_stmt_header(mut out, 0x18, id)
-        try mysql_uint(mut out, builtin.to[u64](param), 2)
+        mysql_write_stmt_header(mut out, 0x18, id)?
+        mysql_uint(mut out, builtin.to[u64](param), 2)?
         if offset == 0 && end == chunk.len() {
-            try mysql_append(mut out, chunk.as_slice())
+            mysql_append(mut out, chunk.as_slice())?
         } else {
-            try mysql_append(mut out, chunk.as_slice()[offset..end])
+            mysql_append(mut out, chunk.as_slice()[offset..end])?
         }
-        try conn.command(wire, mut out)
+        conn.command(wire, mut out)?
         if end == chunk.len() { return Ok(void) }
         offset = end
     }
@@ -181,17 +181,17 @@ fn mysql_send_long_data(conn: MysqlConn, wire: MysqlWire, id: u32, param: u16,
 }
 
 fn mysql_prepare(slot: MysqlSessionSlot, conn: MysqlConn, wire: MysqlWire, sql: String, key: Option[MysqlValue]) -> Result[MysqlStmt, MysqlError] {
-    try conn.sql(wire, 22, sql)
-    let body = try conn.reply(wire)
+    conn.sql(wire, 22, sql)?
+    let body = conn.reply(wire)?
     if body.len() != 12 || body.at(0) != Some(builtin.truncate[u8](0)) || body.at(9) != Some(builtin.truncate[u8](0)) {
         return Err(mysql_protocol("invalid MySQL prepare OK"))
     }
     let slice = body.as_slice()
-    let id = builtin.truncate[u32](try mysql_uint_at(slice, 1, 4))
-    let columns = builtin.bitcast[i64](try mysql_uint_at(slice, 5, 2))
-    let params = builtin.bitcast[i64](try mysql_uint_at(slice, 7, 2))
-    try conn.definitions(wire, params, None)
-    try conn.definitions(wire, columns, None)
+    let id = builtin.truncate[u32](mysql_uint_at(slice, 1, 4)?)
+    let columns = builtin.bitcast[i64](mysql_uint_at(slice, 5, 2)?)
+    let params = builtin.bitcast[i64](mysql_uint_at(slice, 7, 2)?)
+    conn.definitions(wire, params, None)?
+    conn.definitions(wire, columns, None)?
     return conn.register_statement(slot, id, params, key)
 }
 
@@ -224,27 +224,27 @@ impl MysqlParam {
         if size > limit - out.len() { return Err(mysql_limit()) }
         match self {
             MysqlParam.Null => {},
-            MysqlParam.Int(value) => { try mysql_uint(mut out, builtin.bitcast[u64](value), 8) },
-            MysqlParam.Uint(value) => { try mysql_uint(mut out, value, 8) },
+            MysqlParam.Int(value) => { mysql_uint(mut out, builtin.bitcast[u64](value), 8)? },
+            MysqlParam.Uint(value) => { mysql_uint(mut out, value, 8)? },
             MysqlParam.Float(value) => {
-                let scratch = try MysqlList[u64].create(1)
+                let scratch = MysqlList[u64].create(1)?
                 defer scratch.destroy()
                 let data = mysql_storage_data(scratch.bytes)
                 let bits = unsafe {
                     ptr_store[f64](data, 0, value)
                     ptr_load[u64](data, 0)
                 }
-                try mysql_uint(mut out, bits, 8)
+                mysql_uint(mut out, bits, 8)?
             },
             MysqlParam.Text(text) => {
-                try mysql_lenenc(mut out, builtin.bitcast[u64](size))
+                mysql_lenenc(mut out, builtin.bitcast[u64](size))?
                 if size > limit - out.len() { return Err(mysql_limit()) }
-                try mysql_append_text(mut out, text)
+                mysql_append_text(mut out, text)?
             },
             MysqlParam.Blob(bytes) => {
-                try mysql_lenenc(mut out, builtin.bitcast[u64](size))
+                mysql_lenenc(mut out, builtin.bitcast[u64](size))?
                 if size > limit - out.len() { return Err(mysql_limit()) }
-                try mysql_append(mut out, bytes.as_slice())
+                mysql_append(mut out, bytes.as_slice())?
             },
         }
         return Ok(void)
@@ -257,10 +257,10 @@ fn mysql_bind(mut out: Bytes, params: []MysqlParam, long_data: Option[MysqlBuf],
     if bytes + 1 + 2 * params.len() > limit - bitmap { return Err(mysql_limit()) }
     let mut i = 0
     while i < bytes {
-        try mysql_put(mut out, 0)
+        mysql_put(mut out, 0)?
         i += 1
     }
-    try mysql_put(mut out, 1) // Send types anew, including a changed NULL type.
+    mysql_put(mut out, 1)? // Send types anew, including a changed NULL type.
     i = 0
     while i < params.len() {
         let p = params[i..(i + 1)].as_ptr()
@@ -274,14 +274,14 @@ fn mysql_bind(mut out: Bytes, params: []MysqlParam, long_data: Option[MysqlBuf],
             }
             unsafe { (*p).wire_kind() }
         }
-        try mysql_uint(mut out, kind, 2)
+        mysql_uint(mut out, kind, 2)?
         i += 1
     }
     i = 0
     while i < params.len() {
         if !mysql_has_long_data(long_data, i) {
             let p = params[i..(i + 1)].as_ptr()
-            try unsafe { (*p).write_value(mut out, limit) }
+            (unsafe { (*p).write_value(mut out, limit) })?
         }
         i += 1
     }

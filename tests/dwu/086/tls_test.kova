@@ -41,7 +41,7 @@ fn tcp_send(stream: TcpStream, text: String) -> Result[void, NetErr] {
     while sent < data.len() {
         let part = data.slice_owned(sent, data.len()) catch { return Err(NetErr.OutOfMemory) }
         defer part.destroy()
-        let count = try stream.send_bytes(part)
+        let count = stream.send_bytes(part)?
         if count <= 0 { return Err(NetErr.IoFailed) }
         sent += count
     }
@@ -55,7 +55,7 @@ fn tls_send(stream: TlsStream, text: String) -> Result[void, TlsErr] {
     while sent < data.len() {
         let part = data.slice_owned(sent, data.len()) catch { return Err(TlsErr.OutOfMemory) }
         defer part.destroy()
-        let count = try stream.send_bytes(part)
+        let count = stream.send_bytes(part)?
         if count <= 0 { return Err(TlsErr.IoFailed) }
         sent += count
     }
@@ -86,7 +86,7 @@ fn tls_line(stream: TlsStream) -> Result[String, TlsErr] {
     let out = fixture_bytes("")
     defer out.destroy()
     while out.len() < 4096 {
-        let part = try tls_exact(stream, 1)
+        let part = tls_exact(stream, 1)?
         defer part.destroy()
         out.append_bytes(part) catch { return Err(TlsErr.OutOfMemory) }
         if out.at(out.len() - 1) == Some(10 as u8) {
@@ -101,7 +101,7 @@ fn tls_line(stream: TlsStream) -> Result[String, TlsErr] {
 }
 
 fn tls_expect(stream: TlsStream, expected: String) -> Result[void, TlsErr] {
-    let actual = try tls_line(stream)
+    let actual = tls_line(stream)?
     require(actual == expected, "TLS mock expected " + expected + " got " + actual)
     return Ok(void)
 }
@@ -121,15 +121,15 @@ impl TlsPublish {
 }
 
 fn tls_publish(stream: TlsStream) -> Result[TlsPublish, TlsErr] {
-    let line = try tls_line(stream)
+    let line = tls_line(stream)?
     let fields = split_vec(line, " ")
     defer fields.destroy()
     require(fields.len() == 5 && fields.iter_get(0) == "HPUB", "TLS mock HPUB")
     let header_size = parse_i64(fields.iter_get(3)) ?? { return Err(TlsErr.IoFailed) }
     let total = parse_i64(fields.iter_get(4)) ?? { return Err(TlsErr.IoFailed) }
-    let header_bytes = try tls_exact(stream, header_size)
+    let header_bytes = tls_exact(stream, header_size)?
     defer header_bytes.destroy()
-    let payload = try tls_exact(stream, total - header_size)
+    let payload = tls_exact(stream, total - header_size)?
     let terminator = tls_exact(stream, 2) catch error {
         payload.destroy()
         return Err(error)
@@ -178,9 +178,9 @@ fn tls_session(listener: TcpListener) -> Result[TlsStream, TlsErr] {
     require(starts_with(connect, "CONNECT {") && contains(connect, "\"headers\":true"),
         "TLS CONNECT capability",
     )
-    try tls_expect(tls, "PING")
-    try tls_send(tls, "+OK\r\nPING\r\nPONG\r\n")
-    try tls_expect(tls, "PONG")
+    tls_expect(tls, "PING")?
+    tls_send(tls, "+OK\r\nPING\r\nPONG\r\n")?
+    tls_expect(tls, "PONG")?
     let sub = tls_line(tls) catch { return Err(TlsErr.IoFailed) }
     let fields = split_vec(sub, " ")
     defer fields.destroy()
@@ -192,7 +192,7 @@ fn tls_session(listener: TcpListener) -> Result[TlsStream, TlsErr] {
 }
 
 fn broker(listener: TcpListener) -> Result[void, TlsErr] {
-    let tls = try tls_session(listener)
+    let tls = tls_session(listener)?
     defer tls.abort()
 
     let first = tls_publish(tls) catch { return Err(TlsErr.IoFailed) }
@@ -202,12 +202,12 @@ fn broker(listener: TcpListener) -> Result[void, TlsErr] {
         contains(first.headers, "Nats-Expected-Last-Seq: 1\r\n") &&
         contains(first.headers, "Nats-TTL: 2s\r\n"), "TLS publish headers",
     )
-    try tls_ack(tls, first.inbox, "{\"stream\":\"EVENTS\",\"seq\":2}")
+    tls_ack(tls, first.inbox, "{\"stream\":\"EVENTS\",\"seq\":2}")?
 
     let replay = tls_publish(tls) catch { return Err(TlsErr.IoFailed) }
     defer replay.destroy()
     require(contains(replay.headers, "Nats-Msg-Id: tls-1\r\n"), "TLS replay message id")
-    try tls_ack(tls, replay.inbox, "{\"stream\":\"EVENTS\",\"seq\":2,\"duplicate\":true}")
+    tls_ack(tls, replay.inbox, "{\"stream\":\"EVENTS\",\"seq\":2,\"duplicate\":true}")?
 
     let stalled = tls_publish(tls) catch { return Err(TlsErr.IoFailed) }
     defer stalled.destroy()
@@ -219,9 +219,9 @@ fn broker(listener: TcpListener) -> Result[void, TlsErr] {
 }
 
 fn write_fault_broker(listener: TcpListener) -> Result[void, TlsErr] {
-    let tls = try tls_session(listener)
+    let tls = tls_session(listener)?
     defer tls.abort()
-    let pending = try tls_publish(tls)
+    let pending = tls_publish(tls)?
     defer pending.destroy()
     require(pending.subject == "events.pending", "TLS write fault pending publish")
     let next = tls.recv_owned_bytes(1) catch error {
@@ -255,7 +255,7 @@ fn keel_vthread_entry(entry: i64, arg: i64) -> void {
 fn client(port: i64) -> Result[void, PubAckError] {
     let url = "nats+tls://localhost:" + fmt_i64(port)
     let tls = NatsTlsConfig.create(CERT_DIR + "ca.pem")
-    let mut publisher = try JetStreamPublisher.connect_url(url, NatsConfig.create(), Some(tls))
+    let mut publisher = JetStreamPublisher.connect_url(url, NatsConfig.create(), Some(tls))?
     defer publisher.destroy()
     let payload = fixture_bytes("tls")
     defer payload.destroy()
@@ -264,19 +264,19 @@ fn client(port: i64) -> Result[void, PubAckError] {
     .with_expected_stream("EVENTS")
     .with_expected_last_seq(1)
     .with_ttl("2s")
-    let first = try publisher.publish("events.tls", payload, options)
-    let ack = try publisher.wait_for(first, monotonic_now_ns() + 5000000000)
+    let first = publisher.publish("events.tls", payload, options)?
+    let ack = publisher.wait_for(first, monotonic_now_ns() + 5000000000)?
     require(ack.stream == "EVENTS" && ack.seq == 2 && !ack.duplicate, "TLS publish ack")
-    let replay = try publisher.publish("events.tls", payload,
+    let replay = publisher.publish("events.tls", payload,
         PublishOptions.create().with_msg_id("tls-1"),
-    )
-    let duplicate = try publisher.wait_for(replay, monotonic_now_ns() + 5000000000)
+    )?
+    let duplicate = publisher.wait_for(replay, monotonic_now_ns() + 5000000000)?
     require(duplicate.stream == "EVENTS" && duplicate.seq == 2 && duplicate.duplicate,
         "TLS duplicate replay ack",
     )
-    let stalled = try publisher.publish("events.tls", payload,
+    let stalled = publisher.publish("events.tls", payload,
         PublishOptions.create().with_msg_id("tls-2"),
-    )
+    )?
     let timed_out = publisher.wait_all(monotonic_now_ns() + 100000000) catch {
         return Err(PubAckError.Protocol("TLS wait_all returned a wait error"))
     }
@@ -294,11 +294,11 @@ fn client(port: i64) -> Result[void, PubAckError] {
 
 fn write_fault_client(port: i64, tasks: TaskMgr, timed_out: bool) -> Result[void, PubAckError] {
     let tls = NatsTlsConfig.create(CERT_DIR + "ca.pem")
-    let mut publisher = try JetStreamPublisher.connect_tls("localhost", port, NatsConfig.create(), tls)
+    let mut publisher = JetStreamPublisher.connect_tls("localhost", port, NatsConfig.create(), tls)?
     let data = fixture_bytes("tls")
     defer data.destroy()
     let options = PublishOptions.create().with_msg_id("write-fault")
-    let pending = try publisher.publish("events.pending", data, options)
+    let pending = publisher.publish("events.pending", data, options)?
     let scope = TaskScope.create(tasks, 0)
     defer scope.destroy()
     scope.spawn(move || {

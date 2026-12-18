@@ -58,7 +58,7 @@ fn sqlite_scalar(db: SqliteDb, sql: String) -> Result[i64, MigrateErr] {
 }
 
 fn sqlite_migrations() -> Result[void, MigrateErr] {
-    let db = try sqlite_open(":memory:")
+    let db = sqlite_open(":memory:")?
     defer { db.close() catch {} }
     let backend = SqliteMigrateBackend.create(db)
     let mut migrations = Vec[Migration].new()
@@ -77,10 +77,10 @@ fn sqlite_migrations() -> Result[void, MigrateErr] {
     let engine = Migrate.create(backend, move migrations.clone(), config)
     let dry = Migrate.create(backend, move migrations.clone(), MigrateConfig { table_name: "select", dry_run: true })
 
-    let mut initial = try engine.status()
+    let mut initial = engine.status()?
     require(initial.current_version == 0 && initial.applied.len() == 0 &&
         at_i64(mut initial.pending, 2) == Some(7), "status on a fresh database")
-    let mut plan = try dry.up()
+    let mut plan = dry.up()?
     let first = at_step(mut plan.planned, 0) ?? { return Err(MigrateErr.DriverError("missing upward plan")) }
     require(plan.dry_run && plan.applied.len() == 0 && plan.planned.len() == 3 &&
         plan.status.current_version == 0 && first.version == 1 && first.transactional && first.sql == create,
@@ -88,48 +88,48 @@ fn sqlite_migrations() -> Result[void, MigrateErr] {
     require(contains(first.tracking_sql, "INSERT INTO main.\"select\"") &&
         contains(first.tracking_sql, "'create ''items'' \\ 初'") && contains(first.tracking_sql, digest),
         "dry-run history SQL escapes text and stores SHA-256")
-    require(try sqlite_scalar(db, "SELECT count(*) FROM sqlite_master") == 0, "dry-run leaves schema untouched")
+    require(sqlite_scalar(db, "SELECT count(*) FROM sqlite_master")? == 0, "dry-run leaves schema untouched")
 
-    let mut one = try engine.up_steps(1)
+    let mut one = engine.up_steps(1)?
     require(one.applied.len() == 1 && at_i64(mut one.applied, 0) == Some(1) && one.status.current_version == 1 &&
         at_i64(mut one.status.pending, 0) == Some(3), "up_steps applies one pending version")
-    require(try sqlite_scalar(db, "SELECT count(*) FROM items") == 1, "transactional script created and seeded table")
-    let mut through_three = try engine.up_to(3)
+    require(sqlite_scalar(db, "SELECT count(*) FROM items")? == 1, "transactional script created and seeded table")
+    let mut through_three = engine.up_to(3)?
     require(at_i64(mut through_three.applied, 0) == Some(3) && at_i64(mut through_three.skipped, 0) == Some(1) &&
         at_i64(mut through_three.status.pending, 0) == Some(7), "up_to includes its target")
-    let mut applied = try engine.up()
+    let mut applied = engine.up()?
     require(applied.applied.len() == 1 && at_i64(mut applied.applied, 0) == Some(7) &&
         applied.status.current_version == 7, "VACUUM ran outside a transaction")
 
-    let all = try engine.status()
+    let all = engine.status()?
     require(all.applied.len() == 3 && all.pending.len() == 0 && all.current_version == 7, "status after apply")
-    let mut history = try backend.query_applied("select")
+    let mut history = backend.query_applied("select")?
     let row = at_applied(mut history, 0) ?? { return Err(MigrateErr.DriverError("missing history row")) }
     require(row.name == "create 'items' \\ 初" && row.checksum == digest && row.applied_at > 0,
         "SQLite history owns its text and records a timestamp")
-    let rerun = try engine.up()
+    let rerun = engine.up()?
     require(rerun.applied.len() == 0 && rerun.planned.len() == 0 && rerun.skipped.len() == 3,
         "up is idempotent")
-    require(try sqlite_scalar(db, "SELECT count(*) FROM items") == 2, "idempotent up leaves seed rows")
+    require(sqlite_scalar(db, "SELECT count(*) FROM items")? == 2, "idempotent up leaves seed rows")
 
-    let mut down_plan = try dry.down_to(1)
+    let mut down_plan = dry.down_to(1)?
     let last = at_step(mut down_plan.planned, 0) ?? { return Err(MigrateErr.DriverError("missing downward plan")) }
     require(down_plan.planned.len() == 2 && down_plan.rolled_back.len() == 0 && down_plan.setup_sql == None &&
         down_plan.status.current_version == 7 && last.version == 7 && !last.transactional &&
         last.sql == "VACUUM" && last.tracking_sql == "DELETE FROM main.\"select\" WHERE version = 7",
         "dry-run down reports descending SQL without mutation")
-    require(try sqlite_scalar(db, "SELECT count(*) FROM \"select\"") == 3, "dry-run leaves history untouched")
-    let mut down_one = try engine.down(1)
+    require(sqlite_scalar(db, "SELECT count(*) FROM \"select\"")? == 3, "dry-run leaves history untouched")
+    let mut down_one = engine.down(1)?
     require(down_one.rolled_back.len() == 1 && at_i64(mut down_one.rolled_back, 0) == Some(7) &&
         down_one.status.current_version == 3, "down(1) removes the latest version")
-    let mut restore_one = try engine.up()
+    let mut restore_one = engine.up()?
     require(at_i64(mut restore_one.applied, 0) == Some(7), "up reapplies a rolled-back version")
-    let mut down_to = try engine.down_to(1)
+    let mut down_to = engine.down_to(1)?
     require(at_i64(mut down_to.rolled_back, 0) == Some(7) && at_i64(mut down_to.rolled_back, 1) == Some(3) &&
         down_to.status.current_version == 1 && at_i64(mut down_to.status.pending, 0) == Some(3),
         "down_to rolls back descending above its target")
-    require(try sqlite_scalar(db, "SELECT count(*) FROM items") == 1, "down_to removes seed data")
-    let restore = try engine.up()
+    require(sqlite_scalar(db, "SELECT count(*) FROM items")? == 1, "down_to removes seed data")
+    let restore = engine.up()?
     require(restore.applied.len() == 2 && restore.status.current_version == 7, "up restores all pending steps")
 
     let changed_sql = create + " -- edited"
@@ -153,17 +153,17 @@ fn sqlite_migrations() -> Result[void, MigrateErr] {
         Ok(move status) => { (move status).destroy(); false },
         _ => false,
     }, "status detects checksum drift")
-    require(try sqlite_scalar(db, "SELECT count(*) FROM sqlite_master WHERE name = 'untouched'") == 0,
+    require(sqlite_scalar(db, "SELECT count(*) FROM sqlite_master WHERE name = 'untouched'")? == 0,
         "drift aborts before executing pending DDL")
     let _without_precomputed = migrations.set(0, Migration.create(1, "create", changed_sql, "DROP TABLE items"))
     let unverified = Migrate.create(backend, move migrations.clone(), MigrateConfig { table_name: "select", verify_checksums: false })
-    let mut ignored = try unverified.status()
+    let mut ignored = unverified.status()?
     require(ignored.current_version == 7 && at_i64(mut ignored.pending, 0) == Some(9), "checksum verification can be disabled")
     return Ok(void)
 }
 
 fn sqlite_failures() -> Result[void, MigrateErr] {
-    let db = try sqlite_open(":memory:")
+    let db = sqlite_open(":memory:")?
     defer { db.close() catch {} }
     let backend = SqliteMigrateBackend.create(db)
     let mut migrations = Vec[Migration].new()
@@ -174,21 +174,21 @@ fn sqlite_failures() -> Result[void, MigrateErr] {
         Some(MigrateErr.DriverError(message)) => contains(message, "no such table"),
         _ => false,
     }, "SQLite surfaces SQL failure")
-    require(try sqlite_scalar(db, "SELECT count(*) FROM sqlite_master WHERE name = 'partial'") == 0,
+    require(sqlite_scalar(db, "SELECT count(*) FROM sqlite_master WHERE name = 'partial'")? == 0,
         "SQLite rolls back the first statement of a failed script")
-    require(try sqlite_scalar(db, "SELECT count(*) FROM schema_migrations") == 0,
+    require(sqlite_scalar(db, "SELECT count(*) FROM schema_migrations")? == 0,
         "failed SQL leaves no history row")
 
     let _fixed = migrations.set(0, Migration { version: 1, name: "fixed", up_sql: "CREATE TABLE partial(id INTEGER)" })
     migrations.push(Migration.create(2, "second", "CREATE TABLE second(id INTEGER)", "DROP TABLE second"))
     let retry_engine = Migrate.create(backend, move migrations.clone(), MigrateConfig {})
-    let restored = try retry_engine.up()
+    let restored = retry_engine.up()?
     require(restored.applied.len() == 2, "failure released lock so the same session can retry")
     require(match report_error(retry_engine.down_to(0)) {
         Some(MigrateErr.MissingDownSql(version)) => version == 1,
         _ => false,
     }, "missing down SQL is reported")
-    require(try sqlite_scalar(db, "SELECT count(*) FROM sqlite_master WHERE name = 'second'") == 1,
+    require(sqlite_scalar(db, "SELECT count(*) FROM sqlite_master WHERE name = 'second'")? == 1,
         "missing down SQL aborts the complete downward plan")
     return Ok(void)
 }
@@ -204,28 +204,28 @@ fn sqlite_file_lock() -> Result[void, MigrateErr] {
         if fs.exists(path) { fs.remove(path) catch { require(false, "remove fixture database") } }
         fs.remove(dir) catch { require(false, "remove temporary directory") }
     }
-    let left = try sqlite_open(path)
+    let left = sqlite_open(path)?
     defer { left.close() catch {} }
-    let right = try sqlite_open(path)
+    let right = sqlite_open(path)?
     defer { right.close() catch {} }
     let holder = SqliteMigrateBackend.create(left)
     let contender = SqliteMigrateBackend.create(right)
     let mut migrations = Vec[Migration].new()
     migrations.push(Migration { version: 1, name: "vacuum", up_sql: "VACUUM", transactional: false })
     let dry = Migrate.create(contender, move migrations.clone(), MigrateConfig { dry_run: true })
-    let plan = try dry.up()
+    let plan = dry.up()?
     require(!fs.exists(lock_path) && plan.planned.len() == 1, "dry-run creates no SQLite lock database")
 
     let engine = Migrate.create(contender, move migrations.clone(), MigrateConfig { lock_timeout_ms: 0 })
     {
-        try holder.acquire_lock("holder", 0)
+        holder.acquire_lock("holder", 0)?
         defer { holder.release_lock("holder") catch { require(false, "release SQLite lock") } }
         require(report_error(engine.up()) == Some(MigrateErr.LockTimeout),
             "SQLite sidecar serializes independent connections even with different keys")
-        let waiting = try engine.status()
+        let waiting = engine.status()?
         require(waiting.current_version == 0 && waiting.pending.len() == 1, "status stays read-only under SQLite lock")
     }
-    let report = try engine.up()
+    let report = engine.up()?
     require(report.applied.len() == 1 && report.status.current_version == 1,
         "file-backed autocommit migration succeeds after lock release")
     return Ok(void)
@@ -313,12 +313,12 @@ impl MigrateBackend for MigrationRecorder {
     pub fn dialect(self) -> MigrateDialect { return self.kind }
     @io
     pub fn exec_sql(self, sql: String) -> Result[i64, MigrateErr] {
-        try self.record(sql)
+        self.record(sql)?
         return Ok(1)
     }
     @io
     pub fn query_applied(self, table_name: String) -> Result[Vec[AppliedMigration], MigrateErr] {
-        try self.record("HISTORY " + table_name)
+        self.record("HISTORY " + table_name)?
         let cloned = unsafe { (*self.state_ptr).history.clone() }
         return Ok(move cloned)
     }
@@ -357,7 +357,7 @@ fn recorder_migrations(kind: MigrateDialect) -> Result[void, MigrateErr] {
     let config = MigrateConfig { table_name: "Order", lock_key: "recorder" }
     let dry_config = MigrateConfig { table_name: "Order", lock_key: "recorder", dry_run: true }
     let dry = Migrate.create(recorder, move catalog.clone(), dry_config)
-    let mut plan = try dry.up()
+    let mut plan = dry.up()?
     let track1 = (at_step(mut plan.planned, 0) ?? { return Err(MigrateErr.DriverError("missing first step")) }).tracking_sql
     let track4 = (at_step(mut plan.planned, 1) ?? { return Err(MigrateErr.DriverError("missing final step")) }).tracking_sql
     require(contains(track1, "'seed''s rows', '" + migration_checksum(first) + "'"),
@@ -368,7 +368,7 @@ fn recorder_migrations(kind: MigrateDialect) -> Result[void, MigrateErr] {
     let ddl = if kind == MigrateDialect.Postgres { PG_HISTORY_DDL } else { MYSQL_HISTORY_DDL }
     let prefix = "LOCK recorder\nHISTORY Order\n" + ddl + "\nBEGIN\n" + first + "\n" + track1 + "\n"
     let engine = Migrate.create(recorder, move catalog.clone(), config)
-    let applied = try engine.up()
+    let applied = engine.up()?
     require(recorder.trace() == prefix + "COMMIT\n" + second + "\n" + track4 + "\nUNLOCK recorder\n",
         "transactional SQL and tracking commit together, non-transactional SQL remains outside")
     require(applied.applied.len() == 2 && applied.status.current_version == 4, "recorded report follows execution")
@@ -424,7 +424,7 @@ fn recorder_migrations(kind: MigrateDialect) -> Result[void, MigrateErr] {
     recorder.clear_events()
 
     let allow = MigrateConfig { table_name: "Order", lock_key: "recorder", allow_out_of_order: true }
-    let mut filled = try Migrate.create(recorder, move catalog.clone(), allow).up()
+    let mut filled = Migrate.create(recorder, move catalog.clone(), allow).up()?
     require(at_i64(mut filled.applied, 0) == Some(1) && at_i64(mut filled.status.applied, 0) == Some(1) &&
         at_i64(mut filled.status.applied, 1) == Some(4) && filled.status.current_version == 4,
         "out-of-order opt-in fills gaps while maintaining sorted history")
@@ -435,14 +435,14 @@ fn validate_configuration() -> Result[void, MigrateErr] {
     require(migration_checksum("abc") == ABC_SHA256, "SHA-256 known vector")
     require(pg_advisory_lock_sql("abc", false) == PG_LOCK && pg_advisory_lock_sql("abc", true) == PG_TRY_LOCK &&
         pg_advisory_unlock_sql("abc") == PG_UNLOCK, "PostgreSQL uses the signed SHA-256 advisory key")
-    require(try mysql_get_lock_sql("demo'lock", 0) == MYSQL_TRY_LOCK &&
-        try mysql_release_lock_sql("demo'lock") == MYSQL_UNLOCK, "MySQL named lock SQL escapes quotes")
-    require(try mysql_get_lock_sql("demo", 1001) == "SELECT GET_LOCK('demo', 2)", "MySQL rounds up to whole seconds")
-    require(try mysql_get_lock_sql("x\\'y", 0) == "SELECT GET_LOCK(CONVERT(X'785c2779' USING utf8mb4), 0)",
+    require(mysql_get_lock_sql("demo'lock", 0)? == MYSQL_TRY_LOCK &&
+        mysql_release_lock_sql("demo'lock")? == MYSQL_UNLOCK, "MySQL named lock SQL escapes quotes")
+    require(mysql_get_lock_sql("demo", 1001)? == "SELECT GET_LOCK('demo', 2)", "MySQL rounds up to whole seconds")
+    require(mysql_get_lock_sql("x\\'y", 0)? == "SELECT GET_LOCK(CONVERT(X'785c2779' USING utf8mb4), 0)",
         "MySQL escapes backslashes across SQL modes")
-    require(try MigrateDialect.Postgres.create_table_sql("Order") == PG_HISTORY_DDL &&
-        try MigrateDialect.MySql.create_table_sql("Order") == MYSQL_HISTORY_DDL, "dialect-specific history DDL")
-    require(try MigrateDialect.Sqlite.create_table_sql("Order") ==
+    require(MigrateDialect.Postgres.create_table_sql("Order")? == PG_HISTORY_DDL &&
+        MigrateDialect.MySql.create_table_sql("Order")? == MYSQL_HISTORY_DDL, "dialect-specific history DDL")
+    require(MigrateDialect.Sqlite.create_table_sql("Order")? ==
         "CREATE TABLE IF NOT EXISTS main.\"Order\" (version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at INTEGER NOT NULL)",
         "SQLite quotes history in main")
 
@@ -480,13 +480,13 @@ fn validate_configuration() -> Result[void, MigrateErr] {
 }
 
 fn run_migrate_fixture() -> Result[void, MigrateErr] {
-    try validate_configuration()
-    try recorder_migrations(MigrateDialect.Postgres)
-    try recorder_migrations(MigrateDialect.MySql)
-    try sqlite_migrations()
-    try sqlite_failures()
-    try sqlite_file_lock()
-    try driver_locks()
+    validate_configuration()?
+    recorder_migrations(MigrateDialect.Postgres)?
+    recorder_migrations(MigrateDialect.MySql)?
+    sqlite_migrations()?
+    sqlite_failures()?
+    sqlite_file_lock()?
+    driver_locks()?
     return Ok(void)
 }
 
@@ -511,7 +511,7 @@ fn main() -> i64 {
 fn wire_read(peer: TcpStream, size: i64) -> Result[Bytes, NetErr] {
     let mut out = Bytes.try_with_capacity(size) catch { return Err(NetErr.OutOfMemory) }
     while out.len() < size {
-        let part = try peer.recv_bytes(ByteSize.b(builtin.lossy_to[u64](size - out.len())))
+        let part = peer.recv_bytes(ByteSize.b(builtin.lossy_to[u64](size - out.len())))?
         if part.is_empty() { return Err(NetErr.IoFailed) }
         out.append_bytes(part.as_slice()) catch { return Err(NetErr.OutOfMemory) }
     }
@@ -522,7 +522,7 @@ fn wire_send(peer: TcpStream, move data: Bytes) -> Result[void, NetErr] {
     let mut sent = 0
     while sent < data.len() {
         let mut tail = data.slice_copy(sent, data.len()) catch { return Err(NetErr.OutOfMemory) }
-        let count = try peer.send_bytes(mut tail)
+        let count = peer.send_bytes(mut tail)?
         if count <= 0 { return Err(NetErr.IoFailed) }
         sent += count
     }
@@ -545,10 +545,10 @@ fn wire_size(mut header: Bytes, offset: i64, width: i64, little_endian: bool) ->
 }
 
 fn pg_expect(peer: TcpStream, tag: u8, sql: String) -> Result[void, NetErr] {
-    let mut header = try wire_read(peer, 5)
+    let mut header = wire_read(peer, 5)?
     require(header.at(0) == Some(tag), "PostgreSQL frontend frame type")
     let size = wire_size(mut header, 1, 4, false) - 4
-    let data = try wire_read(peer, size)
+    let data = wire_read(peer, size)?
     if tag == 81 {
         let text = data.slice_copy(0, size - 1) catch { return Err(NetErr.IoFailed) }
         require((text.to_str() catch { "" }) == sql && data.at(size - 1) == Some(builtin.truncate[u8](0)),
@@ -560,43 +560,43 @@ fn pg_expect(peer: TcpStream, tag: u8, sql: String) -> Result[void, NetErr] {
 }
 
 fn pg_lock_peer(peer: TcpStream) -> Result[void, NetErr] {
-    let mut startup = try wire_read(peer, 4)
-    let _payload = try wire_read(peer, wire_size(mut startup, 0, 4, false) - 4)
-    try wire_hex(peer, "5200000008000000005a0000000549") // AuthenticationOk, ReadyForQuery
+    let mut startup = wire_read(peer, 4)?
+    let _payload = wire_read(peer, wire_size(mut startup, 0, 4, false) - 4)?
+    wire_hex(peer, "5200000008000000005a0000000549")? // AuthenticationOk, ReadyForQuery
 
     let boolean_column = "540000001d00016c6f636b00000000000000000000100001ffffffff0000"
     let select_done = "430000000d53454c4543542031005a00000005"
-    try pg_expect(peer, 81, PG_TRY_LOCK)
-    try wire_hex(peer, boolean_column + "440000000b00010000000166" + select_done + "49")
-    try pg_expect(peer, 81, "BEGIN")
-    try wire_hex(peer, "430000000a424547494e005a0000000554")
-    try pg_expect(peer, 81, "SET LOCAL lock_timeout = 250")
-    try wire_hex(peer, "4300000008534554005a0000000554")
-    try pg_expect(peer, 81, PG_LOCK)
+    pg_expect(peer, 81, PG_TRY_LOCK)?
+    wire_hex(peer, boolean_column + "440000000b00010000000166" + select_done + "49")?
+    pg_expect(peer, 81, "BEGIN")?
+    wire_hex(peer, "430000000a424547494e005a0000000554")?
+    pg_expect(peer, 81, "SET LOCAL lock_timeout = 250")?
+    wire_hex(peer, "4300000008534554005a0000000554")?
+    pg_expect(peer, 81, PG_LOCK)?
     // One void value from the blocking advisory lock, then ReadyForQuery in a transaction.
-    try wire_hex(peer, "540000001d00016c6f636b00000000000000000008e6ffffffffffff0000" +
-        "440000000a000100000000" + select_done + "54")
-    try pg_expect(peer, 81, "COMMIT")
-    try wire_hex(peer, "430000000b434f4d4d4954005a0000000549")
-    try pg_expect(peer, 81, PG_UNLOCK)
-    try wire_hex(peer, boolean_column + "440000000b00010000000174" + select_done + "49")
+    wire_hex(peer, "540000001d00016c6f636b00000000000000000008e6ffffffffffff0000" +
+        "440000000a000100000000" + select_done + "54")?
+    pg_expect(peer, 81, "COMMIT")?
+    wire_hex(peer, "430000000b434f4d4d4954005a0000000549")?
+    pg_expect(peer, 81, PG_UNLOCK)?
+    wire_hex(peer, boolean_column + "440000000b00010000000174" + select_done + "49")?
 
-    try pg_expect(peer, 81, "BEGIN")
-    try wire_hex(peer, "430000000a424547494e005a0000000554")
-    try pg_expect(peer, 81, "SET LOCAL lock_timeout = 5")
-    try wire_hex(peer, "4300000008534554005a0000000554")
-    try pg_expect(peer, 81, PG_LOCK)
+    pg_expect(peer, 81, "BEGIN")?
+    wire_hex(peer, "430000000a424547494e005a0000000554")?
+    pg_expect(peer, 81, "SET LOCAL lock_timeout = 5")?
+    wire_hex(peer, "4300000008534554005a0000000554")?
+    pg_expect(peer, 81, PG_LOCK)?
     // SQLSTATE 55P03, lock not available. The session is now in a failed transaction.
-    try wire_hex(peer, "450000003c534552524f5200433535503033004d63616e63656c696e672073746174656d656e742064756520746f206c6f636b2074696d656f757400005a0000000545")
-    try pg_expect(peer, 81, "ROLLBACK")
-    try wire_hex(peer, "430000000d524f4c4c4241434b005a0000000549")
+    wire_hex(peer, "450000003c534552524f5200433535503033004d63616e63656c696e672073746174656d656e742064756520746f206c6f636b2074696d656f757400005a0000000545")?
+    pg_expect(peer, 81, "ROLLBACK")?
+    wire_hex(peer, "430000000d524f4c4c4241434b005a0000000549")?
     return pg_expect(peer, 88, "")
 }
 
 fn mysql_expect(peer: TcpStream, command: u8, sql: String) -> Result[void, NetErr] {
-    let mut header = try wire_read(peer, 4)
+    let mut header = wire_read(peer, 4)?
     let size = wire_size(mut header, 0, 3, true)
-    let data = try wire_read(peer, size)
+    let data = wire_read(peer, size)?
     require(header.at(3) == Some(builtin.truncate[u8](0)) && data.at(0) == Some(command), "MySQL command packet")
     let text = data.slice_copy(1, size) catch { return Err(NetErr.IoFailed) }
     require((text.to_str() catch { "" }) == sql, "exact MySQL query " + sql)
@@ -611,28 +611,28 @@ fn mysql_scalar_reply(peer: TcpStream, row_packet: String) -> Result[void, NetEr
 
 fn mysql_lock_peer(peer: TcpStream) -> Result[void, NetErr] {
     // Protocol v10 greeting with mysql_native_password.
-    try wire_hex(peer, "560000000a382e342e302d6b65656c2d66697874757265000100000074636b2d73656564000b822d02002b0015000000000000000000006162636465666768696a6b6c006d7973716c5f6e61746976655f70617373776f726400")
-    let mut header = try wire_read(peer, 4)
-    let _response = try wire_read(peer, wire_size(mut header, 0, 3, true))
+    wire_hex(peer, "560000000a382e342e302d6b65656c2d66697874757265000100000074636b2d73656564000b822d02002b0015000000000000000000006162636465666768696a6b6c006d7973716c5f6e61746976655f70617373776f726400")?
+    let mut header = wire_read(peer, 4)?
+    let _response = wire_read(peer, wire_size(mut header, 0, 3, true))?
     require(header.at(3) == Some(builtin.truncate[u8](1)), "MySQL login response sequence")
-    try wire_hex(peer, "0700000200000002000000")
+    wire_hex(peer, "0700000200000002000000")?
 
     let one = "020000040131"
-    try mysql_expect(peer, 3, "SELECT @@autocommit")
-    try mysql_scalar_reply(peer, one)
-    try mysql_expect(peer, 3, MYSQL_TRY_LOCK)
-    try mysql_scalar_reply(peer, "020000040130")
-    try mysql_expect(peer, 3, "SELECT @@autocommit")
-    try mysql_scalar_reply(peer, one)
-    try mysql_expect(peer, 3, "SELECT GET_LOCK('demo''lock', 2)")
-    try mysql_scalar_reply(peer, one)
-    try mysql_expect(peer, 3, MYSQL_UNLOCK)
-    try mysql_scalar_reply(peer, one)
-    try mysql_expect(peer, 3, "SELECT @@autocommit")
-    try mysql_scalar_reply(peer, one)
-    try mysql_expect(peer, 3, MYSQL_TRY_LOCK)
-    try mysql_scalar_reply(peer, "01000004fb") // SQL NULL is a lock failure, distinct from 0.
-    let tail = try peer.recv_bytes(ByteSize.b(1))
+    mysql_expect(peer, 3, "SELECT @@autocommit")?
+    mysql_scalar_reply(peer, one)?
+    mysql_expect(peer, 3, MYSQL_TRY_LOCK)?
+    mysql_scalar_reply(peer, "020000040130")?
+    mysql_expect(peer, 3, "SELECT @@autocommit")?
+    mysql_scalar_reply(peer, one)?
+    mysql_expect(peer, 3, "SELECT GET_LOCK('demo''lock', 2)")?
+    mysql_scalar_reply(peer, one)?
+    mysql_expect(peer, 3, MYSQL_UNLOCK)?
+    mysql_scalar_reply(peer, one)?
+    mysql_expect(peer, 3, "SELECT @@autocommit")?
+    mysql_scalar_reply(peer, one)?
+    mysql_expect(peer, 3, MYSQL_TRY_LOCK)?
+    mysql_scalar_reply(peer, "01000004fb")? // SQL NULL is a lock failure, distinct from 0.
+    let tail = peer.recv_bytes(ByteSize.b(1))?
     require(tail.is_empty(), "MySQL peer observed session close")
     return Ok(void)
 }
@@ -642,11 +642,11 @@ fn serve_driver_locks(listener: TcpListener) -> Result[void, NetErr] {
     defer arena.destroy()
     with (mem: arena) {
         {
-            let mut pg_peer = try listener.accept()
+            let mut pg_peer = listener.accept()?
             defer pg_peer.close()
-            try pg_lock_peer(pg_peer)
+            pg_lock_peer(pg_peer)?
         }
-        let mut mysql_peer = try listener.accept()
+        let mut mysql_peer = listener.accept()?
         defer mysql_peer.close()
         return mysql_lock_peer(mysql_peer)
     }
@@ -671,8 +671,8 @@ fn driver_locks() -> Result[void, MigrateErr] {
         Err(MigrateErr.LockTimeout) => true,
         _ => false,
     }, "PostgreSQL false try-lock result reports timeout")
-    try pg_backend.acquire_lock("abc", 250)
-    try pg_backend.release_lock("abc")
+    pg_backend.acquire_lock("abc", 250)?
+    pg_backend.release_lock("abc")?
     require(match pg_backend.acquire_lock("abc", 5) {
         Err(MigrateErr.LockTimeout) => true,
         _ => false,
@@ -690,8 +690,8 @@ fn driver_locks() -> Result[void, MigrateErr] {
         Err(MigrateErr.LockTimeout) => true,
         _ => false,
     }, "MySQL zero result with zero timeout reports LockTimeout")
-    try mysql_backend.acquire_lock("demo'lock", 1001)
-    try mysql_backend.release_lock("demo'lock")
+    mysql_backend.acquire_lock("demo'lock", 1001)?
+    mysql_backend.release_lock("demo'lock")?
     require(match mysql_backend.acquire_lock("demo'lock", 0) {
         Err(MigrateErr.LockFailed(_)) => true,
         _ => false,

@@ -85,13 +85,13 @@ impl Migrate {
 
     @io
     pub fn status(self) -> Result[MigrationStatus, MigrateErr] {
-        let _table = try self.validate()
+        let _table = self.validate()?
         return self.read_status()
     }
 
     fn validate(self) -> Result[String, MigrateErr] {
         let dialect = self.backend.dialect()
-        let table = try dialect.quote_table(self.config.table_name)
+        let table = dialect.quote_table(self.config.table_name)?
         let key = self.config.lock_key
         let timeout = self.config.lock_timeout_ms
         if key == "" || contains(key, "\0") || (dialect == MigrateDialect.MySql && !mysql_lock_name_valid(key)) {
@@ -124,7 +124,7 @@ impl Migrate {
     }
 
     fn read_status(self) -> Result[MigrationStatus, MigrateErr] {
-        let history = try self.backend.query_applied(self.config.table_name)
+        let history = self.backend.query_applied(self.config.table_name)?
         let mut applied = Vec[i64].with_capacity(history.len())
         let mut pending = Vec[i64].with_capacity(self.migrations.len())
         let mut index = 0
@@ -166,7 +166,7 @@ impl Migrate {
         // applied migration still reports drift when its embedded hash is stale.
         for i in 0..self.migrations.len() {
             let migration = self.migrations.index_get(i)
-            if migration.checksum != None { let _checksum = try migration.checked_checksum() }
+            if migration.checksum != None { let _checksum = migration.checked_checksum()? }
         }
         return Ok(MigrationStatus { applied: move applied, pending: move pending, current_version: current })
     }
@@ -184,17 +184,17 @@ impl Migrate {
     }
 
     fn run(self, selection: MigrateSelection) -> Result[MigrateReport, MigrateErr] {
-        let table = try self.validate()
+        let table = self.validate()?
         if self.config.dry_run { return self.run_locked(selection, table) }
 
         let key = self.config.lock_key
-        try self.backend.acquire_lock(key, self.config.lock_timeout_ms)
+        self.backend.acquire_lock(key, self.config.lock_timeout_ms)?
         let mut release_error: Option[MigrateErr] = None
         let result = {
             defer { self.backend.release_lock(key) catch error { release_error = Some(error) } }
             self.run_locked(selection, table)
         }
-        let report = try result
+        let report = result?
         if let Some(error) = release_error {
             return Err(error)
         }
@@ -202,7 +202,7 @@ impl Migrate {
     }
 
     fn run_locked(self, selection: MigrateSelection, table: String) -> Result[MigrateReport, MigrateErr] {
-        let mut status = try self.read_status()
+        let mut status = self.read_status()?
         let mut planned = Vec[MigrationStep].new()
         let mut applied = Vec[i64].new()
         let mut rolled_back = Vec[i64].new()
@@ -211,7 +211,7 @@ impl Migrate {
 
         let dialect = self.backend.dialect()
         if selection.is_up() {
-            setup_sql = Some(try dialect.create_table_sql(self.config.table_name))
+            setup_sql = Some(dialect.create_table_sql(self.config.table_name)?)
             for i in 0..status.applied.len() {
                 let version = status.applied.index_get(i)
                 if selection.includes(version, 0) { skipped.push(version) }
@@ -222,7 +222,7 @@ impl Migrate {
                 if !self.config.allow_out_of_order && version < status.current_version {
                     return Err(MigrateErr.OutOfOrder(version))
                 }
-                let migration = try self.find_migration(version)
+                let migration = self.find_migration(version)?
                 let checksum = migration_checksum(migration.up_sql)
                 planned.push(MigrationStep {
                     version: version, sql: migration.up_sql, transactional: migration.transactional,
@@ -235,7 +235,7 @@ impl Migrate {
                 remaining -= 1
                 let version = status.applied.index_get(remaining)
                 if !selection.includes(version, planned.len()) { break }
-                let migration = try self.find_migration(version)
+                let migration = self.find_migration(version)?
                 if trim_ascii(migration.down_sql) == "" { return Err(MigrateErr.MissingDownSql(version)) }
                 planned.push(MigrationStep {
                     version: version, sql: migration.down_sql, transactional: migration.transactional,
@@ -245,7 +245,7 @@ impl Migrate {
         }
 
         for i in 0..planned.len() {
-            try validate_migration_step(dialect, planned.index_get(i))
+            validate_migration_step(dialect, planned.index_get(i))?
         }
         if self.config.dry_run {
             return Ok(MigrateReport {
@@ -253,10 +253,10 @@ impl Migrate {
                 rolled_back: move rolled_back, skipped: move skipped, status: move status,
             })
         }
-        if let Some(sql) = setup_sql { let _affected = try self.backend.exec_sql(sql) }
+        if let Some(sql) = setup_sql { let _affected = self.backend.exec_sql(sql)? }
         for i in 0..planned.len() {
             let step = planned.index_get(i)
-            try self.execute_step(step)
+            self.execute_step(step)?
             if selection.is_up() { applied.push(step.version) } else { rolled_back.push(step.version) }
         }
         status = update_migration_status(move status, mut applied, mut rolled_back)
@@ -288,8 +288,8 @@ impl Migrate {
     }
 
     fn execute_sql(self, step: MigrationStep) -> Result[void, MigrateErr] {
-        let _affected = try self.backend.exec_sql(step.sql)
-        let tracked = try self.backend.exec_sql(step.tracking_sql)
+        let _affected = self.backend.exec_sql(step.sql)?
+        let tracked = self.backend.exec_sql(step.tracking_sql)?
         if tracked != 1 {
             return Err(MigrateErr.DriverError("expected one migration history row for version " + fmt_i64(step.version)))
         }

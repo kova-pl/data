@@ -170,7 +170,7 @@ fn nats_tls_recv_info(stream: TcpStream, deadline_ns: i64) -> Result[Bytes, Nats
 fn nats_tls_read_info_line(stream: TcpStream, deadline_ns: i64) -> Result[String, NatsTlsError] {
     let mut out = Bytes.try_with_capacity(0) catch { return Err(NatsTlsError.OutOfMemory) }
     while out.len() <= 65536 {
-        let chunk = try nats_tls_recv_info(stream, deadline_ns)
+        let chunk = nats_tls_recv_info(stream, deadline_ns)?
         if chunk.is_empty() { return Err(NatsTlsError.Closed) }
         if chunk.len() > 65537 - out.len() {
             return Err(nats_tls_protocol("NATS INFO exceeds control line limit"))
@@ -210,9 +210,9 @@ impl NatsTlsClient {
     pub fn connect_url(url: String, config: NatsConfig,
         tls: Option[NatsTlsConfig],
     ) -> Result[NatsTlsClient, NatsTlsError] {
-        let endpoint = try NatsEndpoint.parse(url)
+        let endpoint = NatsEndpoint.parse(url)?
         if !endpoint.secure { return Err(nats_tls_invalid("NATS TLS client requires a secure URL")) }
-        let selected = try nats_select_tls(endpoint, tls)
+        let selected = nats_select_tls(endpoint, tls)?
         let tls_config = selected ?? {
             return Err(nats_tls_invalid("nats+tls:// URL requires TLS configuration"))
         }
@@ -248,7 +248,7 @@ impl NatsTlsClient {
     fn connect_resolved(host: String, port: i64, config: NatsConfig,
         client_config: TlsClientConfig,
     ) -> Result[NatsTlsClient, NatsTlsError] {
-        try nats_tls_validate_settings(host, port, config)
+        nats_tls_validate_settings(host, port, config)?
         let pending = Vec[NatsTlsMessage].try_with_capacity(0) catch {
             return Err(NatsTlsError.OutOfMemory)
         }
@@ -317,23 +317,23 @@ impl NatsTlsClient {
     }
 
     fn update_server_info(mut self, line: String) -> Result[void, NatsTlsError] {
-        let mut info = try parse_nats_tls_info(byte_slice(line, 5, byte_len(line)))
+        let mut info = parse_nats_tls_info(byte_slice(line, 5, byte_len(line)))?
         if info.max_payload == None { info.max_payload = self.server_info.max_payload }
         self.server_info = info
         return Ok(void)
     }
 
     fn handshake(mut self, config: NatsConfig) -> Result[void, NatsTlsError] {
-        try self.wire.command(try nats_tls_connect_line(config, self.server_info.headers))
-        try self.wire.command("PING\r\n")
+        self.wire.command(nats_tls_connect_line(config, self.server_info.headers)?)?
+        self.wire.command("PING\r\n")?
         while true {
-            let line = try self.wire.line()
+            let line = self.wire.line()?
             if line == "PONG" { return Ok(void) }
             if line == "PING" {
-                try self.wire.command("PONG\r\n")
+                self.wire.command("PONG\r\n")?
             } else if line == "+OK" {
             } else if starts_with(line, "INFO ") {
-                try self.update_server_info(line)
+                self.update_server_info(line)?
             } else if line == "-ERR" || starts_with(line, "-ERR ") {
                 let message = trim_ascii(byte_slice(line, 4, byte_len(line)))
                 return Err(NatsTlsError.Server(nats_tls_quote_strip(message)))
@@ -379,7 +379,7 @@ impl NatsTlsClient {
     pub fn publish_with_reply(mut self, subject: String,
         reply_to: Option[String], mut payload: Bytes,
     ) -> Result[void, NatsTlsError] {
-        try self.require_open()
+        self.require_open()?
         if byte_len(subject) + byte_len(reply_to ?? "") > 4020 ||
         !nats_tls_subject(subject, false) ||
         (reply_to != None && !nats_tls_subject(reply_to ?? "", false)) {
@@ -402,7 +402,7 @@ impl NatsTlsClient {
     pub fn subscribe(mut self, subject: String,
         queue_group: Option[String],
     ) -> Result[i64, NatsTlsError] {
-        try self.require_open()
+        self.require_open()?
         if !nats_tls_subject(subject, true) ||
         (queue_group != None && !nats_tls_token(queue_group ?? "")) ||
         byte_len(subject) > 2000 || byte_len(queue_group ?? "") > 2000 ||
@@ -422,7 +422,7 @@ impl NatsTlsClient {
     pub fn unsubscribe(mut self, sid: i64,
         max_msgs: Option[i64],
     ) -> Result[void, NatsTlsError] {
-        try self.require_open()
+        self.require_open()?
         if sid < 1 || sid >= self.next_sid || (max_msgs != None && (max_msgs ?? 0) < 1) {
             return Err(nats_tls_invalid("invalid NATS unsubscribe"))
         }
@@ -435,7 +435,7 @@ impl NatsTlsClient {
 
     @io
     pub fn flush(mut self) -> Result[void, NatsTlsError] {
-        try self.require_open()
+        self.require_open()?
         self.wire.command("PING\r\n") catch error { return Err(self.wire_error(error)) }
         let _reply = self.receive(None, true) catch error { return Err(self.wire_error(error)) }
         return Ok(void)
@@ -443,7 +443,7 @@ impl NatsTlsClient {
 
     @io
     pub fn next_message(mut self) -> Result[NatsTlsMessage, NatsTlsError] {
-        try self.require_open()
+        self.require_open()?
         if let Some(move message) = self.pending.remove(0) {
             self.pending_size -= message.byte_count()
             return Ok(move message)
@@ -460,7 +460,7 @@ impl NatsTlsClient {
     @io
     pub fn wait_for_eof(mut self) -> Result[void, NatsTlsError] {
         if self.state == NatsTlsState.PeerClosed { return Ok(void) }
-        try self.require_open()
+        self.require_open()?
         self.wire.recv_eof() catch error {
             let failure = self.wire_error(error)
             return Err(failure)
@@ -534,7 +534,7 @@ impl NatsTlsClient {
                 if !wait_pong && (sid == None || sid == Some(message.sid)) {
                     return Ok(Some(move message))
                 }
-                try self.stash(move message)
+                self.stash(move message)?
             } else if line == "PING" {
                 self.wire.command("PONG\r\n") catch error { return Err(self.wire_error(error)) }
             } else if line == "PONG" {
@@ -543,7 +543,7 @@ impl NatsTlsClient {
                 let message = trim_ascii(byte_slice(line, 4, byte_len(line)))
                 return Err(NatsTlsError.Server(nats_tls_quote_strip(message)))
             } else if starts_with(line, "INFO ") {
-                try self.update_server_info(line)
+                self.update_server_info(line)?
             } else if line != "+OK" {
                 return Err(nats_tls_protocol("unknown NATS command"))
             }
@@ -553,7 +553,7 @@ impl NatsTlsClient {
 
     fn read_message(mut self, line: String) -> Result[NatsTlsMessage, NatsTlsError] {
         let mut fields = Vec[NatsTlsSpan].with_capacity(7)
-        try nats_tls_fields(line, mut fields)
+        nats_tls_fields(line, mut fields)?
         let hmsg = byte_at(line, 0) == 72
         let minimum = if hmsg { 5 } else { 4 }
         if fields.len() < minimum || fields.len() > minimum + 1 {
@@ -561,7 +561,7 @@ impl NatsTlsClient {
         }
         let subject_field = fields.iter_get(1)
         let subject = byte_slice(line, subject_field.first, subject_field.last)
-        let sid = try nats_tls_number(line, fields.iter_get(2))
+        let sid = nats_tls_number(line, fields.iter_get(2))?
         let has_reply = fields.len() > minimum
         let reply: Option[String] = if has_reply {
             let field = fields.iter_get(3)
@@ -569,9 +569,9 @@ impl NatsTlsClient {
         } else {
             None
         }
-        let total = try nats_tls_number(line, fields.iter_get(fields.len() - 1))
+        let total = nats_tls_number(line, fields.iter_get(fields.len() - 1))?
         let head_size = if hmsg {
-            try nats_tls_number(line, fields.iter_get(fields.len() - 2))
+            nats_tls_number(line, fields.iter_get(fields.len() - 2))?
         } else {
             0
         }
@@ -580,9 +580,9 @@ impl NatsTlsClient {
         (reply != None && !nats_tls_subject(reply ?? "", false)) {
             return Err(nats_tls_protocol("invalid NATS message metadata"))
         }
-        let headers: Option[Bytes] = if hmsg { Some(try self.wire.bytes(head_size)) } else { None }
-        let payload = try self.wire.bytes(total - head_size)
-        try self.wire.terminator()
+        let headers: Option[Bytes] = if hmsg { Some(self.wire.bytes(head_size)?) } else { None }
+        let payload = self.wire.bytes(total - head_size)?
+        self.wire.terminator()?
         return Ok(NatsTlsMessage {
             subject: subject, sid: sid, reply_to: reply, headers: move headers, payload: move payload,
         })

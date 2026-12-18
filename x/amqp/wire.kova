@@ -87,18 +87,18 @@ fn amqp_shortstr(mut out: Bytes, value: String) -> Result[void, AmqpError] {
     if byte_len(value) > 255 || amqp_has_zero(value) {
         return Err(AmqpError.Invalid("AMQP short string contains NUL or exceeds 255 bytes"))
     }
-    try amqp_write(mut out, builtin.bitcast[u64](byte_len(value)), 1)
+    amqp_write(mut out, builtin.bitcast[u64](byte_len(value)), 1)?
     return amqp_text(mut out, value)
 }
 
 fn amqp_method(class_id: u16, method_id: u16) -> Result[Bytes, AmqpError] {
-    let mut out = try amqp_buffer(32)
-    try write_amqp_method(mut out, class_id, method_id)
+    let mut out = amqp_buffer(32)?
+    write_amqp_method(mut out, class_id, method_id)?
     return Ok(move out)
 }
 
 fn write_amqp_method(mut out: Bytes, class_id: u16, method_id: u16) -> Result[void, AmqpError] {
-    try amqp_write(mut out, builtin.to[u64](class_id), 2)
+    amqp_write(mut out, builtin.to[u64](class_id), 2)?
     return amqp_write(mut out, builtin.to[u64](method_id), 2)
 }
 
@@ -116,21 +116,21 @@ impl AmqpFields {
 
     fn number(mut self, width: i64) -> Result[u64, AmqpError] {
         let first = self.pos
-        try self.skip(width)
+        self.skip(width)?
         return Ok(amqp_word(self.data, first, width))
     }
 
     fn string(mut self, size_width: i64) -> Result[String, AmqpError] {
-        let len = builtin.bitcast[i64](try self.number(size_width))
+        let len = builtin.bitcast[i64](self.number(size_width)?)
         let first = self.pos
-        try self.skip(len)
+        self.skip(len)?
         let mut data = Bytes.new()
         data.append(self.data[first..self.pos]) catch e { return Err(AmqpError.Bytes(e)) }
         return Ok(data.to_str() catch e { return Err(AmqpError.Bytes(e)) })
     }
 
     fn skip_string(mut self, size_width: i64) -> Result[void, AmqpError] {
-        let len = builtin.bitcast[i64](try self.number(size_width))
+        let len = builtin.bitcast[i64](self.number(size_width)?)
         return self.skip(len)
     }
 
@@ -152,10 +152,10 @@ impl AmqpWire {
         let mut offset = 0
         while offset < data.len() {
             let count = if offset == 0 {
-                try self.send_once(mut data)
+                self.send_once(mut data)?
             } else {
                 let mut chunk = data.slice_copy(offset, data.len()) catch e { return Err(AmqpError.Bytes(e)) }
-                try self.send_once(mut chunk)
+                self.send_once(mut chunk)?
             }
             if count <= 0 { return Err(AmqpError.Closed) }
             offset += count
@@ -174,7 +174,7 @@ impl AmqpWire {
 
     fn recv_chunk(self, max_bytes: i64) -> Result[Bytes, AmqpError] {
         if let Some(pending) = amqp_net_interruption() { return Err(AmqpError.Network(pending)) }
-        let mut chunk = try amqp_buffer(max_bytes)
+        let mut chunk = amqp_buffer(max_bytes)?
         let count = unsafe { keel_net_recv_buffer(self.fd, chunk.runtime_handle()) }
         if count < 0 { return Err(AmqpError.Network(amqp_net_interruption() ?? NetErr.IoFailed)) }
         chunk.set_len(count)
@@ -184,12 +184,12 @@ impl AmqpWire {
     fn send_frame(mut self, kind: i64, channel: u16, mut payload: Bytes) -> Result[void, AmqpError] {
         let size = payload.len()
         if size > self.frame_max - 8 { return Err(AmqpError.FrameTooLarge) }
-        let mut out = try amqp_buffer(size + 8)
-        try amqp_write(mut out, builtin.bitcast[u64](kind), 1)
-        try amqp_write(mut out, builtin.to[u64](channel), 2)
-        try amqp_write(mut out, builtin.bitcast[u64](size), 4)
-        try amqp_append(mut out, payload.as_slice())
-        try amqp_write(mut out, 206, 1)
+        let mut out = amqp_buffer(size + 8)?
+        amqp_write(mut out, builtin.bitcast[u64](kind), 1)?
+        amqp_write(mut out, builtin.to[u64](channel), 2)?
+        amqp_write(mut out, builtin.bitcast[u64](size), 4)?
+        amqp_append(mut out, payload.as_slice())?
+        amqp_write(mut out, 206, 1)?
         return self.send(mut out)
     }
 
@@ -208,7 +208,7 @@ impl AmqpWire {
         let limit = 65536
         let start = self.buffered_input.len()
         if start == limit { return Err(AmqpError.DeliveryLimit) }
-        let mut chunk = try amqp_buffer(4096)
+        let mut chunk = amqp_buffer(4096)?
         while self.buffered_input.len() < limit {
             let remaining = limit - self.buffered_input.len()
             let size = if remaining < 4096 { remaining } else { 4096 }
@@ -220,7 +220,7 @@ impl AmqpWire {
                 return Err(AmqpError.HeartbeatTimeout)
             }
             chunk.set_len(count)
-            try amqp_append(mut self.buffered_input, chunk.as_slice())
+            amqp_append(mut self.buffered_input, chunk.as_slice())?
         }
         self.last_read_ns = monotonic_now_ns()
         return Ok(void)
@@ -232,7 +232,7 @@ impl AmqpWire {
         let needed = size - out.len()
         let count = if available < needed { available } else { needed }
         let part = self.buffered_input.as_slice()[self.buffered_offset..self.buffered_offset + count]
-        try amqp_append(mut out, part)
+        amqp_append(mut out, part)?
         self.buffered_offset += count
         if self.buffered_offset == self.buffered_input.len() {
             self.buffered_input.clear()
@@ -257,18 +257,18 @@ impl AmqpWire {
             if ready == 0 { return Ok(false) }
             if ready != 9 { return Err(AmqpError.Network(NetErr.IoFailed)) }
         }
-        try self.read_available()
+        self.read_available()?
         return Ok(true) // Readable bytes are already buffered.
     }
 
     fn heartbeat(mut self) -> Result[void, AmqpError] {
         if self.heartbeat_secs == 0 { return Ok(void) }
-        try self.check_inbound_liveness()
+        self.check_inbound_liveness()?
         return self.send_heartbeat()
     }
 
     fn send_heartbeat(mut self) -> Result[void, AmqpError] {
-        let mut data = try amqp_buffer(0)
+        let mut data = amqp_buffer(0)?
         return self.send_frame(8, 0, mut data)
     }
 
@@ -281,26 +281,26 @@ impl AmqpWire {
 
     fn recv_into(mut self, mut out: Bytes, size: i64) -> Result[void, AmqpError] {
         while out.len() < size {
-            try self.drain_buffered(mut out, size)
+            self.drain_buffered(mut out, size)?
             if out.len() == size { return Ok(void) }
-            if self.heartbeat_secs > 0 && (try self.wait_readable()) { continue }
+            if self.heartbeat_secs > 0 && (self.wait_readable()?) { continue }
             let remaining = size - out.len()
-            let chunk = try self.recv_chunk(if remaining > 65536 { 65536 } else { remaining })
+            let chunk = self.recv_chunk(if remaining > 65536 { 65536 } else { remaining })?
             if chunk.is_empty() { return Err(AmqpError.Closed) }
             self.last_read_ns = monotonic_now_ns()
-            try amqp_append(mut out, chunk.as_slice())
+            amqp_append(mut out, chunk.as_slice())?
         }
         return Ok(void)
     }
 
     fn recv(mut self, count: i64) -> Result[Bytes, AmqpError] {
-        let mut out = try amqp_buffer(0)
-        try self.recv_into(mut out, count)
+        let mut out = amqp_buffer(0)?
+        self.recv_into(mut out, count)?
         return Ok(move out)
     }
 
     fn read_frame(mut self) -> Result[AmqpFrame, AmqpError] {
-        let prefix = try self.recv(7)
+        let prefix = self.recv(7)?
         let prefix_slice = prefix.as_slice()
         let kind = builtin.bitcast[i64](amqp_word(prefix_slice, 0, 1))
         let channel = builtin.truncate[u16](amqp_word(prefix_slice, 1, 2))
@@ -310,7 +310,7 @@ impl AmqpWire {
             (kind == 8 && (channel != 0 || size != 0)) || (kind == 1 && size < 4) {
             return Err(AmqpError.Protocol("invalid AMQP frame header"))
         }
-        let mut data = try self.recv(size + 1)
+        let mut data = self.recv(size + 1)?
         if data.at(size) != Some(builtin.truncate[u8](206)) {
             return Err(AmqpError.Protocol("invalid AMQP frame end"))
         }
@@ -320,8 +320,8 @@ impl AmqpWire {
 
     fn next_frame(mut self) -> Result[AmqpFrame, AmqpError] {
         while true {
-            try self.maybe_heartbeat()
-            let frame = try self.read_frame()
+            self.maybe_heartbeat()?
+            let frame = self.read_frame()?
             if frame.kind != 8 { return Ok(move frame) }
         }
         return Err(AmqpError.Closed)

@@ -81,13 +81,13 @@ fn copy_range(input: []u8, first: i64, end: i64) -> Bytes {
 
 fn recv_exact(stream: TcpStream, count: i64) -> Result[Bytes, NetErr] {
     let mut result = owned("")
-    try recv_into(stream, mut result, count)
+    recv_into(stream, mut result, count)?
     return Ok(result)
 }
 
 fn recv_into(stream: TcpStream, mut result: Bytes, count: i64) -> Result[void, NetErr] {
     while result.len() < count {
-        let chunk = try stream.recv_bytes(ByteSize.b(builtin.lossy_to[u64](count - result.len())))
+        let chunk = stream.recv_bytes(ByteSize.b(builtin.lossy_to[u64](count - result.len())))?
         if chunk.is_empty() { return Err(NetErr.IoFailed) }
         result.append_bytes(chunk.as_slice()) catch { return Err(NetErr.OutOfMemory) }
     }
@@ -95,8 +95,8 @@ fn recv_into(stream: TcpStream, mut result: Bytes, count: i64) -> Result[void, N
 }
 
 fn request(stream: TcpStream, api: i64) -> Result[Bytes, NetErr] {
-    let prefix = try recv_exact(stream, 4)
-    let frame = try recv_exact(stream, word(prefix.as_slice(), 0, 4))
+    let prefix = recv_exact(stream, 4)?
+    let frame = recv_exact(stream, word(prefix.as_slice(), 0, 4))?
     require(word(frame.as_slice(), 0, 2) == api, "unexpected Kafka mock API key")
     return Ok(frame)
 }
@@ -109,7 +109,7 @@ fn reply(stream: TcpStream, query: []u8, body: []u8) -> Result[void, NetErr] {
     let mut sent = 0
     while sent < out.len() {
         let mut chunk = out.slice_copy(sent, out.len()) catch { return Err(NetErr.OutOfMemory) }
-        let count = try stream.send_bytes(mut chunk)
+        let count = stream.send_bytes(mut chunk)?
         if count <= 0 { return Err(NetErr.IoFailed) }
         sent += count
     }
@@ -121,13 +121,13 @@ fn advertise(stream: TcpStream) -> Result[void, NetErr] {
 }
 
 fn advertise_with_offsets(stream: TcpStream, offsets: i64) -> Result[void, NetErr] {
-    let trial = try request(stream, 18)
+    let trial = request(stream, 18)?
     require(word(trial.as_slice(), 2, 2) == 3, "ApiVersions v3 tried first")
     let mut unsupported = owned("")
     number(mut unsupported, 35, 2)
     number(mut unsupported, 0, 4)
-    try reply(stream, trial.as_slice(), unsupported.as_slice())
-    let ask = try request(stream, 18)
+    reply(stream, trial.as_slice(), unsupported.as_slice())?
+    let ask = request(stream, 18)?
     require(word(ask.as_slice(), 2, 2) == 0, "ApiVersions fallback uses v0")
     let mut versions = owned("")
     number(mut versions, 0, 2)
@@ -149,7 +149,7 @@ fn metadata_reply(stream: TcpStream, port: i64, count: i64) -> Result[void, NetE
 }
 
 fn metadata_leader(stream: TcpStream, port: i64, leader: i64, count: i64) -> Result[void, NetErr] {
-    let ask = try request(stream, 3)
+    let ask = request(stream, 3)?
     let mut out = owned("")
     number(mut out, 1, 4)
     number(mut out, leader, 4)
@@ -181,7 +181,7 @@ fn producer_id(stream: TcpStream) -> Result[void, NetErr] {
 }
 
 fn reply_producer_id(stream: TcpStream, id: i64, epoch: i64) -> Result[void, NetErr] {
-    let ask = try request(stream, 22)
+    let ask = request(stream, 22)?
     let mut out = owned("")
     number(mut out, 0, 4)
     number(mut out, 0, 2)
@@ -223,7 +223,7 @@ fn partition_batch(ask: []u8, start: i64, partition: i64) -> Bytes {
 }
 
 fn fetch_reply(stream: TcpStream, batch: []u8, partition: i64) -> Result[void, NetErr] {
-    let ask = try request(stream, 1)
+    let ask = request(stream, 1)?
     let mut out = owned("")
     number(mut out, 0, 4)
     number(mut out, 1, 4)
@@ -240,74 +240,74 @@ fn fetch_reply(stream: TcpStream, batch: []u8, partition: i64) -> Result[void, N
 
 fn serve_produce(listener: TcpListener, partial: bool, drop_rerouted: bool) -> Result[void, NetErr] {
     let port = builtin.to[i64](listener.port)
-    let mut first = try listener.accept()
-    try advertise(first)
-    try metadata_reply(first, port, if partial { 2 } else { 1 })
-    try producer_id(first)
-    let original = try request(first, 0)
+    let mut first = listener.accept()?
+    advertise(first)?
+    metadata_reply(first, port, if partial { 2 } else { 1 })?
+    producer_id(first)?
+    let original = request(first, 0)?
     let first_batch = partition_batch(original.as_slice(), batch_start(original.as_slice()), 0)
     let retry_partition = if partial { 1 } else { 0 }
     let retry_source = if partial {
         partition_batch(original.as_slice(), batch_start(original.as_slice()) + 8 + first_batch.len(), 1)
     } else { clone_slice(first_batch.as_slice()) }
     if partial {
-        try produce_ack(first, original.as_slice(), 0, 2, 6)
+        produce_ack(first, original.as_slice(), 0, 2, 6)?
         if drop_rerouted {
-            let _unanswered = try request(first, 3)
+            let _unanswered = request(first, 3)?
             first.close()
-            first = try listener.accept()
+            first = listener.accept()?
         }
-        try metadata_reply(first, port, 2)
+        metadata_reply(first, port, 2)?
         if drop_rerouted {
-            let unanswered = try request(first, 0)
+            let unanswered = request(first, 0)?
             let appended = partition_batch(unanswered.as_slice(), batch_start(unanswered.as_slice()), 1)
             require(appended.eq(retry_source.as_slice()), "reroute retained original producer identity and batch")
             first.close()
-            first = try listener.accept()
+            first = listener.accept()?
         }
     } else {
         first.close()
-        first = try listener.accept()
+        first = listener.accept()?
     }
     defer first.close()
-    let retry = try request(first, 0)
+    let retry = request(first, 0)?
     require(word(retry.as_slice(), batch_start(retry.as_slice()) - 4, 4) == 1, "retry includes only the unacknowledged partition")
     let replay = partition_batch(retry.as_slice(), batch_start(retry.as_slice()), retry_partition)
     require(replay.eq(retry_source.as_slice()), "retry preserved the entire encoded record batch")
-    try produce_ack(first, retry.as_slice(), retry_partition, 1, 0)
-    try fetch_reply(first, first_batch.as_slice(), 0)
-    if partial { try fetch_reply(first, replay.as_slice(), 1) }
+    produce_ack(first, retry.as_slice(), retry_partition, 1, 0)?
+    fetch_reply(first, first_batch.as_slice(), 0)?
+    if partial { fetch_reply(first, replay.as_slice(), 1)? }
     return metadata_reply(first, port, if partial { 2 } else { 1 })
 }
 
 fn serve_ambiguous_produce(listener: TcpListener) -> Result[void, NetErr] {
-    let mut stream = try listener.accept()
-    try advertise(stream)
-    try metadata_reply(stream, builtin.to[i64](listener.port), 1)
-    try producer_id(stream)
-    let original = try request(stream, 0)
+    let mut stream = listener.accept()?
+    advertise(stream)?
+    metadata_reply(stream, builtin.to[i64](listener.port), 1)?
+    producer_id(stream)?
+    let original = request(stream, 0)?
     let batch = partition_batch(original.as_slice(), batch_start(original.as_slice()), 0)
     stream.close()
 
-    let mut second = try listener.accept()
+    let mut second = listener.accept()?
     defer second.close()
-    let replay = try request(second, 0)
+    let replay = request(second, 0)?
     let repeated = partition_batch(replay.as_slice(), batch_start(replay.as_slice()), 0)
     require(repeated.eq(batch.as_slice()), "the final delivery attempt preserved the pending bytes")
     return Ok(void)
 }
 
 fn serve_sequence_reset(listener: TcpListener) -> Result[void, NetErr] {
-    let mut stream = try listener.accept()
+    let mut stream = listener.accept()?
     defer stream.close()
-    try advertise(stream)
-    try metadata_reply(stream, builtin.to[i64](listener.port), 1)
-    try producer_id(stream)
-    let declined = try request(stream, 0)
+    advertise(stream)?
+    metadata_reply(stream, builtin.to[i64](listener.port), 1)?
+    producer_id(stream)?
+    let declined = request(stream, 0)?
     let _old = partition_batch(declined.as_slice(), batch_start(declined.as_slice()), 0)
-    try produce_ack(stream, declined.as_slice(), 0, 1, 45)
-    try reply_producer_id(stream, 902, 4)
-    let resumed = try request(stream, 0)
+    produce_ack(stream, declined.as_slice(), 0, 1, 45)?
+    reply_producer_id(stream, 902, 4)?
+    let resumed = request(stream, 0)?
     let start = batch_start(resumed.as_slice()) + 8
     require(word(resumed.as_slice(), start + 43, 8) == 902 && word(resumed.as_slice(), start + 51, 2) == 4 &&
             word(resumed.as_slice(), start + 53, 4) == 0, "code 45 established a new producer identity and sequence")
@@ -315,7 +315,7 @@ fn serve_sequence_reset(listener: TcpListener) -> Result[void, NetErr] {
 }
 
 fn coordinator_reply(stream: TcpStream, port: i64) -> Result[void, NetErr] {
-    let ask = try request(stream, 10)
+    let ask = request(stream, 10)?
     let mut out = owned("")
     number(mut out, 0, 2)
     number(mut out, 1, 4)
@@ -343,7 +343,7 @@ fn append_member(mut out: Bytes, name: String, generation: i64, assigned: i64) -
 }
 
 fn join_reply(stream: TcpStream, generation: i64) -> Result[void, NetErr] {
-    let ask = try request(stream, 11)
+    let ask = request(stream, 11)?
     let mut out = owned("")
     number(mut out, 0, 2)
     number(mut out, generation, 4)
@@ -388,7 +388,7 @@ fn verify_sync(ask: []u8, generation: i64) -> Bytes {
 }
 
 fn sync_reply(stream: TcpStream, generation: i64) -> Result[void, NetErr] {
-    let ask = try request(stream, 14)
+    let ask = request(stream, 14)?
     let sent = verify_sync(ask.as_slice(), generation)
     let mut out = owned("")
     number(mut out, 0, 2)
@@ -397,14 +397,14 @@ fn sync_reply(stream: TcpStream, generation: i64) -> Result[void, NetErr] {
 }
 
 fn simple_reply(stream: TcpStream, api: i64, code: i64) -> Result[void, NetErr] {
-    let ask = try request(stream, api)
+    let ask = request(stream, api)?
     let mut out = owned("")
     number(mut out, code, 2)
     return reply(stream, ask.as_slice(), out.as_slice())
 }
 
 fn commit_reply(stream: TcpStream, partition: i64, code: i64) -> Result[void, NetErr] {
-    let ask = try request(stream, 8)
+    let ask = request(stream, 8)?
     let body = 10 + word(ask.as_slice(), 8, 2)
     let partition_at = body + 10 + 4 + 10 + 4 + 5 + 4
     require(word(ask.as_slice(), partition_at, 4) == partition, "offset commit targeted the expected revoked or retained partition")
@@ -419,18 +419,18 @@ fn commit_reply(stream: TcpStream, partition: i64, code: i64) -> Result[void, Ne
 
 fn serve_group(listener: TcpListener) -> Result[void, NetErr] {
     let port = builtin.to[i64](listener.port)
-    let mut stream = try listener.accept()
+    let mut stream = listener.accept()?
     defer stream.close()
-    try advertise(stream)
-    try metadata_reply(stream, port, 2)
-    try coordinator_reply(stream, port)
-    try join_reply(stream, 1)
-    try sync_reply(stream, 1)
-    try commit_reply(stream, 1, 0)
-    try simple_reply(stream, 12, 27)
-    try join_reply(stream, 2)
-    try sync_reply(stream, 2)
-    try commit_reply(stream, 0, 22)
+    advertise(stream)?
+    metadata_reply(stream, port, 2)?
+    coordinator_reply(stream, port)?
+    join_reply(stream, 1)?
+    sync_reply(stream, 1)?
+    commit_reply(stream, 1, 0)?
+    simple_reply(stream, 12, 27)?
+    join_reply(stream, 2)?
+    sync_reply(stream, 2)?
+    commit_reply(stream, 0, 22)?
     return simple_reply(stream, 13, 0)
 }
 
@@ -445,7 +445,7 @@ fn multi_subscription(mut out: Bytes, first: String, second: String) -> void {
 }
 
 fn multi_join(stream: TcpStream) -> Result[void, NetErr] {
-    let ask = try request(stream, 11)
+    let ask = request(stream, 11)?
     let mut first = owned("")
     multi_subscription(mut first, "tck", "shared")
     let start = 10 + word(ask.as_slice(), 8, 2) + 10 + 8 + 2 + 10 + 4 + 2 + byte_len("cooperative-sticky")
@@ -485,7 +485,7 @@ fn topic_metadata(mut out: Bytes, name: String, partitions: i64) -> void {
 }
 
 fn union_metadata(stream: TcpStream, port: i64) -> Result[void, NetErr] {
-    let ask = try request(stream, 3)
+    let ask = request(stream, 3)?
     let mut wanted = owned("")
     number(mut wanted, 3, 4)
     text(mut wanted, "tck")
@@ -520,7 +520,7 @@ fn two_topics(mut out: Bytes, topic: String, partition: i64, second: String, sec
 }
 
 fn multi_sync(stream: TcpStream) -> Result[void, NetErr] {
-    let ask = try request(stream, 14)
+    let ask = request(stream, 14)?
     let mut expected = owned("")
     let mut leader = owned("")
     two_topics(mut leader, "tck", 0, "shared", 0)
@@ -542,32 +542,32 @@ fn multi_sync(stream: TcpStream) -> Result[void, NetErr] {
 
 fn serve_multi_group(listener: TcpListener) -> Result[void, NetErr] {
     let port = builtin.to[i64](listener.port)
-    let mut stream = try listener.accept()
+    let mut stream = listener.accept()?
     defer stream.close()
-    try advertise(stream)
-    try metadata_reply(stream, port, 1)
-    try coordinator_reply(stream, port)
-    try multi_join(stream)
-    try union_metadata(stream, port)
-    try multi_sync(stream)
+    advertise(stream)?
+    metadata_reply(stream, port, 1)?
+    coordinator_reply(stream, port)?
+    multi_join(stream)?
+    union_metadata(stream, port)?
+    multi_sync(stream)?
     return simple_reply(stream, 13, 0)
 }
 
 fn serve_oom(listener: TcpListener) -> Result[void, NetErr] {
-    let mut stream = try listener.accept()
+    let mut stream = listener.accept()?
     defer stream.close()
     // Reserve the peer's final read in a preallocated arena before the client can arm the global injector.
     let scratch = ArenaMgr.create(ByteSize.b(4096))
     defer scratch.destroy()
-    try advertise(stream)
-    try metadata_reply(stream, builtin.to[i64](listener.port), 1)
-    let end = try stream.recv_bytes_in(ByteSize.b(1), scratch)
+    advertise(stream)?
+    metadata_reply(stream, builtin.to[i64](listener.port), 1)?
+    let end = stream.recv_bytes_in(ByteSize.b(1), scratch)?
     require(end.is_empty(), "a local OOM closed the Kafka session before writing")
     return Ok(void)
 }
 
 fn fetch_status(stream: TcpStream, code: i64) -> Result[void, NetErr] {
-    let ask = try request(stream, 1)
+    let ask = request(stream, 1)?
     let mut out = owned("")
     number(mut out, 0, 4)
     number(mut out, 1, 4)
@@ -583,7 +583,7 @@ fn fetch_status(stream: TcpStream, code: i64) -> Result[void, NetErr] {
 }
 
 fn list_status(stream: TcpStream, code: i64) -> Result[void, NetErr] {
-    let ask = try request(stream, 2)
+    let ask = request(stream, 2)?
     require(word(ask.as_slice(), 2, 2) == 4, "ListOffsets uses the discovered broker's own API version")
     let mut out = owned("")
     number(mut out, 0, 4)
@@ -599,43 +599,43 @@ fn list_status(stream: TcpStream, code: i64) -> Result[void, NetErr] {
 }
 
 fn serve_failover(channel: Channel) -> Result[void, NetErr] {
-    let mut seed = try TcpListener.bind("127.0.0.1", 0)
+    let mut seed = TcpListener.bind("127.0.0.1", 0)?
     defer seed.close()
-    let mut leader = try TcpListener.bind("127.0.0.1", 0)
+    let mut leader = TcpListener.bind("127.0.0.1", 0)?
     defer leader.close()
-    let mut backup = try TcpListener.bind("127.0.0.1", 0)
+    let mut backup = TcpListener.bind("127.0.0.1", 0)?
     defer backup.close()
     let seed_port = builtin.to[i64](seed.port)
     let leader_port = builtin.to[i64](leader.port)
     let backup_port = builtin.to[i64](backup.port)
     channel.send(seed_port) catch { return Err(NetErr.IoFailed) }
     channel.send(backup_port) catch { return Err(NetErr.IoFailed) }
-    let mut primary = try seed.accept()
+    let mut primary = seed.accept()?
     defer primary.close()
-    try advertise_with_offsets(primary, 1)
-    try metadata_leader(primary, seed_port, 1, 1)
-    try fetch_status(primary, 6)
-    try metadata_leader(primary, leader_port, 2, 1)
+    advertise_with_offsets(primary, 1)?
+    metadata_leader(primary, seed_port, 1, 1)?
+    fetch_status(primary, 6)?
+    metadata_leader(primary, leader_port, 2, 1)?
     seed.close()
     primary.close()
 
-    let mut next = try leader.accept()
+    let mut next = leader.accept()?
     defer next.close()
-    try advertise(next)
-    try fetch_status(next, 0)
-    try list_status(next, 74)
-    try metadata_leader(next, leader_port, 2, 1)
-    try list_status(next, 0)
-    try list_status(next, 75)
-    try metadata_leader(next, leader_port, 2, 1)
-    try list_status(next, 75)
-    try coordinator_reply(next, leader_port)
+    advertise(next)?
+    fetch_status(next, 0)?
+    list_status(next, 74)?
+    metadata_leader(next, leader_port, 2, 1)?
+    list_status(next, 0)?
+    list_status(next, 75)?
+    metadata_leader(next, leader_port, 2, 1)?
+    list_status(next, 75)?
+    coordinator_reply(next, leader_port)?
     leader.close()
     next.close()
 
-    let mut last = try backup.accept()
+    let mut last = backup.accept()?
     defer last.close()
-    try advertise(last)
+    advertise(last)?
     return metadata_leader(last, backup_port, 3, 1)
 }
 
@@ -649,10 +649,10 @@ fn patch_word(mut out: Bytes, at: i64, value: i64, width: i64) -> void {
 }
 
 fn serve_control_batch(listener: TcpListener) -> Result[void, NetErr] {
-    let mut stream = try listener.accept()
+    let mut stream = listener.accept()?
     defer stream.close()
-    try advertise(stream)
-    try metadata_reply(stream, builtin.to[i64](listener.port), 1)
+    advertise(stream)?
+    metadata_reply(stream, builtin.to[i64](listener.port), 1)?
     let value = owned("transaction marker")
     let headers = Vec[KafkaHeader].new()
     let mut records = Vec[KafkaProduceRecord].new()
@@ -664,60 +664,60 @@ fn serve_control_batch(listener: TcpListener) -> Result[void, NetErr] {
     patch_word(mut batch, 21, 32, 2)
     let mut payload = batch.slice_copy(21, batch.len()) catch { return Err(NetErr.OutOfMemory) }
     patch_word(mut batch, 17, builtin.to[i64](kafka_crc32c(mut payload)), 4)
-    try fetch_reply(stream, batch.as_slice(), 0)
+    fetch_reply(stream, batch.as_slice(), 0)?
     return fetch_status(stream, 0)
 }
 
 fn lifecycle_peer(listener: TcpListener, coordinator_calls: i64) -> Result[void, NetErr] {
     let port = builtin.to[i64](listener.port)
-    let mut stream = try listener.accept()
+    let mut stream = listener.accept()?
     defer stream.close()
-    try advertise(stream)
-    try metadata_reply(stream, port, 1)
-    for index in 0..coordinator_calls { try coordinator_reply(stream, port) }
-    if coordinator_calls > 0 { try metadata_reply(stream, port, 1) }
+    advertise(stream)?
+    metadata_reply(stream, port, 1)?
+    for index in 0..coordinator_calls { coordinator_reply(stream, port)? }
+    if coordinator_calls > 0 { metadata_reply(stream, port, 1)? }
     return Ok(void)
 }
 
 fn serve_lifecycle(listener: TcpListener) -> Result[void, NetErr] {
-    try lifecycle_peer(listener, 0)
-    try lifecycle_peer(listener, 2)
+    lifecycle_peer(listener, 0)?
+    lifecycle_peer(listener, 2)?
     return lifecycle_peer(listener, 0)
 }
 
 fn serve_stress(listener: TcpListener) -> Result[void, NetErr] {
     let port = builtin.to[i64](listener.port)
     for cycle in 0..520 {
-        let mut stream = try listener.accept()
+        let mut stream = listener.accept()?
         defer stream.close()
         let scratch = ArenaMgr.create(ByteSize.b(65536))
         defer scratch.destroy()
         // Advertise uses fixture-local fixed arrays.
         let status = with (mem: scratch) { advertise(stream) }
-        try status
-        try metadata_reply(stream, port, 1)
-        try metadata_reply(stream, port, 1)
+        status?
+        metadata_reply(stream, port, 1)?
+        metadata_reply(stream, port, 1)?
     }
     return Ok(void)
 }
 
 fn serve(channel: Channel) -> Result[void, NetErr] {
-    let mut listener = try TcpListener.bind("127.0.0.1", 0)
+    let mut listener = TcpListener.bind("127.0.0.1", 0)?
     defer listener.close()
     channel.send(builtin.to[i64](listener.port)) catch { return Err(NetErr.IoFailed) }
-    try serve_produce(listener, true, false)
-    try serve_produce(listener, false, false)
-    try serve_produce(listener, true, true)
-    try serve_sequence_reset(listener)
-    try serve_ambiguous_produce(listener)
-    try serve_group(listener)
-    try serve_multi_group(listener)
-    try serve_oom(listener)
-    try serve_oom(listener)
-    try serve_failover(channel)
-    try serve_control_batch(listener)
+    serve_produce(listener, true, false)?
+    serve_produce(listener, false, false)?
+    serve_produce(listener, true, true)?
+    serve_sequence_reset(listener)?
+    serve_ambiguous_produce(listener)?
+    serve_group(listener)?
+    serve_multi_group(listener)?
+    serve_oom(listener)?
+    serve_oom(listener)?
+    serve_failover(channel)?
+    serve_control_batch(listener)?
     channel.send(1) catch { return Err(NetErr.IoFailed) }
-    try serve_lifecycle(listener)
+    serve_lifecycle(listener)?
     channel.send(1) catch { return Err(NetErr.IoFailed) }
     return serve_stress(listener)
 }
@@ -766,8 +766,8 @@ fn sample_records(value: []u8, empty: []u8, partial: bool) -> Vec[KafkaProduceRe
 
 fn audit_roundtrip(mut input: Vec[KafkaProduceRecord], mut value: Bytes, codec: KafkaCompression) -> Result[void, KafkaError] {
     let pid = KafkaProducerId { id: 901, epoch: 3 }
-    let mut batch = try encode_kafka_batch(mut input, codec, pid, 0, 0)
-    let mut rows = try decode_kafka_batches(mut batch, "tck", 0, 0)
+    let mut batch = encode_kafka_batch(mut input, codec, pid, 0, 0)?
+    let mut rows = decode_kafka_batches(mut batch, "tck", 0, 0)?
     check_records(mut rows, value.as_slice())
     return Ok(void)
 }
@@ -779,12 +779,12 @@ fn codec_fixture() -> Result[void, KafkaError] {
     number(mut value, 0, 1)
     let empty = owned("")
     let mut input = sample_records(value.as_slice(), empty.as_slice(), false)
-    try audit_roundtrip(mut input, mut value, KafkaCompression.None)
-    try audit_roundtrip(mut input, mut value, KafkaCompression.Gzip)
-    try audit_roundtrip(mut input, mut value, KafkaCompression.Snappy)
-    try audit_roundtrip(mut input, mut value, KafkaCompression.Lz4)
-    try audit_roundtrip(mut input, mut value, KafkaCompression.Zstd)
-    let mut batch = try encode_kafka_batch(mut input, KafkaCompression.None, KafkaProducerId { id: -1, epoch: -1 }, -1, 0)
+    audit_roundtrip(mut input, mut value, KafkaCompression.None)?
+    audit_roundtrip(mut input, mut value, KafkaCompression.Gzip)?
+    audit_roundtrip(mut input, mut value, KafkaCompression.Snappy)?
+    audit_roundtrip(mut input, mut value, KafkaCompression.Lz4)?
+    audit_roundtrip(mut input, mut value, KafkaCompression.Zstd)?
+    let mut batch = encode_kafka_batch(mut input, KafkaCompression.None, KafkaProducerId { id: -1, epoch: -1 }, -1, 0)?
     let bytes = unsafe { keel_rt_audit_live_bytes() }
     let handles = unsafe { keel_rt_audit_live_handles() }
     let mut i = 0
@@ -812,7 +812,7 @@ fn codec_fixture() -> Result[void, KafkaError] {
 fn sentinel(client: KafkaClient) -> Result[void, KafkaError] {
     let mut names = Vec[String].new()
     names.push("tck")
-    let metadata = try client.metadata(mut names)
+    let metadata = client.metadata(mut names)?
     require(metadata.brokers.len() == 1 && !metadata.partitions.is_empty(), "Kafka metadata sentinel succeeded")
     return Ok(void)
 }
@@ -821,7 +821,7 @@ fn scoped_fetch_and_check(client: KafkaClient, mut value: Bytes) -> Result[void,
     let arena = ArenaMgr.create(ByteSize.b(65536))
     defer arena.destroy()
     let result: Result[Vec[KafkaRecord], KafkaError] = with (mem: arena) { client.fetch("tck", 0, 0, 8192, 10) }
-    let mut rows = try result
+    let mut rows = result?
     require(!rows.is_arena_backed(), "Kafka fetched rows own their vector")
     check_records(mut rows, value.as_slice())
     return Ok(void)
@@ -832,43 +832,43 @@ fn producer_fixture(client: KafkaClient, partial: bool) -> Result[void, KafkaErr
     number(mut value, 0, 1)
     let empty = owned("")
     let mut input = sample_records(value.as_slice(), empty.as_slice(), partial)
-    let acknowledgements = try client.produce_default(mut input)
+    let acknowledgements = client.produce_default(mut input)?
     require(acknowledgements.len() == (if partial { 2 } else { 1 }), "Produce acknowledgement count")
     for ack_index in 0..acknowledgements.len() {
         let ack = acknowledgements.as_slice()[ack_index]
         require(ack.error_code == 0, "Produce partition succeeded")
     }
-    try scoped_fetch_and_check(client, mut value)
+    scoped_fetch_and_check(client, mut value)?
     if partial {
-        let other = try client.fetch("tck", 1, 0, 8192, 10)
+        let other = client.fetch("tck", 1, 0, 8192, 10)?
         require(other.len() == 1, "failed partition was retried")
     }
     return sentinel(client)
 }
 
 fn group_fixture(client: KafkaClient, mock: bool, illegal: bool) -> Result[void, KafkaError] {
-    let group = try client.consumer_group("group-id")
+    let group = client.consumer_group("group-id")?
     defer group.destroy()
     let mut owned = Vec[i32].new()
     if mock {
         owned.push(0)
         owned.push(1)
     }
-    let mut assigned = try group.rebalance("tck", mut owned, 8000)
+    let mut assigned = group.rebalance("tck", mut owned, 8000)?
     require(assigned.len() == 1 && assigned.index_get(0) == 0, "expected partition zero assignment")
     if mock {
         // Preserve the previous assignment for the revocation handler.
         let revoked = owned.index_get(1)
-        try group.offset_commit("tck", revoked, 3)
+        group.offset_commit("tck", revoked, 3)?
         match group.heartbeat() {
             Ok(_) => { require(false, "rebalance heartbeat expected") },
             Err(error) => { require(error.code == 27, "rebalance heartbeat code") },
         }
-        let next = try group.rebalance("tck", mut assigned, 8000)
+        let next = group.rebalance("tck", mut assigned, 8000)?
         require(next.len() == 1 && next.index_get(0) == 0, "cooperative rejoin retains ownership")
     } else {
-        try group.heartbeat()
-        let rows = try client.fetch("tck", 0, 0, 8192, 10)
+        group.heartbeat()?
+        let rows = client.fetch("tck", 0, 0, 8192, 10)?
         require(rows.len() == 3, "read the Kafka twin consumer records")
     }
     if illegal {
@@ -883,19 +883,19 @@ fn group_fixture(client: KafkaClient, mock: bool, illegal: bool) -> Result[void,
         require(client.is_open(), "Kafka broker error leaves the transport synchronized")
         return group.leave_group()
     }
-    try group.offset_commit("tck", 0, 3)
+    group.offset_commit("tck", 0, 3)?
     return sentinel(client)
 }
 
 fn multi_group_fixture(client: KafkaClient) -> Result[void, KafkaError] {
-    let group = try client.consumer_group("group-id")
+    let group = client.consumer_group("group-id")?
     defer group.destroy()
     let mut topics = Vec[String].new()
     topics.push("tck")
     topics.push("shared")
     let mut held = Vec[KafkaTopicAssignment].new()
-    let mut joined = try group.join_topics(mut topics, mut held, 8000)
-    let mut assigned = try group.sync_topics(mut joined)
+    let mut joined = group.join_topics(mut topics, mut held, 8000)?
+    let mut assigned = group.sync_topics(mut joined)?
     require(assigned.len() == 2, "decoded both local assigned topics")
     let first = assigned.remove(0) ?? { return Err(KafkaError { kind: KafkaErrorKind.Protocol, code: 0, message: "missing first" }) }
     let second = assigned.remove(0) ?? { return Err(KafkaError { kind: KafkaErrorKind.Protocol, code: 0, message: "missing second" }) }
@@ -907,9 +907,9 @@ fn multi_group_fixture(client: KafkaClient) -> Result[void, KafkaError] {
 fn sequence_fixture(client: KafkaClient) -> Result[void, KafkaError] {
     let value = owned("new producer")
     let mut input = sample_records(value.as_slice(), value.as_slice(), false)
-    let rejected = try client.produce_default(mut input)
+    let rejected = client.produce_default(mut input)?
     require(rejected.as_slice()[0].error_code == 45, "code 45 is visible to the producer")
-    let accepted = try client.produce_default(mut input)
+    let accepted = client.produce_default(mut input)?
     require(accepted.as_slice()[0].error_code == 0, "produce resumed on a new identity")
     return Ok(void)
 }
@@ -928,9 +928,9 @@ fn ambiguous_produce_fixture(client: KafkaClient) -> Result[void, KafkaError] {
 }
 
 fn control_batch_fixture(client: KafkaClient) -> Result[void, KafkaError] {
-    let first = try client.fetch_with_offset("tck", 0, 8, 8192, 10)
+    let first = client.fetch_with_offset("tck", 0, 8, 8192, 10)?
     require(first.records.is_empty() && first.next_offset == 9, "control batch advanced the fetch cursor")
-    let next = try client.fetch_with_offset("tck", 0, first.next_offset, 8192, 10)
+    let next = client.fetch_with_offset("tck", 0, first.next_offset, 8192, 10)?
     require(next.records.is_empty() && next.next_offset == 9, "empty fetch retains the advanced cursor")
     return Ok(void)
 }
@@ -939,7 +939,7 @@ fn run_case(port: i64, mode: String) -> Result[void, KafkaError] {
     let mut config = KafkaConfig.create()
     config.idempotent = mode == "partial" || mode == "ack" || mode == "reroute-ack" ||
                         mode == "sequence" || mode == "ambiguous"
-    let client = try KafkaClient.connect("127.0.0.1", port, mut config)
+    let client = KafkaClient.connect("127.0.0.1", port, mut config)?
     defer client.close()
     if mode == "metadata" { return sentinel(client) }
     if mode == "sequence" { return sequence_fixture(client) }
@@ -988,22 +988,22 @@ fn failover_fixture(port: i64, backup: i64) -> Result[void, KafkaError] {
     let mut config = KafkaConfig.create()
     config.brokers.push("127.0.0.1:" + fmt_i64(port))
     config.brokers.push("127.0.0.1:" + fmt_i64(backup))
-    let client = try KafkaClient.connect("127.0.0.1", port, mut config)
+    let client = KafkaClient.connect("127.0.0.1", port, mut config)?
     defer client.close()
-    let rows = try client.fetch("tck", 0, 0, 8192, 10)
+    let rows = client.fetch("tck", 0, 0, 8192, 10)?
     require(rows.is_empty(), "Fetch retried once on the new broker")
-    let offset = try client.list_offsets("tck", 0, -1)
+    let offset = client.list_offsets("tck", 0, -1)?
     require(offset.offset == 19 && offset.leader_epoch == 3, "ListOffsets refreshed an outdated leader epoch")
     match client.list_offsets("tck", 0, -1) {
         Ok(_) => { require(false, "ListOffsets exhausted its retry") },
         Err(error) => { require(error.code == 75 && client.is_open(), "second ListOffsets rejection preserves the connection") },
     }
-    let coordinator = try client.find_coordinator("fallback-group")
+    let coordinator = client.find_coordinator("fallback-group")?
     defer coordinator.destroy()
     require(coordinator.port != port && coordinator.port != backup, "coordinator discovered through the healthy leader")
     let mut names = Vec[String].new()
     names.push("tck")
-    let metadata = try client.metadata(mut names)
+    let metadata = client.metadata(mut names)?
     require(metadata.brokers.as_slice()[0].port == backup, "discovery exhausted failed peers and used a configured seed")
     return Ok(void)
 }
@@ -1020,7 +1020,7 @@ fn expect_closed[T](move outcome: Result[T, KafkaError], label: String) -> void 
 fn destroy_group_alias(group: KafkaConsumerGroup) -> void { group.destroy() }
 
 fn lifo_close(port: i64, mut config: KafkaConfig) -> Result[void, KafkaError] {
-    let client = try KafkaClient.connect("127.0.0.1", port, mut config)
+    let client = KafkaClient.connect("127.0.0.1", port, mut config)?
     let group = client.consumer_group("lifo") catch error { client.close(); return Err(error) }
     defer group.destroy()
     defer client.close()
@@ -1034,9 +1034,9 @@ fn lifecycle_fixture(port: i64) -> Result[void, KafkaError] {
     let mut owned = Vec[i32].new()
     let mut records = Vec[KafkaProduceRecord].new()
 
-    let first = try KafkaClient.connect("127.0.0.1", port, mut config)
+    let first = KafkaClient.connect("127.0.0.1", port, mut config)?
     defer first.close()
-    let group1 = try first.consumer_group("reused-group")
+    let group1 = first.consumer_group("reused-group")?
     defer group1.destroy()
     let alias = first
     first.close()
@@ -1047,9 +1047,9 @@ fn lifecycle_fixture(port: i64) -> Result[void, KafkaError] {
     expect_closed(group1.rebalance("tck", mut owned, 8000), "rebalance after parent close")
 
     // Reopen immediately so the runtime can reuse the retired slot.
-    let second = try KafkaClient.connect("127.0.0.1", port, mut config)
+    let second = KafkaClient.connect("127.0.0.1", port, mut config)?
     defer second.close()
-    let group2 = try second.consumer_group("reused-group")
+    let group2 = second.consumer_group("reused-group")?
     alias.close()
     destroy_group_alias(group1)
     destroy_group_alias(group1)
@@ -1059,27 +1059,27 @@ fn lifecycle_fixture(port: i64) -> Result[void, KafkaError] {
     expect_closed(first.fetch("tck", 0, 0, 8192, 10), "stale fetch after reopening")
     expect_closed(group1.heartbeat(), "stale heartbeat after reopening")
     expect_closed(group1.rebalance("tck", mut owned, 8000), "stale rebalance after reopening")
-    let coordinator = try group2.find_coordinator()
+    let coordinator = group2.find_coordinator()?
     defer coordinator.destroy()
     require(coordinator.port == port, "replacement group performed coordinator discovery")
 
     let group_alias = group2
     group2.destroy()
     destroy_group_alias(group_alias)
-    let group3 = try second.consumer_group("reused-group")
+    let group3 = second.consumer_group("reused-group")?
     defer group3.destroy()
     destroy_group_alias(group_alias)
     expect_closed(group_alias.heartbeat(), "removed group ID stays closed after registry index reuse")
-    let new_coordinator = try group3.find_coordinator()
+    let new_coordinator = group3.find_coordinator()?
     defer new_coordinator.destroy()
     require(new_coordinator.port == port, "stale same-client group left its replacement intact")
-    try sentinel(second)
+    sentinel(second)?
     return lifo_close(port, mut config)
 }
 
 fn stress_cycles(port: i64, mut config: KafkaConfig, mut topics: Vec[String]) -> Result[void, KafkaError] {
     for cycle in 0..520 {
-        let client = try KafkaClient.connect("127.0.0.1", port, mut config)
+        let client = KafkaClient.connect("127.0.0.1", port, mut config)?
         let metadata = client.metadata(mut topics) catch error { client.close(); return Err(error) }
         let group = client.consumer_group("stress-group") catch error { client.close(); return Err(error) }
         if cycle % 2 == 0 { destroy_group_alias(group) }
@@ -1101,7 +1101,7 @@ fn stress_fixture(port: i64) -> Result[void, KafkaError] {
     defer arena.destroy()
     let before = arena.used()
     let status = with (mem: arena) { stress_cycles(port, mut config, mut topics) }
-    try status
+    status?
     require(arena.used() == before, "520 Kafka client and group lifetimes left the 64 KiB arena untouched")
     return Ok(void)
 }
@@ -1109,9 +1109,9 @@ fn stress_fixture(port: i64) -> Result[void, KafkaError] {
 fn tls_reroute_fixture(port: i64, ca: String, override: String) -> Result[void, KafkaError] {
     let mut cfg = KafkaConfig.create()
     let tls = TlsClientConfig.create(override).with_ca(ca)
-    let client = try KafkaClient.connect_tls("localhost", port, mut cfg, tls)
+    let client = KafkaClient.connect_tls("localhost", port, mut cfg, tls)?
     defer client.close()
-    let rows = try client.fetch("tck", 0, 0, 8192, 10)
+    let rows = client.fetch("tck", 0, 0, 8192, 10)?
     require(rows.is_empty(), "TLS Fetch reached the advertised broker")
     return Ok(void)
 }

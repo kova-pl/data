@@ -162,7 +162,7 @@ fn s3_add_header(mut items: Vec[S3Param], field: S3Param) -> Result[void, S3Erro
     if !s3_http_token(field.name) { return Err(S3Error.Invalid("invalid signed header name")) }
     let name = to_lower(field.name)
     if name == "authorization" { return Err(S3Error.Invalid("invalid signed header name")) }
-    s3_insert(mut items, s3_param(name, try s3_normalize_header_value(field.value)), false)
+    s3_insert(mut items, s3_param(name, s3_normalize_header_value(field.value)?), false)
     return Ok(void)
 }
 
@@ -202,13 +202,13 @@ fn s3_amz_date(now: Timestamp) -> Result[String, S3Error] {
     let year = builtin.to[i64](civil.date.year())
     if year < 0 || year > 9999 { return Err(S3Error.Invalid("unsupported signing date")) }
     let mut out = Bytes.try_with_capacity(16) catch e { return Err(S3Error.Bytes(e)) }
-    try s3_push_digits(mut out, year, 4)
-    try s3_push_digits(mut out, builtin.to[i64](civil.date.month()), 2)
-    try s3_push_digits(mut out, builtin.to[i64](civil.date.day()), 2)
+    s3_push_digits(mut out, year, 4)?
+    s3_push_digits(mut out, builtin.to[i64](civil.date.month()), 2)?
+    s3_push_digits(mut out, builtin.to[i64](civil.date.day()), 2)?
     out.push_byte(84) catch e { return Err(S3Error.Bytes(e)) }
-    try s3_push_digits(mut out, builtin.to[i64](civil.time.hour()), 2)
-    try s3_push_digits(mut out, builtin.to[i64](civil.time.minute()), 2)
-    try s3_push_digits(mut out, builtin.to[i64](civil.time.second()), 2)
+    s3_push_digits(mut out, builtin.to[i64](civil.time.hour()), 2)?
+    s3_push_digits(mut out, builtin.to[i64](civil.time.minute()), 2)?
+    s3_push_digits(mut out, builtin.to[i64](civil.time.second()), 2)?
     out.push_byte(90) catch e { return Err(S3Error.Bytes(e)) }
     return Ok(out.to_str() catch e { return Err(S3Error.Bytes(e)) })
 }
@@ -223,12 +223,12 @@ fn s3_hmac(key: ByteString, value: String) -> Result[String, S3Error] {
 
 fn s3_sign(config: S3Config, date: String, canonical: String) -> Result[String, S3Error] {
     let day = byte_slice(date, 0, 8)
-    let k_date = hex_decode(try s3_hmac(ByteString.from_str("AWS4" + config.secret_key), day)) catch {
+    let k_date = hex_decode(s3_hmac(ByteString.from_str("AWS4" + config.secret_key), day)?) catch {
         return Err(S3Error.Protocol("invalid HMAC output"))
     }
-    let k_region = hex_decode(try s3_hmac(k_date, config.region)) catch { return Err(S3Error.Protocol("invalid HMAC output")) }
-    let k_service = hex_decode(try s3_hmac(k_region, "s3")) catch { return Err(S3Error.Protocol("invalid HMAC output")) }
-    let k_sign = hex_decode(try s3_hmac(k_service, "aws4_request")) catch { return Err(S3Error.Protocol("invalid HMAC output")) }
+    let k_region = hex_decode(s3_hmac(k_date, config.region)?) catch { return Err(S3Error.Protocol("invalid HMAC output")) }
+    let k_service = hex_decode(s3_hmac(k_region, "s3")?) catch { return Err(S3Error.Protocol("invalid HMAC output")) }
+    let k_sign = hex_decode(s3_hmac(k_service, "aws4_request")?) catch { return Err(S3Error.Protocol("invalid HMAC output")) }
     return s3_hmac(k_sign, "AWS4-HMAC-SHA256\n" + date + "\n" + s3_credential_scope(date, config.region) + "\n" + sha256_hex(canonical))
 }
 
@@ -250,7 +250,7 @@ impl S3Client {
             return Err(S3Error.Invalid("invalid S3 credentials or region"))
         }
         if let Some(token) = config.session_token {
-            if token == "" || (try s3_normalize_header_value(token)) != token { return Err(S3Error.Invalid("invalid session token")) }
+            if token == "" || (s3_normalize_header_value(token)?) != token { return Err(S3Error.Invalid("invalid session token")) }
         }
         return Ok(S3Client { config: config, endpoint: endpoint })
     }
@@ -282,26 +282,26 @@ impl S3Client {
     pub fn sign_request(self, method: String, bucket: String, key: String, query: []S3Param,
         headers: []S3Param, payload_sha256: String, now_utc: Timestamp) -> Result[S3Signature, S3Error] {
         if !s3_http_token(method) { return Err(S3Error.Invalid("invalid HTTP method")) }
-        let target = try self.target(bucket, key)
+        let target = self.target(bucket, key)?
         let mut fields = Vec[S3Param].new()
-        let date = try s3_amz_date(now_utc)
-        try self.request_fields(mut fields, target, headers, payload_sha256, date)
+        let date = s3_amz_date(now_utc)?
+        self.request_fields(mut fields, target, headers, payload_sha256, date)?
         let canonical_headers = s3_canonical_headers(mut fields)
         return self.sign_fields(method, target, s3_canonical_query(query), canonical_headers, payload_sha256, date)
     }
 
     fn request_fields(self, mut fields: Vec[S3Param], target: S3RequestTarget, headers: []S3Param,
         payload: String, date: String) -> Result[void, S3Error] {
-        try s3_add_header(mut fields, s3_param("host", target.authority))
-        try s3_add_header(mut fields, s3_param("x-amz-content-sha256", payload))
-        try s3_add_header(mut fields, s3_param("x-amz-date", date))
-        if let Some(token) = self.config.session_token { try s3_add_header(mut fields, s3_param("x-amz-security-token", token)) }
+        s3_add_header(mut fields, s3_param("host", target.authority))?
+        s3_add_header(mut fields, s3_param("x-amz-content-sha256", payload))?
+        s3_add_header(mut fields, s3_param("x-amz-date", date))?
+        if let Some(token) = self.config.session_token { s3_add_header(mut fields, s3_param("x-amz-security-token", token))? }
         for i in 0..headers.len() {
             let name = to_lower(headers[i].name)
             if name == "host" || name == "x-amz-content-sha256" || name == "x-amz-date" || name == "x-amz-security-token" {
                 return Err(S3Error.Invalid("generated signed header supplied twice"))
             }
-            try s3_add_header(mut fields, headers[i])
+            s3_add_header(mut fields, headers[i])?
         }
         return Ok(void)
     }
@@ -309,7 +309,7 @@ impl S3Client {
     fn sign_fields(self, method: String, target: S3RequestTarget, query: String, fields: S3CanonicalHeaders,
         payload: String, date: String) -> Result[S3Signature, S3Error] {
         let canonical = s3_canonical_request(method, target.path, query, fields, payload)
-        let signature = try s3_sign(self.config, date, canonical)
+        let signature = s3_sign(self.config, date, canonical)?
         let auth = "AWS4-HMAC-SHA256 Credential=" + self.config.access_key + "/" + s3_credential_scope(date, self.config.region) +
             ", SignedHeaders=" + fields.names + ", Signature=" + signature
         return Ok(S3Signature {
@@ -319,8 +319,8 @@ impl S3Client {
 
     fn presign(self, method: String, bucket: String, key: String, expires_secs: i64, now_utc: Timestamp) -> Result[String, S3Error] {
         if key == "" || expires_secs < 1 || expires_secs > 604800 { return Err(S3Error.Invalid("invalid presign key or expiry")) }
-        let target = try self.target(bucket, key)
-        let date = try s3_amz_date(now_utc)
+        let target = self.target(bucket, key)?
+        let date = s3_amz_date(now_utc)?
         let token = self.config.session_token
         let query = [
             s3_param("X-Amz-Algorithm", "AWS4-HMAC-SHA256"),
@@ -334,7 +334,7 @@ impl S3Client {
         let headers = S3CanonicalHeaders { lines: "host:" + target.authority + "\n", names: "host" }
         let canonical = s3_canonical_request(method, target.path, encoded, headers, "UNSIGNED-PAYLOAD")
         return Ok(self.endpoint.scheme + "://" + target.authority + target.path + "?" + encoded +
-            "&X-Amz-Signature=" + (try s3_sign(self.config, date, canonical)))
+            "&X-Amz-Signature=" + (s3_sign(self.config, date, canonical)?))
     }
 
     pub fn presign_get(self, bucket: String, key: String, expires_secs: i64, now_utc: Timestamp) -> Result[String, S3Error] {

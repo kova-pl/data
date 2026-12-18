@@ -77,34 +77,34 @@ fn amqp_clone(mut bytes: Bytes) -> Result[Bytes, AmqpError] {
 
 fn read_amqp_content_header(mut data: Bytes) -> Result[u64, AmqpError] {
     let mut fields = AmqpFields { data: data.as_slice(), pos: 0 }
-    let class_id = try fields.number(2)
-    let weight = try fields.number(2)
-    let size = try fields.number(8)
-    let flags = try fields.number(2)
+    let class_id = fields.number(2)?
+    let weight = fields.number(2)?
+    let size = fields.number(8)?
+    let flags = fields.number(2)?
     if class_id != 60 || weight != 0 || (flags & 3) != 0 {
         return Err(AmqpError.Protocol("invalid Basic content header"))
     }
     for i in 0..14 {
         let bit = 15 - i
         if (flags & ((builtin.bitcast[u64](1)) << (builtin.bitcast[u64](bit)))) != 0 {
-            if bit == 13 { try fields.skip_string(4) }
-            else if bit == 12 || bit == 11 { try fields.skip(1) }
-            else if bit == 6 { try fields.skip(8) }
-            else { try fields.skip_string(1) }
+            if bit == 13 { fields.skip_string(4)? }
+            else if bit == 12 || bit == 11 { fields.skip(1)? }
+            else if bit == 6 { fields.skip(8)? }
+            else { fields.skip_string(1)? }
         }
     }
-    try fields.done()
+    fields.done()?
     return Ok(size)
 }
 
 fn validate_amqp_deliver(mut payload: Bytes) -> Result[void, AmqpError] {
     let mut fields = AmqpFields { data: payload.as_slice(), pos: 4 }
-    try fields.skip_string(1)
-    try fields.skip(8)
-    let flags = try fields.number(1)
+    fields.skip_string(1)?
+    fields.skip(8)?
+    let flags = fields.number(1)?
     if flags > 1 { return Err(AmqpError.Protocol("invalid Basic.Deliver flags")) }
-    try fields.skip_string(1)
-    try fields.skip_string(1)
+    fields.skip_string(1)?
+    fields.skip_string(1)?
     return fields.done()
 }
 
@@ -120,12 +120,12 @@ fn read_amqp_delivery(channel: u16, mut method: Bytes, move content: AmqpContent
     let mut header = move content.header
     let body = move content.body
     let mut fields = AmqpFields { data: method.as_slice(), pos: 4 }
-    let tag = try fields.string(1)
-    let delivery = try fields.number(8)
-    let redelivered = (try fields.number(1)) == 1
-    let exchange = try fields.string(1)
-    let route = try fields.string(1)
-    let content_type = try read_content_type(mut header)
+    let tag = fields.string(1)?
+    let delivery = fields.number(8)?
+    let redelivered = (fields.number(1)?) == 1
+    let exchange = fields.string(1)?
+    let route = fields.string(1)?
+    let content_type = read_content_type(mut header)?
     return Ok(AmqpDelivery {
         channel_id: channel, consumer_tag: tag, delivery_tag: delivery, redelivered: redelivered,
         exchange: exchange, routing_key: route, content_type: content_type, body: move body,
@@ -134,9 +134,9 @@ fn read_amqp_delivery(channel: u16, mut method: Bytes, move content: AmqpContent
 
 fn parse_cancel_tag(mut data: Bytes) -> Result[String, AmqpError] {
     let mut fields = AmqpFields { data: data.as_slice(), pos: 4 }
-    let tag = try fields.string(1)
-    try fields.number(1)
-    try fields.done()
+    let tag = fields.string(1)?
+    fields.number(1)?
+    fields.done()?
     return Ok(tag)
 }
 
@@ -145,22 +145,22 @@ impl AmqpClient {
         let mut frame = move frame
         let tag = {
             let mut fields = frame.fields()
-            let t = try fields.string(1)
-            let nowait = try fields.number(1)
+            let t = fields.string(1)?
+            let nowait = fields.number(1)?
             if nowait > 1 { return Err(AmqpError.Protocol("invalid Basic.Cancel nowait flag")) }
-            try fields.done()
+            fields.done()?
             if nowait == 0 {
-                let mut reply = try amqp_method(60, 31)
-                try amqp_shortstr(mut reply, t)
-                try self.wire.send_frame(1, frame.channel, mut reply)
+                let mut reply = amqp_method(60, 31)?
+                amqp_shortstr(mut reply, t)?
+                self.wire.send_frame(1, frame.channel, mut reply)?
             }
             t
         }
         let _tag = tag
         let size = frame.payload.len()
         if size > self.max_pending_bytes - self.pending_bytes { return Err(AmqpError.DeliveryLimit) }
-        let data = try amqp_clone(mut frame.payload)
-        try self.push_event(AmqpEvent.ConsumerCancel(frame.channel, move data))
+        let data = amqp_clone(mut frame.payload)?
+        self.push_event(AmqpEvent.ConsumerCancel(frame.channel, move data))?
         self.pending_bytes += size
         return Ok(void)
     }
@@ -168,7 +168,7 @@ impl AmqpClient {
     fn delivery_frame(mut self, index: i64, move frame: AmqpFrame) -> Result[void, AmqpError] {
         let mut frame = move frame
         if frame.is_method(60, 30) { return self.consumer_cancel(move frame) }
-        let ch = try self.take_channel_slot(index)
+        let ch = self.take_channel_slot(index)?
         let ch_id = ch.id
         let ch_active = ch.active
         let ch_incoming = move ch.incoming
@@ -299,24 +299,24 @@ impl AmqpClient {
 
     fn pop_delivery(mut self) -> Result[AmqpDelivery, AmqpError] {
         while self.pending.is_empty() {
-            let frame = try self.wire.next_frame()
-            try self.dispatch(move frame, None)
+            let frame = self.wire.next_frame()?
+            self.dispatch(move frame, None)?
         }
         let event = self.pending.remove(0) ?? { return Err(AmqpError.Protocol("missing AMQP event")) }
         match event {
             AmqpEvent.Delivery(channel, move incoming) => {
-                try self.release_pending(incoming.byte_count())
+                self.release_pending(incoming.byte_count())?
                 return incoming.take_delivery(channel)
             },
             AmqpEvent.ChannelError(channel, move data) => {
                 let mut data = move data
-                try self.release_pending(data.len())
-                return Err(try amqp_broker_error(channel, mut data))
+                self.release_pending(data.len())?
+                return Err(amqp_broker_error(channel, mut data)?)
             },
             AmqpEvent.ConsumerCancel(channel, move data) => {
                 let mut data = move data
-                let tag = try parse_cancel_tag(mut data)
-                try self.release_pending(data.len())
+                let tag = parse_cancel_tag(mut data)?
+                self.release_pending(data.len())?
                 return Err(AmqpError.ConsumerCancelled(channel, tag))
             },
         }

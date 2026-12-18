@@ -133,16 +133,16 @@ pub fn open_kafka(target: Target, target_doc: String, resources: ResourceAudit) 
 
 fn kafka_open_session(target: Target, target_doc: String, resources: ResourceAudit) -> Result[TckKafkaSession, KafkaError] {
     let config = KafkaConfig {
-        client_id: "kova-tck", brokers: try kafka_vec[String](0),
+        client_id: "kova-tck", brokers: kafka_vec[String](0)?,
         sasl_user: target.user, sasl_password: target.password,
         idempotent: false, compression: KafkaCompression.None,
         request_timeout_ms: target.timeout_ns / 1000000,
     }
     defer config.destroy()
     let client = if target.tls {
-        try KafkaClient.connect_tls(target.host, target.port, config, tls_config(target))
+        KafkaClient.connect_tls(target.host, target.port, config, tls_config(target))?
     } else {
-        try KafkaClient.connect(target.host, target.port, config)
+        KafkaClient.connect(target.host, target.port, config)?
     }
     let versions = client.api_versions() catch error { client.close(); return Err(error) }
     defer versions.destroy()
@@ -178,12 +178,12 @@ fn kafka_group_id(session: TckKafkaSession, step: String) -> String {
 }
 
 fn kafka_sentinel(client: KafkaClient, topic: String) -> Result[String, KafkaError] {
-    let topics = try kafka_vec[String](1)
+    let topics = kafka_vec[String](1)?
     defer topics.destroy()
     if topic != "" { topics.push(topic) }
-    let metadata = try client.probe_metadata(topics)
+    let metadata = client.probe_metadata(topics)?
     defer metadata.destroy()
-    if topic != "" { try kafka_check_topic(metadata, topic) }
+    if topic != "" { kafka_check_topic(metadata, topic)? }
     return Ok(void_value())
 }
 
@@ -192,7 +192,7 @@ fn kafka_check_topic(metadata: KafkaMetadata, topic: String) -> Result[void, Kaf
     for index in 0..metadata.partitions.len() {
         let info = metadata.partitions.iter_get(index)
         if info.topic == topic {
-            try kafka_check_code(info.error_code)
+            kafka_check_code(info.error_code)?
             found = true
         }
     }
@@ -201,10 +201,10 @@ fn kafka_check_topic(metadata: KafkaMetadata, topic: String) -> Result[void, Kaf
 }
 
 fn kafka_partitions(client: KafkaClient, topic: String) -> Result[Vec[i32], KafkaError] {
-    let metadata = try client.metadata_for_topic(topic)
+    let metadata = client.metadata_for_topic(topic)?
     defer metadata.destroy()
-    try kafka_check_topic(metadata, topic)
-    let partitions = try kafka_vec[i32](metadata.partitions.len())
+    kafka_check_topic(metadata, topic)?
+    let partitions = kafka_vec[i32](metadata.partitions.len())?
     for index in 0..metadata.partitions.len() {
         let info = metadata.partitions.iter_get(index)
         if info.topic == topic && info.partition >= 0 { partitions.push(info.partition) }
@@ -259,7 +259,7 @@ fn kafka_input_headers(doc: String, headers: Vec[KafkaHeader]) -> Result[void, K
             return Err(kafka_protocol("invalid Kafka header"))
         }) ?? { break }
         let key = get_text(item, "k") ?? ""
-        let value = try kafka_input_bytes(item, "v_b64", true)
+        let value = kafka_input_bytes(item, "v_b64", true)?
         kafka_push(headers, KafkaHeader { key: key, value: value }) catch error {
             kafka_destroy_bytes(value)
             return Err(error)
@@ -269,7 +269,7 @@ fn kafka_input_headers(doc: String, headers: Vec[KafkaHeader]) -> Result[void, K
 }
 
 fn kafka_input_record(doc: String, topic: String, partitions: Vec[i32]) -> Result[KafkaProduceRecord, KafkaError] {
-    let key = try kafka_input_bytes(doc, "key_b64", false)
+    let key = kafka_input_bytes(doc, "key_b64", false)?
     let value = kafka_input_bytes(doc, "val_b64", false) catch error {
         kafka_destroy_bytes(key)
         return Err(error)
@@ -384,7 +384,7 @@ fn kafka_codec(name: String) -> Result[KafkaCompression, KafkaError] {
 }
 
 fn kafka_produce_value(session: TckKafkaSession, topic: String, step: String) -> Result[String, KafkaError] {
-    let codec = try kafka_codec(get_text(step, "compression") ?? "")
+    let codec = kafka_codec(get_text(step, "compression") ?? "")?
     let idempotent = get_bool(step, "idempotent") ?? false
     let retry = get_bool(step, "retry_once") ?? false
     if retry && !idempotent { return Err(kafka_protocol("Kafka produce recovery requires idempotence")) }
@@ -398,17 +398,17 @@ fn kafka_produce_value(session: TckKafkaSession, topic: String, step: String) ->
     let doc = get_raw(step, "records") ?? "[]"
     let input = read_steps(doc) catch { return Err(kafka_protocol("invalid Kafka records")) }
     defer input.destroy()
-    let records = try kafka_vec[KafkaProduceRecord](0)
+    let records = kafka_vec[KafkaProduceRecord](0)?
     defer kafka_destroy_input(records)
-    let values = try kafka_vec[KafkaObservedRecord](0)
+    let values = kafka_vec[KafkaObservedRecord](0)?
     defer values.destroy()
     if input.is_empty() { return Ok(kafka_record_value(values)) }
-    let partitions = try kafka_partitions(session.client, topic)
+    let partitions = kafka_partitions(session.client, topic)?
     defer partitions.destroy()
     if partitions.is_empty() { return Err(kafka_protocol("Kafka topic has no partitions")) }
     for index in 0..input.len() {
         let item = input.index_get(index)
-        let record = try kafka_input_record(item, topic, partitions)
+        let record = kafka_input_record(item, topic, partitions)?
         kafka_push(records, record) catch error {
             kafka_destroy_bytes(record.key)
             kafka_destroy_bytes(record.value)
@@ -416,7 +416,7 @@ fn kafka_produce_value(session: TckKafkaSession, topic: String, step: String) ->
             return Err(error)
         }
     }
-    let results = try session.client.produce_with(records, codec, idempotent, retry)
+    let results = session.client.produce_with(records, codec, idempotent, retry)?
     defer destroy_kafka_produce_results(results)
     return kafka_produce_observations(records, results, values)
 }
@@ -425,12 +425,12 @@ fn kafka_produce_observations(records: Vec[KafkaProduceRecord], results: Vec[Kaf
                              values: Vec[KafkaObservedRecord]) -> Result[String, KafkaError] {
     for index in 0..results.len() {
         let result = results.iter_get(index)
-        try kafka_check_code(result.error_code)
+        kafka_check_code(result.error_code)?
         let mut offset = result.offset
         for record_index in 0..records.len() {
             let record = records.iter_get(record_index)
             if record.partition == result.partition {
-                try kafka_push(values, kafka_observed_record(record.partition, offset, record.key, record.value, record.headers))
+                kafka_push(values, kafka_observed_record(record.partition, offset, record.key, record.value, record.headers))?
                 offset += 1
             }
         }
@@ -446,7 +446,7 @@ fn kafka_group_for(session: TckKafkaSession, id: String, topic: String, resource
         return Ok(current)
     }
     if id == "" { return Err(kafka_protocol("Kafka operation requires a consumer group")) }
-    let partitions = try kafka_vec[i32](0)
+    let partitions = kafka_vec[i32](0)?
     let group = session.client.consumer_group(id) catch error { partitions.destroy(); return Err(error) }
     let current = KafkaMembership {
         group: group, id: id, topic: topic, member: "", generation: -1, partitions: partitions,
@@ -464,9 +464,9 @@ fn kafka_contains(parts: Vec[i32], partition: i32) -> bool {
 }
 
 fn kafka_join(session: TckKafkaSession, mut current: KafkaMembership) -> Result[KafkaMembership, KafkaError] {
-    let join = try current.group.join_group(current.topic, current.partitions, session.timeout_ms)
+    let join = current.group.join_group(current.topic, current.partitions, session.timeout_ms)?
     defer join.destroy()
-    let parts = try current.group.sync_group(join, current.topic)
+    let parts = current.group.sync_group(join, current.topic)?
     parts.sort_by(|a, b| a < b)
     for index in 0..session.positions.len() {
         let mut position = session.positions.iter_get(index)
@@ -519,19 +519,19 @@ fn kafka_position_index(session: TckKafkaSession, topic: String, partition: i32)
         if position.topic == topic && position.partition == partition { return Ok(index) }
     }
     let index = session.positions.len()
-    try kafka_push(session.positions, KafkaPosition { topic: topic, partition: partition, next: -1, pending: -1 })
+    kafka_push(session.positions, KafkaPosition { topic: topic, partition: partition, next: -1, pending: -1 })?
     return Ok(index)
 }
 
 fn kafka_start_offset(session: TckKafkaSession, group: Option[KafkaConsumerGroup], topic: String, partition: i32) -> Result[i64, KafkaError] {
     if let Some(handle) = group {
         if session.supports_offset_fetch {
-            let stored = try handle.offset_fetch(topic, partition)
+            let stored = handle.offset_fetch(topic, partition)?
             if stored.offset >= 0 { return Ok(stored.offset) }
         }
     }
     if session.supports_list_offsets {
-        let first = try session.client.list_offsets(topic, partition, -2)
+        let first = session.client.list_offsets(topic, partition, -2)?
         if first.offset < 0 { return Err(kafka_protocol("Kafka returned an invalid starting offset")) }
         return Ok(first.offset)
     }
@@ -540,10 +540,10 @@ fn kafka_start_offset(session: TckKafkaSession, group: Option[KafkaConsumerGroup
 
 fn kafka_poll_partition(session: TckKafkaSession, group: Option[KafkaConsumerGroup], topic: String, partition: i32,
                          limit: i64, wait_ms: i64, records: Vec[KafkaObservedRecord]) -> Result[void, KafkaError] {
-    let index = try kafka_position_index(session, topic, partition)
+    let index = kafka_position_index(session, topic, partition)?
     let mut position = session.positions.iter_get(index)
-    if position.next < 0 { position.next = try kafka_start_offset(session, group, topic, partition) }
-    let fetched = try session.client.fetch_with_offset(topic, partition, position.next, 4194304, wait_ms)
+    if position.next < 0 { position.next = kafka_start_offset(session, group, topic, partition)? }
+    let fetched = session.client.fetch_with_offset(topic, partition, position.next, 4194304, wait_ms)?
     defer fetched.destroy()
     let mut count = 0
     while records.len() < limit && count < fetched.records.len() {
@@ -551,7 +551,7 @@ fn kafka_poll_partition(session: TckKafkaSession, group: Option[KafkaConsumerGro
         if record.partition != partition || record.topic != topic || record.offset < position.next {
             return Err(kafka_protocol("Kafka returned a record outside the requested partition or offset"))
         }
-        try kafka_push(records, kafka_observed_record(partition, record.offset, record.key, record.value, record.headers))
+        kafka_push(records, kafka_observed_record(partition, record.offset, record.key, record.value, record.headers))?
         position.next = record.offset + 1
         if group != None { position.pending = position.next }
         count += 1
@@ -571,7 +571,7 @@ fn kafka_fetch_partitions(session: TckKafkaSession, group: Option[KafkaConsumerG
             let remaining = (deadline - monotonic_now_ns()) / 1000000
             if records.len() >= limit || remaining <= 0 { break }
             let wait = if remaining < 250 { remaining } else { 250 }
-            try kafka_poll_partition(session, group, topic, parts.iter_get(index), limit, wait, records)
+            kafka_poll_partition(session, group, topic, parts.iter_get(index), limit, wait, records)?
         }
         if records.len() == previous { kafka_pause() }
     }
@@ -587,17 +587,17 @@ fn kafka_consume_value(session: TckKafkaSession, topic: String, step: String,
     let timeout_ms = if timeout > 0 && timeout < session.timeout_ms { timeout } else { session.timeout_ms }
     let deadline = monotonic_now_ns() + timeout_ms * 1000000
     let id = kafka_group_id(session, step)
-    let records = try kafka_vec[KafkaObservedRecord](0)
+    let records = kafka_vec[KafkaObservedRecord](0)?
     defer records.destroy()
     if id != "" && session.supports_groups {
-        let _group = try kafka_group_for(session, id, topic, resources)
-        let current = try kafka_heartbeat(session, deadline)
-        try kafka_fetch_partitions(session, Some(current.group), topic, current.partitions, limit, deadline, records)
+        let _group = kafka_group_for(session, id, topic, resources)?
+        let current = kafka_heartbeat(session, deadline)?
+        kafka_fetch_partitions(session, Some(current.group), topic, current.partitions, limit, deadline, records)?
     } else {
         // Older test brokers advertise the data APIs without group or offset APIs.
-        let parts = try kafka_partitions(session.client, topic)
+        let parts = kafka_partitions(session.client, topic)?
         defer parts.destroy()
-        try kafka_fetch_partitions(session, None, topic, parts, limit, deadline, records)
+        kafka_fetch_partitions(session, None, topic, parts, limit, deadline, records)?
     }
     if records.is_empty() { return Err(kafka_timeout("Kafka consume timed out")) }
     return Ok(kafka_record_value(records))
@@ -611,14 +611,14 @@ fn kafka_commit_offsets(session: TckKafkaSession, mut current: KafkaMembership, 
         if position.topic != current.topic || position.pending < 0 { continue }
         current.group.offset_commit(position.topic, position.partition, position.pending) catch error {
             if !recover || recovered || error.code != 22 { return Err(error) }
-            let mut joined = try kafka_join_until(session, deadline)
+            let mut joined = kafka_join_until(session, deadline)?
             while joined.generation <= current.generation && monotonic_now_ns() < deadline {
                 kafka_pause()
-                joined = try kafka_join_until(session, deadline)
+                joined = kafka_join_until(session, deadline)?
             }
             if joined.generation <= current.generation { return Err(kafka_timeout("Kafka generation did not renew")) }
             current = joined
-            try current.group.offset_commit(position.topic, position.partition, position.pending)
+            current.group.offset_commit(position.topic, position.partition, position.pending)?
             recovered = true
         }
         position.pending = -1
@@ -635,7 +635,7 @@ fn kafka_commit_value(session: TckKafkaSession, topic: String, step: String) -> 
             return Err(kafka_protocol("Kafka group subscription changed during the session"))
         }
         let deadline = monotonic_now_ns() + session.timeout_ms * 1000000
-        try kafka_commit_offsets(session, current, get_bool(step, "recover_generation") ?? false, deadline)
+        kafka_commit_offsets(session, current, get_bool(step, "recover_generation") ?? false, deadline)?
     }
     return Ok(void_value())
 }
@@ -718,7 +718,7 @@ fn kafka_read_signal(barrier: KafkaBarrier, phase: String) -> Result[Option[Kafk
 
 fn kafka_wait_signal(barrier: KafkaBarrier, phase: String, peer: String, deadline: i64) -> Result[KafkaSignal, KafkaError] {
     while monotonic_now_ns() < deadline {
-        if let Some(signal) = try kafka_read_signal(barrier, phase) {
+        if let Some(signal) = kafka_read_signal(barrier, phase)? {
             if peer == "" || signal.peer == peer { return Ok(signal) }
         }
         kafka_pause()
@@ -727,7 +727,7 @@ fn kafka_wait_signal(barrier: KafkaBarrier, phase: String, peer: String, deadlin
 }
 
 fn kafka_signal_partitions(signal: KafkaSignal) -> Result[Vec[i32], KafkaError] {
-    let parts = try kafka_vec[i32](0)
+    let parts = kafka_vec[i32](0)?
     kafka_read_partitions(signal.partitions, parts) catch error { parts.destroy(); return Err(error) }
     parts.sort_by(|a, b| a < b)
     return Ok(parts)
@@ -740,7 +740,7 @@ fn kafka_read_partitions(json: String, parts: Vec[i32]) -> Result[void, KafkaErr
         if partition < 0 || partition > 2147483647 || kafka_contains(parts, builtin.truncate[i32](partition)) {
             return Err(kafka_protocol("invalid Kafka barrier partition"))
         }
-        try kafka_push(parts, builtin.truncate[i32](partition))
+        kafka_push(parts, builtin.truncate[i32](partition))?
     }
     return Ok(void)
 }
@@ -756,7 +756,7 @@ fn kafka_same_partitions(a: Vec[i32], b: Vec[i32]) -> bool {
 fn kafka_exclusive(all: Vec[i32], local: KafkaMembership, remote: KafkaSignal) -> Result[bool, KafkaError] {
     if local.member == "" || remote.member == "" || local.member == remote.member ||
        local.generation as i64 != remote.generation { return Ok(false) }
-    let peer = try kafka_signal_partitions(remote)
+    let peer = kafka_signal_partitions(remote)?
     defer peer.destroy()
     if local.partitions.len() + peer.len() != all.len() { return Ok(false) }
     for index in 0..all.len() {
@@ -782,16 +782,16 @@ fn kafka_commit_snapshot(session: TckKafkaSession, topic: String) -> String {
 
 fn kafka_rebalance_first(session: TckKafkaSession, mut barrier: KafkaBarrier, limit: i64, deadline: i64,
                          records: Vec[KafkaObservedRecord]) -> Result[void, KafkaError] {
-    let all = try kafka_partitions(session.client, barrier.topic)
+    let all = kafka_partitions(session.client, barrier.topic)?
     defer all.destroy()
-    let initial = try kafka_join_until(session, deadline)
+    let initial = kafka_join_until(session, deadline)?
     if !kafka_same_partitions(all, initial.partitions) {
         return Err(kafka_protocol("Kafka initial consumer did not own all partitions"))
     }
-    try kafka_fetch_partitions(session, Some(initial.group), barrier.topic, all, limit, deadline, records)
+    kafka_fetch_partitions(session, Some(initial.group), barrier.topic, all, limit, deadline, records)?
     if records.len() < limit { return Err(kafka_timeout("Kafka initial consumer did not receive enough records")) }
     let commits = kafka_commit_snapshot(session, barrier.topic)
-    try kafka_commit_offsets(session, initial, false, deadline)
+    kafka_commit_offsets(session, initial, false, deadline)?
     let ready_barrier = barrier
     barrier.run = initial.member + "-" + fmt_i64(monotonic_now_ns())
     // Rejoining releases the membership's old partition vector. Keep the
@@ -801,30 +801,30 @@ fn kafka_rebalance_first(session: TckKafkaSession, mut barrier: KafkaBarrier, li
 
     let mut published: i32 = -1
     while monotonic_now_ns() < deadline {
-        if let Some(ready) = try kafka_read_signal(ready_barrier, "ready") {
+        if let Some(ready) = kafka_read_signal(ready_barrier, "ready")? {
             if ready.run != barrier.peer {
                 barrier.peer = ready.run
-                try kafka_write_signal(barrier, "initial", initial_signal, commits)
+                kafka_write_signal(barrier, "initial", initial_signal, commits)?
                 published = -1
             }
         }
         let before = session.membership.get() ?? { return Err(kafka_protocol("Kafka group is missing")) }
         let old_count = before.partitions.len()
-        let mut overlap = try kafka_heartbeat(session, deadline)
+        let mut overlap = kafka_heartbeat(session, deadline)?
         if overlap.partitions.len() < old_count {
             // A cooperative generation can leave a revoked partition unassigned.
             // Advertise the retained subset before the next assignment.
-            overlap = try kafka_join_until(session, deadline)
+            overlap = kafka_join_until(session, deadline)?
         }
         if barrier.peer != "" && overlap.generation > initial_signal.generation {
             if published != overlap.generation {
-                try kafka_write_signal(barrier, "first", overlap, "{}")
+                kafka_write_signal(barrier, "first", overlap, "{}")?
                 published = overlap.generation
             }
-            if let Some(second) = try kafka_read_signal(barrier, "second") {
-                if second.peer == barrier.peer && (try kafka_exclusive(all, overlap, second)) {
-                    try overlap.group.leave_group()
-                    try kafka_write_signal(barrier, "left", overlap, "{}")
+            if let Some(second) = kafka_read_signal(barrier, "second")? {
+                if second.peer == barrier.peer && (kafka_exclusive(all, overlap, second)?) {
+                    overlap.group.leave_group()?
+                    kafka_write_signal(barrier, "left", overlap, "{}")?
                     return Ok(void)
                 }
             }
@@ -838,29 +838,29 @@ fn kafka_rebalance_second(session: TckKafkaSession, mut barrier: KafkaBarrier, e
                           deadline: i64, records: Vec[KafkaObservedRecord]) -> Result[void, KafkaError] {
     let mut ready = barrier
     ready.run = fmt_i64(monotonic_now_ns())
-    try kafka_write_signal(ready, "ready", empty, "{}")
+    kafka_write_signal(ready, "ready", empty, "{}")?
     barrier.peer = ready.run
-    let initial = try kafka_wait_signal(barrier, "initial", barrier.peer, deadline)
+    let initial = kafka_wait_signal(barrier, "initial", barrier.peer, deadline)?
     barrier.run = initial.run
-    let all = try kafka_signal_partitions(initial)
+    let all = kafka_signal_partitions(initial)?
     defer all.destroy()
-    let mut overlap = try kafka_join_until(session, deadline)
+    let mut overlap = kafka_join_until(session, deadline)?
     while true {
         if monotonic_now_ns() >= deadline { return Err(kafka_timeout("Kafka exclusive assignment did not stabilize")) }
-        if let Some(first) = try kafka_read_signal(barrier, "first") {
+        if let Some(first) = kafka_read_signal(barrier, "first")? {
             if first.peer == barrier.peer && overlap.generation as i64 > initial.generation &&
-                (try kafka_exclusive(all, overlap, first)) { break }
+                (kafka_exclusive(all, overlap, first)?) { break }
         }
         kafka_pause()
-        overlap = try kafka_heartbeat(session, deadline)
+        overlap = kafka_heartbeat(session, deadline)?
     }
-    try kafka_write_signal(barrier, "second", overlap, "{}")
-    let left = try kafka_wait_signal(barrier, "left", barrier.peer, deadline)
+    kafka_write_signal(barrier, "second", overlap, "{}")?
+    let left = kafka_wait_signal(barrier, "left", barrier.peer, deadline)?
     while monotonic_now_ns() < deadline {
-        let successor = try kafka_heartbeat(session, deadline)
+        let successor = kafka_heartbeat(session, deadline)?
         if successor.generation as i64 > left.generation && kafka_same_partitions(all, successor.partitions) {
-            try kafka_resume(session, successor, initial.commits, limit, deadline, records)
-            try kafka_commit_offsets(session, successor, false, deadline)
+            kafka_resume(session, successor, initial.commits, limit, deadline, records)?
+            kafka_commit_offsets(session, successor, false, deadline)?
             return kafka_write_signal(barrier, "resumed", successor, initial.commits)
         }
         kafka_pause()
@@ -874,10 +874,10 @@ fn kafka_resume(session: TckKafkaSession, current: KafkaMembership, commits: Str
     for index in 0..current.partitions.len() {
         let partition = current.partitions.iter_get(index)
         let expected = get_int(commits, fmt_i64(partition as i64)) ?? { continue }
-        let stored = try current.group.offset_fetch(current.topic, partition)
+        let stored = current.group.offset_fetch(current.topic, partition)?
         if stored.offset != expected { return Err(kafka_protocol("Kafka successor lost a committed offset")) }
         if !resumed {
-            try kafka_poll_partition(session, Some(current.group), current.topic, partition, limit, 250, records)
+            kafka_poll_partition(session, Some(current.group), current.topic, partition, limit, 250, records)?
             if let Some(record) = records.get(0) {
                 if record.offset != expected {
                     return Err(kafka_protocol("Kafka successor did not resume at the committed offset"))
@@ -887,7 +887,7 @@ fn kafka_resume(session: TckKafkaSession, current: KafkaMembership, commits: Str
         }
     }
     if !resumed { return Err(kafka_protocol("Kafka successor did not read a committed partition")) }
-    try kafka_fetch_partitions(session, Some(current.group), current.topic, current.partitions, limit, deadline, records)
+    kafka_fetch_partitions(session, Some(current.group), current.topic, current.partitions, limit, deadline, records)?
     if records.len() < limit { return Err(kafka_timeout("Kafka successor did not receive enough records")) }
     return Ok(void)
 }
@@ -901,16 +901,16 @@ fn kafka_rebalance_value(session: TckKafkaSession, topic: String, step: String,
         return Err(kafka_protocol("Kafka rebalance requires a consumer group, barrier file and nonnegative record count"))
     }
     let role = get_text(step, "role") ?? ""
-    let current = try kafka_group_for(session, group, topic, resources)
+    let current = kafka_group_for(session, group, topic, resources)?
     let barrier = KafkaBarrier { path: path, topic: topic, group: group, run: "", peer: "" }
     let deadline = monotonic_now_ns() + session.timeout_ms * 1000000
     let limit = if count == 0 { 1 } else { count }
-    let records = try kafka_vec[KafkaObservedRecord](0)
+    let records = kafka_vec[KafkaObservedRecord](0)?
     defer records.destroy()
     if role == "first" || role == "incumbent" {
-        try kafka_rebalance_first(session, barrier, limit, deadline, records)
+        kafka_rebalance_first(session, barrier, limit, deadline, records)?
     } else if role == "second" || role == "challenger" {
-        try kafka_rebalance_second(session, barrier, current, limit, deadline, records)
+        kafka_rebalance_second(session, barrier, current, limit, deadline, records)?
     } else {
         return Err(kafka_protocol("Kafka rebalance role must be first or second"))
     }

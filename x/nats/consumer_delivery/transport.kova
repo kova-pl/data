@@ -422,7 +422,7 @@ fn ensure_chunk(reader: TaskMgr, mut state: DeliveryState,
     state.offset = 0
     if delivery_wait_expired(deadline_ns) { return Err(DeliveryError.TimedOut) }
     let wire = state.wire ?? { return Err(DeliveryError.Closed) }
-    let chunk = try wire_recv(reader, wire, deadline_ns)
+    let chunk = wire_recv(reader, wire, deadline_ns)?
     state.chunk = Some(move chunk)
     state.offset = 0
     return Ok(void)
@@ -433,7 +433,7 @@ fn read_line(reader: TaskMgr, mut state: DeliveryState,
     deadline_ns: i64,
 ) -> Result[String, DeliveryError] {
     while true {
-        try ensure_chunk(reader, mut state, deadline_ns)
+        ensure_chunk(reader, mut state, deadline_ns)?
         let mut next_offset = state.offset
         let mut found = false
         if let Some(chunk) = state.chunk {
@@ -442,7 +442,7 @@ fn read_line(reader: TaskMgr, mut state: DeliveryState,
             if last - state.offset > DELIVERY_MAX_LINE - state.line.len() {
                 return Err(DeliveryError.Protocol("NATS control line exceeds limit"))
             }
-            try delivery_copy_text(mut state.line, chunk.as_slice(), state.offset, last)
+            delivery_copy_text(mut state.line, chunk.as_slice(), state.offset, last)?
             next_offset = if newline == None { last } else { last + 1 }
             found = newline != None
         }
@@ -465,13 +465,13 @@ fn fill_frame_headers(reader: TaskMgr, mut state: DeliveryState,
     deadline_ns: i64,
 ) -> Result[void, DeliveryError] {
     while state.frame_headers.len() < state.frame_head_size {
-        try ensure_chunk(reader, mut state, deadline_ns)
+        ensure_chunk(reader, mut state, deadline_ns)?
         let mut next_offset = state.offset
         if let Some(chunk) = state.chunk {
             let remaining = state.frame_head_size - state.frame_headers.len()
             let available = chunk.len() - state.offset
             let take = if remaining < available { remaining } else { available }
-            try delivery_copy_text(mut state.frame_headers, chunk.as_slice(), state.offset, state.offset + take)
+            delivery_copy_text(mut state.frame_headers, chunk.as_slice(), state.offset, state.offset + take)?
             next_offset = state.offset + take
         }
         state.offset = next_offset
@@ -484,13 +484,13 @@ fn fill_frame_payload(reader: TaskMgr, mut state: DeliveryState,
     deadline_ns: i64,
 ) -> Result[void, DeliveryError] {
     while state.frame_payload.len() < state.frame_payload_size {
-        try ensure_chunk(reader, mut state, deadline_ns)
+        ensure_chunk(reader, mut state, deadline_ns)?
         let mut next_offset = state.offset
         if let Some(chunk) = state.chunk {
             let remaining = state.frame_payload_size - state.frame_payload.len()
             let available = chunk.len() - state.offset
             let take = if remaining < available { remaining } else { available }
-            try delivery_copy_text(mut state.frame_payload, chunk.as_slice(), state.offset, state.offset + take)
+            delivery_copy_text(mut state.frame_payload, chunk.as_slice(), state.offset, state.offset + take)?
             next_offset = state.offset + take
         }
         state.offset = next_offset
@@ -503,13 +503,13 @@ fn fill_frame_terminator(reader: TaskMgr, mut state: DeliveryState,
     deadline_ns: i64,
 ) -> Result[void, DeliveryError] {
     while state.frame_terminator.len() < 2 {
-        try ensure_chunk(reader, mut state, deadline_ns)
+        ensure_chunk(reader, mut state, deadline_ns)?
         let mut next_offset = state.offset
         if let Some(chunk) = state.chunk {
             let remaining = 2 - state.frame_terminator.len()
             let available = chunk.len() - state.offset
             let take = if remaining < available { remaining } else { available }
-            try delivery_copy_text(mut state.frame_terminator, chunk.as_slice(), state.offset, state.offset + take)
+            delivery_copy_text(mut state.frame_terminator, chunk.as_slice(), state.offset, state.offset + take)?
             next_offset = state.offset + take
         }
         state.offset = next_offset
@@ -519,7 +519,7 @@ fn fill_frame_terminator(reader: TaskMgr, mut state: DeliveryState,
 
 fn begin_frame(mut state: DeliveryState, text: String) -> Result[void, DeliveryError] {
     let mut fields = Vec[DeliverySpan].with_capacity(7)
-    try delivery_fields(text, mut fields)
+    delivery_fields(text, mut fields)?
     let hmsg = byte_at(text, 0) == 72
     let minimum = if hmsg { 5 } else { 4 }
     if fields.len() < minimum || fields.len() > minimum + 1 {
@@ -527,7 +527,7 @@ fn begin_frame(mut state: DeliveryState, text: String) -> Result[void, DeliveryE
     }
     let subject_field = fields.iter_get(1)
     let subject = byte_slice(text, subject_field.first, subject_field.last)
-    let sid = try delivery_number(text, fields.iter_get(2))
+    let sid = delivery_number(text, fields.iter_get(2))?
     let has_reply = fields.len() > minimum
     let reply: Option[String] = if has_reply {
         let field = fields.iter_get(3)
@@ -535,9 +535,9 @@ fn begin_frame(mut state: DeliveryState, text: String) -> Result[void, DeliveryE
     } else {
         None
     }
-    let total = try delivery_number(text, fields.iter_get(fields.len() - 1))
+    let total = delivery_number(text, fields.iter_get(fields.len() - 1))?
     let head_size = if hmsg {
-        try delivery_number(text, fields.iter_get(fields.len() - 2))
+        delivery_number(text, fields.iter_get(fields.len() - 2))?
     } else {
         0
     }
@@ -654,7 +654,7 @@ impl DeliveryClient {
         tls_config: Option[TlsClientConfig],
     ) -> Result[void, DeliveryError] {
         let deadline = delivery_deadline_after_ms(config.request_timeout_ms)
-        let line = try self.control_line(deadline)
+        let line = self.control_line(deadline)?
         if !starts_with(line, "INFO ") {
             return Err(DeliveryError.Protocol("expected initial NATS INFO"))
         }
@@ -669,17 +669,17 @@ impl DeliveryClient {
             if !info.tls_required && !info.tls_available {
                 return Err(DeliveryError.Protocol("NATS server did not advertise TLS"))
             }
-            try self.upgrade_tls(settings)
+            self.upgrade_tls(settings)?
         }
         let connect = nats_tls_connect_line(config, info.headers) catch error {
             return Err(delivery_nats_tls(error))
         }
-        try self.send_control_text(connect + "PING\r\n", deadline)
+        self.send_control_text(connect + "PING\r\n", deadline)?
         while true {
-            let reply = try self.control_line(deadline)
+            let reply = self.control_line(deadline)?
             if reply == "PONG" { return Ok(void) }
             if reply == "PING" {
-                try self.send_control_text("PONG\r\n", deadline)
+                self.send_control_text("PONG\r\n", deadline)?
             } else if reply == "+OK" {
             } else if starts_with(reply, "INFO ") {
                 let update = parse_nats_tls_info(byte_slice(reply, 5, byte_len(reply))) catch error {
@@ -1191,10 +1191,10 @@ fn complete_frame_locked(reader: TaskMgr, mut state: DeliveryState,
     deadline_ns: i64,
 ) -> Result[DeliveryMessage, DeliveryError] {
     if state.frame_has_headers {
-        try fill_frame_headers(reader, mut state, deadline_ns)
+        fill_frame_headers(reader, mut state, deadline_ns)?
     }
-    try fill_frame_payload(reader, mut state, deadline_ns)
-    try fill_frame_terminator(reader, mut state, deadline_ns)
+    fill_frame_payload(reader, mut state, deadline_ns)?
+    fill_frame_terminator(reader, mut state, deadline_ns)?
     if state.frame_terminator.at(0) != Some(builtin.truncate[u8](13)) ||
         state.frame_terminator.at(1) != Some(builtin.truncate[u8](10)) {
         return Err(DeliveryError.Protocol("invalid NATS payload delimiter"))

@@ -95,17 +95,17 @@ def emit_model(model, structs):
                 fields.append(f"        fields.push(SqlRowField {{ name: {column}, "
                               f"nullable: {str(bool(nullable)).lower()} }})")
                 slots.append(f"        let col_{slot} = columns[{slot}]")
-                cell = f"try read(col_{slot})"
+                cell = f"read(col_{slot})?"
                 if as_json:
                     target = nullable[2] if nullable else ty
                     helper = "sql_decode_optional_json" if nullable else "sql_decode_json"
-                    scan = f"try {helper}({cell}, |text: String| {target}.from_json(text))"
+                    scan = f"{helper}({cell}, |text: String| {target}.from_json(text))?"
                     if nullable and nullable[1] == "Null":
                         scan = f"{ty}.from_option({scan})"
                 elif nullable and nullable[1] == "Option":
-                    scan = f"try sql_scan_optional[{nullable[2]}]({cell})"
+                    scan = f"sql_scan_optional[{nullable[2]}]({cell})?"
                 else:
-                    scan = f"try sql_scan_value[{ty}]({cell})"
+                    scan = f"sql_scan_value[{ty}]({cell})?"
                 value = f"field_{slot}"
                 decodes.append(f"        let {value} = {scan}")
             members.append(f"{member}: {value}")

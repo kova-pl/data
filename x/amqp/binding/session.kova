@@ -95,8 +95,8 @@ struct BindingTlsSession {
 
 fn binding_connect_session(url: String, config: Option[AmqpTlsConfig], deadline_ns: i64,
 ) -> Result[BindingTlsSession, AmqpTlsError] {
-    let endpoint = try AmqpEndpoint.parse(url)
-    let tls = (try amqp_select_tls(endpoint, config)) ?? {
+    let endpoint = AmqpEndpoint.parse(url)?
+    let tls = (amqp_select_tls(endpoint, config)?) ?? {
         return Err(AmqpTlsError.Invalid("AMQP TLS session requires an amqps:// URL"))
     }
     let guest = endpoint.username == "" && endpoint.password == ""
@@ -111,7 +111,7 @@ fn binding_connect_session(url: String, config: Option[AmqpTlsConfig], deadline_
         binding_has_nul(settings.user) || binding_has_nul(settings.password) || binding_has_nul(settings.vhost) {
         return Err(AmqpTlsError.Invalid("invalid AMQP connection settings"))
     }
-    let stream = try binding_tls_connect(endpoint, tls, deadline_ns)
+    let stream = binding_tls_connect(endpoint, tls, deadline_ns)?
     let mut session = BindingTlsSession { stream: Some(stream), frame_max: 4096, channel_max: 0, heartbeat_secs: 0 }
     session.handshake(settings) catch e { session.destroy(); return Err(e) }
     return Ok(session)
@@ -142,7 +142,7 @@ impl BindingConnectionFields {
     }
 
     fn text(mut self, width: i64) -> Result[Bytes, AmqpTlsError] {
-        let length = builtin.bitcast[i64](try self.number(width))
+        let length = builtin.bitcast[i64](self.number(width)?)
         if length < 0 || length > self.data.len() - self.offset { return Err(AmqpTlsError.Protocol("truncated AMQP fields")) }
         let start = self.offset
         self.offset += length
@@ -161,63 +161,63 @@ impl BindingTlsSession {
     fn is_open(self) -> bool { return self.stream != None }
 
     fn handshake(mut self, settings: AmqpConfig) -> Result[void, AmqpTlsError] {
-        let mut header = try binding_buffer(8)
-        try binding_write(mut header, 0x414d515000000901, 8)
-        try self.send_all(mut header)
-        try self.start(settings)
-        try self.tune(settings)
-        let mut open = try binding_method(CONNECTION_CLASS, 40)
-        try binding_shortstr(mut open, settings.vhost)
-        try binding_write(mut open, 0, 2)
-        try self.send_frame(1, 0, mut open)
-        let reply = try self.connection_method(41)
+        let mut header = binding_buffer(8)?
+        binding_write(mut header, 0x414d515000000901, 8)?
+        self.send_all(mut header)?
+        self.start(settings)?
+        self.tune(settings)?
+        let mut open = binding_method(CONNECTION_CLASS, 40)?
+        binding_shortstr(mut open, settings.vhost)?
+        binding_write(mut open, 0, 2)?
+        self.send_frame(1, 0, mut open)?
+        let reply = self.connection_method(41)?
         let mut fields = BindingConnectionFields { data: reply.payload.as_slice(), offset: 4 }
-        let _reserved = try fields.text(1)
-        try fields.done()
+        let _reserved = fields.text(1)?
+        fields.done()?
         return Ok(void)
     }
 
     fn start(mut self, settings: AmqpConfig) -> Result[void, AmqpTlsError] {
-        let frame = try self.connection_method(10)
+        let frame = self.connection_method(10)?
         let mut fields = BindingConnectionFields { data: frame.payload.as_slice(), offset: 4 }
-        if (try fields.number(2)) != 9 { return Err(AmqpTlsError.Protocol("expected AMQP 0-9-1 Start")) }
-        let _properties = try fields.text(4)
-        let mechanisms = try fields.text(4)
-        let locales = try fields.text(4)
-        try fields.done()
+        if (fields.number(2)?) != 9 { return Err(AmqpTlsError.Protocol("expected AMQP 0-9-1 Start")) }
+        let _properties = fields.text(4)?
+        let mechanisms = fields.text(4)?
+        let locales = fields.text(4)?
+        fields.done()?
         let auth = mechanisms.to_str() catch e { return Err(binding_bytes_error(e)) }
         let languages = locales.to_str() catch e { return Err(binding_bytes_error(e)) }
         if !contains(" " + auth + " ", " PLAIN ") || !contains(" " + languages + " ", " en_US ") {
             return Err(AmqpTlsError.Protocol("broker did not offer PLAIN and en_US"))
         }
-        let mut response = try binding_method(CONNECTION_CLASS, 11)
-        try binding_write(mut response, 0, 4)
-        try binding_shortstr(mut response, "PLAIN")
-        try binding_write(mut response, builtin.bitcast[u64](2 + byte_len(settings.user) + byte_len(settings.password)), 4)
-        try binding_write(mut response, 0, 1)
-        try binding_text(mut response, settings.user)
-        try binding_write(mut response, 0, 1)
-        try binding_text(mut response, settings.password)
-        try binding_shortstr(mut response, "en_US")
+        let mut response = binding_method(CONNECTION_CLASS, 11)?
+        binding_write(mut response, 0, 4)?
+        binding_shortstr(mut response, "PLAIN")?
+        binding_write(mut response, builtin.bitcast[u64](2 + byte_len(settings.user) + byte_len(settings.password)), 4)?
+        binding_write(mut response, 0, 1)?
+        binding_text(mut response, settings.user)?
+        binding_write(mut response, 0, 1)?
+        binding_text(mut response, settings.password)?
+        binding_shortstr(mut response, "en_US")?
         return self.send_frame(1, 0, mut response)
     }
 
     fn tune(mut self, settings: AmqpConfig) -> Result[void, AmqpTlsError] {
-        let frame = try self.connection_method(30)
+        let frame = self.connection_method(30)?
         let mut fields = BindingConnectionFields { data: frame.payload.as_slice(), offset: 4 }
-        let channels = binding_negotiate(builtin.to[i64](settings.channel_max), builtin.bitcast[i64](try fields.number(2)))
-        let offered_frame = builtin.bitcast[i64](try fields.number(4))
-        let heartbeat = binding_negotiate(builtin.to[i64](settings.heartbeat_secs), builtin.bitcast[i64](try fields.number(2)))
-        try fields.done()
+        let channels = binding_negotiate(builtin.to[i64](settings.channel_max), builtin.bitcast[i64](fields.number(2)?))
+        let offered_frame = builtin.bitcast[i64](fields.number(4)?)
+        let heartbeat = binding_negotiate(builtin.to[i64](settings.heartbeat_secs), builtin.bitcast[i64](fields.number(2)?))
+        fields.done()?
         if offered_frame != 0 && offered_frame < 4096 {
             return Err(AmqpTlsError.Protocol("broker frame_max is below 4096"))
         }
         let size = binding_negotiate(settings.frame_max, offered_frame)
-        let mut reply = try binding_method(CONNECTION_CLASS, 31)
-        try binding_write(mut reply, builtin.bitcast[u64](channels), 2)
-        try binding_write(mut reply, builtin.bitcast[u64](size), 4)
-        try binding_write(mut reply, builtin.bitcast[u64](heartbeat), 2)
-        try self.send_frame(1, 0, mut reply)
+        let mut reply = binding_method(CONNECTION_CLASS, 31)?
+        binding_write(mut reply, builtin.bitcast[u64](channels), 2)?
+        binding_write(mut reply, builtin.bitcast[u64](size), 4)?
+        binding_write(mut reply, builtin.bitcast[u64](heartbeat), 2)?
+        self.send_frame(1, 0, mut reply)?
         self.channel_max = builtin.truncate[u16](channels)
         self.frame_max = size
         self.heartbeat_secs = builtin.truncate[u16](heartbeat)
@@ -226,13 +226,13 @@ impl BindingTlsSession {
 
     fn send_frame(mut self, kind: i64, channel: u16, mut payload: Bytes) -> Result[void, AmqpTlsError] {
         if !self.is_open() { return Err(AmqpTlsError.Closed) }
-        try self.check_frame(kind, channel, payload.len())
-        let mut data = try binding_buffer(payload.len() + 8)
-        try binding_write(mut data, builtin.bitcast[u64](kind), 1)
-        try binding_write(mut data, builtin.to[u64](channel), 2)
-        try binding_write(mut data, builtin.bitcast[u64](payload.len()), 4)
-        try binding_append(mut data, payload.as_slice())
-        try binding_write(mut data, 206, 1)
+        self.check_frame(kind, channel, payload.len())?
+        let mut data = binding_buffer(payload.len() + 8)?
+        binding_write(mut data, builtin.bitcast[u64](kind), 1)?
+        binding_write(mut data, builtin.to[u64](channel), 2)?
+        binding_write(mut data, builtin.bitcast[u64](payload.len()), 4)?
+        binding_append(mut data, payload.as_slice())?
+        binding_write(mut data, 206, 1)?
         self.send_all(mut data) catch e { self.destroy(); return Err(e) }
         return Ok(void)
     }
@@ -256,14 +256,14 @@ impl BindingTlsSession {
 
     fn receive_exact(self, size: i64) -> Result[Bytes, AmqpTlsError] {
         let stream = self.stream ?? { return Err(AmqpTlsError.Closed) }
-        let mut data = try binding_buffer(0)
+        let mut data = binding_buffer(0)?
         while data.len() < size {
             let remaining = size - data.len()
             let take = if remaining > 16384 { 16384 } else { remaining }
             let chunk = stream.recv_bytes(ByteSize.b(builtin.bitcast[u64](take)))
                 catch e { return Err(AmqpTlsError.Tls(e)) }
             if chunk.is_empty() { return Err(AmqpTlsError.Closed) }
-            try binding_append(mut data, chunk.as_slice())
+            binding_append(mut data, chunk.as_slice())?
         }
         return Ok(move data)
     }
@@ -279,13 +279,13 @@ impl BindingTlsSession {
     }
 
     fn receive_frame(self) -> Result[AmqpTlsFrame, AmqpTlsError] {
-        let header = try self.receive_exact(7)
+        let header = self.receive_exact(7)?
         let hdr = header.as_slice()
         let kind = builtin.bitcast[i64](binding_word(hdr, 0, 1))
         let channel = builtin.truncate[u16](binding_word(hdr, 1, 2))
         let size = builtin.bitcast[i64](binding_word(hdr, 3, 4))
-        try self.check_frame(kind, channel, size)
-        let mut data = try self.receive_exact(size + 1)
+        self.check_frame(kind, channel, size)?
+        let mut data = self.receive_exact(size + 1)?
         if data.at(size) != Some(builtin.truncate[u8](206)) { return Err(AmqpTlsError.Protocol("invalid AMQP frame end")) }
         data.set_len(size)
         return Ok(AmqpTlsFrame { kind: kind, channel: channel, payload: move data })
@@ -307,15 +307,15 @@ impl BindingTlsSession {
 
     fn remote_close(mut self, move frame: AmqpTlsFrame) -> Result[AmqpTlsError, AmqpTlsError] {
         let mut frame = move frame
-        let error = try decode_broker_close(mut frame, "Connection.Close")
-        let mut reply = try binding_method(CONNECTION_CLASS, 51)
-        try self.send_frame(1, 0, mut reply)
+        let error = decode_broker_close(mut frame, "Connection.Close")?
+        let mut reply = binding_method(CONNECTION_CLASS, 51)?
+        self.send_frame(1, 0, mut reply)?
         return Ok(error)
     }
 
     fn connection_method(mut self, method: u16) -> Result[AmqpTlsFrame, AmqpTlsError] {
         while true {
-            let frame = try self.read_frame()
+            let frame = self.read_frame()?
             if frame.channel == 0 && frame.is_method(CONNECTION_CLASS, method) { return Ok(move frame) }
             let heartbeat = frame.kind == 8
             if !heartbeat && method != 51 { return Err(AmqpTlsError.Protocol("unexpected AMQP connection method")) }
@@ -333,11 +333,11 @@ impl BindingTlsSession {
     }
 
     fn close_exchange(mut self) -> Result[void, AmqpTlsError] {
-        let mut request = try binding_method(CONNECTION_CLASS, 50)
-        try binding_write(mut request, 200, 2)
-        try binding_write(mut request, 0, 5)
-        try self.send_frame(1, 0, mut request)
-        let reply = try self.connection_method(51)
+        let mut request = binding_method(CONNECTION_CLASS, 50)?
+        binding_write(mut request, 200, 2)?
+        binding_write(mut request, 0, 5)?
+        self.send_frame(1, 0, mut request)?
+        let reply = self.connection_method(51)?
         if reply.payload.len() != 4 { return Err(AmqpTlsError.Protocol("unexpected trailing AMQP fields")) }
         return Ok(void)
     }

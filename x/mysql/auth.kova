@@ -35,35 +35,35 @@ struct MysqlGreeting {
 }
 
 fn mysql_greeting(mut body: Bytes) -> Result[MysqlGreeting, MysqlError] {
-    if body.at(0) == Some(builtin.truncate[u8](255)) { return Err(try mysql_server_error(mut body)) }
+    if body.at(0) == Some(builtin.truncate[u8](255)) { return Err(mysql_server_error(mut body)?) }
     let input = body.as_slice()
     let mut cursor = MysqlCursor.start(input)
-    let version = try cursor.uint(1)
+    let version = cursor.uint(1)?
     if version != 10 { return Err(mysql_protocol("expected MySQL handshake v10")) }
-    let version_size = try cursor.nul_length()
-    try cursor.skip(version_size + 1 + 4)
+    let version_size = cursor.nul_length()?
+    cursor.skip(version_size + 1 + 4)?
     let salt_start = cursor.offset
-    try cursor.skip(8)
-    if (try cursor.uint(1)) != 0 { return Err(mysql_protocol("invalid handshake filler")) }
-    let lower = builtin.truncate[u32](try cursor.uint(2))
-    try cursor.skip(3) // Character set and status.
-    let capabilities = lower | ((builtin.truncate[u32](try cursor.uint(2))) << 16)
-    let auth_size = builtin.bitcast[i64](try cursor.uint(1))
-    try cursor.skip(10)
+    cursor.skip(8)?
+    if (cursor.uint(1)?) != 0 { return Err(mysql_protocol("invalid handshake filler")) }
+    let lower = builtin.truncate[u32](cursor.uint(2)?)
+    cursor.skip(3)? // Character set and status.
+    let capabilities = lower | ((builtin.truncate[u32](cursor.uint(2)?)) << 16)
+    let auth_size = builtin.bitcast[i64](cursor.uint(1)?)
+    cursor.skip(10)?
     if (capabilities & (MYSQL_PROTOCOL_41 | MYSQL_SECURE_CONNECTION)) != (MYSQL_PROTOCOL_41 | MYSQL_SECURE_CONNECTION) {
         return Err(mysql_protocol("server lacks MySQL 4.1 secure authentication"))
     }
     let tail_size = if auth_size > 21 { auth_size - 8 } else { 13 }
     let tail_start = cursor.offset
-    try cursor.skip(tail_size)
+    cursor.skip(tail_size)?
     let mut plugin = MYSQL_NATIVE
     if (capabilities & MYSQL_PLUGIN_AUTH) != 0 {
         let size = cursor.nul_length() catch { cursor.remaining() }
         if size == 0 { return Err(mysql_protocol("empty MySQL authentication plugin")) }
-        plugin = try mysql_plugin(input, cursor.offset, size)
+        plugin = mysql_plugin(input, cursor.offset, size)?
     }
-    let mut salt = try mysql_slice(input, salt_start, salt_start + 8)
-    try mysql_finish_salt(mut salt, input, tail_start, tail_size)
+    let mut salt = mysql_slice(input, salt_start, salt_start + 8)?
+    mysql_finish_salt(mut salt, input, tail_start, tail_size)?
     return Ok(MysqlGreeting { capabilities: capabilities, plugin: plugin, salt: move salt })
 }
 
@@ -102,7 +102,7 @@ fn mysql_caps(offered: u32, config: MysqlConfig, tls: bool) -> Result[u32, Mysql
     }
     if config.client_found_rows { desired |= MYSQL_FOUND_ROWS }
     if config.multi_statements { desired |= MYSQL_MULTI_STATEMENTS }
-    desired |= try mysql_compression_capability(config, offered)
+    desired |= mysql_compression_capability(config, offered)?
     if tls {
         if (offered & MYSQL_SSL) == 0 {
             return Err(mysql_error(MysqlErrorKind.TlsRefused, "MySQL server does not offer TLS"))
@@ -122,7 +122,7 @@ fn mysql_compression_capability(config: MysqlConfig, offered: u32) -> Result[u32
         return Err(mysql_protocol("MySQL server does not offer zlib compression"))
     }
     if config.compression == MysqlCompression.Zstd || (config.compression == MysqlCompression.Auto && zstd) {
-        try mysql_zstd_level(config.zstd_level)
+        mysql_zstd_level(config.zstd_level)?
         return Ok(MYSQL_ZSTD_COMPRESSION)
     }
     if config.compression == MysqlCompression.Zlib || (config.compression == MysqlCompression.Auto && zlib) {
@@ -132,12 +132,12 @@ fn mysql_compression_capability(config: MysqlConfig, offered: u32) -> Result[u32
 }
 
 fn mysql_login_header(mut out: Bytes, capabilities: u32, limit: i64) -> Result[void, MysqlError] {
-    try mysql_uint(mut out, builtin.to[u64](capabilities), 4)
-    try mysql_uint(mut out, builtin.bitcast[u64](limit), 4)
-    try mysql_put(mut out, 45) // utf8mb4_general_ci.
+    mysql_uint(mut out, builtin.to[u64](capabilities), 4)?
+    mysql_uint(mut out, builtin.bitcast[u64](limit), 4)?
+    mysql_put(mut out, 45)? // utf8mb4_general_ci.
     let mut i = 0
     while i < 23 {
-        try mysql_put(mut out, 0)
+        mysql_put(mut out, 0)?
         i += 1
     }
     return Ok(void)
@@ -160,90 +160,90 @@ fn mysql_scramble(mut out: Bytes, plugin: String, password: String, salt: []u8, 
     if password == "" { return Ok(void) }
     if salt.len() != 20 { return Err(mysql_protocol("invalid MySQL authentication challenge length")) }
 
-    let input = try mysql_password_bytes(password)
+    let input = mysql_password_bytes(password)?
     let sha2 = plugin == MYSQL_CACHING
-    let first = try mysql_digest(input.as_slice(), sha2)
-    let second = try mysql_digest(first.as_slice(), sha2)
-    let mut challenge = try mysql_bytes(salt.len() + second.len())
+    let first = mysql_digest(input.as_slice(), sha2)?
+    let second = mysql_digest(first.as_slice(), sha2)?
+    let mut challenge = mysql_bytes(salt.len() + second.len())?
     if sha2 {
-        try mysql_append(mut challenge, second.as_slice())
-        try mysql_append(mut challenge, salt)
+        mysql_append(mut challenge, second.as_slice())?
+        mysql_append(mut challenge, salt)?
     } else {
-        try mysql_append(mut challenge, salt)
-        try mysql_append(mut challenge, second.as_slice())
+        mysql_append(mut challenge, salt)?
+        mysql_append(mut challenge, second.as_slice())?
     }
-    let third = try mysql_digest(challenge.as_slice(), sha2)
+    let third = mysql_digest(challenge.as_slice(), sha2)?
     let mut i = 0
     while i < first.len() {
-        try mysql_put(mut out, (first.at(i) ?? 0) ^ (third.at(i) ?? 0))
+        mysql_put(mut out, (first.at(i) ?? 0) ^ (third.at(i) ?? 0))?
         i += 1
     }
     return Ok(void)
 }
 
 fn mysql_login_body(mut out: Bytes, plugin: String, salt: []u8, config: MysqlConfig, capabilities: u32, tls: bool) -> Result[void, MysqlError] {
-    try mysql_login_header(mut out, capabilities, config.max_packet_bytes)
-    try mysql_cstring(mut out, config.user)
-    let mut auth = try mysql_bytes(32)
-    try mysql_scramble(mut auth, plugin, config.password, salt, tls)
+    mysql_login_header(mut out, capabilities, config.max_packet_bytes)?
+    mysql_cstring(mut out, config.user)?
+    let mut auth = mysql_bytes(32)?
+    mysql_scramble(mut auth, plugin, config.password, salt, tls)?
     if (capabilities & MYSQL_LENENC_AUTH) != 0 {
-        try mysql_lenenc(mut out, builtin.bitcast[u64](auth.len()))
+        mysql_lenenc(mut out, builtin.bitcast[u64](auth.len()))?
     } else {
         if auth.len() > 255 { return Err(mysql_limit()) }
-        try mysql_put(mut out, builtin.truncate[u8](auth.len()))
+        mysql_put(mut out, builtin.truncate[u8](auth.len()))?
     }
-    try mysql_append(mut out, auth.as_slice())
-    if (capabilities & MYSQL_CONNECT_WITH_DB) != 0 { try mysql_cstring(mut out, config.database) }
-    if (capabilities & MYSQL_PLUGIN_AUTH) != 0 { try mysql_cstring(mut out, plugin) }
-    if (capabilities & MYSQL_ZSTD_COMPRESSION) != 0 { try mysql_put(mut out, builtin.truncate[u8](config.zstd_level)) }
+    mysql_append(mut out, auth.as_slice())?
+    if (capabilities & MYSQL_CONNECT_WITH_DB) != 0 { mysql_cstring(mut out, config.database)? }
+    if (capabilities & MYSQL_PLUGIN_AUTH) != 0 { mysql_cstring(mut out, plugin)? }
+    if (capabilities & MYSQL_ZSTD_COMPRESSION) != 0 { mysql_put(mut out, builtin.truncate[u8](config.zstd_level))? }
     return Ok(void)
 }
 
 fn mysql_auth_switch(reader: MysqlReader, wire: MysqlWire, mut body: Bytes, password: String, mut salt: Bytes) -> Result[String, MysqlError] {
-    let mut response = try mysql_bytes(32)
+    let mut response = mysql_bytes(32)?
     let mut plugin = ""
     {
         let slice = body.as_slice()
         let mut cursor = MysqlCursor.start(slice)
-        try cursor.skip(1)
-        let size = try cursor.nul_length()
-        plugin = try mysql_plugin(slice, cursor.offset, size)
-        try cursor.skip(size + 1)
+        cursor.skip(1)?
+        let size = cursor.nul_length()?
+        plugin = mysql_plugin(slice, cursor.offset, size)?
+        cursor.skip(size + 1)?
         let last = slice.len() - 1
         let end = if cursor.remaining() > 0 && cursor.remaining() != 20 && slice[last] == 0 { last } else { slice.len() }
         salt.clear()
-        try mysql_append(mut salt, slice[cursor.offset..end])
-        try mysql_scramble(mut response, plugin, password, salt.as_slice(), wire.is_tls())
+        mysql_append(mut salt, slice[cursor.offset..end])?
+        mysql_scramble(mut response, plugin, password, salt.as_slice(), wire.is_tls())?
     }
-    try reader.send(wire, mut response)
+    reader.send(wire, mut response)?
     return Ok(plugin)
 }
 
 fn mysql_full_auth(reader: MysqlReader, wire: MysqlWire, config: MysqlConfig, mut salt: Bytes) -> Result[void, MysqlError] {
     if wire.is_tls() {
-        let mut response = try mysql_bytes(32)
-        try mysql_cstring(mut response, config.password)
+        let mut response = mysql_bytes(32)?
+        mysql_cstring(mut response, config.password)?
         return reader.send(wire, mut response)
     }
     if config.server_public_key_pem != "" {
-        let mut encrypted = try mysql_rsa_encrypt(config.server_public_key_pem, config.password, salt.as_slice())
+        let mut encrypted = mysql_rsa_encrypt(config.server_public_key_pem, config.password, salt.as_slice())?
         return reader.send(wire, mut encrypted)
     }
     if !config.allow_public_key_retrieval {
         return Err(mysql_auth_error("caching_sha2_password full authentication requires TLS, a pinned RSA public key, or allowPublicKeyRetrieval"))
     }
-    let mut request = try mysql_bytes(1)
-    try mysql_put(mut request, 2)
-    try reader.send(wire, mut request)
-    let mut response = try reader.message(wire)
-    if response.at(0) == Some(builtin.truncate[u8](255)) { return Err(try mysql_server_error(mut response)) }
+    let mut request = mysql_bytes(1)?
+    mysql_put(mut request, 2)?
+    reader.send(wire, mut request)?
+    let mut response = reader.message(wire)?
+    if response.at(0) == Some(builtin.truncate[u8](255)) { return Err(mysql_server_error(mut response)?) }
     if response.at(0) != Some(builtin.truncate[u8](1)) || response.len() < 2 || response.len() > 4097 {
         return Err(mysql_auth_error("invalid MySQL RSA public key packet"))
     }
     let end = response.len() - (if response.at(response.len() - 1) == Some(builtin.truncate[u8](0)) { 1 } else { 0 })
-    let mut pem = try mysql_slice(response.as_slice(), 1, end)
-    let text = (try mysql_text_view(mut pem)) ?? { return Err(mysql_auth_error("invalid MySQL RSA public key text")) }
-    let mut encrypted = try mysql_rsa_encrypt(text, config.password, salt.as_slice())
+    let mut pem = mysql_slice(response.as_slice(), 1, end)?
+    let text = (mysql_text_view(mut pem)?) ?? { return Err(mysql_auth_error("invalid MySQL RSA public key text")) }
+    let mut encrypted = mysql_rsa_encrypt(text, config.password, salt.as_slice())?
     return reader.send(wire, mut encrypted)
 }
 
@@ -252,20 +252,20 @@ fn mysql_auth_finish(reader: MysqlReader, wire: MysqlWire, mut greeting: MysqlGr
     let mut final_reply = false
     let mut exchanges = 0
     while exchanges < 8 {
-        let mut body = try reader.message(wire)
+        let mut body = reader.message(wire)?
         let tag = body.at(0) ?? { return Err(mysql_protocol("empty MySQL authentication packet")) }
         if tag == 0 {
-            let accepted = try mysql_read_ok(mut body)
+            let accepted = mysql_read_ok(mut body)?
             return Ok(accepted.status)
         }
-        if tag == 255 { return Err(try mysql_server_error(mut body)) }
+        if tag == 255 { return Err(mysql_server_error(mut body)?) }
         if final_reply { return Err(mysql_protocol("expected final MySQL authentication reply")) }
         if tag == 254 {
-            plugin = try mysql_auth_switch(reader, wire, mut body, config.password, mut greeting.salt)
+            plugin = mysql_auth_switch(reader, wire, mut body, config.password, mut greeting.salt)?
         } else if tag == 1 && plugin == MYSQL_CACHING && body.len() == 2 {
             let step = body.at(1) ?? 0
             if step == 4 {
-                try mysql_full_auth(reader, wire, config, mut greeting.salt)
+                mysql_full_auth(reader, wire, config, mut greeting.salt)?
             } else if step != 3 {
                 return Err(mysql_auth_error("unknown caching_sha2_password authentication step"))
             }

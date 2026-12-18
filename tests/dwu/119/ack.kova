@@ -187,7 +187,7 @@ fn mock_send(stream: TcpStream, text: String) -> Result[void, NetErr] {
     while sent < data.len() {
         let part = data.slice_owned(sent, data.len()) catch { return Err(NetErr.OutOfMemory) }
         defer part.destroy()
-        let count = try stream.send_bytes(part)
+        let count = stream.send_bytes(part)?
         if count <= 0 { return Err(NetErr.IoFailed) }
         sent += count
     }
@@ -218,7 +218,7 @@ fn mock_line(stream: TcpStream) -> Result[String, NetErr] {
     let out = fixture_bytes("")
     defer out.destroy()
     while out.len() < 4096 {
-        let part = try mock_exact(stream, 1)
+        let part = mock_exact(stream, 1)?
         defer part.destroy()
         out.append_bytes(part) catch { return Err(NetErr.OutOfMemory) }
         if out.at(out.len() - 1) == Some(10 as u8) {
@@ -233,18 +233,18 @@ fn mock_line(stream: TcpStream) -> Result[String, NetErr] {
 }
 
 fn mock_expect(stream: TcpStream, expected: String) -> Result[void, NetErr] {
-    let actual = try mock_line(stream)
+    let actual = mock_line(stream)?
     require(actual == expected, "mock expected " + expected + ", got " + actual)
     return Ok(void)
 }
 
 fn mock_handshake(stream: TcpStream) -> Result[void, NetErr] {
-    try mock_send(stream,
+    mock_send(stream,
         "INFO {\"server_id\":\"loopback\",\"max_payload\":4096,\"headers\":true}\r\n",
-    )
-    let connect = try mock_line(stream)
+    )?
+    let connect = mock_line(stream)?
     require(starts_with(connect, "CONNECT {"), "mock CONNECT")
-    try mock_expect(stream, "PING")
+    mock_expect(stream, "PING")?
     return mock_send(stream, "PONG\r\n")
 }
 
@@ -255,7 +255,7 @@ struct MockPublish {
 }
 
 fn mock_publish(stream: TcpStream) -> Result[MockPublish, NetErr] {
-    let line = try mock_line(stream)
+    let line = mock_line(stream)?
     let fields = split_vec(line, " ")
     defer fields.destroy()
     if fields.len() != 3 && fields.len() != 4 {
@@ -267,9 +267,9 @@ fn mock_publish(stream: TcpStream) -> Result[MockPublish, NetErr] {
         return Err(NetErr.IoFailed)
     }
     if size < 0 { return Err(NetErr.IoFailed) }
-    let body = try mock_exact(stream, size)
+    let body = mock_exact(stream, size)?
     defer body.destroy()
-    let terminator = try mock_exact(stream, 2)
+    let terminator = mock_exact(stream, 2)?
     defer terminator.destroy()
     if terminator.at(0) != Some(13 as u8) || terminator.at(1) != Some(10 as u8) {
         return Err(NetErr.IoFailed)
@@ -282,7 +282,7 @@ fn mock_publish(stream: TcpStream) -> Result[MockPublish, NetErr] {
 }
 
 fn mock_expect_control(stream: TcpStream, payload: String) -> Result[MockPublish, NetErr] {
-    let publish = try mock_publish(stream)
+    let publish = mock_publish(stream)?
     require(publish.subject == ACK_SUBJECT, "ACK publish subject")
     require(publish.reply == None, "fire-and-forget ACK has no reply inbox")
     require(publish.payload == payload, "ACK control payload " + payload)
@@ -290,14 +290,14 @@ fn mock_expect_control(stream: TcpStream, payload: String) -> Result[MockPublish
 }
 
 fn mock_expect_subscription(stream: TcpStream) -> Result[(String, String), NetErr] {
-    let sub = try mock_line(stream)
+    let sub = mock_line(stream)?
     let fields = split_vec(sub, " ")
     defer fields.destroy()
     require(fields.len() == 3 && fields.iter_get(0) == "SUB", "confirmation SUB")
     let inbox = fields.iter_get(1)
     let sid = fields.iter_get(2)
     require(starts_with(inbox, "_INBOX.") && byte_len(inbox) == 39, "confirmation inbox")
-    try mock_expect(stream, "UNSUB " + sid + " 1")
+    mock_expect(stream, "UNSUB " + sid + " 1")?
     return Ok((inbox, sid))
 }
 
@@ -315,39 +315,39 @@ fn mock_send_503(stream: TcpStream, inbox: String, sid: String) -> Result[void, 
 }
 
 fn broker_session(stream: TcpStream, mode: AckMode) -> Result[void, NetErr] {
-    try mock_handshake(stream)
+    mock_handshake(stream)?
     if let AckMode.PreWriteTimeout(ready) = mode {
-        try mock_expect(stream, "SUB test.hold 1")
-        try mock_send(stream, "PING\r\n")
-        try mock_expect(stream, "PONG")
+        mock_expect(stream, "SUB test.hold 1")?
+        mock_send(stream, "PING\r\n")?
+        mock_expect(stream, "PONG")?
         ready.complete()
-        let _ = try mock_expect_control(stream, "+ACK")
+        let _ = mock_expect_control(stream, "+ACK")?
         return mock_expect(stream, "UNSUB 1")
     }
     if mode == AckMode.Fire {
-        let _ = try mock_expect_control(stream, "+ACK")
-        let _ = try mock_expect_control(stream, "+TERM")
-        let _ = try mock_expect_control(stream, "-NAK {\"delay\":123}")
-        let _ = try mock_expect_control(stream, "+WPI")
-        let _ = try mock_expect_control(stream, "+WPI")
-        let _ = try mock_expect_control(stream, "+ACK")
+        let _ = mock_expect_control(stream, "+ACK")?
+        let _ = mock_expect_control(stream, "+TERM")?
+        let _ = mock_expect_control(stream, "-NAK {\"delay\":123}")?
+        let _ = mock_expect_control(stream, "+WPI")?
+        let _ = mock_expect_control(stream, "+WPI")?
+        let _ = mock_expect_control(stream, "+ACK")?
         return Ok(void)
     }
     if mode == AckMode.Confirm {
-        let subscription = try mock_expect_subscription(stream)
+        let subscription = mock_expect_subscription(stream)?
         let inbox = subscription.0
         let sid = subscription.1
-        let publish = try mock_publish(stream)
+        let publish = mock_publish(stream)?
         require(publish.subject == ACK_SUBJECT && publish.reply == Some(inbox) &&
             publish.payload == "+ACK", "confirmed ACK publish",
         )
         return mock_send_empty(stream, inbox, sid)
     }
     if mode == AckMode.Timeout {
-        let subscription = try mock_expect_subscription(stream)
+        let subscription = mock_expect_subscription(stream)?
         let inbox = subscription.0
         let sid = subscription.1
-        let publish = try mock_publish(stream)
+        let publish = mock_publish(stream)?
         require(publish.reply == Some(inbox) && sid != "", "timed-out confirmation publish")
         let reactor = Reactor.create()
         defer reactor.destroy()
@@ -355,13 +355,13 @@ fn broker_session(stream: TcpStream, mode: AckMode) -> Result[void, NetErr] {
         return Ok(void)
     }
     if mode == AckMode.NoResponders {
-        let first = try mock_expect_subscription(stream)
-        let first_publish = try mock_publish(stream)
+        let first = mock_expect_subscription(stream)?
+        let first_publish = mock_publish(stream)?
         require(first_publish.reply == Some(first.0), "first no-responders publish")
-        try mock_send_503(stream, first.0, first.1)
-        try mock_expect(stream, "UNSUB " + first.1)
-        let second = try mock_expect_subscription(stream)
-        let second_publish = try mock_publish(stream)
+        mock_send_503(stream, first.0, first.1)?
+        mock_expect(stream, "UNSUB " + first.1)?
+        let second = mock_expect_subscription(stream)?
+        let second_publish = mock_publish(stream)?
         require(second_publish.reply == Some(second.0), "retry no-responders publish")
         return mock_send_empty(stream, second.0, second.1)
     }
@@ -371,7 +371,7 @@ fn broker_session(stream: TcpStream, mode: AckMode) -> Result[void, NetErr] {
 fn broker(mut listener: TcpListener, mode: AckMode) -> Result[void, NetErr] {
     let accepted = listener.accept()
     listener.close()
-    let stream = try accepted
+    let stream = accepted?
     defer {
         let mut current = stream
         current.close()
@@ -380,7 +380,7 @@ fn broker(mut listener: TcpListener, mode: AckMode) -> Result[void, NetErr] {
 }
 
 fn start_broker(mode: AckMode) -> Result[BrokerRun, NetErr] {
-    let listener = try tcp_listen_loopback()
+    let listener = tcp_listen_loopback()?
     let manager = TaskMgr.isolated(1, 1)
     let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
     scope.spawn(move || {

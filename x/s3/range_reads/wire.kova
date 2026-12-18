@@ -102,12 +102,12 @@ enum WireOutcome {
 fn wire_execute(url: Url, port: i64, tls_config: Option[TlsClientConfig],
     cancel: Option[CancelToken], text: String, head_only: bool, success_limit: i64,
 ) -> Result[WireReply, RangeError] {
-    let mut reader = try wire_open(url, port, tls_config, cancel)
+    let mut reader = wire_open(url, port, tls_config, cancel)?
     defer reader.close()
     let mut wire = Bytes.from_str(text) catch e { return Err(RangeError.Bytes(e)) }
-    try reader.socket.send(mut wire)
+    reader.socket.send(mut wire)?
     if head_only {
-        let (status, headers) = try reader.head_response()
+        let (status, headers) = reader.head_response()?
         return Ok(WireReply { status: status, headers: headers, body: Bytes.new() })
     }
     return reader.response(success_limit, 65536)
@@ -295,16 +295,16 @@ impl WireReader {
         if range_cancel_requested(self.socket.cancel) { return Err(RangeError.Canceled) }
         if self.offset < self.chunk.len() { return Ok(void) }
         self.clear()
-        let chunk = try self.socket.recv(65536)
+        let chunk = self.socket.recv(65536)?
         self.chunk = move chunk
         self.offset = 0
         return Ok(void)
     }
 
     fn line(mut self) -> Result[String, RangeError] {
-        let mut out = try wire_bytes(0)
+        let mut out = wire_bytes(0)?
         while true {
-            try self.ensure_chunk()
+            self.ensure_chunk()?
             let start = self.offset
             let chunk_len = self.chunk.len()
             if start == chunk_len {
@@ -315,7 +315,7 @@ impl WireReader {
             if end - start > 65536 - out.len() {
                 return Err(RangeError.Protocol("HTTP line exceeds limit"))
             }
-            try wire_append_range(mut out, mut self.chunk, start, end)
+            wire_append_range(mut out, mut self.chunk, start, end)?
             self.offset = if newline == None { end } else { end + 1 }
             if newline != None {
                 if out.at(out.len() - 1) != Some(builtin.truncate[u8](13)) {
@@ -335,7 +335,7 @@ impl WireReader {
             return Err(RangeError.Protocol("HTTP response exceeds configured limit"))
         }
         while remaining != 0 {
-            try self.ensure_chunk()
+            self.ensure_chunk()?
             let start = self.offset
             let available = self.chunk.len() - start
             if available == 0 {
@@ -346,7 +346,7 @@ impl WireReader {
             if take > limit - out.len() {
                 return Err(RangeError.Protocol("HTTP response exceeds configured limit"))
             }
-            try wire_append_range(mut out, mut self.chunk, start, start + take)
+            wire_append_range(mut out, mut self.chunk, start, start + take)?
             self.offset = start + take
             if remaining > 0 { remaining -= take }
         }
@@ -355,14 +355,14 @@ impl WireReader {
 
     fn read_to_eof(mut self, mut out: Bytes, limit: i64) -> Result[void, RangeError] {
         while true {
-            try self.ensure_chunk()
+            self.ensure_chunk()?
             let start = self.offset
             let available = self.chunk.len() - start
             if available == 0 { return Ok(void) }
             if available > limit - out.len() {
                 return Err(RangeError.Protocol("HTTP response exceeds configured limit"))
             }
-            try wire_append_range(mut out, mut self.chunk, start, start + available)
+            wire_append_range(mut out, mut self.chunk, start, start + available)?
             self.offset = start + available
         }
         return Err(RangeError.Protocol("truncated HTTP body"))
@@ -371,7 +371,7 @@ impl WireReader {
     fn headers(mut self, max_bytes: i64) -> Result[String, RangeError] {
         let mut headers = ""
         while true {
-            let line = try self.line()
+            let line = self.line()?
             if line == "" { return Ok(headers) }
             let colon = find_byte_offset(line, ":", 0) ?? {
                 return Err(RangeError.Protocol("invalid HTTP field"))
@@ -393,15 +393,15 @@ impl WireReader {
 
     fn chunked(mut self, mut out: Bytes, limit: i64) -> Result[void, RangeError] {
         while true {
-            let line = try self.line()
+            let line = self.line()?
             let semicolon = find_byte_offset(line, ";", 0) ?? byte_len(line)
-            let size = try wire_unsigned_number(byte_slice(line, 0, semicolon), 16)
+            let size = wire_unsigned_number(byte_slice(line, 0, semicolon), 16)?
             if size == 0 {
-                let _trailers = try self.headers(65536)
+                let _trailers = self.headers(65536)?
                 return Ok(void)
             }
-            try self.read_body(mut out, size, limit)
-            if (try self.line()) != "" {
+            self.read_body(mut out, size, limit)?
+            if (self.line()?) != "" {
                 return Err(RangeError.Protocol("invalid HTTP chunk delimiter"))
             }
         }
@@ -410,13 +410,13 @@ impl WireReader {
 
     fn head_response(mut self) -> Result[(i64, String), RangeError] {
         while true {
-            let line = try self.line()
+            let line = self.line()?
             if ! (starts_with(line, "HTTP/1.1 ") || starts_with(line, "HTTP/1.0 ")) ||
             byte_len(line) < 12 || (byte_len(line) > 12 && byte_at(line, 12) != 32) {
                 return Err(RangeError.Protocol("invalid HTTP status line"))
             }
-            let status = try wire_unsigned_number(byte_slice(line, 9, 12), 10)
-            let headers = try self.headers(65536)
+            let status = wire_unsigned_number(byte_slice(line, 9, 12), 10)?
+            let headers = self.headers(65536)?
             if status < 100 || status > 599 || status == 101 {
                 return Err(RangeError.Protocol("unsupported HTTP status"))
             }
@@ -430,20 +430,20 @@ impl WireReader {
         error_limit: i64,
     ) -> Result[WireReply, RangeError] {
         while true {
-            let line = try self.line()
+            let line = self.line()?
             if ! (starts_with(line, "HTTP/1.1 ") || starts_with(line, "HTTP/1.0 ")) ||
             byte_len(line) < 12 || (byte_len(line) > 12 && byte_at(line, 12) != 32) {
                 return Err(RangeError.Protocol("invalid HTTP status line"))
             }
-            let status = try wire_unsigned_number(byte_slice(line, 9, 12), 10)
-            let headers = try self.headers(65536)
+            let status = wire_unsigned_number(byte_slice(line, 9, 12), 10)?
+            let headers = self.headers(65536)?
             if status < 100 || status > 599 || status == 101 {
                 return Err(RangeError.Protocol("unsupported HTTP status"))
             }
             if status < 200 { continue }
-            let mut out = try wire_bytes(0)
+            let mut out = wire_bytes(0)?
             let limit = if status >= 200 && status < 300 { success_limit } else { error_limit }
-            try self.response_body(mut out, headers, status, limit)
+            self.response_body(mut out, headers, status, limit)?
             return Ok(WireReply { status: status, headers: headers, body: move out })
         }
         return Err(RangeError.Protocol("missing HTTP response"))
@@ -463,7 +463,7 @@ impl WireReader {
             return self.chunked(mut out, limit)
         }
         if let Some(value) = wire_header_value(headers, "content-length") {
-            let length = try wire_unsigned_number(trim_ascii(value), 10)
+            let length = wire_unsigned_number(trim_ascii(value), 10)?
             return self.read_body(mut out, length, limit)
         }
         return self.read_to_eof(mut out, limit)
@@ -477,7 +477,7 @@ fn wire_validate_request(request: RangeRequest) -> Result[void, RangeError] {
     if request.key == "" {
         return Err(RangeError.Invalid("object key is empty"))
     }
-    let _header = try request.spec.header_value()
+    let _header = request.spec.header_value()?
     if request.total_length < -1 {
         return Err(RangeError.Invalid("total length must be -1 or nonnegative"))
     }
@@ -537,11 +537,11 @@ fn wire_open(url: Url, port: i64, tls_config: Option[TlsClientConfig],
 pub fn fetch_range(client: S3Client, request: RangeRequest,
     cancel: Option[CancelToken],
 ) -> Result[RangeFetch, RangeError] {
-    try wire_validate_request(request)
+    wire_validate_request(request)?
     if range_cancel_requested(cancel) {
         return Err(RangeError.Canceled)
     }
-    let range_header = try request.spec.header_value()
+    let range_header = request.spec.header_value()?
     let now = Timestamp.from_secs(unix_now_secs())
     let raw_url = client.presign_get(
         request.bucket,
@@ -568,7 +568,7 @@ pub fn fetch_range(client: S3Client, request: RangeRequest,
     "\r\nConnection: close\r\n\r\n"
     let expected = request.spec.expected_len(request.total_length)
     let success_limit = if expected >= 0 { expected } else { request.max_bytes }
-    let reply = try wire_run(url, port, tls_config, cancel, text, false, success_limit)
+    let reply = wire_run(url, port, tls_config, cancel, text, false, success_limit)?
     return wire_validate_reply(request, move reply)
 }
 
@@ -629,7 +629,7 @@ pub fn fetch_head(client: S3Client, bucket: String, key: String, expires_secs: i
     let inherited_tls = if tls_config == None { stream_client_tls(client) } else { tls_config }
     let text = "HEAD " + url.path + " HTTP/1.1\r\n" + headers +
     "Authorization: " + signature.authorization + "\r\nConnection: close\r\n\r\n"
-    let reply = try wire_run(url, port, inherited_tls, cancel, text, true, 0)
+    let reply = wire_run(url, port, inherited_tls, cancel, text, true, 0)?
     let status = reply.status
     let response_headers = reply.headers
     if status < 200 || status >= 300 {
@@ -639,7 +639,7 @@ pub fn fetch_head(client: S3Client, bucket: String, key: String, expires_secs: i
         return Err(RangeError.Protocol("missing object Content-Length"))
     }
     return Ok(RangeObjectHead {
-        content_length: try wire_unsigned_number(trim_ascii(length_text), 10),
+        content_length: wire_unsigned_number(trim_ascii(length_text), 10)?,
         etag: wire_header_value(response_headers, "etag") ?? "",
     })
 }
@@ -671,7 +671,7 @@ fn wire_validate_partial(request: RangeRequest,
     let field = wire_header_value(headers, "content-range") ?? {
         return Err(RangeError.Protocol("missing Content-Range on 206 response"))
     }
-    let parsed = try parse_content_range(field)
+    let parsed = parse_content_range(field)?
     if !parsed.satisfiable {
         return Err(RangeError.Protocol("206 response has an unsatisfiable Content-Range"))
     }
@@ -694,7 +694,7 @@ fn wire_validate_partial(request: RangeRequest,
     }
     let count = parsed.end - parsed.start + 1
     if let Some(value) = wire_header_value(headers, "content-length") {
-        let length = try wire_unsigned_number(trim_ascii(value), 10)
+        let length = wire_unsigned_number(trim_ascii(value), 10)?
         if length != count {
             return Err(RangeError.Protocol("Content-Length does not match Content-Range"))
         }
@@ -746,7 +746,7 @@ fn wire_validate_full(request: RangeRequest,
         return Err(RangeError.Protocol("full response length mismatch for " + fmt_i64(actual) + " bytes"))
     }
     if let Some(value) = wire_header_value(headers, "content-length") {
-        let length = try wire_unsigned_number(trim_ascii(value), 10)
+        let length = wire_unsigned_number(trim_ascii(value), 10)?
         if length != body.len() {
             return Err(RangeError.Protocol("Content-Length does not match full response body"))
         }
@@ -778,7 +778,7 @@ fn wire_validate_unsatisfiable(request: RangeRequest,
     let field = wire_header_value(headers, "content-range") ?? {
         return Err(RangeError.Protocol("missing Content-Range on 416 response"))
     }
-    let parsed = try parse_content_range(field)
+    let parsed = parse_content_range(field)?
     if parsed.satisfiable {
         return Err(RangeError.Protocol("416 response has a satisfiable Content-Range"))
     }

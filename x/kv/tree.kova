@@ -147,7 +147,7 @@ impl RecordCursor {
     @no_alloc
     fn advance(mut self, tree: TreeRead, data: i64) -> Result[void, KvErr] {
         if self.remaining <= 0 { return Err(KvErr.Corrupt) }
-        try tree.load(self.next, data)
+        tree.load(self.next, data)?
         let count = min_int(self.remaining, OVERFLOW_BYTES)
         if load_le(data, 0, 4) != OVERFLOW_KIND || builtin.bitcast[i64](load_le(data, 4, 4)) != count {
             return Err(KvErr.Corrupt)
@@ -165,7 +165,7 @@ impl RecordCursor {
     fn skip(mut self, tree: TreeRead, mut count: i64, data: i64) -> Result[void, KvErr] {
         while count > self.count {
             count -= self.count
-            try self.advance(tree, data)
+            self.advance(tree, data)?
         }
         self.data += count
         self.count -= count
@@ -178,7 +178,7 @@ impl TreeRead {
     @no_alloc
     fn load(self, id: i64, data: i64) -> Result[void, KvErr] {
         if !in_tree(id, self.page_count) { return Err(KvErr.Corrupt) }
-        try self.file.read_page(id, data)
+        self.file.read_page(id, data)?
         if !valid_page(data) { return Err(KvErr.Corrupt) }
         return Ok(void)
     }
@@ -186,7 +186,7 @@ impl TreeRead {
     @no_suspend
     @no_alloc
     fn load_node(self, id: i64, data: i64) -> Result[Node, KvErr] {
-        try self.load(id, data)
+        self.load(id, data)?
         let level = builtin.bitcast[i64](load_le(data, 0, 4))
         let count = builtin.bitcast[i64](load_le(data, 4, 4))
         if level > MAX_LEVEL || count < 1 || count > MAX_CELLS || load_le(data, 8, 8) != 0 {
@@ -202,7 +202,7 @@ impl TreeRead {
         let mut cursor = start_record(record)
         let mut offset = 0
         while offset < count {
-            if cursor.count == 0 { try cursor.advance(self, self.scratch + 2 * PAGE_SIZE) }
+            if cursor.count == 0 { cursor.advance(self, self.scratch + 2 * PAGE_SIZE)? }
             let take = min_int(cursor.count, count - offset)
             for index in 0..take {
                 let a = unsafe { ptr_load[u8](cursor.data, index) }
@@ -223,14 +223,14 @@ impl TreeRead {
         while low < high {
             let middle = low + (high - low) / 2
             let record = if node.level == 0 {
-                try record_at(data, middle)
+                record_at(data, middle)?
             } else {
                 let fence_data = self.scratch + PAGE_SIZE
-                let fence = try self.load_node(child_at(data, middle).fence, fence_data)
+                let fence = self.load_node(child_at(data, middle).fence, fence_data)?
                 if fence.level != 0 { return Err(KvErr.Corrupt) }
-                try record_at(fence_data, fence.count - 1)
+                record_at(fence_data, fence.count - 1)?
             }
-            if try self.compare(record, key) < 0 {
+            if self.compare(record, key)? < 0 {
                 low = middle + 1
             } else {
                 high = middle
@@ -245,13 +245,13 @@ impl TreeRead {
         let data = self.scratch
         let mut ceiling = MAX_LEVEL + 1
         while id != 0 {
-            let node = try self.load_node(id, data)
+            let node = self.load_node(id, data)?
             if node.level >= ceiling { return Err(KvErr.Corrupt) }
-            let index = try self.lower_bound(node, data, key)
+            let index = self.lower_bound(node, data, key)?
             if index == node.count { return Ok(None) }
             if node.level == 0 {
-                let record = try record_at(data, index)
-                return Ok(if try self.compare(record, key) == 0 { Some(record) } else { None })
+                let record = record_at(data, index)?
+                return Ok(if self.compare(record, key)? == 0 { Some(record) } else { None })
             }
             ceiling = node.level
             id = child_at(data, index).page_id
@@ -274,14 +274,14 @@ impl TreeRead {
     @no_alloc
     fn visit_bytes(self, id: i64, key: []u8, out: []mut u8, visit: @no_suspend @no_alloc fn([]mut u8) -> void) -> Result[bool, KvErr] {
         let search = SearchKey { slice: key, address: 0, length: key.len() }
-        let record = (try self.find(id, search)) ?? { return Ok(false) }
+        let record = (self.find(id, search)?) ?? { return Ok(false) }
         if out.len() < record.value_len { return Err(KvErr.BufferTooSmall) }
         let mut cursor = start_record(record)
         let data = self.scratch + 2 * PAGE_SIZE
-        try cursor.skip(self, record.key_len, data)
+        cursor.skip(self, record.key_len, data)?
         let mut written = 0
         while written < record.value_len {
-            if cursor.count == 0 { try cursor.advance(self, data) }
+            if cursor.count == 0 { cursor.advance(self, data)? }
             let count = min_int(cursor.count, record.value_len - written)
             for index in 0..count {
                 out[written + index] = unsafe { ptr_load[u8](cursor.data, index) }
@@ -297,10 +297,10 @@ impl TreeRead {
     fn copy_out(self, record: Record, start: i64, length: i64, mut out: Bytes) -> Result[void, KvErr] {
         let mut cursor = start_record(record)
         let data = self.scratch + 2 * PAGE_SIZE
-        try cursor.skip(self, start, data)
+        cursor.skip(self, start, data)?
         let mut remaining = length
         while remaining > 0 {
-            if cursor.count == 0 { try cursor.advance(self, data) }
+            if cursor.count == 0 { cursor.advance(self, data)? }
             let take = min_int(cursor.count, remaining)
             for index in 0..take {
                 let byte = unsafe { ptr_load[u8](cursor.data, index) }
@@ -313,14 +313,14 @@ impl TreeRead {
     }
 
     fn read_bytes(self, record: Record, start: i64, length: i64) -> Result[Bytes, KvErr] {
-        let mut out = try owned_bytes(length)
-        try self.copy_out(record, start, length, mut out)
+        let mut out = owned_bytes(length)?
+        self.copy_out(record, start, length, mut out)?
         return Ok(move out)
     }
 
     fn get(self, id: i64, key: []u8) -> Result[Option[Bytes], KvErr] {
-        if let Some(record) = try self.find_slice(id, key) {
-            return Ok(Some(try self.read_bytes(record, record.key_len, record.value_len)))
+        if let Some(record) = self.find_slice(id, key)? {
+            return Ok(Some(self.read_bytes(record, record.key_len, record.value_len)?))
         }
         return Ok(None)
     }
@@ -328,7 +328,7 @@ impl TreeRead {
     fn scan_range(self, id: i64, start: Option[[]u8], end: Option[[]u8]) -> Result[RangeScan, KvErr] {
         let mut entries = Vec[KvEntry].try_with_capacity(0) catch { return Err(KvErr.OutOfMemory) }
         if id != 0 {
-            try self.scan_node(id, MAX_LEVEL + 1, start, end, mut entries)
+            self.scan_node(id, MAX_LEVEL + 1, start, end, mut entries)?
         }
         return Ok(RangeScan { entries: move entries })
     }
@@ -336,16 +336,16 @@ impl TreeRead {
     fn scan_node(self, id: i64, ceiling: i64, start: Option[[]u8], end: Option[[]u8],
         mut entries: Vec[KvEntry]) -> Result[void, KvErr] {
         let data = self.scratch
-        let node = try self.load_node(id, data)
+        let node = self.load_node(id, data)?
         if node.level >= ceiling { return Err(KvErr.Corrupt) }
-        let first = match start { Some(key) => try self.bound_slice(node, data, key), None => 0 }
-        let last = match end { Some(key) => try self.bound_slice(node, data, key), None => node.count }
+        let first = match start { Some(key) => self.bound_slice(node, data, key)?, None => 0 }
+        let last = match end { Some(key) => self.bound_slice(node, data, key)?, None => node.count }
         if node.level == 0 {
             for index in first..last {
-                let record = try record_at(data, index)
+                let record = record_at(data, index)?
                 entries.try_reserve(1) catch { return Err(KvErr.OutOfMemory) }
-                let key = try self.read_bytes(record, 0, record.key_len)
-                let value = try self.read_bytes(record, record.key_len, record.value_len)
+                let key = self.read_bytes(record, 0, record.key_len)?
+                let value = self.read_bytes(record, record.key_len, record.value_len)?
                 entries.push(KvEntry { key: move key, value: move value })
             }
             return Ok(void)
@@ -355,11 +355,11 @@ impl TreeRead {
         let stop = min_int(last + 1, node.count)
         let mut index = first
         while index < stop {
-            if index != first { try self.load(id, data) }
+            if index != first { self.load(id, data)? }
             let child = child_at(data, index)
             let child_start: Option[[]u8] = if index == first { start } else { None }
             let child_end: Option[[]u8] = if index == last { end } else { None }
-            try self.scan_node(child.page_id, node.level, child_start, child_end, mut entries)
+            self.scan_node(child.page_id, node.level, child_start, child_end, mut entries)?
             index += 1
         }
         return Ok(void)

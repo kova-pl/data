@@ -39,7 +39,7 @@ impl PgClient {
 
     @io
     pub fn begin_tx(self, opts: PgTxOptions) -> Result[void, PgError] {
-        let conn = try self.slot.acquire()
+        let conn = self.slot.acquire()?
         defer self.slot.release()
         let isolation = match opts.isolation {
             PgIsolationLevel.Default => "",
@@ -50,13 +50,13 @@ impl PgClient {
         }
         let access = if opts.read_only { " READ ONLY" } else { " READ WRITE" }
         let deferrable = if opts.deferrable { " DEFERRABLE" } else { " NOT DEFERRABLE" }
-        let mut text = try conn.output(80)
+        let mut text = conn.output(80)?
         // The fixed capacity holds the longest combination including NUL.
-        try pg_append(mut text, "BEGIN")
-        try pg_append(mut text, isolation)
-        try pg_append(mut text, access)
-        try pg_append(mut text, deferrable)
-        let command = try pg_terminate_text(move text)
+        pg_append(mut text, "BEGIN")?
+        pg_append(mut text, isolation)?
+        pg_append(mut text, access)?
+        pg_append(mut text, deferrable)?
+        let command = pg_terminate_text(move text)?
         return conn.control(command.text)
     }
 
@@ -68,7 +68,7 @@ impl PgClient {
     pub fn release_savepoint(self, name: String) -> Result[void, PgError] { return self.identifier("RELEASE SAVEPOINT ", name) }
 
     fn identifier(self, prefix: String, name: String) -> Result[void, PgError] {
-        let conn = try self.slot.acquire()
+        let conn = self.slot.acquire()?
         defer self.slot.release()
         let command = pg_quote_identifier(prefix, name) catch error {
             if error.kind == PgErrorKind.OutOfMemory { conn.disconnect(false) }
@@ -79,7 +79,7 @@ impl PgClient {
 
     @io
     pub fn reset_session(self) -> Result[void, PgError] {
-        let conn = try self.slot.acquire()
+        let conn = self.slot.acquire()?
         defer self.slot.release()
         conn.reset() catch error {
             if self.is_open() { conn.disconnect(false) }
@@ -96,8 +96,8 @@ impl PgClient {
 
 impl PgConn {
     fn reset(self) -> Result[void, PgError] {
-        if self.state.get().status != PgTxStatus.Idle { try self.control("ROLLBACK") }
-        try self.control("DISCARD ALL")
+        if self.state.get().status != PgTxStatus.Idle { self.control("ROLLBACK")? }
+        self.control("DISCARD ALL")?
         if self.state.get().status != PgTxStatus.Idle { return Err(pg_protocol("DISCARD ALL left a transaction open")) }
         self.clear_prepared()
         self.clear_notifications()
@@ -108,22 +108,22 @@ impl PgConn {
 fn pg_quote_identifier(prefix: String, name: String) -> Result[PgOwnedText, PgError] {
     if name.len() == 0 { return Err(pg_protocol("missing PostgreSQL identifier")) }
     if name.len() > (max_frame() - prefix.len() - 3) / 2 { return Err(pg_limit()) }
-    let bytes = try pg_bytes(prefix.len() + name.len() * 2 + 3)
+    let bytes = pg_bytes(prefix.len() + name.len() * 2 + 3)?
     return pg_quoted_text(move bytes, prefix, name)
 }
 
 fn pg_quoted_text(move raw: Bytes, prefix: String, name: String) -> Result[PgOwnedText, PgError] {
     let mut bytes = move raw
-    try pg_append(mut bytes, prefix)
-    try pg_put(mut bytes, 34)
+    pg_append(mut bytes, prefix)?
+    pg_put(mut bytes, 34)?
     let mut i = 0
     while i < name.len() {
         let byte = builtin.truncate[u8](byte_at(name, i))
-        if byte == 34 { try pg_put(mut bytes, byte) }
-        try pg_put(mut bytes, byte)
+        if byte == 34 { pg_put(mut bytes, byte)? }
+        pg_put(mut bytes, byte)?
         i += 1
     }
-    try pg_put(mut bytes, 34)
+    pg_put(mut bytes, 34)?
     return pg_terminate_text(move bytes)
 }
 
@@ -131,14 +131,14 @@ fn pg_quoted_text(move raw: Bytes, prefix: String, name: String) -> Result[PgOwn
 // acknowledges receipt before the caller may reuse the original session.
 @io
 pub fn cancel_query(host: String, port: i64, key: PgBackendKey) -> Result[void, PgError] {
-    let mut out = try pg_bytes(16)
-    try pg_uint(mut out, 16, 4)
-    try pg_uint(mut out, 80877102, 4)
-    try pg_uint(mut out, key.process_id, 4)
-    try pg_uint(mut out, key.secret_key, 4)
-    let mut tcp = try pg_dial(host, port)
+    let mut out = pg_bytes(16)?
+    pg_uint(mut out, 16, 4)?
+    pg_uint(mut out, 80877102, 4)?
+    pg_uint(mut out, key.process_id, 4)?
+    pg_uint(mut out, key.secret_key, 4)?
+    let mut tcp = pg_dial(host, port)?
     defer tcp.close()
-    try PgWire.Tcp(tcp).write_all(mut out)
+    PgWire.Tcp(tcp).write_all(mut out)?
     let ack = tcp.recv_bytes(ByteSize.b(1)) catch error {
         if error == NetErr.OutOfMemory { return Err(pg_memory()) }
         return Err(pg_error(PgErrorKind.Network(error), "PostgreSQL cancellation acknowledgement failed"))

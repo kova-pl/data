@@ -88,9 +88,9 @@ impl StreamHttpReader {
 
     fn ensure_chunk(mut self) -> Result[void, StreamError] {
         if self.offset < self.chunk.len() { return Ok(void) }
-        try self.check_cancel()
+        self.check_cancel()?
         self.clear()
-        let chunk = try self.socket.recv(65536)
+        let chunk = self.socket.recv(65536)?
         if stream_cancel_requested(self.cancel) {
             return Err(StreamError.Canceled)
         }
@@ -100,9 +100,9 @@ impl StreamHttpReader {
     }
 
     fn line(mut self) -> Result[String, StreamError] {
-        let mut out = try stream_bytes(0)
+        let mut out = stream_bytes(0)?
         while true {
-            try self.ensure_chunk()
+            self.ensure_chunk()?
             let start = self.offset
             let chunk_len = self.chunk.len()
             if start == chunk_len {
@@ -113,7 +113,7 @@ impl StreamHttpReader {
             if end - start > 65536 - out.len() {
                 return Err(StreamError.Protocol("HTTP line exceeds limit"))
             }
-            try stream_append_range(mut out, mut self.chunk, start, end)
+            stream_append_range(mut out, mut self.chunk, start, end)?
             self.offset = if newline == None { end } else { end + 1 }
             if newline != None {
                 if out.at(out.len() - 1) != Some(builtin.truncate[u8](13)) {
@@ -136,7 +136,7 @@ impl StreamHttpReader {
             return Err(StreamError.Protocol("HTTP response exceeds configured limit"))
         }
         while remaining != 0 {
-            try self.ensure_chunk()
+            self.ensure_chunk()?
             let start = self.offset
             let available = self.chunk.len() - start
             if available == 0 {
@@ -147,7 +147,7 @@ impl StreamHttpReader {
             if take > limit - out.len() {
                 return Err(StreamError.Protocol("HTTP response exceeds configured limit"))
             }
-            try stream_append_range(mut out, mut self.chunk, start, start + take)
+            stream_append_range(mut out, mut self.chunk, start, start + take)?
             self.offset = start + take
             if remaining > 0 { remaining -= take }
         }
@@ -156,14 +156,14 @@ impl StreamHttpReader {
 
     fn read_to_eof(mut self, mut out: Bytes, limit: i64) -> Result[void, StreamError] {
         while true {
-            try self.ensure_chunk()
+            self.ensure_chunk()?
             let start = self.offset
             let available = self.chunk.len() - start
             if available == 0 { return Ok(void) }
             if available > limit - out.len() {
                 return Err(StreamError.Protocol("HTTP response exceeds configured limit"))
             }
-            try stream_append_range(mut out, mut self.chunk, start, start + available)
+            stream_append_range(mut out, mut self.chunk, start, start + available)?
             self.offset = start + available
         }
         return Err(StreamError.Protocol("truncated HTTP body"))
@@ -172,7 +172,7 @@ impl StreamHttpReader {
     fn headers(mut self, max_bytes: i64) -> Result[String, StreamError] {
         let mut headers = ""
         while true {
-            let line = try self.line()
+            let line = self.line()?
             if line == "" { return Ok(headers) }
             let colon = find_byte_offset(line, ":", 0) ?? {
                 return Err(StreamError.Protocol("invalid HTTP field"))
@@ -196,15 +196,15 @@ impl StreamHttpReader {
 
     fn chunked(mut self, mut out: Bytes, limit: i64) -> Result[void, StreamError] {
         while true {
-            let line = try self.line()
+            let line = self.line()?
             let semicolon = find_byte_offset(line, ";", 0) ?? byte_len(line)
-            let size = try stream_unsigned_number(byte_slice(line, 0, semicolon), 16)
+            let size = stream_unsigned_number(byte_slice(line, 0, semicolon), 16)?
             if size == 0 {
-                let _trailers = try self.headers(65536)
+                let _trailers = self.headers(65536)?
                 return Ok(void)
             }
-            try self.read_body(mut out, size, limit)
-            if (try self.line()) != "" {
+            self.read_body(mut out, size, limit)?
+            if (self.line()?) != "" {
                 return Err(StreamError.Protocol("invalid HTTP chunk delimiter"))
             }
         }
@@ -217,20 +217,20 @@ impl StreamHttpReader {
         error_limit: i64,
     ) -> Result[StreamHttpReply, StreamError] {
         while true {
-            let line = try self.line()
+            let line = self.line()?
             if ! (starts_with(line, "HTTP/1.1 ") || starts_with(line, "HTTP/1.0 ")) ||
             byte_len(line) < 12 || (byte_len(line) > 12 && byte_at(line, 12) != 32) {
                 return Err(StreamError.Protocol("invalid HTTP status line"))
             }
-            let status = try stream_unsigned_number(byte_slice(line, 9, 12), 10)
-            let headers = try self.headers(65536)
+            let status = stream_unsigned_number(byte_slice(line, 9, 12), 10)?
+            let headers = self.headers(65536)?
             if status < 100 || status > 599 || status == 101 {
                 return Err(StreamError.Protocol("unsupported HTTP status"))
             }
             if status < 200 { continue }
-            let mut out = try stream_bytes(0)
+            let mut out = stream_bytes(0)?
             let limit = if status >= 200 && status < 300 { success_limit } else { error_limit }
-            try self.response_body(mut out, headers, status, limit)
+            self.response_body(mut out, headers, status, limit)?
             return Ok(StreamHttpReply {
                 status: status,
                 content_range: stream_header_value(headers, "content-range"),
@@ -254,7 +254,7 @@ impl StreamHttpReader {
             return self.chunked(mut out, limit)
         }
         if let Some(value) = stream_header_value(headers, "content-length") {
-            let length = try stream_unsigned_number(trim_ascii(value), 10)
+            let length = stream_unsigned_number(trim_ascii(value), 10)?
             return self.read_body(mut out, length, limit)
         }
         return self.read_to_eof(mut out, limit)
@@ -310,7 +310,7 @@ fn stream_http_get_range(raw_url: String, start: i64, end: i64, etag: String,
     (if etag == "" { "" } else { "\r\nIf-Match: " + etag }) +
     "\r\nConnection: close\r\n\r\n"
     let mut wire = Bytes.from_str(request) catch e { return Err(StreamError.Bytes(e)) }
-    try reader.socket.send(mut wire)
+    reader.socket.send(mut wire)?
     let count = end - start + 1
     return reader.response(count, 65536)
 }
@@ -324,9 +324,9 @@ fn stream_validate_content_range(value: Option[String], start: i64, end: i64,
     if to_lower(unit) != "bytes" { return Err(invalid) }
     let (bounds, size) = split_once(range, "/") ?? { return Err(invalid) }
     let (first, last) = split_once(bounds, "-") ?? { return Err(invalid) }
-    let actual_start = try stream_unsigned_number(first, 10)
-    let actual_end = try stream_unsigned_number(last, 10)
-    let actual_total = try stream_unsigned_number(size, 10)
+    let actual_start = stream_unsigned_number(first, 10)?
+    let actual_end = stream_unsigned_number(last, 10)?
+    let actual_total = stream_unsigned_number(size, 10)?
     if actual_start != start || actual_end != end || actual_total != total {
         return Err(StreamError.Protocol("S3 Content-Range does not match requested range or object size"))
     }

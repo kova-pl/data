@@ -129,7 +129,7 @@ impl KafkaBroker {
     pub fn destroy(self) -> void { free_text(self.host) }
 
     fn copy(self) -> Result[KafkaBroker, KafkaError] {
-        return Ok(KafkaBroker { id: self.id, host: try own_text(self.host), port: self.port })
+        return Ok(KafkaBroker { id: self.id, host: own_text(self.host)?, port: self.port })
     }
 }
 
@@ -301,50 +301,50 @@ impl KafkaSession {
         if self.mechanism != "PLAIN" && self.mechanism != "SCRAM-SHA-256" {
             return Err(auth_error(0, "unsupported Kafka SASL mechanism"))
         }
-        let mut body = try buffer(32)
-        try string(mut body, self.mechanism, false)
-        let reply = try self.exchange(17, 1, false, move body)
-        let r = try kafka_response_body(reply.as_slice(), false)
+        let mut body = buffer(32)?
+        string(mut body, self.mechanism, false)?
+        let reply = self.exchange(17, 1, false, move body)?
+        let r = kafka_response_body(reply.as_slice(), false)?
         defer r.destroy()
-        let status = try r.i16()
-        let count = try r.count(false, false)
+        let status = r.i16()?
+        let count = r.count(false, false)?
         let mut supported = false
         let mut i = 0
         while i < count {
-            supported = (try r.matches_string(self.mechanism, false)) || supported
+            supported = (r.matches_string(self.mechanism, false)?) || supported
             i += 1
         }
-        try r.finish()
+        r.finish()?
         if status != 0 || !supported { return Err(auth_error(status, "Kafka SASL handshake rejected")) }
         if self.mechanism == "SCRAM-SHA-256" { return self.scram() }
         return self.plain()
     }
 
     fn sasl_token(self, move token: Bytes) -> Result[Bytes, KafkaError] {
-        let version = try self.version(36, 0, 1)
-        let mut body = try buffer(4 + token.len())
-        try bytes_field(mut body, token.as_slice(), false)
-        let reply = try self.exchange(36, version, false, move body)
-        let r = try kafka_response_body(reply.as_slice(), false)
+        let version = self.version(36, 0, 1)?
+        let mut body = buffer(4 + token.len())?
+        bytes_field(mut body, token.as_slice(), false)?
+        let reply = self.exchange(36, version, false, move body)?
+        let r = kafka_response_body(reply.as_slice(), false)?
         defer r.destroy()
-        let status = try r.i16()
-        try r.skip_string(false, true)
+        let status = r.i16()?
+        r.skip_string(false, true)?
         if status != 0 { return Err(auth_error(status, "Kafka SASL authentication failed")) }
-        let size = (try r.i32()) as i64
-        let start = try r.take(size)
-        if version >= 1 { try r.skip(8) }
-        try r.finish()
-        let out = try copy_bytes(reply.as_slice(), start, start + size)
+        let size = (r.i32()?) as i64
+        let start = r.take(size)?
+        if version >= 1 { r.skip(8)? }
+        r.finish()?
+        let out = copy_bytes(reply.as_slice(), start, start + size)?
         return Ok(out)
     }
 
     fn plain(self) -> Result[void, KafkaError] {
-        let mut token = try buffer(2 + byte_len(self.user) + byte_len(self.password))
-        try put(mut token, 0)
-        try append_text(mut token, self.user)
-        try put(mut token, 0)
-        try append_text(mut token, self.password)
-        let reply = try self.sasl_token(move token)
+        let mut token = buffer(2 + byte_len(self.user) + byte_len(self.password))?
+        put(mut token, 0)?
+        append_text(mut token, self.user)?
+        put(mut token, 0)?
+        append_text(mut token, self.password)?
+        let reply = self.sasl_token(move token)?
         if !reply.is_empty() { return Err(auth_error(0, "unexpected SASL PLAIN response")) }
         return Ok(void)
     }
@@ -353,31 +353,31 @@ impl KafkaSession {
         let scratch = ArenaMgr.create(ByteSize.b(262144))
         defer scratch.destroy()
         let status = with (mem: scratch) { self.scram_exchange() }
-        try status
+        status?
         return Ok(void)
     }
 
     fn scram_exchange(self) -> Result[void, KafkaError] {
-        try check_scram_text(self.user)
-        try check_scram_text(self.password)
-        let mut random = try buffer(24)
+        check_scram_text(self.user)?
+        check_scram_text(self.password)?
+        let mut random = buffer(24)?
         if unsafe { keel_crypto_random_bytes(data(mut random), 24) } != 0 {
             return Err(auth_error(0, "Kafka SCRAM entropy unavailable"))
         }
         commit_bytes(mut random, 24)
         let nonce = base64_encode_bytes(ByteString.from_slice(random.as_slice()))
-        let name = try scram_name(self.user)
+        let name = scram_name(self.user)?
         defer free_text(name)
         let bare = "n=" + name + ",r=" + nonce
-        let mut token = try buffer(0)
-        try append_text(mut token, "n,," + bare)
-        let first = try self.sasl_token(move token)
+        let mut token = buffer(0)?
+        append_text(mut token, "n,," + bare)?
+        let first = self.sasl_token(move token)?
         if first.len() > 8192 { return Err(limit()) }
-        let proof = try scram_proof(first.as_slice(), nonce, bare, self.password)
-        let mut final_token = try buffer(0)
-        try append_text(mut final_token, proof.message)
-        let final = try self.sasl_token(move final_token)
-        let signature = try text_at(final.as_slice(), 0, final.len())
+        let proof = scram_proof(first.as_slice(), nonce, bare, self.password)?
+        let mut final_token = buffer(0)?
+        append_text(mut final_token, proof.message)?
+        let final = self.sasl_token(move final_token)?
+        let signature = text_at(final.as_slice(), 0, final.len())?
         defer free_text(signature)
         if !ct_eq(signature, "v=" + proof.signature) {
             return Err(auth_error(0, "Kafka SCRAM server signature mismatch"))
@@ -406,18 +406,18 @@ fn check_scram_text(text: String) -> Result[void, KafkaError] {
 
 fn scram_name(user: String) -> Result[String, KafkaError] {
     let bytes = ByteString.from_str(user)
-    let mut out = try buffer(bytes.len())
+    let mut out = buffer(bytes.len())?
     let mut i = 0
     while i < bytes.len() {
         let byte = bytes.at(i) ?? 0
         match byte {
-            44 => { try append_text(mut out, "=2C") },
-            61 => { try append_text(mut out, "=3D") },
-            _ => { try put(mut out, byte) },
+            44 => { append_text(mut out, "=2C")? },
+            61 => { append_text(mut out, "=3D")? },
+            _ => { put(mut out, byte)? },
         }
         i += 1
     }
-    let result = try text_at_raw(bytes_addr_mut(mut out), out.len(), 0, out.len())
+    let result = text_at_raw(bytes_addr_mut(mut out), out.len(), 0, out.len())?
     return Ok(result)
 }
 
@@ -428,16 +428,16 @@ fn scram_digest(hex: String) -> Result[ByteString, KafkaError] {
 }
 
 fn scram_hmac(password: ByteString, input: ByteString, mut output: Bytes) -> Result[void, KafkaError] {
-    let digest = try scram_digest(hmac_sha256_hex_bytes(password, input))
+    let digest = scram_digest(hmac_sha256_hex_bytes(password, input))?
     output.clear()
-    for index in 0..32 { try put(mut output, digest.at(index) ?? 0) }
+    for index in 0..32 { put(mut output, digest.at(index) ?? 0)? }
     return Ok(void)
 }
 
 fn scram_rounds(password: ByteString, mut digest: Bytes, mut folded: Bytes, rounds: i64) -> Result[void, KafkaError] {
     for round in 0..rounds {
         let input = ByteString.from_slice(digest.as_slice())
-        try scram_hmac(password, input, mut digest)
+        scram_hmac(password, input, mut digest)?
         for index in 0..32 {
             let byte = (folded.at(index) ?? 0) ^ (digest.at(index) ?? 0)
             folded.set(index, byte) catch { return Err(auth_error(0, "invalid SCRAM salted password")) }
@@ -447,12 +447,12 @@ fn scram_rounds(password: ByteString, mut digest: Bytes, mut folded: Bytes, roun
 }
 
 fn scram_salted(password: ByteString, salt: ByteString, count: i64, mut out: Bytes) -> Result[void, KafkaError] {
-    let mut initial = try buffer(salt.len() + 4)
-    for index in 0..salt.len() { try put(mut initial, salt.at(index) ?? 0) }
-    try integer(mut initial, 1, 4)
-    let mut digest = try buffer(32)
-    try scram_hmac(password, ByteString.from_slice(initial.as_slice()), mut digest)
-    try append(mut out, digest.as_slice())
+    let mut initial = buffer(salt.len() + 4)?
+    for index in 0..salt.len() { put(mut initial, salt.at(index) ?? 0)? }
+    integer(mut initial, 1, 4)?
+    let mut digest = buffer(32)?
+    scram_hmac(password, ByteString.from_slice(initial.as_slice()), mut digest)?
+    append(mut out, digest.as_slice())?
 
     let mut remaining = count - 1
     while remaining > 0 {
@@ -462,7 +462,7 @@ fn scram_salted(password: ByteString, salt: ByteString, count: i64, mut out: Byt
         let scratch = ArenaMgr.create(ByteSize.b(65536))
         defer scratch.destroy()
         let status = with (mem: scratch) { scram_rounds(password, mut digest, mut out, rounds) }
-        try status
+        status?
         remaining -= rounds
     }
     return Ok(void)
@@ -474,7 +474,7 @@ struct ScramProof {
 }
 
 fn scram_proof(first: []u8, nonce: String, bare: String, password: String) -> Result[ScramProof, KafkaError] {
-    let input = try text_at(first, 0, first.len())
+    let input = text_at(first, 0, first.len())?
     defer free_text(input)
     let n = find_byte_offset(input, ",", 0) ?? { return Err(auth_error(0, "invalid SCRAM server nonce")) }
     let s = find_byte_offset(input, ",", n + 1) ?? { return Err(auth_error(0, "invalid SCRAM challenge")) }
@@ -485,7 +485,7 @@ fn scram_proof(first: []u8, nonce: String, bare: String, password: String) -> Re
         return Err(auth_error(0, "invalid Kafka SCRAM challenge"))
     }
     let combined = byte_slice(input, 2, n)
-    try check_scram_text(combined)
+    check_scram_text(combined)?
     let salt = base64_decode(byte_slice(input, n + 3, s)) catch {
         return Err(auth_error(0, "invalid SCRAM salt"))
     }
@@ -493,20 +493,20 @@ fn scram_proof(first: []u8, nonce: String, bare: String, password: String) -> Re
     if count < 4096 || count > 100000 || salt.len() == 0 || salt.len() > 1024 {
         return Err(auth_error(0, "invalid SCRAM salt or iteration count"))
     }
-    let mut salted = try buffer(32)
-    try scram_salted(ByteString.from_str(password), salt, count, mut salted)
+    let mut salted = buffer(32)?
+    scram_salted(ByteString.from_str(password), salt, count, mut salted)?
     let secret = ByteString.from_owned_bytes(move salted)
-    let client = try scram_digest(hmac_sha256_hex_bytes(secret, ByteString.from_str("Client Key")))
-    let stored = try scram_digest(sha256_hex_bytes(client))
-    let server = try scram_digest(hmac_sha256_hex_bytes(secret, ByteString.from_str("Server Key")))
+    let client = scram_digest(hmac_sha256_hex_bytes(secret, ByteString.from_str("Client Key")))?
+    let stored = scram_digest(sha256_hex_bytes(client))?
+    let server = scram_digest(hmac_sha256_hex_bytes(secret, ByteString.from_str("Server Key")))?
     let final = "c=biws,r=" + combined
     let transcript = ByteString.from_str(bare + "," + input + "," + final)
-    let client_sig = try scram_digest(hmac_sha256_hex_bytes(stored, transcript))
-    let server_sig = try scram_digest(hmac_sha256_hex_bytes(server, transcript))
-    let mut proof = try buffer(32)
+    let client_sig = scram_digest(hmac_sha256_hex_bytes(stored, transcript))?
+    let server_sig = scram_digest(hmac_sha256_hex_bytes(server, transcript))?
+    let mut proof = buffer(32)?
     let mut i = 0
     while i < 32 {
-        try put(mut proof, (client.at(i) ?? 0) ^ (client_sig.at(i) ?? 0))
+        put(mut proof, (client.at(i) ?? 0) ^ (client_sig.at(i) ?? 0))?
         i += 1
     }
     let proof_text = base64_encode_bytes(ByteString.from_owned_bytes(move proof))

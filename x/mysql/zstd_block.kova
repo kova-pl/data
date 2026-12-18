@@ -24,7 +24,7 @@ impl MysqlZstdInput {
     }
 
     fn uint(mut self, count: i64) -> Result[u64, MysqlError] {
-        let start = try self.take(count)
+        let start = self.take(count)?
         return mysql_uint_at(self.bytes, start, count)
     }
 }
@@ -44,7 +44,7 @@ struct MysqlZstdBlock {
 
 impl MysqlZstdBlock {
     fn create(literal_limit: i64) -> Result[MysqlZstdBlock, MysqlError] {
-        let literals = try MysqlBuf.create(literal_limit)
+        let literals = MysqlBuf.create(literal_limit)?
         let scratch = MysqlZstdBlock.workspace(literals) catch error {
             literals.destroy()
             return Err(error)
@@ -53,7 +53,7 @@ impl MysqlZstdBlock {
     }
 
     fn workspace(literals: MysqlBuf) -> Result[MysqlZstdBlock, MysqlError] {
-        let weights = try MysqlBuf.create(256)
+        let weights = MysqlBuf.create(256)?
         let huffman = MysqlList[u16].create(2048) catch error {
             weights.destroy()
             return Err(error)
@@ -73,7 +73,7 @@ impl MysqlZstdBlock {
     }
 
     fn tables(literals: MysqlBuf, weights: MysqlBuf, huffman: MysqlList[u16], counts: MysqlList[i16]) -> Result[MysqlZstdBlock, MysqlError] {
-        let weight_codes = try MysqlFseTable.create(6)
+        let weight_codes = MysqlFseTable.create(6)?
         let literal_codes = MysqlFseTable.create(9) catch error {
             weight_codes.entries.destroy()
             return Err(error)
@@ -116,19 +116,19 @@ impl MysqlZstdBlock {
     }
 
     fn decode_weights(mut self, input: []u8, start: i64, end: i64) -> Result[void, MysqlError] {
-        let data = try self.weight_codes.parse(self.counts, input, start, end, 11, 6)
-        let mut stream = try MysqlZstdBits.open(input, data, end)
-        let mut first = try stream.take(input, self.weight_codes.log)
-        let mut second = try stream.take(input, self.weight_codes.log)
+        let data = self.weight_codes.parse(self.counts, input, start, end, 11, 6)?
+        let mut stream = MysqlZstdBits.open(input, data, end)?
+        let mut first = stream.take(input, self.weight_codes.log)?
+        let mut second = stream.take(input, self.weight_codes.log)?
         while self.weights.len() < 254 {
             let entry = self.weight_codes.get(first)
-            try self.weights.push_byte(builtin.truncate[u8](entry.symbol))
+            self.weights.push_byte(builtin.truncate[u8](entry.symbol))?
             if entry.bits > stream.remaining {
-                try self.weights.push_byte(builtin.truncate[u8](self.weight_codes.get(second).symbol))
+                self.weights.push_byte(builtin.truncate[u8](self.weight_codes.get(second).symbol))?
                 return Ok(void)
             }
             first = second
-            second = entry.base + (try stream.take(input, entry.bits))
+            second = entry.base + (stream.take(input, entry.bits)?)
         }
         return Err(mysql_zstd_error())
     }
@@ -149,7 +149,7 @@ impl MysqlZstdBlock {
         let remaining = (1 << log) - units
         if (remaining & (remaining - 1)) != 0 { return Err(mysql_zstd_error()) }
         let last = mysql_zstd_log2(remaining) + 1
-        try self.weights.push_byte(builtin.truncate[u8](last))
+        self.weights.push_byte(builtin.truncate[u8](last))?
         self.counts.replace(last, (self.counts.get(last) ?? 0) + 1)
         let ones = self.counts.get(1) ?? 0
         if ones < 2 || (ones & 1) != 0 { return Err(mysql_zstd_error()) }
@@ -171,31 +171,31 @@ impl MysqlZstdBlock {
 
     fn read_huffman(mut self, input: []u8, start: i64, end: i64) -> Result[i64, MysqlError] {
         let mut cursor = MysqlZstdInput { bytes: input, pos: start, end: end }
-        let header = builtin.bitcast[i64](try cursor.uint(1))
+        let header = builtin.bitcast[i64](cursor.uint(1)?)
         self.weights.clear()
         if header >= 128 {
             let count = header - 127
-            let pos = try cursor.take((count + 1) / 2)
+            let pos = cursor.take((count + 1) / 2)?
             for i in 0..count {
                 let byte = input[pos + i / 2]
-                try self.weights.push_byte(if i % 2 == 0 { byte >> 4 } else { byte & 15 })
+                self.weights.push_byte(if i % 2 == 0 { byte >> 4 } else { byte & 15 })?
             }
         } else {
-            let pos = try cursor.take(header)
-            try self.decode_weights(input, pos, cursor.pos)
+            let pos = cursor.take(header)?
+            self.decode_weights(input, pos, cursor.pos)?
         }
-        try self.build_huffman()
+        self.build_huffman()?
         return Ok(cursor.pos)
     }
 
     fn huffman_stream(self, input: []u8, start: i64, end: i64, count: i64) -> Result[void, MysqlError] {
-        let mut stream = try MysqlZstdBits.open(input, start, end)
+        let mut stream = MysqlZstdBits.open(input, start, end)?
         for i in 0..count {
             let entry = self.huffman.get(builtin.to[i64](stream.peek(input, self.huff_log))) ?? 0
             let width = builtin.to[i64](entry & 255)
             if width == 0 || width > stream.remaining { return Err(mysql_zstd_error()) }
             stream.remaining -= width
-            try self.literals.push_byte(builtin.truncate[u8](entry >> 8))
+            self.literals.push_byte(builtin.truncate[u8](entry >> 8))?
         }
         if stream.remaining != 0 { return Err(mysql_zstd_error()) }
         return Ok(void)
@@ -205,83 +205,83 @@ impl MysqlZstdBlock {
         if self.huff_log == 0 { return Err(mysql_zstd_error()) }
         if single { return self.huffman_stream(input, start, end, count) }
         let mut sizes = MysqlZstdInput { bytes: input, pos: start, end: end }
-        let one = builtin.bitcast[i64](try sizes.uint(2))
-        let two = builtin.bitcast[i64](try sizes.uint(2))
-        let three = builtin.bitcast[i64](try sizes.uint(2))
+        let one = builtin.bitcast[i64](sizes.uint(2)?)
+        let two = builtin.bitcast[i64](sizes.uint(2)?)
+        let three = builtin.bitcast[i64](sizes.uint(2)?)
         let size = (count + 3) / 4
         if size * 3 > count || one + two + three > end - sizes.pos { return Err(mysql_zstd_error()) }
-        let a = try sizes.take(one)
-        let b = try sizes.take(two)
-        let c = try sizes.take(three)
-        try self.huffman_stream(input, a, b, size)
-        try self.huffman_stream(input, b, c, size)
-        try self.huffman_stream(input, c, sizes.pos, size)
+        let a = sizes.take(one)?
+        let b = sizes.take(two)?
+        let c = sizes.take(three)?
+        self.huffman_stream(input, a, b, size)?
+        self.huffman_stream(input, b, c, size)?
+        self.huffman_stream(input, c, sizes.pos, size)?
         return self.huffman_stream(input, sizes.pos, end, count - size * 3)
     }
 
     fn read_literals(mut self, input: []u8, start: i64, end: i64, limit: i64, quota: i64) -> Result[i64, MysqlError] {
         let mut cursor = MysqlZstdInput { bytes: input, pos: start, end: end }
-        let header = builtin.bitcast[i64](try cursor.uint(1))
+        let header = builtin.bitcast[i64](cursor.uint(1)?)
         let kind = header & 3
         let format = (header >> 2) & 3
         self.literals.clear()
         if kind < 2 {
             let count = if format == 0 || format == 2 { header >> 3 }
-                else { (header >> 4) | (builtin.bitcast[i64](try cursor.uint(if format == 1 { 1 } else { 2 })) << 4) }
+                else { (header >> 4) | (builtin.bitcast[i64](cursor.uint(if format == 1 { 1 } else { 2 })?) << 4) }
             if count > limit { return Err(mysql_zstd_error()) }
             if count > quota { return Err(mysql_limit()) }
             if kind == 0 {
-                let pos = try cursor.take(count)
-                try self.literals.append_slice(input[pos..(pos + count)])
+                let pos = cursor.take(count)?
+                self.literals.append_slice(input[pos..(pos + count)])?
             } else {
-                let byte = builtin.truncate[u8](try cursor.uint(1))
-                for i in 0..count { try self.literals.push_byte(byte) }
+                let byte = builtin.truncate[u8](cursor.uint(1)?)
+                for i in 0..count { self.literals.push_byte(byte)? }
             }
         } else {
-            let field = (header >> 4) | (builtin.bitcast[i64](try cursor.uint(if format <= 1 { 2 } else { format + 1 })) << 4)
+            let field = (header >> 4) | (builtin.bitcast[i64](cursor.uint(if format <= 1 { 2 } else { format + 1 })?) << 4)
             let width = if format <= 1 { 10 } else if format == 2 { 14 } else { 18 }
             let count = field & ((1 << width) - 1)
             if count > limit { return Err(mysql_zstd_error()) }
             if count > quota { return Err(mysql_limit()) }
             if format != 0 && count < 6 { return Err(mysql_zstd_error()) }
-            let start = try cursor.take(field >> width)
-            let streams = if kind == 2 { try self.read_huffman(input, start, cursor.pos) } else { start }
-            try self.huffman_literals(input, streams, cursor.pos, count, format == 0)
+            let start = cursor.take(field >> width)?
+            let streams = if kind == 2 { self.read_huffman(input, start, cursor.pos)? } else { start }
+            self.huffman_literals(input, streams, cursor.pos, count, format == 0)?
         }
         return Ok(cursor.pos)
     }
 
     fn decode(mut self, mut out: Bytes, input: []u8, start: i64, end: i64,
               window: i64, frame_start: i64, limit: i64, quota: i64) -> Result[void, MysqlError] {
-        let pos = try self.read_literals(input, start, end, limit, quota)
+        let pos = self.read_literals(input, start, end, limit, quota)?
         let mut cursor = MysqlZstdInput { bytes: input, pos: pos, end: end }
-        let first = builtin.bitcast[i64](try cursor.uint(1))
+        let first = builtin.bitcast[i64](cursor.uint(1)?)
         let count = if first < 128 { first }
-            else if first < 255 { ((first - 128) << 8) + builtin.bitcast[i64](try cursor.uint(1)) }
-            else { 0x7f00 + builtin.bitcast[i64](try cursor.uint(2)) }
+            else if first < 255 { ((first - 128) << 8) + builtin.bitcast[i64](cursor.uint(1)?) }
+            else { 0x7f00 + builtin.bitcast[i64](cursor.uint(2)?) }
         if count == 0 {
             if cursor.pos != end { return Err(mysql_zstd_error()) }
             return self.literals.append_to(mut out)
         }
 
         if count * 3 > limit { return Err(mysql_zstd_error()) }
-        let modes = builtin.bitcast[i64](try cursor.uint(1))
+        let modes = builtin.bitcast[i64](cursor.uint(1)?)
         if (modes & 3) != 0 { return Err(mysql_zstd_error()) }
-        let ll = try mysql_zstd_distribution(0)
-        let of = try mysql_zstd_distribution(1)
-        let ml = try mysql_zstd_distribution(2)
-        cursor.pos = try self.literal_codes.select(self.counts, cursor, modes >> 6, ll, 35, 9)
-        cursor.pos = try self.offset_codes.select(self.counts, cursor, (modes >> 4) & 3, of, 31, 8)
-        cursor.pos = try self.match_codes.select(self.counts, cursor, (modes >> 2) & 3, ml, 52, 9)
-        let stream = try MysqlZstdBits.open(input, cursor.pos, end)
+        let ll = mysql_zstd_distribution(0)?
+        let of = mysql_zstd_distribution(1)?
+        let ml = mysql_zstd_distribution(2)?
+        cursor.pos = self.literal_codes.select(self.counts, cursor, modes >> 6, ll, 35, 9)?
+        cursor.pos = self.offset_codes.select(self.counts, cursor, (modes >> 4) & 3, of, 31, 8)?
+        cursor.pos = self.match_codes.select(self.counts, cursor, (modes >> 2) & 3, ml, 52, 9)?
+        let stream = MysqlZstdBits.open(input, cursor.pos, end)?
         return self.sequences(mut out, input, stream, count, window, frame_start, limit, quota)
     }
 
     fn sequences(mut self, mut out: Bytes, input: []u8, mut stream: MysqlZstdBits, count: i64, window: i64, frame_start: i64,
                  limit: i64, quota: i64) -> Result[void, MysqlError] {
-        let mut ll = try stream.take(input, self.literal_codes.log)
-        let mut of = try stream.take(input, self.offset_codes.log)
-        let mut ml = try stream.take(input, self.match_codes.log)
+        let mut ll = stream.take(input, self.literal_codes.log)?
+        let mut of = stream.take(input, self.offset_codes.log)?
+        let mut ml = stream.take(input, self.match_codes.log)?
         let start = out.len()
         let mut pos = 0
         for i in 0..count {
@@ -289,9 +289,9 @@ impl MysqlZstdBlock {
             let offset = self.offset_codes.get(of)
             let matching = self.match_codes.get(ml)
 
-            let offset_value = (1 << offset.symbol) + (try stream.take(input, offset.symbol))
-            let match_length = try stream.length(input, matching.symbol, true)
-            let literals = try stream.length(input, literal.symbol, false)
+            let offset_value = (1 << offset.symbol) + (stream.take(input, offset.symbol)?)
+            let match_length = stream.length(input, matching.symbol, true)?
+            let literals = stream.length(input, literal.symbol, false)?
             let distance = self.offsets.resolve(offset_value, literals == 0)
             let written = out.len() - start
             if literals > self.literals.len() - pos || literals + match_length > limit - written ||
@@ -299,14 +299,14 @@ impl MysqlZstdBlock {
                 return Err(mysql_zstd_error())
             }
             if literals + match_length > quota - written { return Err(mysql_limit()) }
-            try self.literals.copy_range_to(mut out, pos, literals)
+            self.literals.copy_range_to(mut out, pos, literals)?
             pos += literals
-            try mysql_copy_match(mut out, match_length, distance)
+            mysql_copy_match(mut out, match_length, distance)?
 
             if i + 1 < count {
-                ll = literal.base + (try stream.take(input, literal.bits))
-                ml = matching.base + (try stream.take(input, matching.bits))
-                of = offset.base + (try stream.take(input, offset.bits))
+                ll = literal.base + (stream.take(input, literal.bits)?)
+                ml = matching.base + (stream.take(input, matching.bits)?)
+                of = offset.base + (stream.take(input, offset.bits)?)
             }
         }
         if stream.remaining != 0 { return Err(mysql_zstd_error()) }
@@ -321,9 +321,9 @@ impl MysqlFseTable {
     fn select(mut self, counts: MysqlList[i16], mut input: MysqlZstdInput, mode: i64, dist: ByteString,
               max_symbol: i64, max_log: i64) -> Result[i64, MysqlError] {
         if mode == 0 {
-            try self.predefined(counts, dist, if max_symbol == 31 { 5 } else { 6 })
+            self.predefined(counts, dist, if max_symbol == 31 { 5 } else { 6 })?
         } else if mode == 1 {
-            let code = builtin.bitcast[i64](try input.uint(1))
+            let code = builtin.bitcast[i64](input.uint(1)?)
             if code > max_symbol { return Err(mysql_zstd_error()) }
             self.rle(code)
         } else if mode == 2 {
@@ -351,20 +351,20 @@ impl MysqlZstdBits {
             if code < 32 { return Ok(code + 3) }
             if code >= 43 {
                 let width = code - 36
-                return Ok((1 << width) + 3 + (try self.take(input, width)))
+                return Ok((1 << width) + 3 + (self.take(input, width)?))
             }
             let table = hex_decode("23012501270129012b022f0233033b03430453046305") catch { return Err(mysql_zstd_error()) }
             let index = (code - 32) * 2
-            return Ok(builtin.to[i64](table.at(index) ?? 0) + (try self.take(input, builtin.to[i64](table.at(index + 1) ?? 0))))
+            return Ok(builtin.to[i64](table.at(index) ?? 0) + (self.take(input, builtin.to[i64](table.at(index + 1) ?? 0))?))
         }
         if code < 16 { return Ok(code) }
         if code >= 25 {
             let width = code - 19
-            return Ok((1 << width) + (try self.take(input, width)))
+            return Ok((1 << width) + (self.take(input, width)?))
         }
         let table = hex_decode("100112011401160118021c02200328033004") catch { return Err(mysql_zstd_error()) }
         let index = (code - 16) * 2
-        return Ok(builtin.to[i64](table.at(index) ?? 0) + (try self.take(input, builtin.to[i64](table.at(index + 1) ?? 0))))
+        return Ok(builtin.to[i64](table.at(index) ?? 0) + (self.take(input, builtin.to[i64](table.at(index + 1) ?? 0))?))
     }
 }
 

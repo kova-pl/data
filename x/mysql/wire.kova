@@ -69,7 +69,7 @@ impl MysqlWire {
     fn write(self, mut bytes: Bytes, mut start: i64, end: i64) -> Result[void, MysqlError] {
         while start < end {
             let stop = if end - start > mysql_io_chunk() { start + mysql_io_chunk() } else { end }
-            let count = try self.write_chunk(mut bytes, start, stop)
+            let count = self.write_chunk(mut bytes, start, stop)?
             if count <= 0 || count > stop - start {
                 return Err(mysql_error(MysqlErrorKind.Network(NetErr.IoFailed), "MySQL write made no progress"))
             }
@@ -80,15 +80,15 @@ impl MysqlWire {
 
     fn write_chunk(self, mut bytes: Bytes, start: i64, end: i64) -> Result[i64, MysqlError] {
         if start == 0 && end == bytes.len() { return self.send(mut bytes) }
-        let mut chunk = try mysql_slice(bytes.as_slice(), start, end)
+        let mut chunk = mysql_slice(bytes.as_slice(), start, end)?
         return self.send(mut chunk)
     }
 
     fn read(self, move initial: Bytes, mut size: i64) -> Result[Bytes, MysqlError] {
         let mut out = move initial
         while size > 0 {
-            let chunk = try self.recv(if size > mysql_io_chunk() { mysql_io_chunk() } else { size })
-            try mysql_append(mut out, chunk.as_slice())
+            let chunk = self.recv(if size > mysql_io_chunk() { mysql_io_chunk() } else { size })?
+            mysql_append(mut out, chunk.as_slice())?
             size -= chunk.len()
         }
         return Ok(move out)
@@ -153,23 +153,23 @@ impl MysqlReader {
 
     fn send(self, wire: MysqlWire, mut body: Bytes) -> Result[void, MysqlError] {
         if body.len() > self.limit { return Err(mysql_limit()) }
-        let mut header = try mysql_bytes(4)
+        let mut header = mysql_bytes(4)?
         let mut offset = 0
         while true {
             let remaining = body.len() - offset
             let size = if remaining < mysql_packet_size() { remaining } else { mysql_packet_size() }
             header.clear()
-            try mysql_uint(mut header, builtin.bitcast[u64](size), 3)
-            try mysql_put(mut header, self.next())
+            mysql_uint(mut header, builtin.bitcast[u64](size), 3)?
+            mysql_put(mut header, self.next())?
             let is_plain = match self.compressed.get() {
                 None => true,
                 Some(_) => false,
             }
             if is_plain {
-                try wire.write(mut header, 0, 4)
-                try wire.write(mut body, offset, offset + size)
+                wire.write(mut header, 0, 4)?
+                wire.write(mut body, offset, offset + size)?
             } else {
-                try self.send_inner(wire, mut header, mut body, offset, size)
+                self.send_inner(wire, mut header, mut body, offset, size)?
             }
             offset += size
             if size < mysql_packet_size() { break }
@@ -188,48 +188,48 @@ impl MysqlReader {
                   start: i64, count: i64) -> Result[void, MysqlError] {
         let capacity = mysql_packet_size() - 4
         let first = if count < capacity { count } else { capacity }
-        let mut chunk = try mysql_bytes(first + 4)
-        try mysql_append(mut chunk, header.as_slice())
-        if start == 0 && first == body.len() { try mysql_append(mut chunk, body.as_slice()) }
-        else { try mysql_copy_range(mut chunk, body.as_slice(), start, first) }
-        try self.send_frame(wire, mut chunk)
+        let mut chunk = mysql_bytes(first + 4)?
+        mysql_append(mut chunk, header.as_slice())?
+        if start == 0 && first == body.len() { mysql_append(mut chunk, body.as_slice())? }
+        else { mysql_copy_range(mut chunk, body.as_slice(), start, first)? }
+        self.send_frame(wire, mut chunk)?
         if first < count {
-            let mut tail = try mysql_slice(body.as_slice(), start + first, start + count)
-            try self.send_frame(wire, mut tail)
+            let mut tail = mysql_slice(body.as_slice(), start + first, start + count)?
+            self.send_frame(wire, mut tail)?
         }
         return Ok(void)
     }
 
     fn send_frame(self, wire: MysqlWire, mut data: Bytes) -> Result[void, MysqlError] {
         let mut state = self.compressed.get() ?? { return Err(mysql_protocol("MySQL compression is inactive")) }
-        let mut header = try mysql_bytes(7)
+        let mut header = mysql_bytes(7)?
         let sequence = state.sequence
         state.sequence = sequence.wrapping_add(1)
         self.compressed.set(Some(state))
         if data.len() >= 50 {
-            let mut encoded = try mysql_compress(state.algorithm, data.as_slice())
+            let mut encoded = mysql_compress(state.algorithm, data.as_slice())?
             if encoded.len() < data.len() {
-                try mysql_compressed_header(mut header, encoded.len(), sequence, data.len())
-                try wire.write(mut header, 0, 7)
+                mysql_compressed_header(mut header, encoded.len(), sequence, data.len())?
+                wire.write(mut header, 0, 7)?
                 return wire.write(mut encoded, 0, encoded.len())
             }
         }
-        try mysql_compressed_header(mut header, data.len(), sequence, 0)
-        try wire.write(mut header, 0, 7)
+        mysql_compressed_header(mut header, data.len(), sequence, 0)?
+        wire.write(mut header, 0, 7)?
         return wire.write(mut data, 0, data.len())
     }
 
     fn next_frame(wire: MysqlWire, algorithm: MysqlCompression, sequence: u8) -> Result[Bytes, MysqlError] {
-        let header_buf = try mysql_bytes(7)
-        let header = try wire.read(move header_buf, 7)
+        let header_buf = mysql_bytes(7)?
+        let header = wire.read(move header_buf, 7)?
         // The two 24-bit lengths bound outer frames independently of the
         // logical message limit enforced when reading inner packets.
-        let size = builtin.bitcast[i64](try mysql_uint_at(header.as_slice(), 0, 3))
-        let expanded = builtin.bitcast[i64](try mysql_uint_at(header.as_slice(), 4, 3))
+        let size = builtin.bitcast[i64](mysql_uint_at(header.as_slice(), 0, 3)?)
+        let expanded = builtin.bitcast[i64](mysql_uint_at(header.as_slice(), 4, 3)?)
         if header.at(3) != Some(sequence) { return Err(mysql_protocol("unexpected MySQL compressed frame sequence")) }
         if size == 0 { return Err(mysql_protocol("empty MySQL compressed frame")) }
-        let raw_buf = try mysql_bytes(size)
-        let mut raw = try wire.read(move raw_buf, size)
+        let raw_buf = mysql_bytes(size)?
+        let mut raw = wire.read(move raw_buf, size)?
         if expanded == 0 { return Ok(move raw) }
         return mysql_decompress(algorithm, mut raw, expanded)
     }
@@ -239,8 +239,8 @@ impl MysqlReader {
         let mut out = move initial
         while size > 0 {
             let frame = state.pending ?? {
-                let raw_frame = try MysqlReader.next_frame(wire, state.algorithm, state.sequence)
-                let buf = try MysqlBuf.from_bytes(move raw_frame)
+                let raw_frame = MysqlReader.next_frame(wire, state.algorithm, state.sequence)?
+                let buf = MysqlBuf.from_bytes(move raw_frame)?
                 state.sequence = state.sequence.wrapping_add(1)
                 state.pending = Some(buf)
                 self.compressed.set(Some(state))
@@ -248,8 +248,8 @@ impl MysqlReader {
             }
             let left = frame.len() - state.offset
             let count = if size < left { size } else { left }
-            if count == frame.len() { try frame.append_to(mut out) }
-            else { try frame.copy_range_to(mut out, state.offset, count) }
+            if count == frame.len() { frame.append_to(mut out)? }
+            else { frame.copy_range_to(mut out, state.offset, count)? }
             size -= count
             state.offset += count
             if state.offset == frame.len() {
@@ -282,15 +282,15 @@ impl MysqlReader {
     }
 
     fn message(self, wire: MysqlWire) -> Result[Bytes, MysqlError] {
-        let mut body = try mysql_bytes(0)
+        let mut body = mysql_bytes(0)?
         while true {
-            let header_buf = try mysql_bytes(4)
-            let header = try self.read(wire, move header_buf, 4)
-            let size = builtin.bitcast[i64](try mysql_uint_at(header.as_slice(), 0, 3))
-            try self.check_sequence(header.as_slice())
+            let header_buf = mysql_bytes(4)?
+            let header = self.read(wire, move header_buf, 4)?
+            let size = builtin.bitcast[i64](mysql_uint_at(header.as_slice(), 0, 3)?)
+            self.check_sequence(header.as_slice())?
             if size > self.limit - body.len() { return Err(mysql_limit()) }
             body.try_reserve(builtin.lossy_to[usize](size)) catch { return Err(mysql_memory()) }
-            body = try self.read(wire, move body, size)
+            body = self.read(wire, move body, size)?
             if size < mysql_packet_size() { return Ok(move body) }
         }
         return Ok(move body)
@@ -309,17 +309,17 @@ fn mysql_ascii_sqlstate(input: []u8) -> bool {
 }
 
 fn mysql_diagnostic_state(input: []u8) -> Result[MysqlValue, MysqlError] {
-    let slice = try mysql_slice(input, 4, 9)
+    let slice = mysql_slice(input, 4, 9)?
     return mysql_value(move slice)
 }
 
 fn mysql_server_error(mut body: Bytes) -> Result[MysqlError, MysqlError] {
     let input = body.as_slice()
-    let code = builtin.truncate[u16](try mysql_uint_at(input, 1, 2))
+    let code = builtin.truncate[u16](mysql_uint_at(input, 1, 2)?)
     let has_state = input.len() > 3 && input[3] == 35
     let start = if has_state { 9 } else { 3 }
-    let msg_slice = try mysql_slice(input, start, input.len())
-    let message = try mysql_value(move msg_slice)
+    let msg_slice = mysql_slice(input, start, input.len())?
+    let message = mysql_value(move msg_slice)?
     let mut message_bytes: Option[MysqlBuf] = None
     let mut text = "MySQL server returned an invalid diagnostic message"
     if let Some(view) = message.text {
@@ -351,11 +351,11 @@ struct MysqlOk {
 
 fn mysql_read_ok(mut body: Bytes) -> Result[MysqlOk, MysqlError] {
     let mut cursor = MysqlCursor.start(body.as_slice())
-    try cursor.skip(1)
-    let affected = try cursor.lenenc()
-    let inserted = try cursor.lenenc()
-    let status = builtin.truncate[u16](try cursor.uint(2))
-    try cursor.skip(2) // Warnings. Optional trailing text is informational.
+    cursor.skip(1)?
+    let affected = cursor.lenenc()?
+    let inserted = cursor.lenenc()?
+    let status = builtin.truncate[u16](cursor.uint(2)?)
+    cursor.skip(2)? // Warnings. Optional trailing text is informational.
     return Ok(MysqlOk {
         result: MysqlExecResult { affected_rows: affected, last_insert_id: inserted },
         status: status,
@@ -366,5 +366,5 @@ fn mysql_eof(input: []u8) -> Result[u16, MysqlError] {
     if input.len() != 5 || input[0] != 254 {
         return Err(mysql_protocol("expected MySQL EOF packet"))
     }
-    return Ok(builtin.truncate[u16](try mysql_uint_at(input, 3, 2)))
+    return Ok(builtin.truncate[u16](mysql_uint_at(input, 3, 2)?))
 }

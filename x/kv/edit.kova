@@ -34,7 +34,7 @@ struct TreeEdit {
 
 impl TreeEdit {
     fn create(file: Pager, root: Root, available: *mut Vec[i64]) -> Result[TreeEdit, KvErr] {
-        let scratch = try Scratch.create()
+        let scratch = Scratch.create()?
         let allocated = HashSet[i64].new()
         let borrowed = Vec[i64].new()
         let recycled = Vec[i64].new()
@@ -66,7 +66,7 @@ impl TreeEdit {
         let avail_len = unsafe { (*self.available).len() }
         if avail_len > 0 {
             let id = unsafe { (*self.available)[avail_len - 1] }
-            try push_page(mut self.borrowed, id)
+            push_page(mut self.borrowed, id)?
             let _ = unsafe { (*self.available).pop() }
             let _ = self.allocated.insert(id)
             return Ok(id)
@@ -85,9 +85,9 @@ impl TreeEdit {
     }
 
     fn save(mut self, data: i64) -> Result[i64, KvErr] {
-        let id = try self.allocate()
+        let id = self.allocate()?
         seal_page(data)
-        try self.file.write_page(id, data)
+        self.file.write_page(id, data)?
         return Ok(id)
     }
 
@@ -98,7 +98,7 @@ impl TreeEdit {
         for offset in (NODE_HEADER + count * cell_size(level))..CHECKSUM_OFFSET {
             unsafe { ptr_store[u8](data, offset, 0) }
         }
-        let id = try self.save(data)
+        let id = self.save(data)?
         let fence = if level == 0 { id } else { child_at(data, count - 1).fence }
         return Ok(Child { page_id: id, fence: fence })
     }
@@ -109,8 +109,8 @@ impl TreeEdit {
         let data = reader.scratch + 2 * PAGE_SIZE
         while cursor.next != 0 {
             let id = cursor.next
-            try cursor.advance(reader, data)
-            try self.retire(id)
+            cursor.advance(reader, data)?
+            self.retire(id)?
         }
         return Ok(void)
     }
@@ -132,7 +132,7 @@ impl TreeEdit {
                 store_le(data, 4, 4, builtin.bitcast[u64](count))
                 store_le(data, 8, 8, builtin.bitcast[u64](overflow))
                 copy_record_bytes(data + NODE_HEADER, offset, count, key_len, key, value)
-                overflow = try self.save(data)
+                overflow = self.save(data)?
                 offset -= OVERFLOW_BYTES
             }
         }
@@ -152,22 +152,22 @@ impl TreeEdit {
         if let Some(bytes) = value {
             if key.len() > MAX_RECORD_SIZE - bytes.len() { return Err(KvErr.Limit) }
         }
-        let changed = try self.rewrite(self.root, key, value)
+        let changed = self.rewrite(self.root, key, value)?
         if !changed.changed { return Ok(false) }
         self.root = changed.left.page_id
         if changed.right.page_id != 0 {
             let data = self.scratch.address
-            let child_node = try self.reader().load_node(self.root, data)
+            let child_node = self.reader().load_node(self.root, data)?
             if child_node.level == MAX_LEVEL { return Err(KvErr.Limit) }
             set_child(data, 0, changed.left)
             set_child(data, 1, changed.right)
-            let parent = try self.save_node(child_node.level + 1, 2, data)
+            let parent = self.save_node(child_node.level + 1, 2, data)?
             self.root = parent.page_id
         } else if self.root != 0 && changed.left_count == 1 {
             let data = self.scratch.address
-            let node = try self.reader().load_node(self.root, data)
+            let node = self.reader().load_node(self.root, data)?
             if node.level > 0 {
-                try self.retire(self.root)
+                self.retire(self.root)?
                 self.root = child_at(data, 0).page_id
             }
         }
@@ -177,20 +177,20 @@ impl TreeEdit {
     fn rewrite(mut self, id: i64, key: []u8, value: Option[[]u8]) -> Result[EditResult, KvErr] {
         let data = self.scratch.address
         let reader = self.reader()
-        let node = if id == 0 { Node { level: 0, count: 0 } } else { try reader.load_node(id, data) }
-        let index = try reader.bound_slice(node, data, key)
+        let node = if id == 0 { Node { level: 0, count: 0 } } else { reader.load_node(id, data)? }
+        let index = reader.bound_slice(node, data, key)?
         if node.level == 0 { return self.rewrite_leaf(id, node, index, key, value) }
 
         let is_delete = match value { None => true, Some(_) => false }
         if index == node.count && is_delete { return Ok(no_edit(false)) }
         let chosen = min_int(index, node.count - 1)
         let child = child_at(data, chosen)
-        let child_node = try reader.load_node(child.page_id, data)
+        let child_node = reader.load_node(child.page_id, data)?
         if child_node.level != node.level - 1 { return Err(KvErr.Corrupt) }
-        let edited = try self.rewrite(child.page_id, key, value)
+        let edited = self.rewrite(child.page_id, key, value)?
         if !edited.changed { return Ok(edited) }
 
-        try reader.load(id, data)
+        reader.load(id, data)?
         set_child(data, chosen, edited.left)
         let mut count = node.count
         if edited.right.page_id != 0 {
@@ -199,7 +199,7 @@ impl TreeEdit {
             count += 1
         } else if edited.left_count < MIN_CELLS {
             let left = min_int(chosen, count - 2)
-            if try self.rebalance(data, left, node.level - 1) {
+            if self.rebalance(data, left, node.level - 1)? {
                 shift_cells(data, node.level, left + 2, count, -1)
                 count -= 1
             }
@@ -212,11 +212,11 @@ impl TreeEdit {
         let data = self.scratch.address
         let mut exists = false
         if index < node.count {
-            let record = try record_at(data, index)
+            let record = record_at(data, index)?
             let reader = self.reader()
             let search = SearchKey { slice: key, address: 0, length: key.len() }
-            exists = try reader.compare(record, search) == 0
-            if exists { try self.discard_overflow(record) }
+            exists = reader.compare(record, search)? == 0
+            if exists { self.discard_overflow(record)? }
         }
 
         let mut count = node.count
@@ -226,7 +226,7 @@ impl TreeEdit {
                     shift_cells(data, 0, index, count, 1)
                     count += 1
                 }
-                try self.write_record(cell_at(data, 0, index), key, bytes)
+                self.write_record(cell_at(data, 0, index), key, bytes)?
             },
             None => {
                 if !exists { return Ok(no_edit(false)) }
@@ -238,11 +238,11 @@ impl TreeEdit {
     }
 
     fn finish_node(mut self, old: i64, level: i64, count: i64) -> Result[EditResult, KvErr] {
-        if old != 0 { try self.retire(old) }
+        if old != 0 { self.retire(old)? }
         if count == 0 { return Ok(no_edit(true)) }
         let data = self.scratch.address
         if count <= MAX_CELLS {
-            let left = try self.save_node(level, count, data)
+            let left = self.save_node(level, count, data)?
             return Ok(EditResult { left: left, right: no_child(), left_count: count, changed: true })
         }
 
@@ -250,8 +250,8 @@ impl TreeEdit {
         let right_data = data + 3 * PAGE_SIZE
         copy_bytes(cell_at(right_data, level, 0), cell_at(data, level, midpoint),
             (count - midpoint) * cell_size(level))
-        let left = try self.save_node(level, midpoint, data)
-        let right = try self.save_node(level, count - midpoint, right_data)
+        let left = self.save_node(level, midpoint, data)?
+        let right = self.save_node(level, count - midpoint, right_data)?
         return Ok(EditResult { left: left, right: right, left_count: midpoint, changed: true })
     }
 
@@ -262,16 +262,16 @@ impl TreeEdit {
         let right_data = parent + 2 * PAGE_SIZE
         let left_id = child_at(parent, index).page_id
         let right_id = child_at(parent, index + 1).page_id
-        let left = try reader.load_node(left_id, left_data)
-        let right = try reader.load_node(right_id, right_data)
+        let left = reader.load_node(left_id, left_data)?
+        let right = reader.load_node(right_id, right_data)?
         if left.level != level || right.level != level { return Err(KvErr.Corrupt) }
-        try self.retire(left_id)
-        try self.retire(right_id)
+        self.retire(left_id)?
+        self.retire(right_id)?
         let width = cell_size(level)
         let total = left.count + right.count
         if total <= MAX_CELLS {
             copy_bytes(cell_at(left_data, level, left.count), cell_at(right_data, level, 0), right.count * width)
-            set_child(parent, index, try self.save_node(level, total, left_data))
+            set_child(parent, index, self.save_node(level, total, left_data)?)
             return Ok(true)
         }
 
@@ -285,8 +285,8 @@ impl TreeEdit {
             shift_cells(right_data, level, 0, right.count, take)
             copy_bytes(cell_at(right_data, level, 0), cell_at(left_data, level, midpoint), take * width)
         }
-        set_child(parent, index, try self.save_node(level, midpoint, left_data))
-        set_child(parent, index + 1, try self.save_node(level, total - midpoint, right_data))
+        set_child(parent, index, self.save_node(level, midpoint, left_data)?)
+        set_child(parent, index + 1, self.save_node(level, total - midpoint, right_data)?)
         return Ok(false)
     }
 }
@@ -345,7 +345,7 @@ fn test_edit_tree() -> Result[void, KvErr] {
     defer { fs.remove(dir) catch {} }
     let path = dir + "/tree"
     defer { fs.remove(path) catch {} }
-    let file = try Pager.open_file(path)
+    let file = Pager.open_file(path)?
     defer file.destroy()
     let free_arena = ArenaMgr.try_create(ByteSize.b(1024)) ?? { return Err(KvErr.OutOfMemory) }
     defer free_arena.destroy()
@@ -353,29 +353,29 @@ fn test_edit_tree() -> Result[void, KvErr] {
     let free_ptr = unsafe { ptr.from_addr[*mut Vec[i64]](free_ref.address()) }
     unsafe { *free_ptr = Vec[i64].new() }
     defer unsafe { builtin.drop_in_place[Vec[i64]](*free_ptr) }
-    let mut edit = try TreeEdit.create(file, Root { tx_id: 0, page_id: 0, page_count: 2 }, free_ptr)
-    let mut key = try owned_bytes(2)
+    let mut edit = TreeEdit.create(file, Root { tx_id: 0, page_id: 0, page_count: 2 }, free_ptr)?
+    let mut key = owned_bytes(2)?
     let value = Bytes.from_str("test-value") catch { return Err(KvErr.OutOfMemory) }
     for number in 0..1300 {
-        try test_tree_key(mut key, number)
-        assert(try edit.edit(key.as_slice(), Some(value.as_slice())))
+        test_tree_key(mut key, number)?
+        assert(edit.edit(key.as_slice(), Some(value.as_slice()))?)
     }
     let mut seen = HashSet[i64].new()
     let tree = edit.reader()
-    let root = try tree.load_node(edit.root, tree.scratch)
+    let root = tree.load_node(edit.root, tree.scratch)?
     assert_eq(root.level, 2)
-    try verify_tree(tree, edit.root, mut seen)
-    let scan = try tree.scan_range(edit.root, None, None)
+    verify_tree(tree, edit.root, mut seen)?
+    let scan = tree.scan_range(edit.root, None, None)?
     assert_eq(scan.len(), 1300)
     scan.destroy()
     for number in 0..1300 {
-        try test_tree_key(mut key, (number * 37) % 1300)
-        let found = (try edit.reader().get(edit.root, key.as_slice())) ?? { return Err(KvErr.Corrupt) }
+        test_tree_key(mut key, (number * 37) % 1300)?
+        let found = (edit.reader().get(edit.root, key.as_slice())?) ?? { return Err(KvErr.Corrupt) }
         assert(found.eq(value.as_slice()))
-        assert(try edit.edit(key.as_slice(), None))
+        assert(edit.edit(key.as_slice(), None)?)
         if number % 100 == 0 {
             seen.clear()
-            try verify_tree(edit.reader(), edit.root, mut seen)
+            verify_tree(edit.reader(), edit.root, mut seen)?
         }
     }
     assert_eq(edit.root, 0)

@@ -89,21 +89,21 @@ impl BindingClient {
             None => builtin.bitcast[u64](0),
         }
         if configured_ns == 0 {
-            let session = try AmqpTlsSession.connect(url, config)
+            let session = AmqpTlsSession.connect(url, config)?
             return BindingClient.open_with_deadline(move session, channel, binding_deadline_ns)
         }
 
         let connect_deadline = binding_clamp_deadline(configured_ns)
         if monotonic_now_ns() >= connect_deadline { return Err(AmqpTlsError.Tls(TlsErr.TimedOut)) }
-        let session = try binding_on_caller(connect_deadline, || {
+        let session = binding_on_caller(connect_deadline, || {
             return binding_connect_session(url, config, connect_deadline)
-        })
+        })?
         let binding_deadline = binding_deadline_from_u64(binding_deadline_ns)
         let open_deadline = if connect_deadline < binding_deadline { connect_deadline } else { binding_deadline }
         let transport = BindingSession {
             shared: None, direct: Some(session), heartbeat_secs: session.heartbeat_secs,
         }
-        let mut client = try BindingClient.open_session(move transport, channel, open_deadline)
+        let mut client = BindingClient.open_session(move transport, channel, open_deadline)?
         if monotonic_now_ns() >= connect_deadline {
             client.destroy()
             return Err(AmqpTlsError.Tls(TlsErr.TimedOut))
@@ -247,10 +247,10 @@ impl BindingClientState {
         if self.active || channel == 0 || channel > self.session.channel_max() {
             return Err(AmqpTlsError.Invalid("invalid or already open AMQP binding channel"))
         }
-        let mut payload = try binding_buffer(5)
-        try binding_write(mut payload, 0x0014000a00, 5) // Channel.Open and an empty reserved shortstr.
-        try self.session.send_frame(1, channel, mut payload)
-        let reply = try self.await_method(CHANNEL_CLASS, CHANNEL_OPEN_OK)
+        let mut payload = binding_buffer(5)?
+        binding_write(mut payload, 0x0014000a00, 5)? // Channel.Open and an empty reserved shortstr.
+        self.session.send_frame(1, channel, mut payload)?
+        let reply = self.await_method(CHANNEL_CLASS, CHANNEL_OPEN_OK)?
         // Channel.Open-Ok carries one reserved longstr.
         if reply.payload.len() < 8 || builtin.bitcast[i64](binding_word(reply.payload.as_slice(), 4, 4)) != reply.payload.len() - 8 {
             self.destroy()
@@ -267,19 +267,19 @@ impl BindingClientState {
         if !self.session.is_open() { return Err(AmqpTlsError.Closed) }
         if !self.active { return Err(AmqpTlsError.ChannelClosed(self.channel)) }
         let channel = self.channel
-        let mut payload = try queue_binding_payload_raw(method, queue, exchange, key, nowait, entries_addr, self.session.frame_max() - 8)
-        try self.session.send_frame(1, channel, mut payload)
+        let mut payload = queue_binding_payload_raw(method, queue, exchange, key, nowait, entries_addr, self.session.frame_max() - 8)?
+        self.session.send_frame(1, channel, mut payload)?
         if nowait { return Ok(void) }
         return self.await_empty_method(QUEUE_CLASS, expected)
     }
 
     fn channel_close(mut self) -> Result[void, AmqpTlsError] {
         if !self.active || !self.session.is_open() { return Ok(void) }
-        let mut payload = try binding_buffer(11)
-        try binding_write(mut payload, (builtin.to[u64](CHANNEL_CLASS) << 16) | builtin.to[u64](CHANNEL_CLOSE), 4)
-        try binding_write(mut payload, 200, 2)
-        try binding_write(mut payload, 0, 5) // Empty reply text, class ID and method ID.
-        try self.session.send_frame(1, self.channel, mut payload)
+        let mut payload = binding_buffer(11)?
+        binding_write(mut payload, (builtin.to[u64](CHANNEL_CLASS) << 16) | builtin.to[u64](CHANNEL_CLOSE), 4)?
+        binding_write(mut payload, 200, 2)?
+        binding_write(mut payload, 0, 5)? // Empty reply text, class ID and method ID.
+        self.session.send_frame(1, self.channel, mut payload)?
         let broker = self.await_channel_close() catch e { self.destroy(); return Err(e) }
         self.active = false
         if let Some(error) = broker { return Err(error) }
@@ -295,7 +295,7 @@ impl BindingClientState {
     }
 
     fn heartbeat(mut self) -> Result[void, AmqpTlsError] {
-        let mut payload = try binding_buffer(0)
+        let mut payload = binding_buffer(0)?
         return self.session.send_frame(8, 0, mut payload)
     }
 
@@ -306,7 +306,7 @@ impl BindingClientState {
 
     fn await_empty_method(mut self, class_id: u16, method: u16) -> Result[void, AmqpTlsError] {
         let channel = self.channel
-        let mut frame = try self.await_method(class_id, method)
+        let mut frame = self.await_method(class_id, method)?
         expect_empty_method(mut frame, channel, class_id, method) catch e {
             self.destroy()
             return Err(e)
@@ -362,9 +362,9 @@ impl BindingClientState {
 
     fn remote_channel_close(mut self, move frame: AmqpTlsFrame) -> Result[AmqpTlsError, AmqpTlsError] {
         let mut frame = move frame
-        let broker = try decode_broker_close(mut frame, "Channel.Close")
-        let mut ack = try binding_method(CHANNEL_CLASS, CHANNEL_CLOSE_OK)
-        try self.session.send_frame(1, frame.channel, mut ack)
+        let broker = decode_broker_close(mut frame, "Channel.Close")?
+        let mut ack = binding_method(CHANNEL_CLASS, CHANNEL_CLOSE_OK)?
+        self.session.send_frame(1, frame.channel, mut ack)?
         self.active = false
         return Ok(broker)
     }
@@ -411,7 +411,7 @@ fn binding_on_caller[T](deadline_ns: i64, operation: fn() -> Result[T, AmqpTlsEr
     // Native callers have a runtime context but no task cancellation shield.
     // Install a deadline on their current context, keeping the cleanup stack
     // with the egress policy in effect for DNS and the TCP dial.
-    let mut storage = try binding_buffer(sizeof[BindingCancelState]())
+    let mut storage = binding_buffer(sizeof[BindingCancelState]())?
     let token = unsafe { builtin.ptr_cast[*mut BindingCancelState](storage.as_mut_ptr()) }
     let frame = unsafe { keel_current_frame() }
     let mut current = unsafe { *frame }

@@ -217,14 +217,14 @@ fn http2_fill(
     deadline_ns: i64,
 ) -> Result[void, Http2Error] {
     while output.len() < size {
-        try http2_wait_readable(stream, deadline_ns)
+        http2_wait_readable(stream, deadline_ns)?
         let remaining = size - output.len()
-        let chunk = try http2_with_io_deadline[Bytes](deadline_ns, || {
+        let chunk = http2_with_io_deadline[Bytes](deadline_ns, || {
             let data = stream.recv_owned_bytes(remaining) catch {
                 return Err(Http2Error.Network)
             }
             return Ok(data)
-        })
+        })?
         defer chunk.destroy()
         if chunk.is_empty() { return Err(Http2Error.Closed) }
         output.append_bytes(chunk) catch {
@@ -264,7 +264,7 @@ fn http2_frame_header(
         output.destroy()
         return Err(Http2Error.OutOfMemory)
     }
-    try http2_put_u32(output, stream_id & 2147483647)
+    http2_put_u32(output, stream_id & 2147483647)?
     return Ok(output)
 }
 
@@ -277,15 +277,15 @@ impl Http2FrameWriter {
         deadline_ns: i64,
     ) -> Result[void, Http2Error] {
         while self.offset < start + data.len() {
-            try http2_wait_writable(stream, deadline_ns)
+            http2_wait_writable(stream, deadline_ns)?
             let part = data.slice(self.offset - start, data.len()) catch {
                 return Err(Http2Error.OutOfMemory)
             }
             defer part.destroy()
-            let sent = try http2_with_io_deadline[i64](deadline_ns, || {
+            let sent = http2_with_io_deadline[i64](deadline_ns, || {
                 let count = stream.send_bytes(part) catch { return Err(Http2Error.Network) }
                 return Ok(count)
-            })
+            })?
             if sent <= 0 { return Err(Http2Error.Network) }
             self.offset += sent
         }
@@ -295,9 +295,9 @@ impl Http2FrameWriter {
     fn write_frame(mut self, stream: TcpStream, kind: u8, flags: u8, stream_id: i64,
         payload: Bytes, deadline_ns: i64,
     ) -> Result[void, Http2Error] {
-        let header = try http2_frame_header(kind, flags, stream_id, payload.len())
+        let header = http2_frame_header(kind, flags, stream_id, payload.len())?
         defer header.destroy()
-        try self.write_part(stream, header, 0, deadline_ns)
+        self.write_part(stream, header, 0, deadline_ns)?
         return self.write_part(stream, payload, header.len(), deadline_ns)
     }
 }
@@ -307,10 +307,10 @@ fn http2_settings_payload(
     max_frame_size: i64,
 ) -> Result[Bytes, Http2Error] {
     let payload = Bytes.owned_with_capacity(12) catch { return Err(Http2Error.OutOfMemory) }
-    try http2_put_u16(payload, 4)
-    try http2_put_u32(payload, initial_window)
-    try http2_put_u16(payload, 5)
-    try http2_put_u32(payload, max_frame_size)
+    http2_put_u16(payload, 4)?
+    http2_put_u32(payload, initial_window)?
+    http2_put_u16(payload, 5)?
+    http2_put_u32(payload, max_frame_size)?
     return Ok(payload)
 }
 
@@ -360,7 +360,7 @@ pub struct Http2Transport {
 
 impl Http2Transport {
     fn fresh(stream: TcpStream, config: Http2Config) -> Result[Http2Transport, Http2Error] {
-        try config.validate()
+        config.validate()?
         let pending = Vec[Http2Event].create()
         let hpack = HpackState.create(4096) catch {
             pending.destroy()
@@ -407,10 +407,10 @@ impl Http2Transport {
 
     fn read_frame(self) -> Result[Http2Frame, Http2Error] {
         let bytes = self.frame_bytes
-        try http2_fill(self.stream, bytes, 9, self.io_deadline_ns)
+        http2_fill(self.stream, bytes, 9, self.io_deadline_ns)?
         let size = http2_u24(bytes, 0)
         if size > self.config.max_frame_size { return Err(Http2Error.FrameTooLarge) }
-        try http2_fill(self.stream, bytes, 9 + size, self.io_deadline_ns)
+        http2_fill(self.stream, bytes, 9 + size, self.io_deadline_ns)?
         let payload = bytes.slice_owned(9, 9 + size) catch {
             return Err(Http2Error.OutOfMemory)
         }
@@ -440,10 +440,10 @@ impl Http2Transport {
         config: Http2Config,
         deadline_ns: i64,
     ) -> Result[Http2Transport, Http2Error] {
-        let mut stream = try http2_with_io_deadline[TcpStream](deadline_ns, || {
+        let mut stream = http2_with_io_deadline[TcpStream](deadline_ns, || {
             let tcp = TcpStream.connect(host, port) catch { return Err(Http2Error.Network) }
             return Ok(tcp)
-        })
+        })?
         let mut transport = Http2Transport.fresh(stream, config) catch error {
             stream.close()
             return Err(error)
@@ -483,7 +483,7 @@ impl Http2Transport {
         payload: Bytes,
     ) -> Result[void, Http2Error] {
         if self.closed { return Err(Http2Error.Closed) }
-        try self.flush_window_updates()
+        self.flush_window_updates()?
         let mut writer = Http2FrameWriter { offset: 0 }
         writer.write_frame(self.stream, kind, flags, stream_id, payload,
             self.io_deadline_ns,
@@ -495,35 +495,35 @@ impl Http2Transport {
     }
 
     fn send_settings(mut self) -> Result[void, Http2Error] {
-        let payload = try http2_settings_payload(self.config.initial_stream_window,
+        let payload = http2_settings_payload(self.config.initial_stream_window,
             self.config.max_frame_size,
-        )
+        )?
         defer payload.destroy()
         return self.write_frame(http2_settings_frame, 0, 0, payload)
     }
 
     fn start_client(mut self, deadline_ns: i64) -> Result[void, Http2Error] {
         self.io_deadline_ns = deadline_ns
-        let preface = try http2_preface_bytes()
+        let preface = http2_preface_bytes()?
         defer preface.destroy()
         let mut writer = Http2FrameWriter { offset: 0 }
-        try writer.write_part(self.stream, preface, 0, deadline_ns)
-        try self.send_settings()
+        writer.write_part(self.stream, preface, 0, deadline_ns)?
+        self.send_settings()?
         let mut acknowledged = false
         while !acknowledged {
-            let frame = try self.read_frame()
+            let frame = self.read_frame()?
             let payload = frame.payload
             defer payload.destroy()
             if frame.kind == http2_settings_frame {
                 if (frame.flags & http2_ack) == 0 {
-                    try self.apply_settings(payload)
-                    try self.send_ack()
+                    self.apply_settings(payload)?
+                    self.send_ack()?
                     acknowledged = true
                 }
             } else if frame.kind == http2_window_update_frame {
-                try self.apply_window_update(frame.stream_id, payload)
+                self.apply_window_update(frame.stream_id, payload)?
             } else if frame.kind == http2_ping_frame {
-                try self.answer_ping(frame.flags, payload)
+                self.answer_ping(frame.flags, payload)?
             } else if frame.kind == http2_goaway_frame {
                 return Err(Http2Error.Closed)
             } else {
@@ -537,26 +537,26 @@ impl Http2Transport {
         self.io_deadline_ns = deadline_ns
         let preface = Bytes.owned_with_capacity(24) catch { return Err(Http2Error.OutOfMemory) }
         defer preface.destroy()
-        try http2_fill(self.stream, preface, 24, deadline_ns)
-        let expected = try http2_preface_bytes()
+        http2_fill(self.stream, preface, 24, deadline_ns)?
+        let expected = http2_preface_bytes()?
         defer expected.destroy()
         if !preface.eq(expected) { return Err(Http2Error.Protocol) }
-        try self.send_settings()
+        self.send_settings()?
         let mut received = false
         while !received {
-            let frame = try self.read_frame()
+            let frame = self.read_frame()?
             let payload = frame.payload
             defer payload.destroy()
             if frame.kind == http2_settings_frame {
                 if (frame.flags & http2_ack) == 0 {
-                    try self.apply_settings(payload)
-                    try self.send_ack()
+                    self.apply_settings(payload)?
+                    self.send_ack()?
                     received = true
                 }
             } else if frame.kind == http2_window_update_frame {
-                try self.apply_window_update(frame.stream_id, payload)
+                self.apply_window_update(frame.stream_id, payload)?
             } else if frame.kind == http2_ping_frame {
-                try self.answer_ping(frame.flags, payload)
+                self.answer_ping(frame.flags, payload)?
             } else {
                 return Err(Http2Error.Protocol)
             }
@@ -616,7 +616,7 @@ impl Http2Transport {
     fn answer_ping(mut self, flags: u8, payload: Bytes) -> Result[void, Http2Error] {
         if payload.len() != 8 { return Err(Http2Error.Protocol) }
         if (flags & http2_ack) == 0 {
-            try self.write_frame(http2_ping_frame, http2_ack, 0, payload)
+            self.write_frame(http2_ping_frame, http2_ack, 0, payload)?
         }
         return Ok(void)
     }
@@ -682,7 +682,7 @@ impl Http2Transport {
             if final_part { flags |= http2_end_headers }
             if first && end_stream { flags |= http2_end_stream }
             let kind = if first { http2_headers_frame } else { http2_continuation_frame }
-            try self.write_frame(kind, flags, self.stream_id, part)
+            self.write_frame(kind, flags, self.stream_id, part)?
             first = false
             offset += size
         }
@@ -726,8 +726,8 @@ impl Http2Transport {
     fn wait_for_send_credit(mut self) -> Result[void, Http2Error] {
         while self.send_connection_window <= 0 || self.send_stream_window <= 0 {
             if self.reset_seen { return Err(Http2Error.StreamReset) }
-            let maybe = try self.recv_one()
-            if let Some(event) = maybe { try self.queue_event(event) }
+            let maybe = self.recv_one()?
+            if let Some(event) = maybe { self.queue_event(event)? }
         }
         return Ok(void)
     }
@@ -740,8 +740,8 @@ impl Http2Transport {
             if end_stream {
                 let empty = Bytes.owned_with_capacity(0) catch { return Err(Http2Error.OutOfMemory) }
                 defer empty.destroy()
-                try self.write_frame(http2_data_frame, http2_end_stream,
-                    self.stream_id, empty)
+                self.write_frame(http2_data_frame, http2_end_stream,
+                    self.stream_id, empty)?
             }
             return Ok(void)
         }
@@ -749,7 +749,7 @@ impl Http2Transport {
         // A partial gRPC message cannot be followed by trailers or retried.
         defer { if offset > 0 && offset < data.len() && !self.reset_seen { self.abort() } }
         while offset < data.len() {
-            try self.wait_for_send_credit()
+            self.wait_for_send_credit()?
             let mut size = data.len() - offset
             if size > self.send_connection_window { size = self.send_connection_window }
             if size > self.send_stream_window { size = self.send_stream_window }
@@ -762,7 +762,7 @@ impl Http2Transport {
             defer part.destroy()
             let final_part = offset + size == data.len()
             let flags: u8 = if final_part && end_stream { http2_end_stream } else { 0 }
-            try self.write_frame(http2_data_frame, flags, self.stream_id, part)
+            self.write_frame(http2_data_frame, flags, self.stream_id, part)?
             self.send_connection_window -= size
             self.send_stream_window -= size
             offset += size
@@ -775,7 +775,7 @@ impl Http2Transport {
         if self.stream_id == 0 { return Err(Http2Error.Protocol) }
         let payload = Bytes.owned_with_capacity(4) catch { return Err(Http2Error.OutOfMemory) }
         defer payload.destroy()
-        try http2_put_u32(payload, code & 4294967295)
+        http2_put_u32(payload, code & 4294967295)?
         return self.write_frame(http2_rst_stream_frame, 0, self.stream_id, payload)
     }
 
@@ -789,8 +789,8 @@ impl Http2Transport {
         }
         let payload = Bytes.owned_with_capacity(4) catch { return Err(Http2Error.OutOfMemory) }
         defer payload.destroy()
-        try http2_put_u32(payload, increment)
-        try self.write_frame(http2_window_update_frame, 0, self.stream_id, payload)
+        http2_put_u32(payload, increment)?
+        self.write_frame(http2_window_update_frame, 0, self.stream_id, payload)?
         self.recv_stream_window += increment
         return Ok(void)
     }
@@ -798,7 +798,7 @@ impl Http2Transport {
     fn write_window_update(mut self, stream_id: i64, increment: i64) -> Result[void, Http2Error] {
         let payload = Bytes.owned_with_capacity(4) catch { return Err(Http2Error.OutOfMemory) }
         defer payload.destroy()
-        try http2_put_u32(payload, increment)
+        http2_put_u32(payload, increment)?
         self.window_update_writer.write_frame(self.stream, http2_window_update_frame, 0,
             stream_id, payload, self.io_deadline_ns,
         ) catch error {
@@ -816,12 +816,12 @@ impl Http2Transport {
         // Finish pending credit before reading another frame or writing other
         // frames. A timeout can leave either WINDOW_UPDATE partly written.
         if self.pending_connection_credit > 0 {
-            try self.write_window_update(0, self.pending_connection_credit)
+            self.write_window_update(0, self.pending_connection_credit)?
             self.recv_connection_window += self.pending_connection_credit
             self.pending_connection_credit = 0
         }
         if self.pending_stream_credit > 0 {
-            try self.write_window_update(self.stream_id, self.pending_stream_credit)
+            self.write_window_update(self.stream_id, self.pending_stream_credit)?
             self.recv_stream_window += self.pending_stream_credit
             self.pending_stream_credit = 0
         }
@@ -843,7 +843,7 @@ impl Http2Transport {
     }
 
     fn strip_headers_payload(payload: Bytes, flags: u8) -> Result[Bytes, Http2Error] {
-        let padded = try Http2Transport.strip_padding(payload, flags)
+        let padded = Http2Transport.strip_padding(payload, flags)?
         if (flags & http2_priority) == 0 { return Ok(padded) }
         if padded.len() < 5 {
             padded.destroy()
@@ -878,8 +878,8 @@ impl Http2Transport {
     // Read and dispatch exactly one frame. Control frames return None so callers
     // waiting for send credit immediately re-check their windows.
     fn recv_one(mut self) -> Result[Option[Http2Event], Http2Error] {
-        try self.flush_window_updates()
-        let frame = try self.read_frame()
+        self.flush_window_updates()?
+        let frame = self.read_frame()?
         if self.awaiting_continuation {
             if frame.kind != http2_continuation_frame || frame.stream_id != self.stream_id {
                 frame.payload.destroy()
@@ -897,15 +897,15 @@ impl Http2Transport {
                 frame.payload.destroy()
                 return Err(Http2Error.Protocol)
             }
-            let data = try Http2Transport.strip_padding(frame.payload, frame.flags)
+            let data = Http2Transport.strip_padding(frame.payload, frame.flags)?
             let end_stream = (frame.flags & http2_end_stream) != 0
             // Keep DATA and END_STREAM even if returning flow credit times out.
-            try self.queue_event(Http2Event.Data(data, end_stream))
+            self.queue_event(Http2Event.Data(data, end_stream))?
             self.recv_connection_window -= flow_size
             self.recv_stream_window -= flow_size
             self.pending_connection_credit = flow_size
             if self.config.auto_stream_window { self.pending_stream_credit = flow_size }
-            try self.flush_window_updates()
+            self.flush_window_updates()?
             return Ok(None)
         } else if frame.kind == http2_headers_frame {
             if self.stream_id == 0 {
@@ -916,7 +916,7 @@ impl Http2Transport {
                 return Err(Http2Error.Protocol)
             }
             self.header_block_end_stream = (frame.flags & http2_end_stream) != 0
-            let payload = try Http2Transport.strip_headers_payload(frame.payload, frame.flags)
+            let payload = Http2Transport.strip_headers_payload(frame.payload, frame.flags)?
             return self.receive_header_fragment(payload, frame.flags)
         } else if frame.kind == http2_rst_stream_frame {
             if frame.payload.len() != 4 {
@@ -930,17 +930,17 @@ impl Http2Transport {
             return Ok(Some(Http2Event.Reset(code)))
         } else if frame.kind == http2_settings_frame {
             if (frame.flags & http2_ack) == 0 {
-                try self.apply_settings(frame.payload)
-                try self.send_ack()
+                self.apply_settings(frame.payload)?
+                self.send_ack()?
             }
             frame.payload.destroy()
             return Ok(None)
         } else if frame.kind == http2_window_update_frame {
-            try self.apply_window_update(frame.stream_id, frame.payload)
+            self.apply_window_update(frame.stream_id, frame.payload)?
             frame.payload.destroy()
             return Ok(None)
         } else if frame.kind == http2_ping_frame {
-            try self.answer_ping(frame.flags, frame.payload)
+            self.answer_ping(frame.flags, frame.payload)?
             frame.payload.destroy()
             return Ok(None)
         } else if frame.kind == http2_goaway_frame {
@@ -957,14 +957,14 @@ impl Http2Transport {
     @io
     pub fn recv_event(mut self) -> Result[Http2Event, Http2Error] {
         if self.closed { return Err(Http2Error.Closed) }
-        try self.flush_window_updates()
+        self.flush_window_updates()?
         while true {
             if self.pending.len() > 0 {
                 let event = self.pending.remove(0) ?? { continue }
                 return Ok(event)
             }
             if self.reset_seen { return Err(Http2Error.StreamReset) }
-            let maybe = try self.recv_one()
+            let maybe = self.recv_one()?
             if let Some(event) = maybe { return Ok(event) }
         }
         return Err(Http2Error.Protocol)

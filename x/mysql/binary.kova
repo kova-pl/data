@@ -14,8 +14,8 @@ pub extern "C" fn keel_json_decimal_point() -> String
 
 fn mysql_binary_row(body: []u8, columns: MysqlList[MysqlColumn], cells: MysqlList[Option[MysqlValue]]) -> Result[void, MysqlError] {
     let mut cursor = MysqlCursor.start(body)
-    if (try cursor.uint(1)) != 0 { return Err(mysql_protocol("invalid MySQL binary row header")) }
-    try cursor.skip((columns.len() + 9) / 8)
+    if (cursor.uint(1)?) != 0 { return Err(mysql_protocol("invalid MySQL binary row header")) }
+    cursor.skip((columns.len() + 9) / 8)?
     let mut index = 0
     while index < columns.len() {
         let bit = index + 2
@@ -23,10 +23,10 @@ fn mysql_binary_row(body: []u8, columns: MysqlList[MysqlColumn], cells: MysqlLis
         let column = columns.get(index) ?? { return Err(mysql_protocol("missing MySQL column")) }
         let mut cell: Option[Bytes] = None
         if (bitmap & (builtin.truncate[u8](1) << builtin.truncate[u8](bit % 8))) == 0 && column.field_type != 6 {
-            let field = try mysql_binary_field(mut cursor, column)
+            let field = mysql_binary_field(mut cursor, column)?
             cell = Some(move field)
         }
-        try mysql_push_cell(cells, move cell)
+        mysql_push_cell(cells, move cell)?
         index += 1
     }
     if cursor.remaining() != 0 { return Err(mysql_protocol("trailing bytes in MySQL binary row")) }
@@ -35,19 +35,19 @@ fn mysql_binary_row(body: []u8, columns: MysqlList[MysqlColumn], cells: MysqlLis
 
 fn mysql_binary_field(mut cursor: MysqlCursor, column: MysqlColumn) -> Result[Bytes, MysqlError] {
     return match column.field_type {
-        1 => mysql_binary_integer(try cursor.uint(1), 8, column.flags),
-        2 => mysql_binary_integer(try cursor.uint(2), 16, column.flags),
-        13 => mysql_binary_integer(try cursor.uint(2), 16, 0x20),
-        3 | 9 => mysql_binary_integer(try cursor.uint(4), 32, column.flags),
-        8 => mysql_binary_integer(try cursor.uint(8), 64, column.flags),
-        4 => mysql_binary_float(try cursor.uint(4), false),
-        5 => mysql_binary_float(try cursor.uint(8), true),
+        1 => mysql_binary_integer(cursor.uint(1)?, 8, column.flags),
+        2 => mysql_binary_integer(cursor.uint(2)?, 16, column.flags),
+        13 => mysql_binary_integer(cursor.uint(2)?, 16, 0x20),
+        3 | 9 => mysql_binary_integer(cursor.uint(4)?, 32, column.flags),
+        8 => mysql_binary_integer(cursor.uint(8)?, 64, column.flags),
+        4 => mysql_binary_float(cursor.uint(4)?, false),
+        5 => mysql_binary_float(cursor.uint(8)?, true),
         7 | 10 | 11 | 12 | 14 => {
-            let size = try cursor.uint(1)
+            let size = cursor.uint(1)?
             let layout = MysqlTimeField {
                 kind: column.field_type, decimals: column.decimals, size: size, start: cursor.offset,
             }
-            try cursor.skip(builtin.bitcast[i64](size))
+            cursor.skip(builtin.bitcast[i64](size))?
             mysql_binary_time(cursor.data, layout)
         },
         0 | 15 | 16 | 242 | 245 | 246 | 247 | 248 | 249 | 250 | 251 | 252 | 253 | 254 | 255 => cursor.field(),
@@ -58,7 +58,7 @@ fn mysql_binary_field(mut cursor: MysqlCursor, column: MysqlColumn) -> Result[By
 fn mysql_write_decimal(mut out: Bytes, mut number: u64, width: i64) -> Result[void, MysqlError] {
     let start = out.len()
     while number > 0 || out.len() - start < width {
-        try mysql_put(mut out, builtin.truncate[u8]((builtin.bitcast[u64](48)) + number % 10))
+        mysql_put(mut out, builtin.truncate[u8]((builtin.bitcast[u64](48)) + number % 10))?
         number /= 10
     }
     let mut left = start
@@ -75,21 +75,21 @@ fn mysql_write_decimal(mut out: Bytes, mut number: u64, width: i64) -> Result[vo
 }
 
 fn mysql_binary_integer(word: u64, bits: u64, flags: u16) -> Result[Bytes, MysqlError] {
-    let mut out = try mysql_bytes(20)
+    let mut out = mysql_bytes(20)?
     let negative = (flags & 0x20) == 0 && (word >> (bits - 1)) == 1
-    try mysql_format_integer(mut out, word, bits, negative)
+    mysql_format_integer(mut out, word, bits, negative)?
     return Ok(out)
 }
 
 fn mysql_format_integer(mut out: Bytes, word: u64, bits: u64, negative: bool) -> Result[void, MysqlError] {
     if !negative { return mysql_write_decimal(mut out, word, 1) }
-    try mysql_put(mut out, 45)
+    mysql_put(mut out, 45)?
     let mask = (~(builtin.bitcast[u64](0))) >> ((builtin.bitcast[u64](64)) - bits)
     return mysql_write_decimal(mut out, ((~word) & mask) + 1, 1)
 }
 
 fn mysql_binary_float(word: u64, double: bool) -> Result[Bytes, MysqlError] {
-    let scratch = try MysqlList[u64].create(10)
+    let scratch = MysqlList[u64].create(10)?
     defer scratch.destroy()
     let address = mysql_storage_data(scratch.bytes)
     let value = if double {
@@ -105,8 +105,8 @@ fn mysql_binary_float(word: u64, double: bool) -> Result[Bytes, MysqlError] {
     }
     let text = unsafe { keel_json_format_f64(value, address + 8) }
     let decimal = unsafe { keel_json_decimal_point() }
-    let mut out = try mysql_bytes(text.len())
-    try mysql_format_float(mut out, ByteString.from_str(text), decimal.len())
+    let mut out = mysql_bytes(text.len())?
+    mysql_format_float(mut out, ByteString.from_str(text), decimal.len())?
     return Ok(out)
 }
 
@@ -116,10 +116,10 @@ fn mysql_format_float(mut out: Bytes, text: ByteString, decimal_size: i64) -> Re
         let byte = text.at(i) ?? 0
         if (byte >= 48 && byte <= 57) || byte == 45 || byte == 43 ||
            (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) {
-            try mysql_put(mut out, byte)
+            mysql_put(mut out, byte)?
             i += 1
         } else {
-            try mysql_put(mut out, 46)
+            mysql_put(mut out, 46)?
             i += decimal_size
         }
     }
@@ -134,9 +134,9 @@ struct MysqlTimeField {
 }
 
 fn mysql_binary_time(input: []u8, layout: MysqlTimeField) -> Result[Bytes, MysqlError] {
-    let mut out = try mysql_bytes(32)
-    if layout.kind == 11 { try mysql_format_time(mut out, input, layout) }
-    else { try mysql_format_datetime(mut out, input, layout) }
+    let mut out = mysql_bytes(32)?
+    if layout.kind == 11 { mysql_format_time(mut out, input, layout)? }
+    else { mysql_format_datetime(mut out, input, layout)? }
     return Ok(out)
 }
 
@@ -150,15 +150,15 @@ fn mysql_fraction(mut out: Bytes, fraction: u64, precision: u8) -> Result[void, 
         unit *= 10
         digits += 1
     }
-    try mysql_put(mut out, 46)
+    mysql_put(mut out, 46)?
     return mysql_write_decimal(mut out, fraction / unit, width)
 }
 
 fn mysql_clock(mut out: Bytes, hours: u64, minutes: u64, seconds: u64) -> Result[void, MysqlError] {
-    try mysql_write_decimal(mut out, hours, 2)
-    try mysql_put(mut out, 58)
-    try mysql_write_decimal(mut out, minutes, 2)
-    try mysql_put(mut out, 58)
+    mysql_write_decimal(mut out, hours, 2)?
+    mysql_put(mut out, 58)?
+    mysql_write_decimal(mut out, minutes, 2)?
+    mysql_put(mut out, 58)?
     return mysql_write_decimal(mut out, seconds, 2)
 }
 
@@ -170,15 +170,15 @@ fn mysql_format_time(mut out: Bytes, input: []u8, layout: MysqlTimeField) -> Res
     let mut minutes: u64 = 0
     let mut seconds: u64 = 0
     if size >= 8 {
-        let sign = try mysql_uint_at(input, start, 1)
+        let sign = mysql_uint_at(input, start, 1)?
         if sign > 1 { return Err(mysql_protocol("invalid MySQL TIME sign")) }
-        if sign == 1 { try mysql_put(mut out, 45) }
-        hours = (try mysql_uint_at(input, start + 1, 4)) * 24 + (try mysql_uint_at(input, start + 5, 1))
-        minutes = try mysql_uint_at(input, start + 6, 1)
-        seconds = try mysql_uint_at(input, start + 7, 1)
+        if sign == 1 { mysql_put(mut out, 45)? }
+        hours = (mysql_uint_at(input, start + 1, 4)?) * 24 + (mysql_uint_at(input, start + 5, 1)?)
+        minutes = mysql_uint_at(input, start + 6, 1)?
+        seconds = mysql_uint_at(input, start + 7, 1)?
     }
-    try mysql_clock(mut out, hours, minutes, seconds)
-    let fraction = if size == 12 { try mysql_uint_at(input, start + 8, 4) } else { 0 }
+    mysql_clock(mut out, hours, minutes, seconds)?
+    let fraction = if size == 12 { mysql_uint_at(input, start + 8, 4)? } else { 0 }
     return mysql_fraction(mut out, fraction, layout.decimals)
 }
 
@@ -189,20 +189,20 @@ fn mysql_format_datetime(mut out: Bytes, input: []u8, layout: MysqlTimeField) ->
     if size != 0 && size != 4 && (date || (size != 7 && size != 11)) {
         return Err(mysql_protocol("invalid MySQL date/time size"))
     }
-    let year = if size >= 4 { try mysql_uint_at(input, start, 2) } else { 0 }
-    let month = if size >= 4 { try mysql_uint_at(input, start + 2, 1) } else { 0 }
-    let day = if size >= 4 { try mysql_uint_at(input, start + 3, 1) } else { 0 }
-    try mysql_write_decimal(mut out, year, 4)
-    try mysql_put(mut out, 45)
-    try mysql_write_decimal(mut out, month, 2)
-    try mysql_put(mut out, 45)
-    try mysql_write_decimal(mut out, day, 2)
+    let year = if size >= 4 { mysql_uint_at(input, start, 2)? } else { 0 }
+    let month = if size >= 4 { mysql_uint_at(input, start + 2, 1)? } else { 0 }
+    let day = if size >= 4 { mysql_uint_at(input, start + 3, 1)? } else { 0 }
+    mysql_write_decimal(mut out, year, 4)?
+    mysql_put(mut out, 45)?
+    mysql_write_decimal(mut out, month, 2)?
+    mysql_put(mut out, 45)?
+    mysql_write_decimal(mut out, day, 2)?
     if date { return Ok(void) }
-    try mysql_put(mut out, 32)
-    let hours = if size >= 7 { try mysql_uint_at(input, start + 4, 1) } else { 0 }
-    let minutes = if size >= 7 { try mysql_uint_at(input, start + 5, 1) } else { 0 }
-    let seconds = if size >= 7 { try mysql_uint_at(input, start + 6, 1) } else { 0 }
-    try mysql_clock(mut out, hours, minutes, seconds)
-    let fraction = if size == 11 { try mysql_uint_at(input, start + 7, 4) } else { 0 }
+    mysql_put(mut out, 32)?
+    let hours = if size >= 7 { mysql_uint_at(input, start + 4, 1)? } else { 0 }
+    let minutes = if size >= 7 { mysql_uint_at(input, start + 5, 1)? } else { 0 }
+    let seconds = if size >= 7 { mysql_uint_at(input, start + 6, 1)? } else { 0 }
+    mysql_clock(mut out, hours, minutes, seconds)?
+    let fraction = if size == 11 { mysql_uint_at(input, start + 7, 4)? } else { 0 }
     return mysql_fraction(mut out, fraction, layout.decimals)
 }

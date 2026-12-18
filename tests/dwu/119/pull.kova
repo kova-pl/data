@@ -132,7 +132,7 @@ fn mock_send(stream: TcpStream, text: String) -> Result[void, NetErr] {
     while sent < data.len() {
         let part = data.slice_owned(sent, data.len()) catch { return Err(NetErr.OutOfMemory) }
         defer part.destroy()
-        let count = try stream.send_bytes(part)
+        let count = stream.send_bytes(part)?
         if count <= 0 { return Err(NetErr.IoFailed) }
         sent += count
     }
@@ -163,7 +163,7 @@ fn mock_line(stream: TcpStream) -> Result[String, NetErr] {
     let out = fixture_bytes("")
     defer out.destroy()
     while out.len() < 4096 {
-        let part = try mock_exact(stream, 1)
+        let part = mock_exact(stream, 1)?
         defer part.destroy()
         out.append_bytes(part) catch { return Err(NetErr.OutOfMemory) }
         if out.at(out.len() - 1) == Some(10 as u8) {
@@ -178,18 +178,18 @@ fn mock_line(stream: TcpStream) -> Result[String, NetErr] {
 }
 
 fn mock_expect(stream: TcpStream, expected: String) -> Result[void, NetErr] {
-    let actual = try mock_line(stream)
+    let actual = mock_line(stream)?
     require(actual == expected, "mock expected " + expected + ", got " + actual)
     return Ok(void)
 }
 
 fn mock_handshake(stream: TcpStream) -> Result[void, NetErr] {
-    try mock_send(stream,
+    mock_send(stream,
         "INFO {\"server_id\":\"loopback\",\"max_payload\":4096,\"headers\":true}\r\n",
-    )
-    let connect = try mock_line(stream)
+    )?
+    let connect = mock_line(stream)?
     require(starts_with(connect, "CONNECT {"), "pull mock CONNECT")
-    try mock_expect(stream, "PING")
+    mock_expect(stream, "PING")?
     return mock_send(stream, "PONG\r\n")
 }
 
@@ -200,14 +200,14 @@ struct PullRequest {
 }
 
 fn mock_pull_request(stream: TcpStream) -> Result[PullRequest, NetErr] {
-    let sub = try mock_line(stream)
+    let sub = mock_line(stream)?
     let sub_fields = split_vec(sub, " ")
     defer sub_fields.destroy()
     require(sub_fields.len() == 3 && sub_fields.iter_get(0) == "SUB", "pull inbox SUB")
     let inbox = sub_fields.iter_get(1)
     let sid = sub_fields.iter_get(2)
     require(starts_with(inbox, "_INBOX.") && byte_len(inbox) == 39, "pull inbox")
-    let publish = try mock_line(stream)
+    let publish = mock_line(stream)?
     let pub_fields = split_vec(publish, " ")
     defer pub_fields.destroy()
     require(pub_fields.len() == 4 && pub_fields.iter_get(0) == "PUB" &&
@@ -215,9 +215,9 @@ fn mock_pull_request(stream: TcpStream) -> Result[PullRequest, NetErr] {
         pub_fields.iter_get(2) == inbox, "pull request publish",
     )
     let size = parse_i64(pub_fields.iter_get(3)) ?? { return Err(NetErr.IoFailed) }
-    let body = try mock_exact(stream, size)
+    let body = mock_exact(stream, size)?
     defer body.destroy()
-    let terminator = try mock_exact(stream, 2)
+    let terminator = mock_exact(stream, 2)?
     defer terminator.destroy()
     require(terminator.at(0) == Some(13 as u8) && terminator.at(1) == Some(10 as u8),
         "pull request delimiter",
@@ -253,7 +253,7 @@ fn mock_status(stream: TcpStream, request: PullRequest, status: String,
 }
 
 fn mock_expect_unsub(stream: TcpStream, sid: String) -> Result[void, NetErr] {
-    let line = try mock_line(stream)
+    let line = mock_line(stream)?
     require(starts_with(line, "UNSUB " + sid), "pull unsubscribe " + line)
     return Ok(void)
 }
@@ -274,53 +274,53 @@ fn mock_expect_eof(stream: TcpStream) -> Result[void, NetErr] {
 fn broker_session(stream: TcpStream, mode: PullMode,
     cancel_ready: Option[Completion],
 ) -> Result[void, NetErr] {
-    try mock_handshake(stream)
-    let request = try mock_pull_request(stream)
+    mock_handshake(stream)?
+    let request = mock_pull_request(stream)?
     if mode == PullMode.Batch {
         require(request.body ==
             "{\"batch\":3,\"expires\":5000000000,\"max_bytes\":1024,\"no_wait\":true}",
             "pull batch request JSON",
         )
         let head = byte_len(MESSAGE_HEADERS)
-        try mock_send(stream, "HMSG " + request.inbox + " " + request.sid + " " + ACK_ONE +
+        mock_send(stream, "HMSG " + request.inbox + " " + request.sid + " " + ACK_ONE +
             " " + fmt_i64(head) + " " + fmt_i64(head + 3) + "\r\n" + MESSAGE_HEADERS + "one\r\n",
-        )
-        try mock_delivery(stream, request, ACK_TWO, "two")
-        try mock_delivery(stream, request, ACK_THREE, "three")
+        )?
+        mock_delivery(stream, request, ACK_TWO, "two")?
+        mock_delivery(stream, request, ACK_THREE, "three")?
         return mock_expect_unsub(stream, request.sid)
     }
     if mode == PullMode.Empty {
         require(request.body == "{\"batch\":2,\"no_wait\":true}", "empty pull request JSON")
-        try mock_status(stream, request, "404 No Messages", "")
+        mock_status(stream, request, "404 No Messages", "")?
         return mock_expect_unsub(stream, request.sid)
     }
     if mode == PullMode.PartialTimeout {
         require(request.body == "{\"batch\":3,\"expires\":200000000}", "partial pull request JSON")
-        try mock_delivery(stream, request, ACK_ONE, "first")
-        try mock_delivery(stream, request, ACK_TWO, "second")
+        mock_delivery(stream, request, ACK_ONE, "first")?
+        mock_delivery(stream, request, ACK_TWO, "second")?
         let reactor = Reactor.create()
         defer reactor.destroy()
         reactor.sleep_ns(50000000) catch { return Err(NetErr.IoFailed) }
-        try mock_status(stream, request, "408 Request Timeout", "")
+        mock_status(stream, request, "408 Request Timeout", "")?
         return mock_expect_unsub(stream, request.sid)
     }
     if mode == PullMode.BufferedExpiry {
         let third = "MSG " + request.inbox + " " + request.sid + " 4\r\nhe"
-        try mock_send(stream, mock_delivery_frame(request, ACK_ONE, "first") + "PING\r\nPING\r\n" +
+        mock_send(stream, mock_delivery_frame(request, ACK_ONE, "first") + "PING\r\nPING\r\n" +
             mock_delivery_frame(request, ACK_TWO, "second") + third,
-        )
-        try mock_expect(stream, "UNSUB " + request.sid)
-        try mock_expect(stream, "SUB test.after-expiry 2")
-        try mock_expect(stream, "PONG")
-        try mock_expect(stream, "PONG")
-        try mock_send(stream, "lp\r\nMSG test.after-expiry 2 2\r\nok\r\n")
+        )?
+        mock_expect(stream, "UNSUB " + request.sid)?
+        mock_expect(stream, "SUB test.after-expiry 2")?
+        mock_expect(stream, "PONG")?
+        mock_expect(stream, "PONG")?
+        mock_send(stream, "lp\r\nMSG test.after-expiry 2 2\r\nok\r\n")?
         return mock_expect(stream, "UNSUB 2")
     }
     if mode == PullMode.BlockedPong {
-        try mock_send(stream, mock_delivery_frame(request, ACK_ONE, "first") + "PING\r\n" +
+        mock_send(stream, mock_delivery_frame(request, ACK_ONE, "first") + "PING\r\n" +
             mock_delivery_frame(request, ACK_TWO, "second"),
-        )
-        let line = try mock_line(stream)
+        )?
+        let line = mock_line(stream)?
         if line == "PONG" {
             return mock_expect_unsub(stream, request.sid)
         }
@@ -328,15 +328,15 @@ fn broker_session(stream: TcpStream, mode: PullMode,
         return Ok(void)
     }
     if mode == PullMode.Deleted {
-        try mock_status(stream, request, "409 Conflict",
+        mock_status(stream, request, "409 Conflict",
             "{\"error\":{\"code\":409,\"err_code\":10014,\"description\":\"consumer deleted\"}}",
-        )
+        )?
         return mock_expect_unsub(stream, request.sid)
     }
     if mode == PullMode.Leadership {
-        try mock_status(stream, request, "409 Conflict",
+        mock_status(stream, request, "409 Conflict",
             "{\"error\":{\"code\":409,\"err_code\":10058,\"description\":\"leadership change\"}}",
-        )
+        )?
         return mock_expect_unsub(stream, request.sid)
     }
     if mode == PullMode.Idle {
@@ -346,13 +346,13 @@ fn broker_session(stream: TcpStream, mode: PullMode,
         return mock_expect_unsub(stream, request.sid)
     }
     if mode == PullMode.Cancel {
-        try mock_send(stream, "PING\r\n")
-        try mock_expect(stream, "PONG")
+        mock_send(stream, "PING\r\n")?
+        mock_expect(stream, "PONG")?
         if let Some(ready) = cancel_ready { ready.complete() }
-        try mock_expect(stream, "UNSUB " + request.sid)
-        try mock_expect(stream, "SUB test.after-cancel 2")
-        try mock_delivery(stream, request, ACK_ONE, "late")
-        try mock_send(stream, "MSG test.after-cancel 2 2\r\nok\r\n")
+        mock_expect(stream, "UNSUB " + request.sid)?
+        mock_expect(stream, "SUB test.after-cancel 2")?
+        mock_delivery(stream, request, ACK_ONE, "late")?
+        mock_send(stream, "MSG test.after-cancel 2 2\r\nok\r\n")?
         return mock_expect_eof(stream)
     }
     return Ok(void)
@@ -363,7 +363,7 @@ fn broker(mut listener: TcpListener, mode: PullMode,
 ) -> Result[void, NetErr] {
     let accepted = listener.accept()
     listener.close()
-    let stream = try accepted
+    let stream = accepted?
     defer {
         let mut current = stream
         current.close()
@@ -378,7 +378,7 @@ fn start_broker(mode: PullMode) -> Result[BrokerRun, NetErr] {
 fn start_broker_with_signal(mode: PullMode,
     cancel_ready: Option[Completion],
 ) -> Result[BrokerRun, NetErr] {
-    let listener = try tcp_listen_loopback()
+    let listener = tcp_listen_loopback()?
     let manager = TaskMgr.isolated(1, 1)
     let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
     scope.spawn(move || {

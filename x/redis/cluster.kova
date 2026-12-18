@@ -153,14 +153,14 @@ impl ClusterTopology {
     }
 
     fn load(mut self, move reply: RedisValue, source: RedisEndpoint) -> Result[void, RedisErr] {
-        let mut ranges = try redis_array(move reply)
+        let mut ranges = redis_array(move reply)?
         if ranges.is_empty() { return Err(RedisErr.Protocol) }
         while !ranges.is_empty() {
             let item = ranges.remove(0) ?? RedisValue.Null
-            let (first, last, address) = try cluster_slot_range(move item, source.host)
+            let (first, last, address) = cluster_slot_range(move item, source.host)?
             if first < 0 || last < first || last >= cluster_slot_count() { return Err(RedisErr.Protocol) }
             if !address.valid() || address.host == "?" { return Err(RedisErr.Protocol) }
-            let index = try self.add(address)
+            let index = self.add(address)?
             for slot in first..(last + 1) {
                 if self.routes.index_get(slot) != -1 { return Err(RedisErr.Protocol) }
                 self.route(slot, index)
@@ -199,9 +199,9 @@ fn cluster_slot_range(move value: RedisValue, source_host: String) -> Result[(i6
             let first_val = range.remove(0) ?? RedisValue.Null
             let last_val = range.remove(0) ?? RedisValue.Null
             let primary_val = range.remove(0) ?? RedisValue.Null
-            let first = try cluster_int(move first_val)
-            let last = try cluster_int(move last_val)
-            let address = try cluster_primary_endpoint(move primary_val, source_host)
+            let first = cluster_int(move first_val)?
+            let last = cluster_int(move last_val)?
+            let address = cluster_primary_endpoint(move primary_val, source_host)?
             return Ok((first, last, address))
         },
         _ => { return Err(RedisErr.Protocol) },
@@ -216,9 +216,9 @@ fn cluster_primary_endpoint(move value: RedisValue, source_host: String) -> Resu
             let port_val = primary.remove(0) ?? RedisValue.Null
             let host = match move host_val {
                 RedisValue.Null => source_host,
-                move other => try redis_text(move other),
+                move other => redis_text(move other)?,
             }
-            let port = try cluster_int(move port_val)
+            let port = cluster_int(move port_val)?
             return Ok(RedisEndpoint.create(if host == "" { source_host } else { host }, port))
         },
         _ => { return Err(RedisErr.Protocol) },
@@ -244,7 +244,7 @@ fn cluster_redirect(error: RedisErr, from: RedisEndpoint) -> Result[ClusterRedir
     let (kind, rest) = split_once(message, " ") ?? { return Err(error) }
     if kind != "ASK" && kind != "MOVED" { return Err(error) }
     let (number, address) = split_once(rest, " ") ?? { return Err(RedisErr.Protocol) }
-    let slot = try redis_length(number)
+    let slot = redis_length(number)?
     if slot >= cluster_slot_count() { return Err(RedisErr.Protocol) }
     let bytes = ByteString.from_str(address)
     let mut colon = bytes.len() - 1
@@ -256,7 +256,7 @@ fn cluster_redirect(error: RedisErr, from: RedisEndpoint) -> Result[ClusterRedir
     } else if bytes.at(0) == Some(builtin.truncate[u8](91)) && bytes.at(colon - 1) == Some(builtin.truncate[u8](93)) {
         host = byte_slice(address, 1, colon - 1)
     }
-    let target = RedisEndpoint.create(host, try redis_length(byte_slice(address, colon + 1, bytes.len())))
+    let target = RedisEndpoint.create(host, redis_length(byte_slice(address, colon + 1, bytes.len()))?)
     if !target.valid() || target.host == "?" { return Err(RedisErr.Protocol) }
     return Ok(ClusterRedirect { ask: kind == "ASK", slot: slot, target: target })
 }
@@ -310,9 +310,9 @@ impl RedisClusterClient {
 
     fn refresh_from(self, address: RedisEndpoint, client: RedisClient,
                     moved: Option[ClusterRedirect]) -> Result[void, RedisErr] {
-        let reply = try client.request("CLUSTER", text_args("SLOTS", "", ""), 1)
-        let mut fresh = try ClusterTopology.create()
-        try self.load_topology(mut fresh, move reply, address, moved)
+        let reply = client.request("CLUSTER", text_args("SLOTS", "", ""), 1)?
+        let mut fresh = ClusterTopology.create()?
+        self.load_topology(mut fresh, move reply, address, moved)?
         for i in 0..fresh.nodes.len() {
             let endpoint = fresh.node_address(i) catch { continue }
             let index = unsafe { (*self.topology_ptr).find(endpoint) }
@@ -331,10 +331,10 @@ impl RedisClusterClient {
 
     fn load_topology(self, mut topology: ClusterTopology, move reply: RedisValue, address: RedisEndpoint,
                      moved: Option[ClusterRedirect]) -> Result[void, RedisErr] {
-        try topology.load(move reply, address)
+        topology.load(move reply, address)?
         // A topology reply can lag the MOVED error that prompted it.
         if let Some(redirect) = moved {
-            let index = try topology.add(redirect.target)
+            let index = topology.add(redirect.target)?
             topology.route(redirect.slot, index)
         }
         return Ok(void)
@@ -349,7 +349,7 @@ impl RedisClusterClient {
                 return Ok(client)
             }
         }
-        let client = try RedisClient.connect(address.host, address.port)
+        let client = RedisClient.connect(address.host, address.port)?
         unsafe { (*self.topology_ptr).set_connection(index, client) }
         return Ok(client)
     }
@@ -376,7 +376,7 @@ impl RedisClusterClient {
         let node_count = unsafe { (*self.topology_ptr).nodes.len() }
         for i in 0..node_count {
             if !unsafe { (*self.topology_ptr).has_node(i) } { continue }
-            let address = try unsafe { (*self.topology_ptr).node_address(i) }
+            let address = (unsafe { (*self.topology_ptr).node_address(i) })?
             let client = self.node_connection(i, address) catch error {
                 last = error
                 continue
@@ -405,8 +405,8 @@ impl RedisClusterClient {
                 index += 1
             }
         }
-        let mut address = try unsafe { (*self.topology_ptr).node_address(index) }
-        let mut client = try self.node_connection(index, address)
+        let mut address = (unsafe { (*self.topology_ptr).node_address(index) })?
+        let mut client = self.node_connection(index, address)?
         let mut asking = false
         let mut redirects = 0
         let max_redirects = unsafe { (*self.config_ptr).max_redirects }
@@ -415,18 +415,18 @@ impl RedisClusterClient {
             match move result {
                 Ok(move reply) => { return Ok(move reply) },
                 Err(error) => {
-                    let redirect = try cluster_redirect(error, address)
+                    let redirect = cluster_redirect(error, address)?
                     if redirects == max_redirects { return Err(error) }
                     redirects += 1
                     address = redirect.target
                     asking = redirect.ask
                     if !asking {
-                        let target = try unsafe { (*self.topology_ptr).add(address) }
+                        let target = (unsafe { (*self.topology_ptr).add(address) })?
                         unsafe { (*self.topology_ptr).route(redirect.slot, target) }
-                        client = try self.node_connection(target, address)
+                        client = self.node_connection(target, address)?
                         // Keep the patched route if a refresh fails.
                         self.refresh_from(address, client, Some(redirect)) catch {
-                            client = try self.node_connection(target, address)
+                            client = self.node_connection(target, address)?
                         }
                     }
                 },
@@ -451,8 +451,8 @@ impl RedisClusterClient {
 }
 
 fn cluster_ask(address: RedisEndpoint, mut args: Vec[RedisArg]) -> Result[RedisValue, RedisErr] {
-    let client = try RedisClient.connect(address.host, address.port)
+    let client = RedisClient.connect(address.host, address.port)?
     defer client.close()
-    try status_reply(try client.request("ASKING", text_args("", "", ""), 0))
+    status_reply(client.request("ASKING", text_args("", "", ""), 0)?)?
     return client.command(mut args)
 }

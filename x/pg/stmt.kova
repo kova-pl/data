@@ -30,43 +30,43 @@ pub struct PgStmt {
 impl PgStmt {
     @io
     pub fn query(self, mut params: Vec[Option[String]]) -> Result[PgRows, PgError] {
-        let conn = try self.slot.acquire()
+        let conn = self.slot.acquire()?
         defer self.slot.release()
         let index = conn.prepared_index(self.id) ?? { return Err(pg_closed()) }
-        let entry = try conn.touch_statement(index)
+        let entry = conn.touch_statement(index)?
         return conn.query_bound_text("", entry.name, mut params)
     }
 
     @io
     pub fn query_typed(self, mut params: Vec[PgParam]) -> Result[PgRows, PgError] {
-        let conn = try self.slot.acquire()
+        let conn = self.slot.acquire()?
         defer self.slot.release()
         let index = conn.prepared_index(self.id) ?? { return Err(pg_closed()) }
-        let entry = try conn.touch_statement(index)
+        let entry = conn.touch_statement(index)?
         return conn.query_bound_typed("", entry.name, mut params)
     }
 
     @io
     pub fn exec(self, mut params: Vec[Option[String]]) -> Result[String, PgError] {
-        let conn = try self.slot.acquire()
+        let conn = self.slot.acquire()?
         defer self.slot.release()
         let index = conn.prepared_index(self.id) ?? { return Err(pg_closed()) }
-        let entry = try conn.touch_statement(index)
-        return conn.exec_tag(try conn.query_bound_text("", entry.name, mut params))
+        let entry = conn.touch_statement(index)?
+        return conn.exec_tag(conn.query_bound_text("", entry.name, mut params)?)
     }
 
     @io
     pub fn exec_typed(self, mut params: Vec[PgParam]) -> Result[String, PgError] {
-        let conn = try self.slot.acquire()
+        let conn = self.slot.acquire()?
         defer self.slot.release()
         let index = conn.prepared_index(self.id) ?? { return Err(pg_closed()) }
-        let entry = try conn.touch_statement(index)
-        return conn.exec_tag(try conn.query_bound_typed("", entry.name, mut params))
+        let entry = conn.touch_statement(index)?
+        return conn.exec_tag(conn.query_bound_typed("", entry.name, mut params)?)
     }
 
     @io
     pub fn close(self) -> Result[void, PgError] {
-        let conn = try self.slot.acquire()
+        let conn = self.slot.acquire()?
         defer self.slot.release()
         let index = conn.prepared_index(self.id) ?? { return Err(pg_closed()) }
         return conn.close_statement(index)
@@ -76,20 +76,20 @@ impl PgStmt {
 impl PgClient {
     @io
     pub fn prepare(self, name: String, sql: String) -> Result[PgStmt, PgError] {
-        let conn = try self.slot.acquire()
+        let conn = self.slot.acquire()?
         defer self.slot.release()
         if name == "" { return Err(pg_protocol("a PostgreSQL prepared statement requires a name")) }
         if let Some(entry) = conn.named_statement(name) {
             if entry.sql != sql { return Err(pg_protocol("statement name already identifies different SQL")) }
             return Ok(self.statement_handle(entry.id))
         }
-        let id = try conn.prepare_statement(name, sql, false)
+        let id = conn.prepare_statement(name, sql, false)?
         return Ok(self.statement_handle(id))
     }
 
     @io
     pub fn prepare_cached(self, sql: String) -> Result[PgStmt, PgError] {
-        let conn = try self.slot.acquire()
+        let conn = self.slot.acquire()?
         defer self.slot.release()
         let len = unsafe { (*conn.prepared_ptr).len() }
         let mut i = 0
@@ -100,7 +100,7 @@ impl PgClient {
             let entry = unsafe { (*conn.prepared_ptr).index_get(i) }
             if entry.cached {
                 if entry.sql == sql {
-                    let used = try conn.touch_statement(i)
+                    let used = conn.touch_statement(i)?
                     return Ok(self.statement_handle(used.id))
                 }
                 count += 1
@@ -113,13 +113,13 @@ impl PgClient {
         }
         if count == PG_CACHE_CAPACITY {
             let index = oldest ?? { return Err(pg_protocol("missing cached statement")) }
-            try conn.close_statement(index)
+            conn.close_statement(index)?
         }
         let name = conn.cache_name() catch error {
             if error.kind == PgErrorKind.OutOfMemory { conn.disconnect(false) }
             return Err(error)
         }
-        let id = try conn.prepare_statement(name.text, sql, true)
+        let id = conn.prepare_statement(name.text, sql, true)?
         return Ok(self.statement_handle(id))
     }
 
@@ -129,13 +129,13 @@ impl PgClient {
 
     @io
     pub fn clear_statement_cache(self) -> Result[void, PgError] {
-        let conn = try self.slot.acquire()
+        let conn = self.slot.acquire()?
         defer self.slot.release()
         let mut i = unsafe { (*conn.prepared_ptr).len() }
         while i > 0 {
             i -= 1
             let entry = unsafe { (*conn.prepared_ptr).index_get(i) }
-            if entry.cached { try conn.close_statement(i) }
+            if entry.cached { conn.close_statement(i)? }
         }
         return Ok(void)
     }
@@ -175,7 +175,7 @@ impl PgConn {
         if index < 0 || index >= unsafe { (*self.prepared_ptr).len() } { return Err(pg_closed()) }
         let mut entry = unsafe { (*self.prepared_ptr).index_get(index) }
         if entry.cached {
-            entry.last_used = try self.statement_sequence()
+            entry.last_used = self.statement_sequence()?
             let updated = entry
             let _ = unsafe { (*self.prepared_ptr).set(index, updated) }
         }
@@ -184,9 +184,9 @@ impl PgConn {
 
     fn cache_name(self) -> Result[PgOwnedText, PgError] {
         while true {
-            let id = try self.statement_sequence()
-            let bytes = try pg_bytes(32)
-            let name = try pg_format_cache_name(move bytes, id)
+            let id = self.statement_sequence()?
+            let bytes = pg_bytes(32)?
+            let name = pg_format_cache_name(move bytes, id)?
             if self.named_statement(name.text) == None { return Ok(move name) }
         }
         return Err(pg_limit())
@@ -196,7 +196,7 @@ impl PgConn {
         if unsafe { (*self.prepared_ptr).len() } == PG_PREPARED_LIMIT || name.len() > 1024 || sql.len() > max_frame() {
             return Err(pg_limit())
         }
-        let id = try self.statement_sequence()
+        let id = self.statement_sequence()?
         self.install_statement(id, name, sql, cached) catch error {
             self.on_error(error)
             return Err(error)
@@ -205,27 +205,27 @@ impl PgConn {
     }
 
     fn install_statement(self, id: u64, name: String, sql: String, cached: bool) -> Result[void, PgError] {
-        let mut out = try pg_bytes(128)
-        try pg_parse(mut out, name, sql)
-        try pg_target(mut out, 68, 83, name)
-        try pg_empty_message(mut out, 83)
-        let owned_name = try pg_string_owner(name)
-        let owned_sql = try pg_string_owner(sql)
+        let mut out = pg_bytes(128)?
+        pg_parse(mut out, name, sql)?
+        pg_target(mut out, 68, 83, name)?
+        pg_empty_message(mut out, 83)?
+        let owned_name = pg_string_owner(name)?
+        let owned_sql = pg_string_owner(sql)?
         return self.prepare_exchange(mut out, id, move owned_name, move owned_sql, cached)
     }
 
     fn prepare_exchange(self, mut out: Bytes, id: u64, move owned_name: PgOwnedText, move owned_sql: PgOwnedText, cached: bool) -> Result[void, PgError] {
-        try self.wire.write_all(mut out)
+        self.wire.write_all(mut out)?
         let mut reader = PgResponse.start(self)
         reader.prepare_result() catch error {
-            try reader.recover(error)
+            reader.recover(error)?
             return Err(error)
         }
-        try reader.ready()
+        reader.ready()?
         let name_text = owned_name.text
         let sql_text = owned_sql.text
-        try self.retain_prepared_bytes(move owned_name.bytes)
-        try self.retain_prepared_bytes(move owned_sql.bytes)
+        self.retain_prepared_bytes(move owned_name.bytes)?
+        self.retain_prepared_bytes(move owned_sql.bytes)?
         unsafe {
             if (*self.prepared_ptr).len() == (*self.prepared_ptr).capacity() {
                 let add = if (*self.prepared_ptr).len() == 0 { 8 } else { (*self.prepared_ptr).len() }
@@ -250,13 +250,13 @@ impl PgConn {
     }
 
     fn deallocate(self, name: String) -> Result[void, PgError] {
-        let mut out = try pg_bytes(32)
-        try pg_target(mut out, 67, 83, name)
-        try pg_empty_message(mut out, 83)
-        try self.wire.write_all(mut out)
+        let mut out = pg_bytes(32)?
+        pg_target(mut out, 67, 83, name)?
+        pg_empty_message(mut out, 83)?
+        self.wire.write_all(mut out)?
         let mut reader = PgResponse.start(self)
         reader.expect_empty(51) catch error {
-            try reader.recover(error)
+            reader.recover(error)?
             return Err(error)
         }
         return reader.ready()
@@ -265,14 +265,14 @@ impl PgConn {
 
 fn pg_format_cache_name(move raw: Bytes, id: u64) -> Result[PgOwnedText, PgError] {
     let mut bytes = move raw
-    try pg_append(mut bytes, "keel_cache_")
-    try pg_decimal(mut bytes, id)
+    pg_append(mut bytes, "keel_cache_")?
+    pg_decimal(mut bytes, id)?
     return pg_terminate_text(move bytes)
 }
 
 impl PgResponse {
     fn expect_empty(mut self, tag: u8) -> Result[void, PgError] {
-        let message = try self.checked_message()
+        let message = self.checked_message()?
         if message.tag != tag || !message.body.is_empty() {
             return Err(pg_protocol("unexpected PostgreSQL statement response"))
         }
@@ -280,12 +280,12 @@ impl PgResponse {
     }
 
     fn prepare_result(mut self) -> Result[void, PgError] {
-        try self.expect_empty(49)
-        let mut parameters = try self.checked_message()
+        self.expect_empty(49)?
+        let mut parameters = self.checked_message()?
         if parameters.tag != 116 { return Err(pg_protocol("expected ParameterDescription")) }
-        let count = (try pg_uint_at(mut parameters.body, 0, 2)) as i64
+        let count = (pg_uint_at(mut parameters.body, 0, 2)?) as i64
         if parameters.body.len() != 2 + 4 * count { return Err(pg_protocol("invalid ParameterDescription")) }
-        let mut result = try self.checked_message()
+        let mut result = self.checked_message()?
         if result.tag == 84 { return pg_describe(mut result.body, None) }
         if result.tag != 110 || !result.body.is_empty() { return Err(pg_protocol("expected statement RowDescription or NoData")) }
         return Ok(void)

@@ -29,29 +29,29 @@ fn aws_config() -> S3Config {
 }
 
 fn signing() -> Result[void, S3Error] {
-    let client = try S3Client.create(aws_config())
+    let client = S3Client.create(aws_config())?
     let now = Timestamp.parse_rfc3339("2013-05-24T00:00:00Z") catch { return Err(S3Error.Invalid("fixture date")) }
     let fields = [S3Param { name: "Range", value: " \tbytes=0-9  " }]
     let empty = sha256_hex("")
-    let signed = try client.sign_request("GET", "examplebucket", "test.txt", [], fields, empty, now)
+    let signed = client.sign_request("GET", "examplebucket", "test.txt", [], fields, empty, now)?
     require(signed.canonical_request ==
         "GET\n/test.txt\n\nhost:examplebucket.s3.amazonaws.com\nrange:bytes=0-9\nx-amz-content-sha256:" +
         empty + "\nx-amz-date:20130524T000000Z\n\nhost;range;x-amz-content-sha256;x-amz-date\n" + empty,
         "AWS canonical request")
     require(signed.signature == "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41",
         "AWS header signature")
-    let get = try client.presign_get("examplebucket", "test.txt", 86400, now)
+    let get = client.presign_get("examplebucket", "test.txt", 86400, now)?
     require(ends_with(get, "&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"),
         "AWS presigned GET signature")
-    let put = try client.presign_put("examplebucket", "test.txt", 86400, now)
+    let put = client.presign_put("examplebucket", "test.txt", 86400, now)?
     require(ends_with(put, "&X-Amz-Signature=f4db56459304dafaa603a99a23c6bea8821890259a65c18ff503a4a72a80efd9"),
         "independently calculated PUT signature")
-    let tricky = try client.sign_request("GET", "examplebucket", "a//./../%/雪", [
+    let tricky = client.sign_request("GET", "examplebucket", "a//./../%/雪", [
         S3Param { name: "z", value: "b" }, S3Param { name: "é", value: "1" },
         S3Param { name: "z", value: "a" }, S3Param { name: "A", value: "+ " },
     ], [
         S3Param { name: "X-Test", value: " one  two " }, S3Param { name: "x-TEST", value: " three " },
-    ], empty, now)
+    ], empty, now)?
     require(starts_with(tricky.canonical_request, "GET\n/a//./../%25/%E9%9B%AA\n%C3%A9=1&A=%2B%20&z=a&z=b\n"),
         "URI bytes and encoded query ordering")
     require(ends_with(tricky.canonical_request, "x-test:one two,three\n\nhost;x-amz-content-sha256;x-amz-date;x-test\n" + empty),
@@ -69,7 +69,7 @@ fn add(mut out: Bytes, ch: u8) -> void {
 
 fn receive(stream: TcpStream, mut out: Bytes, count: i64) -> Result[void, NetErr] {
     while out.len() < count {
-        let chunk = try stream.recv_bytes(ByteSize.b(builtin.lossy_to[u64](count - out.len())))
+        let chunk = stream.recv_bytes(ByteSize.b(builtin.lossy_to[u64](count - out.len())))?
         if chunk.is_empty() { return Err(NetErr.IoFailed) }
         out.append_bytes(chunk.as_slice()) catch { return Err(NetErr.OutOfMemory) }
     }
@@ -81,7 +81,7 @@ fn read_head(stream: TcpStream) -> Result[String, NetErr] {
     let end = own("\r\n\r\n")
     while !out.ends_with(end.as_slice()) {
         if out.len() == 4096 { return Err(NetErr.IoFailed) }
-        try receive(stream, mut out, out.len() + 1)
+        receive(stream, mut out, out.len() + 1)?
     }
     return Ok(out.to_str() catch { return Err(NetErr.IoFailed) })
 }
@@ -89,7 +89,7 @@ fn read_head(stream: TcpStream) -> Result[String, NetErr] {
 fn send_text(stream: TcpStream, text: String) -> Result[void, NetErr] {
     let mut i = 0
     while i < byte_len(text) {
-        let n = try stream.send(byte_slice(text, i, byte_len(text)))
+        let n = stream.send(byte_slice(text, i, byte_len(text)))?
         if n <= 0 { return Err(NetErr.IoFailed) }
         i += n
     }
@@ -157,14 +157,14 @@ fn verify_presign(method: String, url: Url, query: String) -> void {
 }
 
 fn mock_exchange(stream: TcpStream, index: i64) -> Result[void, NetErr] {
-    let head = try read_head(stream)
+    let head = read_head(stream)?
     let first_end = find_byte_offset(head, "\r\n", 0) ?? { return Err(NetErr.IoFailed) }
     let (method, rest) = split_once(byte_slice(head, 0, first_end), " ") ?? { return Err(NetErr.IoFailed) }
     let (target, version) = split_once(rest, " ") ?? { return Err(NetErr.IoFailed) }
     require(version == "HTTP/1.1", "HTTP request version")
     let headers = byte_slice(head, first_end + 2, byte_len(head))
     let mut payload = own("")
-    try receive(stream, mut payload, parse_i64(field(headers, "content-length")) ?? 0)
+    receive(stream, mut payload, parse_i64(field(headers, "content-length")) ?? 0)?
 
     let bucket = "/gateway/bucket"
     let object = bucket + "/dir//a%20%2B%25"
@@ -206,12 +206,12 @@ fn mock_exchange(stream: TcpStream, index: i64) -> Result[void, NetErr] {
         return send_text(stream, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nETag: \"object\"\r\nContent-Type: application/octet-stream\r\n\r\n")
     }
     if index == 2 {
-        try send_text(stream, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n" +
-            "eTAG: \"object\"\r\nContent-Type: application/octet-stream\r\n\r\n2;ext=yes\r\n")
+        send_text(stream, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n" +
+            "eTAG: \"object\"\r\nContent-Type: application/octet-stream\r\n\r\n2;ext=yes\r\n")?
         let mut data = own("")
         add(mut data, 0)
         add(mut data, 255)
-        require((try stream.send_bytes(mut data)) == 2, "mock binary write")
+        require((stream.send_bytes(mut data)?) == 2, "mock binary write")
         return send_text(stream, "\r\n1\r\n\n\r\n0\r\nx-mock: trailer\r\n\r\n")
     }
     if index == 3 {
@@ -244,13 +244,13 @@ fn mock_exchange(stream: TcpStream, index: i64) -> Result[void, NetErr] {
 }
 
 fn s3_serve(port: Channel) -> Result[void, NetErr] {
-    let mut listener = try tcp_listen_loopback()
+    let mut listener = tcp_listen_loopback()?
     defer listener.close()
     port.send(builtin.to[i64](listener.port)) catch { return Err(NetErr.IoFailed) }
     for index in 0..19 {
-        let mut stream = try listener.accept()
+        let mut stream = listener.accept()?
         defer stream.close()
-        try mock_exchange(stream, index)
+        mock_exchange(stream, index)?
     }
     return Ok(void)
 }
@@ -269,39 +269,39 @@ fn send_presigned(method: String, raw: String) -> Result[void, S3Error] {
 fn live(port: i64) -> Result[void, S3Error] {
     let mut config = S3Config.create("http://127.0.0.1:" + fmt_i64(port) + "/gateway/", "us-east-1", "access", "secret")
     config.session_token = Some("temporary+/=")
-    let client = try S3Client.create(config)
+    let client = S3Client.create(config)?
     let key = "dir//a +%"
     let mut data = own("")
     add(mut data, 0)
     add(mut data, 255)
     add(mut data, 10)
-    require((try client.put_object("bucket", key, mut data, "application/octet-stream")) == "\"object\"", "PUT ETag")
-    let metadata = try client.head_object("bucket", key)
+    require((client.put_object("bucket", key, mut data, "application/octet-stream")?) == "\"object\"", "PUT ETag")
+    let metadata = client.head_object("bucket", key)?
     require(metadata.content_length == 3 && metadata.etag == "\"object\"" && metadata.content_type == "application/octet-stream", "HEAD metadata")
-    let object = try client.get_object("bucket", key)
+    let object = client.get_object("bucket", key)?
     require(object.status == 200 && object.body.eq(data.as_slice()) && object.etag == metadata.etag && object.content_type == metadata.content_type,
         "chunked GET body and metadata")
-    let first = try client.list_objects_v2("bucket", "dir/", None, 1)
+    let first = client.list_objects_v2("bucket", "dir/", None, 1)?
     {
         let entry = first.objects.as_slice()[0]
         require(first.is_truncated && first.next_continuation_token == Some("next+/=") && first.objects.len() == 1 &&
             entry.key == "dir/a &" && entry.size == 3 && entry.etag == "\"object\"", "first LIST page")
     }
-    let final = try client.list_objects_v2("bucket", "dir/", first.next_continuation_token, 1)
+    let final = client.list_objects_v2("bucket", "dir/", first.next_continuation_token, 1)?
     require(!final.is_truncated && final.next_continuation_token == None && final.objects.len() == 1 &&
         final.objects.as_slice()[0].key == "dir/雪&", "second LIST page")
-    try client.delete_object("bucket", key)
-    let upload = try client.create_multipart_upload("bucket", key, "application/octet-stream")
+    client.delete_object("bucket", key)?
+    let upload = client.create_multipart_upload("bucket", key, "application/octet-stream")?
     require(upload == "upload+&/", "XML-decoded upload ID")
     let mut a = own("1")
     let mut b = own("2")
-    let first_part = try client.upload_part("bucket", key, upload, 1, mut a)
-    let second_part = try client.upload_part("bucket", key, upload, 2, mut b)
-    let done = try client.complete_multipart_upload("bucket", key, upload, [first_part, second_part])
+    let first_part = client.upload_part("bucket", key, upload, 1, mut a)?
+    let second_part = client.upload_part("bucket", key, upload, 2, mut b)?
+    let done = client.complete_multipart_upload("bucket", key, upload, [first_part, second_part])?
     require(done.key == key && done.bucket == "bucket" && done.etag == "\"complete\"" &&
         done.location == "http://mock/object", "parsed multipart completion")
-    let aborted = try client.create_multipart_upload("bucket", key, "")
-    try client.abort_multipart_upload("bucket", key, aborted)
+    let aborted = client.create_multipart_upload("bucket", key, "")?
+    client.abort_multipart_upload("bucket", key, aborted)?
     match client.complete_multipart_upload("bucket", key, upload, [first_part, second_part]) {
         Ok(_) => { require(false, "embedded S3 error accepted") },
         Err(error) => {
@@ -314,8 +314,8 @@ fn live(port: i64) -> Result[void, S3Error] {
         },
     }
     let now = Timestamp.from_secs(1369353600)
-    try send_presigned("GET", try client.presign_get("bucket", key, 300, now))
-    try send_presigned("PUT", try client.presign_put("bucket", key, 300, now))
+    send_presigned("GET", client.presign_get("bucket", key, 300, now)?)?
+    send_presigned("PUT", client.presign_put("bucket", key, 300, now)?)?
     match client.get_object("bucket", key) {
         Ok(_) => { require(false, "HTTP 404 returned an object") },
         Err(error) => {
@@ -327,10 +327,10 @@ fn live(port: i64) -> Result[void, S3Error] {
             }
         },
     }
-    try reject_s3_response(client, key, "duplicate HTTP framing field")
-    try reject_s3_response(client, key, "conflicting HTTP framing fields")
+    reject_s3_response(client, key, "duplicate HTTP framing field")?
+    reject_s3_response(client, key, "conflicting HTTP framing fields")?
     config.max_response_bytes = 2
-    let limited = try S3Client.create(config)
+    let limited = S3Client.create(config)?
     return reject_s3_response(limited, key, "HTTP response exceeds configured limit")
 }
 

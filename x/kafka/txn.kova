@@ -60,7 +60,7 @@ struct KafkaTransactionState {
 
 impl KafkaTransaction {
     fn create(id: String, peer: KafkaPoolPeer) -> Result[KafkaTransaction, KafkaError] {
-        let partitions = try OwnedVec[KafkaTxnPartition].create(0)
+        let partitions = OwnedVec[KafkaTxnPartition].create(0)?
         let state = OwnedSlot[KafkaTransactionState].create(KafkaTransactionState {
             active: false, touched: false, ending: None, failure: None, fenced: false, coordinator: Some(peer),
         }) catch error { partitions.destroy(); return Err(error) }
@@ -122,12 +122,12 @@ impl KafkaTransaction {
         self.gate.acquire()
         defer self.gate.release()
         let mut state = self.state.get()
-        try require_transaction(state)
+        require_transaction(state)?
         for index in 0..self.partitions.len() {
             let registered = self.partitions.index_get(index)
             if registered.topic == topic && registered.partition == partition { return Ok(void) }
         }
-        let name = try own_text(topic)
+        let name = own_text(topic)?
         state.touched = true
         self.state.set(state)
         self.exchange(producer, |peer| { add_partition_to_txn(producer, peer, self.id, topic, partition) }) catch error {
@@ -135,7 +135,7 @@ impl KafkaTransaction {
             self.remember_failure(error)
             return Err(error)
         }
-        try self.partitions.push(KafkaTxnPartition { topic: name, partition: partition })
+        self.partitions.push(KafkaTxnPartition { topic: name, partition: partition })?
         return Ok(void)
     }
 
@@ -144,7 +144,7 @@ impl KafkaTransaction {
         self.gate.acquire()
         defer self.gate.release()
         let mut state = self.state.get()
-        try require_transaction(state)
+        require_transaction(state)?
         if offsets.len() == 0 { return Ok(void) }
         state.touched = true
         self.state.set(state)
@@ -245,7 +245,7 @@ impl KafkaTransaction {
     fn coordinator(self, pool: KafkaBrokerPool) -> Result[KafkaPoolPeer, KafkaError] {
         let mut state = self.state.get()
         if let Some(peer) = state.coordinator { return Ok(peer) }
-        let peer = try find_pool_coordinator(pool, self.id, 1)
+        let peer = find_pool_coordinator(pool, self.id, 1)?
         state.coordinator = Some(peer)
         self.state.set(state)
         return Ok(peer)
@@ -257,7 +257,7 @@ impl AsyncProducer {
     pub fn begin_transaction(self) -> Result[void, KafkaError] {
         self.admission.acquire()
         defer self.admission.release()
-        let transaction = try self.transactional()
+        let transaction = self.transactional()?
         self.gate.acquire()
         let error = self.state.get().fatal
         self.gate.release()
@@ -268,7 +268,7 @@ impl AsyncProducer {
     @io
     pub fn send_offsets_to_transaction(self, group: KafkaTxnGroupMetadata,
                                       mut offsets: Vec[KafkaTxnOffset]) -> Result[void, KafkaError] {
-        let owned = try OwnedVec[KafkaTxnOffset].create(offsets.len())
+        let owned = OwnedVec[KafkaTxnOffset].create(offsets.len())?
         defer owned.destroy()
         for index in 0..offsets.len() {
             let offset = offsets.index_get(index)
@@ -281,11 +281,11 @@ impl AsyncProducer {
                     return Err(protocol("duplicate Kafka transactional offset"))
                 }
             }
-            try owned.push(offset)
+            owned.push(offset)?
         }
         self.admission.acquire()
         defer self.admission.release()
-        let transaction = try self.transactional()
+        let transaction = self.transactional()?
         if group.group_id == "" || group.generation_id < -1 ||
            (group.generation_id >= 0 && group.member_id == "") {
             return Err(protocol("invalid Kafka group metadata for transaction"))
@@ -297,8 +297,8 @@ impl AsyncProducer {
     pub fn commit_transaction(self) -> Result[void, KafkaError] {
         self.admission.acquire()
         defer self.admission.release()
-        let transaction = try self.transactional()
-        try self.drain(false)
+        let transaction = self.transactional()?
+        self.drain(false)?
         return transaction.end(self, true, false)
     }
 
@@ -306,7 +306,7 @@ impl AsyncProducer {
     pub fn abort_transaction(self) -> Result[void, KafkaError] {
         self.admission.acquire()
         defer self.admission.release()
-        let transaction = try self.transactional()
+        let transaction = self.transactional()?
         self.drain(false) catch {}
         return transaction.end(self, false, false)
     }
@@ -339,14 +339,14 @@ fn initialize_async_producer(pool: KafkaBrokerPool, config: AsyncProducerConfig)
                 kafka_pause_until(monotonic_now_ns() + pool.reconnect_backoff_ms * 1000000)
                 continue
             }
-            return Ok(KafkaProducerInit { identity: identity, transaction: Some(try KafkaTransaction.create(init.transactional_id, peer)) })
+            return Ok(KafkaProducerInit { identity: identity, transaction: Some(KafkaTransaction.create(init.transactional_id, peer)?) })
         }
         return Err(failure)
     }
     let identity = if config.idempotent {
-        try pool_discover(pool, KafkaInitIdentity {
+        pool_discover(pool, KafkaInitIdentity {
             transactional_id: "", timeout_ms: pool.request_timeout_ms,
-        }, init_producer_on)
+        }, init_producer_on)?
     } else { KafkaProducerId { id: -1, epoch: -1 } }
     return Ok(KafkaProducerInit { identity: identity, transaction: None })
 }
@@ -361,69 +361,69 @@ fn txn_backoff(producer: AsyncProducer) -> void {
 }
 
 fn txn_identity(mut body: Bytes, producer: AsyncProducer, id: String, compact: bool) -> Result[void, KafkaError] {
-    try string(mut body, id, compact)
+    string(mut body, id, compact)?
     return txn_pid(mut body, producer.identity)
 }
 
 fn txn_pid(mut body: Bytes, identity: KafkaProducerId) -> Result[void, KafkaError] {
-    try integer(mut body, identity.id, 8)
+    integer(mut body, identity.id, 8)?
     return integer(mut body, identity.epoch as i64, 2)
 }
 
 fn add_partition_to_txn(producer: AsyncProducer, peer: KafkaPoolPeer, id: String,
                         topic: String, partition: i32) -> Result[void, KafkaError] {
-    let version = try peer.version(producer.pool, 24, 0, 3)
+    let version = peer.version(producer.pool, 24, 0, 3)?
     let compact = version >= 3
-    let mut body = try buffer(0)
-    try txn_identity(mut body, producer, id, compact)
-    try array_size(mut body, 1, compact)
-    try string(mut body, topic, compact)
-    try array_size(mut body, 1, compact)
-    try integer(mut body, partition as i64, 4)
-    try empty_tags(mut body, compact)
-    try empty_tags(mut body, compact)
-    let reply = try peer.request(producer.pool, 24, version, compact, move body)
-    let r = try kafka_response_body_raw(bytes_addr(reply.as_slice()), reply.len(), compact)
+    let mut body = buffer(0)?
+    txn_identity(mut body, producer, id, compact)?
+    array_size(mut body, 1, compact)?
+    string(mut body, topic, compact)?
+    array_size(mut body, 1, compact)?
+    integer(mut body, partition as i64, 4)?
+    empty_tags(mut body, compact)?
+    empty_tags(mut body, compact)?
+    let reply = peer.request(producer.pool, 24, version, compact, move body)?
+    let r = kafka_response_body_raw(bytes_addr(reply.as_slice()), reply.len(), compact)?
     defer r.destroy()
-    try r.skip(4)
-    if try r.count(compact, false) != 1 || !(try r.matches_string(topic, compact)) ||
-       try r.count(compact, false) != 1 || try r.i32() != partition {
+    r.skip(4)?
+    if r.count(compact, false)? != 1 || !(r.matches_string(topic, compact)?) ||
+       r.count(compact, false)? != 1 || r.i32()? != partition {
         return Err(protocol("unexpected Kafka AddPartitionsToTxn response"))
     }
-    let code = try r.i16()
-    try r.tags(compact)
-    try r.tags(compact)
-    try r.tags(compact)
-    try r.finish()
+    let code = r.i16()?
+    r.tags(compact)?
+    r.tags(compact)?
+    r.tags(compact)?
+    r.finish()?
     return check_broker(code)
 }
 
 fn add_offsets_to_txn(producer: AsyncProducer, peer: KafkaPoolPeer, id: String, group: String) -> Result[void, KafkaError] {
-    let version = try peer.version(producer.pool, 25, 0, 3)
+    let version = peer.version(producer.pool, 25, 0, 3)?
     let compact = version >= 3
-    let mut body = try buffer(0)
-    try txn_identity(mut body, producer, id, compact)
-    try string(mut body, group, compact)
-    try empty_tags(mut body, compact)
-    try txn_status(producer, peer, 25, version, compact, move body)
+    let mut body = buffer(0)?
+    txn_identity(mut body, producer, id, compact)?
+    string(mut body, group, compact)?
+    empty_tags(mut body, compact)?
+    txn_status(producer, peer, 25, version, compact, move body)?
     return Ok(void)
 }
 
 fn end_txn(producer: AsyncProducer, peer: KafkaPoolPeer, id: String, commit: bool) -> Result[void, KafkaError] {
     // Version 4 can change the producer ID and epoch at transaction end.
-    let version = try peer.version(producer.pool, 26, 0, 3)
+    let version = peer.version(producer.pool, 26, 0, 3)?
     let compact = version >= 3
-    let mut body = try buffer(0)
-    try txn_identity(mut body, producer, id, compact)
-    try put(mut body, if commit { 1 } else { 0 })
-    try empty_tags(mut body, compact)
-    try txn_status(producer, peer, 26, version, compact, move body)
+    let mut body = buffer(0)?
+    txn_identity(mut body, producer, id, compact)?
+    put(mut body, if commit { 1 } else { 0 })?
+    empty_tags(mut body, compact)?
+    txn_status(producer, peer, 26, version, compact, move body)?
     return Ok(void)
 }
 
 fn txn_status(producer: AsyncProducer, peer: KafkaPoolPeer, key: i16, version: i16,
               compact: bool, move body: Bytes) -> Result[void, KafkaError] {
-    let reply = try peer.request(producer.pool, key, version, compact, move body)
+    let reply = peer.request(producer.pool, key, version, compact, move body)?
     let code = read_txn_status(reply.as_slice(), compact) catch error {
         if key == 26 {
             return Err(kafka_error(KafkaErrorKind.AmbiguousDelivery, "Kafka EndTxn response could not be decoded"))
@@ -434,90 +434,90 @@ fn txn_status(producer: AsyncProducer, peer: KafkaPoolPeer, key: i16, version: i
 }
 
 fn read_txn_status(reply: []u8, compact: bool) -> Result[i16, KafkaError] {
-    let r = try kafka_response_body(reply, compact)
+    let r = kafka_response_body(reply, compact)?
     defer r.destroy()
-    try r.skip(4)
-    let code = try r.i16()
-    try r.tags(compact)
-    try r.finish()
+    r.skip(4)?
+    let code = r.i16()?
+    r.tags(compact)?
+    r.finish()?
     return Ok(code)
 }
 
 fn txn_offset_commit(producer: AsyncProducer, peer: KafkaPoolPeer, id: String, group: KafkaTxnGroupMetadata,
                      offsets: OwnedVec[KafkaTxnOffset]) -> Result[void, KafkaError] {
     let minimum = if group.generation_id >= 0 || group.instance_id != None { builtin.truncate[i16](3) } else { builtin.truncate[i16](0) }
-    let version = try peer.version(producer.pool, 28, minimum, 3)
+    let version = peer.version(producer.pool, 28, minimum, 3)?
     let compact = version >= 3
-    let mut body = try buffer(0)
-    try string(mut body, id, compact)
-    try string(mut body, group.group_id, compact)
-    try txn_pid(mut body, producer.identity)
+    let mut body = buffer(0)?
+    string(mut body, id, compact)?
+    string(mut body, group.group_id, compact)?
+    txn_pid(mut body, producer.identity)?
     if version >= 3 {
-        try integer(mut body, group.generation_id as i64, 4)
-        try string(mut body, group.member_id, compact)
-        if let Some(instance) = group.instance_id { try string(mut body, instance, compact) }
-        else { try null_string(mut body, compact) }
+        integer(mut body, group.generation_id as i64, 4)?
+        string(mut body, group.member_id, compact)?
+        if let Some(instance) = group.instance_id { string(mut body, instance, compact)? }
+        else { null_string(mut body, compact)? }
     }
-    try write_txn_offsets(mut body, offsets, version)
-    let mut reply = try peer.request(producer.pool, 28, version, compact, move body)
-    let r = try kafka_response_body_raw(bytes_addr_mut(mut reply), reply.len(), compact)
+    write_txn_offsets(mut body, offsets, version)?
+    let mut reply = peer.request(producer.pool, 28, version, compact, move body)?
+    let r = kafka_response_body_raw(bytes_addr_mut(mut reply), reply.len(), compact)?
     defer r.destroy()
     return read_txn_offsets(r, offsets, compact)
 }
 
 fn write_txn_offsets(mut body: Bytes, offsets: OwnedVec[KafkaTxnOffset], version: i16) -> Result[void, KafkaError] {
     let compact = version >= 3
-    let topics = try OwnedVec[String].create(0)
+    let topics = OwnedVec[String].create(0)?
     defer topics.destroy()
     for index in 0..offsets.len() {
         let name = offsets.index_get(index).topic
-        if !owned_has_topic(topics, name) { try topics.push(name) }
+        if !owned_has_topic(topics, name) { topics.push(name)? }
     }
-    try array_size(mut body, topics.len(), compact)
+    array_size(mut body, topics.len(), compact)?
     for index in 0..topics.len() {
         let topic = topics.index_get(index)
-        try string(mut body, topic, compact)
+        string(mut body, topic, compact)?
         let mut count = 0
         for row in 0..offsets.len() { if offsets.index_get(row).topic == topic { count += 1 } }
-        try array_size(mut body, count, compact)
+        array_size(mut body, count, compact)?
         for row in 0..offsets.len() {
             let offset = offsets.index_get(row)
             if offset.topic != topic { continue }
-            try integer(mut body, offset.partition as i64, 4)
-            try integer(mut body, offset.offset, 8)
-            if version >= 2 { try integer(mut body, offset.leader_epoch as i64, 4) }
-            try null_string(mut body, compact)
-            try empty_tags(mut body, compact)
+            integer(mut body, offset.partition as i64, 4)?
+            integer(mut body, offset.offset, 8)?
+            if version >= 2 { integer(mut body, offset.leader_epoch as i64, 4)? }
+            null_string(mut body, compact)?
+            empty_tags(mut body, compact)?
         }
-        try empty_tags(mut body, compact)
+        empty_tags(mut body, compact)?
     }
     return empty_tags(mut body, compact)
 }
 
 fn read_txn_offsets(r: KafkaWireReader, offsets: OwnedVec[KafkaTxnOffset], compact: bool) -> Result[void, KafkaError] {
-    try r.skip(4)
-    let count = try r.count(compact, false)
-    let seen = try OwnedVec[i64].create(offsets.len())
+    r.skip(4)?
+    let count = r.count(compact, false)?
+    let seen = OwnedVec[i64].create(offsets.len())?
     defer seen.destroy()
     let mut failure: i16 = 0
     for topic_index in 0..count {
-        let name = try r.string(compact)
-        let partitions = try r.count(compact, false)
+        let name = r.string(compact)?
+        let partitions = r.count(compact, false)?
         for partition_index in 0..partitions {
-            let partition = try r.i32()
-            let code = try r.i16()
-            try r.tags(compact)
+            let partition = r.i32()?
+            let code = r.i16()?
+            r.tags(compact)?
             let index = txn_offset_index(offsets, name, partition) ?? { return Err(protocol("unexpected Kafka TxnOffsetCommit partition")) }
             for prior in 0..seen.len() {
                 if seen.index_get(prior) == index { return Err(protocol("duplicate Kafka TxnOffsetCommit partition")) }
             }
-            try seen.push(index)
+            seen.push(index)?
             if code != 0 && (failure == 0 || !retry_transaction(broker_error(code))) { failure = code }
         }
-        try r.tags(compact)
+        r.tags(compact)?
     }
-    try r.tags(compact)
-    try r.finish()
+    r.tags(compact)?
+    r.finish()?
     if seen.len() != offsets.len() { return Err(protocol("incomplete Kafka TxnOffsetCommit response")) }
     return check_broker(failure)
 }

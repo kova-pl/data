@@ -324,7 +324,7 @@ fn blob_policy_retry(self: BlobPolicy, error: BlobErr, attempt: i64, read: bool)
 
 @io
 fn blob_policy_once[T](self: BlobPolicy, bytes: i64, op: fn() -> Result[T, BlobErr]) -> Result[T, BlobErr] {
-    try blob_policy_admit(self, bytes)
+    blob_policy_admit(self, bytes)?
     defer blob_policy_release(self)
     return op()
 }
@@ -334,7 +334,7 @@ fn blob_policy_run[T](self: BlobPolicy, bytes: i64, read: bool, op: fn() -> Resu
     let mut attempt = 0
     while true {
         let value = blob_policy_once[T](self, bytes, op) catch error {
-            try blob_policy_retry(self, error, attempt, read)
+            blob_policy_retry(self, error, attempt, read)?
             attempt += 1
             continue
         }
@@ -352,7 +352,7 @@ struct BlobReadRequest {
 
 @io
 fn blob_policy_owned_read(self: BlobPolicy, request: BlobReadRequest) -> Result[Bytes, BlobErr] {
-    try blob_policy_admit(self, request.max_bytes)
+    blob_policy_admit(self, request.max_bytes)?
     defer blob_policy_release(self)
     if request.ranged { return self.inner.read_range(request.key, request.offset, request.max_bytes) }
     return self.inner.read(request.key, request.max_bytes)
@@ -374,7 +374,7 @@ struct BlobReadRace {
 
 @io
 fn blob_race_call(policy: BlobPolicy, request: BlobReadRequest) -> Result[Bytes, BlobErr] {
-    let data = try blob_policy_owned_read(policy, request)
+    let data = blob_policy_owned_read(policy, request)?
     if !data.is_arena_backed() { return Ok(move data) }
     return blob_copy_bytes(data.as_slice())
 }
@@ -497,20 +497,20 @@ fn blob_policy_hedged_read(self: BlobPolicy, workers: TaskMgr, request: BlobRead
             keel_blob_free_state(race_addr)
         }
     }
-    try blob_race_run(race_addr, workers, race, self, request)
+    blob_race_run(race_addr, workers, race, self, request)?
     if is_canceled() { return Err(BlobErr.Canceled) }
     let final = unsafe { *race_ptr }
     if final.winner == 2 {
         blob_policy_record_hedge(self, true)
         if final.hedge_kind == 1 {
-            let copy = try blob_copy_bytes_ptr(final.hedge_data_ptr)
+            let copy = blob_copy_bytes_ptr(final.hedge_data_ptr)?
             return Ok(move copy)
         }
         if final.hedge_kind == 2 { return Err(final.hedge_err) }
         return Err(BlobErr.Canceled)
     }
     if final.primary_kind == 1 {
-        let copy = try blob_copy_bytes_ptr(final.primary_data_ptr)
+        let copy = blob_copy_bytes_ptr(final.primary_data_ptr)?
         return Ok(move copy)
     }
     if final.primary_kind == 2 { return Err(final.primary_err) }
@@ -527,7 +527,7 @@ fn blob_policy_read(self: BlobPolicy, request: BlobReadRequest) -> Result[Bytes,
         }
         match move result {
             Ok(move data) => { return Ok(move data) },
-            Err(error) => try blob_policy_retry(self, error, attempt, true),
+            Err(error) => blob_policy_retry(self, error, attempt, true)?,
         }
         attempt += 1
     }
@@ -548,7 +548,7 @@ impl BlobReadSource for PolicyReadSource {
     @io
     fn read_bytes(self, offset: i64, count: i64) -> Result[Bytes, BlobErr] {
         return blob_policy_run[Bytes](self.policy, count, true, || {
-            let data = try self.inner.read_bytes(offset, count)
+            let data = self.inner.read_bytes(offset, count)?
             if data.len() != count {
                 return Err(BlobErr.Corrupt)
             }
@@ -568,7 +568,7 @@ struct PolicyUploadStage {
 impl BlobUploadStage for PolicyUploadStage {
     @io
     fn append(self, mut part: Bytes) -> Result[void, BlobErr] {
-        try blob_policy_admit(self.policy, part.len())
+        blob_policy_admit(self.policy, part.len())?
         defer blob_policy_release(self.policy)
         return self.inner.append(mut part)
     }
@@ -602,12 +602,12 @@ enum PolicyRangeTarget {
 @io
 fn blob_policy_range_attempt(self: BlobPolicy, target: PolicyRangeTarget, offset: i64,
                              mut dst: Bytes, max_bytes: i64) -> Result[usize, BlobErr] {
-    try blob_policy_admit(self, max_bytes)
+    blob_policy_admit(self, max_bytes)?
     defer blob_policy_release(self)
     return match target {
         PolicyRangeTarget.Object(key) => self.inner.read_range_into(key, offset, mut dst, max_bytes),
         PolicyRangeTarget.Snapshot(source) => {
-            let count = try source.read_into(offset, mut dst, max_bytes)
+            let count = source.read_into(offset, mut dst, max_bytes)?
             if builtin.lossy_to[i64](count) != max_bytes { return Err(BlobErr.Corrupt) }
             Ok(count)
         },
@@ -624,7 +624,7 @@ fn blob_policy_range_into(self: BlobPolicy, target: PolicyRangeTarget, offset: i
     while true {
         match blob_policy_range_attempt(self, target, offset, mut dst, max_bytes) {
             Ok(count) => { return Ok(count) },
-            Err(error) => try blob_policy_retry(self, error, attempt, true),
+            Err(error) => blob_policy_retry(self, error, attempt, true)?,
         }
         attempt += 1
     }
@@ -664,8 +664,8 @@ impl BlobOperator for BlobPolicy {
 
     @io
     pub fn get_reader_bounded(self, key: String, max_bytes: i64) -> Result[BlobReader, BlobErr] {
-        let mut reader = try blob_policy_run[BlobReader](self, 0, true,
-            || self.inner.get_reader_bounded(key, max_bytes))
+        let mut reader = blob_policy_run[BlobReader](self, 0, true,
+            || self.inner.get_reader_bounded(key, max_bytes))?
         reader.apply_policy(self)
         return Ok(move reader)
     }
@@ -684,12 +684,12 @@ impl BlobOperator for BlobPolicy {
         }
         let mut attempt = 0
         while true {
-            try blob_policy_admit(self, data.len())
+            blob_policy_admit(self, data.len())?
             let res = self.inner.put_with(key, mut data, opts)
             blob_policy_release(self)
             match res {
                 Ok(tag) => { return Ok(tag) },
-                Err(error) => try blob_policy_retry(self, error, attempt, false),
+                Err(error) => blob_policy_retry(self, error, attempt, false)?,
             }
             attempt += 1
         }
@@ -710,8 +710,8 @@ impl BlobOperator for BlobPolicy {
            (opts.if_match_etag != None && !capability.write_if_match) {
             return Err(BlobErr.UnsupportedCapability)
         }
-        let mut writer = try blob_policy_run[MultipartWriter](self, 0, false,
-            || self.inner.open_multipart_writer_with(key, content_type, opts))
+        let mut writer = blob_policy_run[MultipartWriter](self, 0, false,
+            || self.inner.open_multipart_writer_with(key, content_type, opts))?
         writer.apply_policy(self)
         return Ok(move writer)
     }
@@ -719,10 +719,10 @@ impl BlobOperator for BlobPolicy {
     @io
     pub fn delete(self, key: String) -> Result[void, BlobErr] {
         if !self.inner.capability().delete { return Err(BlobErr.UnsupportedCapability) }
-        let _ = try blob_policy_run[bool](self, 0, false, || {
-            try self.inner.delete(key)
+        let _ = blob_policy_run[bool](self, 0, false, || {
+            self.inner.delete(key)?
             return Ok(true)
-        })
+        })?
         return Ok(void)
     }
 

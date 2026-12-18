@@ -68,9 +68,9 @@ impl MysqlClient {
     @io
     pub fn query_stream(self, sql: String) -> Result[MysqlStream, MysqlError] {
         let slot = self.slot ?? { return Err(mysql_closed()) }
-        let conn = try slot.acquire()
+        let conn = slot.acquire()?
         defer slot.release()
-        let wire = try conn.wire()
+        let wire = conn.wire()?
         conn.sql(wire, 3, sql) catch error {
             conn.on_error(error.kind)
             return Err(error)
@@ -83,10 +83,10 @@ impl MysqlStmt {
     @io
     pub fn query_stream(self, mut params: Vec[MysqlParam]) -> Result[MysqlStream, MysqlError] {
         let slot = self.slot ?? { return Err(mysql_closed()) }
-        let conn = try slot.acquire()
+        let conn = slot.acquire()?
         defer slot.release()
-        let wire = try conn.wire()
-        let state = try conn.statement(self)
+        let wire = conn.wire()?
+        let state = conn.statement(self)?
         if params.len() != self.params { return Err(mysql_protocol("wrong MySQL statement parameter count")) }
         self.send_execute(conn, wire, state, mut params) catch error {
             conn.on_error(error.kind)
@@ -100,9 +100,9 @@ impl MysqlStream {
     // Return a snapshot independent of the cursor.
     @io
     pub fn copy_columns(self) -> Result[Vec[MysqlStreamColumn], MysqlError] {
-        let conn = try self.slot.borrow()
+        let conn = self.slot.borrow()?
         defer self.slot.release()
-        let state = try conn.stream_state(self.generation)
+        let state = conn.stream_state(self.generation)?
         let columns = state.columns ?? { return Ok(Vec[MysqlStreamColumn].new()) }
         if !unsafe { keel_rt_audit_allow_alloc() } { return Err(mysql_memory()) }
         let mut result = Vec[MysqlStreamColumn].try_with_capacity(columns.len()) catch { return Err(mysql_memory()) }
@@ -117,9 +117,9 @@ impl MysqlStream {
 
     @io
     pub fn col_count(self) -> Result[i64, MysqlError] {
-        let conn = try self.slot.borrow()
+        let conn = self.slot.borrow()?
         defer self.slot.release()
-        let state = try conn.stream_state(self.generation)
+        let state = conn.stream_state(self.generation)?
         let columns = state.columns ?? { return Ok(0) }
         return Ok(columns.len())
     }
@@ -127,21 +127,21 @@ impl MysqlStream {
     // The caller owns the returned copy of the column name.
     @io
     pub fn copy_col_name(self, index: i64) -> Result[Option[Bytes], MysqlError] {
-        let conn = try self.slot.borrow()
+        let conn = self.slot.borrow()?
         defer self.slot.release()
-        let state = try conn.stream_state(self.generation)
+        let state = conn.stream_state(self.generation)?
         let columns = state.columns ?? { return Ok(None) }
         let column = columns.get(index) ?? { return Ok(None) }
-        return Ok(Some(try column.name.bytes.copy_bytes()))
+        return Ok(Some(column.name.bytes.copy_bytes()?))
     }
 
     @io
     pub fn next_row(self) -> Result[Option[MysqlRow], MysqlError] {
-        let conn = try self.slot.borrow()
+        let conn = self.slot.borrow()?
         defer self.slot.release()
-        let state = try conn.stream_state(self.generation)
+        let state = conn.stream_state(self.generation)?
         if state.done { return Ok(None) }
-        let wire = try conn.wire()
+        let wire = conn.wire()?
         let row = conn.stream_row(wire, state) catch error {
             conn.discard_stream()
             conn.on_error(error.kind)
@@ -158,7 +158,7 @@ impl MysqlStream {
         }
         defer self.slot.release()
         let state = conn.stream_state(self.generation) catch { return Ok(void) }
-        let wire = try conn.wire()
+        let wire = conn.wire()?
         let drained = conn.drain_stream(wire, state.done)
         conn.discard_stream()
         drained catch error {
@@ -183,11 +183,11 @@ impl MysqlConn {
     }
 
     fn stream_header(self, wire: MysqlWire, binary: bool) -> Result[MysqlStreamState, MysqlError] {
-        let header = try self.result_header(wire)
+        let header = self.result_header(wire)?
         return match header {
             MysqlResultHeader.Done(_) => Ok(MysqlStreamState { columns: None, done: true, binary: binary }),
             MysqlResultHeader.Columns(count) => {
-                let columns = try MysqlList[MysqlColumn].create(count)
+                let columns = MysqlList[MysqlColumn].create(count)?
                 self.definitions(wire, count, Some(columns)) catch error {
                     mysql_destroy_columns(columns)
                     return Err(error)
@@ -214,17 +214,17 @@ impl MysqlConn {
 
     fn stream_row(self, wire: MysqlWire, mut state: MysqlStreamState) -> Result[Option[MysqlRow], MysqlError] {
         let column_defs = state.columns ?? { return Err(mysql_protocol("missing MySQL stream columns")) }
-        let body = try self.reply(wire)
+        let body = self.reply(wire)?
         let slice = body.as_slice()
         if mysql_row_end(slice) {
-            self.status(try mysql_eof(slice))
+            self.status(mysql_eof(slice)?)
             let mut session = self.session.get()
             state.done = true
             session.stream = Some(state)
             self.session.set(session)
             return Ok(None)
         }
-        let cells = try MysqlList[Option[MysqlValue]].create(column_defs.len())
+        let cells = MysqlList[Option[MysqlValue]].create(column_defs.len())?
         mysql_decode_row(slice, column_defs, cells, state.binary) catch error {
             mysql_destroy_cells(cells)
             return Err(error)
@@ -233,11 +233,11 @@ impl MysqlConn {
     }
 
     fn drain_stream(self, wire: MysqlWire, done: bool) -> Result[void, MysqlError] {
-        if !done { try self.skip_rows(wire) }
+        if !done { self.skip_rows(wire)? }
         while (self.session.get().status & MYSQL_MORE_RESULTS) != 0 {
-            if let MysqlResultHeader.Columns(count) = try self.result_header(wire) {
-                try self.definitions(wire, count, None)
-                try self.skip_rows(wire)
+            if let MysqlResultHeader.Columns(count) = self.result_header(wire)? {
+                self.definitions(wire, count, None)?
+                self.skip_rows(wire)?
             }
         }
         return Ok(void)
@@ -245,10 +245,10 @@ impl MysqlConn {
 
     fn skip_rows(self, wire: MysqlWire) -> Result[void, MysqlError] {
         while true {
-            let body = try self.reply(wire)
+            let body = self.reply(wire)?
             let slice = body.as_slice()
             if mysql_row_end(slice) {
-                self.status(try mysql_eof(slice))
+                self.status(mysql_eof(slice)?)
                 return Ok(void)
             }
             if body.is_empty() { return Err(mysql_protocol("empty MySQL row packet")) }

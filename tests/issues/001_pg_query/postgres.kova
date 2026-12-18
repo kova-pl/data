@@ -37,21 +37,21 @@ fn build(q: PgQueryBuilder, statement: PgFragment) -> Result[PgBuiltQuery, PgErr
 
 fn migrate(client: PgClient, q: PgQueryBuilder, jobs: PgFragment) -> Result[Migrate, PgError] {
     let bigint = q.builtin_type(PgBuiltinType.BigInt)
-    let create = try sql(q, q.create_table(jobs, true, [
+    let create = sql(q, q.create_table(jobs, true, [
         PgColumnDef { name: "id", column_type: bigint, value: PgColumnValue.Identity(PgIdentity.ByDefault), primary_key: true },
         PgColumnDef { name: "payload", column_type: q.builtin_type(PgBuiltinType.Jsonb), not_null: true },
         PgColumnDef { name: "state", column_type: q.builtin_type(PgBuiltinType.Text), value: PgColumnValue.Default(q.literal_text(DEFAULT_STATE)) },
         PgColumnDef { name: "attempts", column_type: bigint, value: PgColumnValue.Default(q.literal_int(0)), not_null: true },
         PgColumnDef { name: "next_attempt", column_type: bigint,
             value: PgColumnValue.GeneratedStored(q.binary(q.name("attempts"), PgOp.Add, q.literal_int(1))) },
-    ]))
-    let drop_table = try sql(q, q.drop_objects(PgDropKind.Table, [jobs], true, PgDropBehavior.Cascade))
+    ]))?
+    let drop_table = sql(q, q.drop_objects(PgDropKind.Table, [jobs], true, PgDropBehavior.Cascade))?
     let index_name = "jobs_claim_cover"
-    let create_index = try sql(q, q.create_index(PgCreateIndex {
+    let create_index = sql(q, q.create_index(PgCreateIndex {
         name: index_name, table: jobs, keys: q.name("id"), unique: true, concurrently: true, if_not_exists: true,
         include: Some(q.name("attempts")), predicate: Some(q.binary(q.name("attempts"), PgOp.Ge, q.literal_int(0))),
-    }))
-    let drop_index = try sql(q, q.drop_objects(PgDropKind.Index, [q.name(index_name)], true, PgDropBehavior.Default))
+    }))?
+    let drop_index = sql(q, q.drop_objects(PgDropKind.Index, [q.name(index_name)], true, PgDropBehavior.Default))?
     let catalog = Vec[Migration].new()
     catalog.push(Migration.create(1, "create queue", create, drop_table))
     catalog.push(Migration {
@@ -62,24 +62,24 @@ fn migrate(client: PgClient, q: PgQueryBuilder, jobs: PgFragment) -> Result[Migr
     defer report.destroy()
     assert_eq(report.applied.len(), 2)
 
-    let alter = try sql(q, q.alter_table(jobs, false, [
+    let alter = sql(q, q.alter_table(jobs, false, [
         PgAlterAction.AddColumn(PgColumnDef {
             name: "active", column_type: q.builtin_type(PgBuiltinType.Boolean), value: PgColumnValue.Default(q.literal_bool(true)),
         }, false),
-    ]))
-    let _altered = try client.exec(alter)
-    let gin = try sql(q, q.create_index(PgCreateIndex {
+    ]))?
+    let _altered = client.exec(alter)?
+    let gin = sql(q, q.create_index(PgCreateIndex {
         name: "jobs_payload", table: jobs, keys: q.index_opclass(q.name("payload"), ["jsonb_path_ops"]),
         method: PgIndexMethod.Gin, predicate: Some(q.name("active")),
-    }))
-    let _created = try client.exec(gin)
+    }))?
+    let _created = client.exec(gin)?
     return Ok(migrator)
 }
 
 fn writes(client: PgClient, q: PgQueryBuilder, jobs: PgFragment) -> Result[void, PgError] {
     let id = q.name("id")
     let payload = q.param(PgParam.Json("{\"ready\":true}"))
-    let upsert = try build(q, q.insert(PgInsert {
+    let upsert = build(q, q.insert(PgInsert {
         target: q.alias(jobs, "j"),
         columns: Some(q.identifiers(["id", "payload"])),
         source: q.values([q.row([q.param(PgParam.Int(1)), payload])]),
@@ -92,9 +92,9 @@ fn writes(client: PgClient, q: PgQueryBuilder, jobs: PgFragment) -> Result[void,
             Some(q.binary(q.qualified(["j", "attempts"]), PgOp.Lt, q.param(PgParam.Int(5)))),
         )),
         returning: Some(q.identifiers(["id", "state", "next_attempt"])),
-    }))
+    }))?
     for i in 1..3 {
-        let rows = try client.query_typed(upsert.sql, upsert.params)
+        let rows = client.query_typed(upsert.sql, upsert.params)?
         defer rows.destroy()
         assert_eq(rows.row_count(), 1)
         assert(rows.get_i64(0, 0) == Some(1))
@@ -104,33 +104,33 @@ fn writes(client: PgClient, q: PgQueryBuilder, jobs: PgFragment) -> Result[void,
 
     let ids = q.cast(q.param(PgParam.Text("{2,3}")), q.array_type(q.builtin_type(PgBuiltinType.BigInt)))
     let data = q.cast(payload, q.builtin_type(PgBuiltinType.Jsonb))
-    let insert = try build(q, q.insert(PgInsert {
+    let insert = build(q, q.insert(PgInsert {
         target: jobs, columns: Some(q.identifiers(["id", "payload"])),
         source: q.select(PgSelect {
             projection: q.list([id, data]),
             source: Some(q.alias_columns(q.unnest([ids]), "batch", ["id"])),
         }),
-    }))
-    assert_eq(try client.exec_typed(insert.sql, insert.params), "INSERT 0 2")
+    }))?
+    assert_eq(client.exec_typed(insert.sql, insert.params)?, "INSERT 0 2")
     return Ok(void)
 }
 
 fn locking(client: PgClient, peer: PgClient, q: PgQueryBuilder, jobs: PgFragment) -> Result[void, PgError] {
     let id = q.qualified(["j", "id"])
     let source = q.alias(jobs, "j")
-    let lock_one = try build(q, q.select(PgSelect {
+    let lock_one = build(q, q.select(PgSelect {
         projection: id, source: Some(source),
         predicate: Some(q.binary(id, PgOp.Eq, q.param(PgParam.Int(1)))),
         lock: Some(q.for_update([], PgLockWait.NoWait)),
-    }))
-    try client.begin()
+    }))?
+    client.begin()?
     defer { client.rollback() catch {} }
-    let locked = try client.query_typed(lock_one.sql, lock_one.params)
+    let locked = client.query_typed(lock_one.sql, lock_one.params)?
     defer locked.destroy()
     assert(locked.get_i64(0, 0) == Some(1))
 
     let doc = q.name("payload")
-    let claim = try build(q, q.select(PgSelect {
+    let claim = build(q, q.select(PgSelect {
         projection: q.list([id, q.binary(doc, PgOp.JsonText, q.param(PgParam.Text("ready")))]), source: Some(source),
         predicate: Some(q.all_of([
             q.binary(doc, PgOp.HasKey, q.param(PgParam.Text("ready"))),
@@ -140,8 +140,8 @@ fn locking(client: PgClient, peer: PgClient, q: PgQueryBuilder, jobs: PgFragment
         order_by: Some(q.order_by(id, PgDirection.Asc, PgNulls.Default)),
         limit: Some(q.param(PgParam.Int(1))),
         lock: Some(q.for_update([q.name("j")], PgLockWait.SkipLocked)),
-    }))
-    let next = try peer.query_typed(claim.sql, claim.params)
+    }))?
+    let next = peer.query_typed(claim.sql, claim.params)?
     defer next.destroy()
     assert_eq(next.row_count(), 1)
     assert(next.get_i64(0, 0) == Some(2))
@@ -157,21 +157,21 @@ fn update_and_delete(client: PgClient, q: PgQueryBuilder, jobs: PgFragment) -> R
         projection: q.alias(q.cast(q.param(PgParam.Int(3)), bigint), "id"),
     })), "picked")
     let same_id = q.binary(id, PgOp.Eq, q.qualified(["picked", "id"]))
-    let update = try build(q, q.update(PgUpdate {
+    let update = build(q, q.update(PgUpdate {
         target: target, source: Some(source), predicate: Some(same_id),
         assignments: q.assign("attempts", q.param(PgParam.Int(4))),
         returning: Some(q.list([id, q.name("next_attempt")])),
-    }))
-    let updated = try client.query_typed(update.sql, update.params)
+    }))?
+    let updated = client.query_typed(update.sql, update.params)?
     defer updated.destroy()
     assert_eq(updated.row_count(), 1)
     assert(updated.get_i64(0, 0) == Some(3))
     assert(updated.get_i64(0, 1) == Some(5))
 
-    let delete = try build(q, q.delete(PgDelete {
+    let delete = build(q, q.delete(PgDelete {
         target: target, source: Some(source), predicate: Some(same_id), returning: Some(id),
-    }))
-    let deleted = try client.query_typed(delete.sql, delete.params)
+    }))?
+    let deleted = client.query_typed(delete.sql, delete.params)?
     defer deleted.destroy()
     assert_eq(deleted.row_count(), 1)
     assert(deleted.get_i64(0, 0) == Some(3))
@@ -196,19 +196,19 @@ fn composed_query(client: PgClient, q: PgQueryBuilder) -> Result[void, PgError] 
         projection: q.list([q.name("v"), q.over(q.call(["row_number"], []), q.window_spec([], [order]))]),
         source: Some(source), order_by: Some(order),
     })
-    let query = try build(q, q.with_ctes(true, [q.cte("seq", ["n"], q.union_all(seed, step))], selected))
-    let prepared = try client.prepare("queue_fixture", query.sql)
+    let query = build(q, q.with_ctes(true, [q.cte("seq", ["n"], q.union_all(seed, step))], selected))?
+    let prepared = client.prepare("queue_fixture", query.sql)?
     defer { prepared.close() catch {} }
-    let rows = try prepared.query_typed(query.params)
+    let rows = prepared.query_typed(query.params)?
     defer rows.destroy()
     assert_eq(rows.row_count(), 3)
     assert(rows.get_i64(2, 0) == Some(6))
     assert(rows.get_i64(2, 1) == Some(3))
 
-    let batch = try PgBatch.create()
+    let batch = PgBatch.create()?
     defer batch.destroy()
-    try batch.queue_typed(query.sql, query.params)
-    let results = try client.send_batch(batch)
+    batch.queue_typed(query.sql, query.params)?
+    let results = client.send_batch(batch)?
     defer results.destroy()
     match results.get(0) {
         Some(PgBatchItem.Rows(rows)) => assert(rows.get_i64(1, 0) == Some(4)),
@@ -231,8 +231,8 @@ fn nested_joins(client: PgClient, q: PgQueryBuilder) -> Result[void, PgError] {
         projection: q.list([a_id, b_id, c_id]), source: Some(source),
         order_by: Some(q.order_by(a_id, PgDirection.Asc, PgNulls.Default)),
     })
-    let query = try build(q, q.with_ctes(false, [a, b, c], selected))
-    let rows = try client.query_typed(query.sql, query.params)
+    let query = build(q, q.with_ctes(false, [a, b, c], selected))?
+    let rows = client.query_typed(query.sql, query.params)?
     defer rows.destroy()
     // The unmatched row from c is paired with both rows from a.
     assert_eq(rows.row_count(), 2)
@@ -247,23 +247,23 @@ fn nested_joins(client: PgClient, q: PgQueryBuilder) -> Result[void, PgError] {
 
 fn run(arena: ArenaMgr, port: i64) -> Result[void, PgError] {
     let config = PgConfig.create("keel_query_fixture", "postgres", "")
-    let client = try PgClient.connect("127.0.0.1", port, config)
+    let client = PgClient.connect("127.0.0.1", port, config)?
     defer { client.close() catch {} }
-    let peer = try PgClient.connect("127.0.0.1", port, config)
+    let peer = PgClient.connect("127.0.0.1", port, config)?
     defer { peer.close() catch {} }
-    let _settings = try client.exec("SET standard_conforming_strings = off")
+    let _settings = client.exec("SET standard_conforming_strings = off")?
     let q = PgQueryBuilder.create(arena) catch { return Err(fixture_error("could not create query builder")) }
     let jobs = q.name("jobs\"; -- $9")
-    let migrator = try migrate(client, q, jobs)
-    try writes(client, q, jobs)
-    try locking(client, peer, q, jobs)
-    try update_and_delete(client, q, jobs)
-    try composed_query(client, q)
-    try nested_joins(client, q)
+    let migrator = migrate(client, q, jobs)?
+    writes(client, q, jobs)?
+    locking(client, peer, q, jobs)?
+    update_and_delete(client, q, jobs)?
+    composed_query(client, q)?
+    nested_joins(client, q)?
     let report = migrator.down_to(0) catch error { return Err(migration_error(error)) }
     defer report.destroy()
     assert_eq(report.rolled_back.len(), 2)
-    let check = try build(q, q.select(PgSelect { projection: q.star(), source: Some(jobs) }))
+    let check = build(q, q.select(PgSelect { projection: q.star(), source: Some(jobs) }))?
     match client.query_typed(check.sql, check.params) {
         Err(error) => assert_eq(error.sqlstate, "42P01"),
         Ok(rows) => { rows.destroy(); assert_msg(false, "generated down migration left the table in place") },

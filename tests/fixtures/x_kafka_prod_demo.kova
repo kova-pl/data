@@ -71,13 +71,13 @@ fn field(mut out: Bytes, value: []u8) -> void {
 
 fn recv_exact(stream: TcpStream, count: i64) -> Result[Bytes, NetErr] {
     let mut result = owned("")
-    try recv_into(stream, mut result, count)
+    recv_into(stream, mut result, count)?
     return Ok(result)
 }
 
 fn recv_into(stream: TcpStream, mut result: Bytes, count: i64) -> Result[void, NetErr] {
     while result.len() < count {
-        let chunk = try stream.recv_bytes(ByteSize.b(builtin.lossy_to[u64](count - result.len())))
+        let chunk = stream.recv_bytes(ByteSize.b(builtin.lossy_to[u64](count - result.len())))?
         if chunk.is_empty() { return Err(NetErr.IoFailed) }
         result.append_bytes(chunk.as_slice()) catch { return Err(NetErr.OutOfMemory) }
     }
@@ -158,7 +158,7 @@ fn mock_send(stream: TcpStream, correlation: i64, body: []u8, flexible: bool) ->
     let mut sent = 0
     while sent < out.len() {
         let mut part = out.slice_copy(sent, out.len()) catch { return Err(NetErr.OutOfMemory) }
-        let n = try stream.send_bytes(mut part)
+        let n = stream.send_bytes(mut part)?
         if n <= 0 { return Err(NetErr.IoFailed) }
         sent += n
     }
@@ -166,7 +166,7 @@ fn mock_send(stream: TcpStream, correlation: i64, body: []u8, flexible: bool) ->
 }
 
 fn mock_request(stream: TcpStream) -> Result[Bytes, NetErr] {
-    let prefix = try recv_exact(stream, 4)
+    let prefix = recv_exact(stream, 4)?
     let size = word(prefix.as_slice(), 0, 4)
     require(size >= 10 && size < 1048576, "valid Kafka request frame")
     return recv_exact(stream, size)
@@ -763,10 +763,10 @@ fn mock_produce_window(mock: KafkaProdMock, stream: TcpStream, broker: i64, mut 
         require(earlier >= 0, "two Produce requests used the same socket before either reply")
         try_wait_for_third(mock, stream)
         mock_window_ack(mut out, 1, 0, 0)
-        try mock_send(stream, correlation, out.as_slice(), false)
+        mock_send(stream, correlation, out.as_slice(), false)?
         out.clear()
         mock_window_ack(mut out, 0, 0, 0)
-        try mock_send(stream, earlier, out.as_slice(), false)
+        mock_send(stream, earlier, out.as_slice(), false)?
         return Ok(-1)
     }
     if counter == 4 {
@@ -780,7 +780,7 @@ fn mock_produce_window(mock: KafkaProdMock, stream: TcpStream, broker: i64, mut 
     } else {
         mock_window_ack(mut out, 2, if counter == 3 { 0 } else { 1 }, if counter == 5 { 45 } else { 0 })
     }
-    try mock_send(stream, correlation, out.as_slice(), false)
+    mock_send(stream, correlation, out.as_slice(), false)?
     return Ok(-1)
 }
 
@@ -816,7 +816,7 @@ fn mock_connection(mock: KafkaProdMock, mut stream: TcpStream, broker: i64) -> R
     let mut held_value = 0
     let mut held_produce = -1
     while true {
-        let mut request = try mock_request(stream)
+        let mut request = mock_request(stream)?
         let key = word(request.as_slice(), 0, 2)
         let version = word(request.as_slice(), 2, 2)
         let correlation = word(request.as_slice(), 4, 4)
@@ -865,7 +865,7 @@ fn mock_connection(mock: KafkaProdMock, mut stream: TcpStream, broker: i64) -> R
                 if !state.producer_window {
                     if !mock_produce(mock, broker, mut out, request.as_slice(), start, version) { return Ok(void) }
                 } else if state.window_requests < 5 {
-                    held_produce = try mock_produce_window(mock, stream, broker, mut request, start, correlation, held_produce, mut out)
+                    held_produce = mock_produce_window(mock, stream, broker, mut request, start, correlation, held_produce, mut out)?
                     continue
                 } else if state.window_requests == 7 {
                     let _appended = mock.state.update(|prev| { let mut s = prev; s.window_requests += 1; s })
@@ -885,10 +885,10 @@ fn mock_connection(mock: KafkaProdMock, mut stream: TcpStream, broker: i64) -> R
                     continue
                 }
                 number(mut out, value, 4)
-                try mock_send(stream, correlation, out.as_slice(), false)
+                mock_send(stream, correlation, out.as_slice(), false)?
                 out.clear()
                 number(mut out, held_value, 4)
-                try mock_send(stream, held_id, out.as_slice(), false)
+                mock_send(stream, held_id, out.as_slice(), false)?
                 held_id = -1
                 continue
             },
@@ -906,7 +906,7 @@ fn mock_connection(mock: KafkaProdMock, mut stream: TcpStream, broker: i64) -> R
             63 => { number(mut out, broker, 4) },
             _ => { require(false, "unexpected Kafka production mock API") },
         }
-        try mock_send(stream, correlation, out.as_slice(), compact && key != 18)
+        mock_send(stream, correlation, out.as_slice(), compact && key != 18)?
     }
     return Ok(void)
 }
@@ -944,10 +944,10 @@ fn exercise_pool(mock: KafkaProdMock) -> Result[void, KafkaError] {
     config.max_in_flight_requests_per_connection = 2
     config.metadata_max_age_ms = 50
     let before = mock.state.get().metadata_requests
-    let pool = try KafkaBrokerPool.connect("127.0.0.1", builtin.to[i64](mock.first.port), mut config)
+    let pool = KafkaBrokerPool.connect("127.0.0.1", builtin.to[i64](mock.first.port), mut config)?
     defer pool.close()
-    require(try pool.leader_id("events", 0) == 2, "Metadata points to broker 2")
-    try exercise_reader_lifetime(pool, mock)
+    require(pool.leader_id("events", 0)? == 2, "Metadata points to broker 2")
+    exercise_reader_lifetime(pool, mock)?
     let callers = TaskMgr.isolated(2, 2)
     callers.spawn(move || { check_echo(pool, 7) }) catch { require(false, "first concurrent request") }
     callers.spawn(move || { check_echo(pool, 42) }) catch { require(false, "second concurrent request") }
@@ -959,11 +959,11 @@ fn exercise_pool(mock: KafkaProdMock) -> Result[void, KafkaError] {
         Ok(_) => { require(false, "disconnected request should fail") },
         Err(error) => { require(error.kind != KafkaErrorKind.Protocol, "disconnect classified as a transport failure") },
     }
-    let reply = try pool.request(2, 61, 0, false, mut body)
+    let reply = pool.request(2, 61, 0, false, mut body)?
     require(word(reply.as_slice(), 4, 4) == 99, "broker reconnected after the drop")
     wait_for_mock(mock.state, |state: KafkaProdMockState| state.metadata_requests >= before + 2, "metadata refreshed periodically")
-    try exercise_cached_routing(pool, mock)
-    try exercise_request_timeout(pool, mock.state)
+    exercise_cached_routing(pool, mock)?
+    exercise_request_timeout(pool, mock.state)?
     return Ok(void)
 }
 
@@ -981,7 +981,7 @@ fn exercise_reader_lifetime(pool: KafkaBrokerPool, mock: KafkaProdMock) -> Resul
     scope.destroy()
     test_pause(350)
     let mut body = owned("")
-    let reply = try pool.request(2, 63, 0, false, mut body)
+    let reply = pool.request(2, 63, 0, false, mut body)?
     require(word(reply.as_slice(), 4, 4) == 2 && mock.state.get().broker_two_connections == opened,
             "pool reused the connection after the opening caller scope ended")
     return Ok(void)
@@ -990,7 +990,7 @@ fn exercise_reader_lifetime(pool: KafkaBrokerPool, mock: KafkaProdMock) -> Resul
 fn exercise_peer_retirement(mock: KafkaProdMock) -> Result[void, KafkaError] {
     wait_for_mock(mock.state, |s: KafkaProdMockState| s.broker_two_closed == s.broker_two_connections, "previous pool disconnected")
     let mut config = KafkaPoolConfig.create()
-    let pool = try KafkaBrokerPool.connect("127.0.0.1", builtin.to[i64](mock.first.port), mut config)
+    let pool = KafkaBrokerPool.connect("127.0.0.1", builtin.to[i64](mock.first.port), mut config)?
     defer pool.close()
     let callers = TaskMgr.isolated(1, 1)
     defer callers.destroy()
@@ -1003,9 +1003,9 @@ fn exercise_peer_retirement(mock: KafkaProdMock) -> Result[void, KafkaError] {
     }) catch { require(false, "start Fetch before broker address change") }
     wait_for_mock(mock.state, |s: KafkaProdMockState| s.fetching_one > 0, "Fetch reached the old broker address")
     let _moved = mock.state.update(|prev| { let mut s = prev; s.broker_two_moved = true; s })
-    try pool.refresh_metadata()
+    pool.refresh_metadata()?
     let mut body = owned("")
-    let reply = try pool.request(2, 63, 0, false, mut body)
+    let reply = pool.request(2, 63, 0, false, mut body)?
     require(word(reply.as_slice(), 4, 4) == 1, "new requests use the refreshed broker address")
     let state = mock.state.get()
     require(state.broker_two_closed < state.broker_two_connections, "old socket stayed open for the in-flight request")
@@ -1026,9 +1026,9 @@ fn exercise_cached_routing(pool: KafkaBrokerPool, mock: KafkaProdMock) -> Result
     wait_for_mock(mock.state, |s: KafkaProdMockState| s.refresh_waiting, "periodic refresh reached the stalled broker")
     defer mock.release_refresh.complete()
     let deadline = monotonic_now_ns() + 150000000
-    let leader = try pool.leader_id("events", 0)
+    let leader = pool.leader_id("events", 0)?
     let mut body = owned("")
-    let reply = try pool.request(leader, 61, 0, false, mut body)
+    let reply = pool.request(leader, 61, 0, false, mut body)?
     require(word(reply.as_slice(), 4, 4) == 99 && monotonic_now_ns() < deadline, "healthy broker request completed during metadata refresh")
     return Ok(void)
 }
@@ -1042,7 +1042,7 @@ fn exercise_request_timeout(pool: KafkaBrokerPool,
     callers.destroy()
     require(state.get().stalls == 2, "both stalled requests reached the same connection")
     let mut body = owned("")
-    let reply = try pool.request(2, 61, 0, false, mut body)
+    let reply = pool.request(2, 61, 0, false, mut body)?
     require(word(reply.as_slice(), 4, 4) == 99, "timed-out generation was retired")
     return Ok(void)
 }
@@ -1088,7 +1088,7 @@ fn stall_bootstrap(listener: TcpListener) -> void {
 }
 
 fn expect_delivery(future: ProduceFuture, offset: i64) -> Result[void, KafkaError] {
-    let result = try future.await()
+    let result = future.await()?
     defer result.destroy()
     require(result.topic == "events" && result.partition == 0 && result.offset == offset, "per-record Produce offset")
     return Ok(void)
@@ -1104,23 +1104,23 @@ fn make_record(topic: String, partition: i32, payload: String) -> KafkaProduceRe
 fn exercise_producer(mock: KafkaProdMock) -> Result[void, KafkaError] {
     let mut cfg = KafkaPoolConfig.create()
     cfg.client.request_timeout_ms = 1000
-    let pool = try KafkaBrokerPool.connect("127.0.0.1", builtin.to[i64](mock.first.port), mut cfg)
+    let pool = KafkaBrokerPool.connect("127.0.0.1", builtin.to[i64](mock.first.port), mut cfg)?
     defer pool.close()
     let mut config = AsyncProducerConfig.create()
     config.linger_ms = 150
     config.batch_size_bytes = 87
     config.buffer_memory_bytes = 700
     config.max_in_flight = 2
-    let producer = try AsyncProducer.start(pool, config)
+    let producer = AsyncProducer.start(pool, config)?
     let result = produce_records(producer, mock)
     producer.close() catch error { require(false, error.message) }
     return result
 }
 
 fn produce_records(producer: AsyncProducer, mock: KafkaProdMock) -> Result[void, KafkaError] {
-    try check_produce_frame_limit(producer)
+    check_produce_frame_limit(producer)?
     let mut record = make_record("events", 0, "foobar")
-    let first = try producer.send(mut record)
+    let first = producer.send(mut record)?
     defer first.destroy()
     let mut large = Bytes.try_with_capacity(512) catch { return Err(KafkaError { kind: KafkaErrorKind.OutOfMemory, code: 0, message: "test allocation" }) }
     large.set_len(512)
@@ -1136,21 +1136,21 @@ fn produce_records(producer: AsyncProducer, mock: KafkaProdMock) -> Result[void,
         Ok(future) => { future.destroy(); require(false, "pending record fills the buffer") },
         Err(error) => { require(error.kind == KafkaErrorKind.Busy, "buffer full returns Busy") },
     }
-    let second = try producer.send(mut record)
+    let second = producer.send(mut record)?
     defer second.destroy()
-    try expect_delivery(first, 100)
-    try expect_delivery(second, 101)
+    expect_delivery(first, 100)?
+    expect_delivery(second, 101)?
     require(mock.state.get().reroutes == 1 && mock.state.get().batches == 1, "size-triggered micro-batch rerouted once")
     let start = monotonic_now_ns()
-    let lingered = try producer.send(mut record)
+    let lingered = producer.send(mut record)?
     defer lingered.destroy()
-    try expect_delivery(lingered, -1)
+    expect_delivery(lingered, -1)?
     require(monotonic_now_ns() - start >= 100000000, "linger elapsed before the next batch")
-    let flushed = try producer.send(mut record)
+    let flushed = producer.send(mut record)?
     defer flushed.destroy()
-    try producer.flush()
-    try expect_delivery(flushed, 103)
-    let abandoned = try producer.send(mut record)
+    producer.flush()?
+    expect_delivery(flushed, 103)?
+    let abandoned = producer.send(mut record)?
     abandoned.destroy()
     return Ok(void)
 }
@@ -1172,13 +1172,13 @@ fn check_produce_frame_limit(producer: AsyncProducer) -> Result[void, KafkaError
 fn exercise_transactions(mock: KafkaProdMock) -> Result[void, KafkaError] {
     let mut cfg = KafkaPoolConfig.create()
     cfg.client.request_timeout_ms = 1000
-    let pool = try KafkaBrokerPool.connect("127.0.0.1", builtin.to[i64](mock.first.port), mut cfg)
+    let pool = KafkaBrokerPool.connect("127.0.0.1", builtin.to[i64](mock.first.port), mut cfg)?
     defer pool.close()
     let mut config = AsyncProducerConfig.create()
     config.transactional_id = "txn-id"
     config.transaction_timeout_ms = 4500
     config.linger_ms = 1000
-    let producer = try AsyncProducer.start(pool, config)
+    let producer = AsyncProducer.start(pool, config)?
     let result = transaction_records(producer)
     producer.close() catch error { require(false, error.message) }
     return result
@@ -1192,15 +1192,15 @@ fn transaction_records(producer: AsyncProducer) -> Result[void, KafkaError] {
         Ok(future) => { future.destroy(); require(false, "transactional send outside transaction") },
         Err(error) => { require(error.kind == KafkaErrorKind.Protocol, "transaction must be opened") },
     }
-    try producer.begin_transaction()
-    let first = try producer.send(mut record)
+    producer.begin_transaction()?
+    let first = producer.send(mut record)?
     defer first.destroy()
-    try producer.flush()
-    try expect_delivery(first, 200)
-    let second = try producer.send(mut record)
+    producer.flush()?
+    expect_delivery(first, 200)?
+    let second = producer.send(mut record)?
     defer second.destroy()
     let group = KafkaTxnGroupMetadata { group_id: "consumer", generation_id: 8, member_id: "member", instance_id: None }
-    try producer.send_offsets_to_transaction(group, mut offsets)
+    producer.send_offsets_to_transaction(group, mut offsets)?
     match producer.commit_transaction() {
         Ok(_) => { require(false, "truncated EndTxn response must fail") },
         Err(error) => { require(error.kind == KafkaErrorKind.AmbiguousDelivery, "malformed commit reply leaves outcome unresolved") },
@@ -1209,17 +1209,17 @@ fn transaction_records(producer: AsyncProducer) -> Result[void, KafkaError] {
         Ok(_) => { require(false, "unresolved commit cannot be reversed") },
         Err(error) => { require(error.kind == KafkaErrorKind.AmbiguousDelivery, "opposite EndTxn decision remains blocked") },
     }
-    try producer.commit_transaction()
-    try expect_delivery(second, 201)
-    try producer.begin_transaction()
-    let third = try producer.send(mut record)
+    producer.commit_transaction()?
+    expect_delivery(second, 201)?
+    producer.begin_transaction()?
+    let third = producer.send(mut record)?
     defer third.destroy()
-    try producer.flush()
-    try expect_delivery(third, 202)
+    producer.flush()?
+    expect_delivery(third, 202)?
     let mut bad_record = make_record("missing", 0, "transaction value")
-    let bad = try producer.send(mut bad_record)
+    let bad = producer.send(mut bad_record)?
     defer bad.destroy()
-    try producer.flush()
+    producer.flush()?
     match bad.await() {
         Ok(result) => { result.destroy(); require(false, "unroutable batch must fail") },
         Err(error) => { require(error.code == 3, "rejected batch reports its routing error") },
@@ -1228,19 +1228,19 @@ fn transaction_records(producer: AsyncProducer) -> Result[void, KafkaError] {
         Ok(_) => { require(false, "transaction cannot commit after a batch was rejected") },
         Err(error) => { require(error.code == 3, "commit reports the rejected batch error") },
     }
-    try producer.abort_transaction()
+    producer.abort_transaction()?
     return Ok(void)
 }
 
 fn exercise_isolation(mock: KafkaProdMock) -> Result[void, KafkaError] {
     let mut cfg = KafkaPoolConfig.create()
     cfg.client.request_timeout_ms = 200
-    let pool = try KafkaBrokerPool.connect("127.0.0.1", builtin.to[i64](mock.first.port), mut cfg)
+    let pool = KafkaBrokerPool.connect("127.0.0.1", builtin.to[i64](mock.first.port), mut cfg)?
     defer pool.close()
-    let committed = try pool.fetch("events", 0, 0, 8192, 350, KafkaIsolationLevel.ReadCommitted)
+    let committed = pool.fetch("events", 0, 0, 8192, 350, KafkaIsolationLevel.ReadCommitted)?
     require(committed.records.len() == 1 && committed.records.as_slice()[0].offset == 2 &&
             committed.next_offset == 3, "read-committed skips aborted data, control batches, and unstable offsets")
-    let uncommitted = try pool.fetch("events", 0, 0, 8192, 0, KafkaIsolationLevel.ReadUncommitted)
+    let uncommitted = pool.fetch("events", 0, 0, 8192, 0, KafkaIsolationLevel.ReadUncommitted)?
     require(uncommitted.records.len() == 3 && uncommitted.records.as_slice()[0].offset == 0 &&
             uncommitted.records.as_slice()[1].offset == 2 && uncommitted.next_offset == 4, "read-uncommitted delivers data and skips control records")
     return Ok(void)
@@ -1262,7 +1262,7 @@ fn exercise_consumer(mock: KafkaProdMock) -> Result[void, KafkaError] {
     let mut cfg = KafkaPoolConfig.create()
     cfg.client.request_timeout_ms = 200
     cfg.max_in_flight_requests_per_connection = 1
-    let pool = try KafkaBrokerPool.connect("127.0.0.1", builtin.to[i64](mock.first.port), mut cfg)
+    let pool = KafkaBrokerPool.connect("127.0.0.1", builtin.to[i64](mock.first.port), mut cfg)?
     defer pool.close()
     let mut topics = Vec[String].new()
     topics.push("events")
@@ -1293,7 +1293,7 @@ fn exercise_consumer(mock: KafkaProdMock) -> Result[void, KafkaError] {
                 "cooperative revocation and membership loss callbacks")
         let _revoked = state.update(|prev| { let mut s = prev; s.revoked += count; s })
     })
-    let consumer = try AsyncConsumer.start(pool, "prefetch", mut topics, config)
+    let consumer = AsyncConsumer.start(pool, "prefetch", mut topics, config)?
     wait_for_mock(state, |s: KafkaProdMockState| s.offset_fetch_waiting, "JoinGroup completed beyond the default request timeout")
     wait_for_mock(state, |s: KafkaProdMockState| s.heartbeats >= 4, "heartbeats continued with the OffsetFetch occupying the request window")
     require(state.get().assigned == 0 && state.get().fetching_zero == before && state.get().fetching_one == 0,
@@ -1320,15 +1320,15 @@ fn consume_and_rejoin(consumer: AsyncConsumer, mock: KafkaProdMock, before: i64)
     let _rebalance = mock.state.update(|prev| { let mut s = prev; s.allow_rebalance = true; s })
     wait_for_mock(mock.state, |s: KafkaProdMockState| s.joins == 3, "immediate cooperative rejoin after partial revoke")
     require(mock.state.get().revoked == 1 && mock.state.get().assigned == 2, "callbacks reported assignment deltas")
-    let first = try fetch_poll(consumer)
+    let first = fetch_poll(consumer)?
     require(first.records.len() == 1 && first.records.as_slice()[0].partition == 0 &&
             first.records.as_slice()[0].offset == 2 && first.next_offset == 3, "revocation preserved the buffered committed batch")
-    let second = try fetch_poll(consumer)
+    let second = fetch_poll(consumer)?
     require(second.records.len() == 1 && second.records.as_slice()[0].partition == 0 &&
             second.records.as_slice()[0].offset == 3, "retained partition prefetched while JoinGroup was paused")
     mock.complete_rejoin.complete()
     wait_for_mock(mock.state, |s: KafkaProdMockState| s.syncs == 3, "completed cooperative rejoin")
-    let group = try consumer.group_metadata()
+    let group = consumer.group_metadata()?
     defer group.destroy()
     require(group.value.generation_id == 3 && group.value.member_id == "member", "current transaction group metadata")
     match consumer.commit("events", 1, 1) {
@@ -1336,12 +1336,12 @@ fn consume_and_rejoin(consumer: AsyncConsumer, mock: KafkaProdMock, before: i64)
         Err(error) => { require(error.kind == KafkaErrorKind.RebalanceRequired, "late commit rejected locally") },
     }
     require(mock.state.get().group_commits == 0, "late commit did not send OffsetCommit")
-    try consumer.commit("events", 0, second.next_offset)
+    consumer.commit("events", 0, second.next_offset)?
     require(mock.state.get().group_commits == 1, "retained partition can still commit")
     let metadata_requests = mock.state.get().metadata_requests
     let _moved = mock.state.update(|prev| { let mut s = prev; s.move_group_coordinator = true; s })
     wait_for_mock(mock.state, |s: KafkaProdMockState| s.syncs == 4, "consumer rejoined the re-addressed coordinator")
-    let recovered = try consumer.group_metadata()
+    let recovered = consumer.group_metadata()?
     defer recovered.destroy()
     require(recovered.value.generation_id == 4 && mock.state.get().metadata_requests > metadata_requests,
             "coordinator recovery refreshed metadata before the periodic refresh")
@@ -1351,7 +1351,7 @@ fn consume_and_rejoin(consumer: AsyncConsumer, mock: KafkaProdMock, before: i64)
     wait_for_mock(mock.state, |s: KafkaProdMockState| s.joins == 5, "UNKNOWN_MEMBER_ID triggered a new JoinGroup")
     let fetches = mock.state.get().fetching_zero
     require(mock.state.get().revoked == 2 && mock.state.get().syncs == 4, "membership loss revoked before rejoin")
-    if let Some(_) = try consumer.poll() {
+    if let Some(_) = consumer.poll()? {
         require(false, "poll delivered queued records from lost membership")
     }
     test_pause(25)
@@ -1362,7 +1362,7 @@ fn consume_and_rejoin(consumer: AsyncConsumer, mock: KafkaProdMock, before: i64)
 fn fetch_poll(consumer: AsyncConsumer) -> Result[KafkaFetchResult, KafkaError] {
     let deadline = monotonic_now_ns() + 1000000000
     while monotonic_now_ns() < deadline {
-        if let Some(move result) = try consumer.poll() { return Ok(move result) }
+        if let Some(move result) = consumer.poll()? { return Ok(move result) }
         test_pause(1)
     }
     return Err(KafkaError { kind: KafkaErrorKind.Timeout, code: 0, message: "expected prefetched Kafka records" })
@@ -1380,13 +1380,13 @@ fn exercise_unsupported_stable_offset(mock: KafkaProdMock) -> Result[void, Kafka
     })
     let mut cfg = KafkaPoolConfig.create()
     cfg.client.request_timeout_ms = 500
-    let pool = try KafkaBrokerPool.connect("127.0.0.1", builtin.to[i64](mock.first.port), mut cfg)
+    let pool = KafkaBrokerPool.connect("127.0.0.1", builtin.to[i64](mock.first.port), mut cfg)?
     defer pool.close()
     let mut topics = Vec[String].new()
     topics.push("events")
     let mut config = AsyncConsumerConfig.create()
     config.isolation_level = KafkaIsolationLevel.ReadCommitted
-    let consumer = try AsyncConsumer.start(pool, "prefetch", mut topics, config)
+    let consumer = AsyncConsumer.start(pool, "prefetch", mut topics, config)?
     defer { consumer.close() catch error { require(false, error.message) } }
     let deadline = monotonic_now_ns() + 2000000000
     while monotonic_now_ns() < deadline {
@@ -1410,13 +1410,13 @@ fn exercise_unsupported_stable_offset(mock: KafkaProdMock) -> Result[void, Kafka
 fn exercise_admin(mock: KafkaProdMock) -> Result[void, KafkaError] {
     let mut cfg = KafkaPoolConfig.create()
     cfg.client.request_timeout_ms = 1000
-    let pool = try KafkaBrokerPool.connect("127.0.0.1", builtin.to[i64](mock.first.port), mut cfg)
+    let pool = KafkaBrokerPool.connect("127.0.0.1", builtin.to[i64](mock.first.port), mut cfg)?
     defer pool.close()
     let admin = KafkaAdmin.create(pool)
-    try admin_topics(admin)
-    try admin_config_changes(admin, mock)
-    try admin_groups(admin)
-    try admin_offsets(admin)
+    admin_topics(admin)?
+    admin_config_changes(admin, mock)?
+    admin_groups(admin)?
+    admin_offsets(admin)?
     let state = mock.state.get()
     require(state.creates == 2 && state.deletes == 1 && state.config_updates == 2 &&
             state.descriptions == 2 && state.offset_queries == 4 && state.partition_two_leader == 2,
@@ -1434,13 +1434,13 @@ fn admin_topics(admin: KafkaAdmin) -> Result[void, KafkaError] {
     let mut topics = Vec[KafkaNewTopic].new()
     topics.push(KafkaNewTopic { name: "fresh", partitions: 3, replication_factor: 2, configs: topic_configs() })
     topics.push(KafkaNewTopic { name: "moved", partitions: 3, replication_factor: 2, configs: topic_configs() })
-    let created = try admin.create_topics(mut topics, false)
+    let created = admin.create_topics(mut topics, false)?
     require(created.items.len() == 2 && created.items.as_slice()[0].error_code == 0 &&
             created.items.as_slice()[1].error_code == 0, "CreateTopics partial replay succeeded")
     let mut names = Vec[String].new()
     names.push("fresh")
     names.push("moved")
-    let deleted = try admin.delete_topics(mut names)
+    let deleted = admin.delete_topics(mut names)?
     require(deleted.items.len() == 2 && deleted.items.as_slice()[0].error_code == 0 &&
             deleted.items.as_slice()[1].error_code == 0, "DeleteTopics succeeded")
     return Ok(void)
@@ -1457,7 +1457,7 @@ fn admin_config_changes(admin: KafkaAdmin, mock: KafkaProdMock) -> Result[void, 
     let mut resources = Vec[KafkaAdminConfigResource].new()
     changes.push(KafkaConfigChange { name: "retention.ms", value: Some("8000"), operation: KafkaConfigOperation.Set })
     resources.push(KafkaAdminConfigResource { resource_type: 2, name: "fresh", changes: move changes })
-    let replaced = try admin.alter_configs(mut resources, false, true)
+    let replaced = admin.alter_configs(mut resources, false, true)?
     require(replaced.items.len() == 1 && replaced.items.as_slice()[0].error_code == 0, "AlterConfigs validated")
     resources.clear()
     resources.push(KafkaAdminConfigResource { resource_type: 4, name: "2", changes: make_delete_changes() })
@@ -1470,7 +1470,7 @@ fn admin_config_changes(admin: KafkaAdmin, mock: KafkaProdMock) -> Result[void, 
     resources.push(KafkaAdminConfigResource { resource_type: 4, name: "invalid-broker", changes: make_delete_changes() })
     expect_config_preflight_failure(admin, mut resources, mock, before)
     let _removed = resources.pop()
-    let modified = try admin.alter_configs(mut resources, true, false)
+    let modified = admin.alter_configs(mut resources, true, false)?
     require(modified.items.len() == 1 && modified.items.as_slice()[0].name == "2" &&
             modified.items.as_slice()[0].error_code == 0, "IncrementalAlterConfigs succeeded")
     return Ok(void)
@@ -1489,7 +1489,7 @@ fn admin_groups(admin: KafkaAdmin) -> Result[void, KafkaError] {
     let mut names = Vec[String].new()
     names.push("consumer")
     names.push("prefetch")
-    let mut described = try admin.describe_groups(mut names, true)
+    let mut described = admin.describe_groups(mut names, true)?
     require(described.items.len() == 2, "DescribeGroups result count")
     for index in 0..2 {
         let mut group = described.items.remove(0) ?? {
@@ -1514,7 +1514,7 @@ fn admin_offsets(admin: KafkaAdmin) -> Result[void, KafkaError] {
     for index in 0..3 {
         queries.push(KafkaListOffsetQuery { topic: "events", partition: builtin.lossy_to[i32](index), timestamp: 100 + index })
     }
-    let offsets = try admin.list_offsets(mut queries, KafkaIsolationLevel.ReadCommitted)
+    let offsets = admin.list_offsets(mut queries, KafkaIsolationLevel.ReadCommitted)?
     require(offsets.items.len() == 3, "ListOffsets result count")
     for index in 0..3 {
         let row = offsets.items.as_slice()[index]
@@ -1522,7 +1522,7 @@ fn admin_offsets(admin: KafkaAdmin) -> Result[void, KafkaError] {
         let offset = row.offset ?? { require(false, "ListOffsets result"); return Ok(void) }
         require(offset.offset == 1000 + index && offset.timestamp == 50 + index && offset.leader_epoch == 4, "ListOffsets offset fields")
     }
-    let single = try admin.list_offset("events", 1, 101, KafkaIsolationLevel.ReadCommitted)
+    let single = admin.list_offset("events", 1, 101, KafkaIsolationLevel.ReadCommitted)?
     require(single.offset == 1001, "single-partition ListOffsets")
     return Ok(void)
 }
@@ -1531,13 +1531,13 @@ fn exercise_producer_window(mock: KafkaProdMock) -> Result[void, KafkaError] {
     let _mode = mock.state.update(|prev| { let mut s = prev; s.producer_window = true; s })
     let mut cfg = KafkaPoolConfig.create()
     cfg.client.request_timeout_ms = 1000
-    let pool = try KafkaBrokerPool.connect("127.0.0.1", builtin.to[i64](mock.first.port), mut cfg)
+    let pool = KafkaBrokerPool.connect("127.0.0.1", builtin.to[i64](mock.first.port), mut cfg)?
     defer pool.close()
     let mut config = AsyncProducerConfig.create()
     config.linger_ms = 2000
     config.batch_size_bytes = 100
     config.max_in_flight = 2
-    let producer = try AsyncProducer.start(pool, config)
+    let producer = AsyncProducer.start(pool, config)?
     let result = fill_producer_window(producer, mock)
     match producer.close() {
         Ok(_) => { require(false, "failed sequence must be reported on close") },
@@ -1549,30 +1549,30 @@ fn exercise_producer_window(mock: KafkaProdMock) -> Result[void, KafkaError] {
 fn fill_producer_window(producer: AsyncProducer, mock: KafkaProdMock) -> Result[void, KafkaError] {
     let large_text = "this message exceeds the short batching threshold"
     let mut r0 = make_record("events", 0, large_text)
-    let first = try producer.send(mut r0)
+    let first = producer.send(mut r0)?
     defer first.destroy()
     wait_for_mock(mock.state, |s: KafkaProdMockState| s.window_requests == 1, "first Produce request in flight")
     let mut r1 = make_record("events", 1, large_text)
-    let second = try producer.send(mut r1)
+    let second = producer.send(mut r1)?
     defer second.destroy()
     wait_for_mock(mock.state, |s: KafkaProdMockState| s.window_requests == 2, "second Produce request in flight")
     let mut r2 = make_record("events", 2, large_text)
-    let third = try producer.send(mut r2)
+    let third = producer.send(mut r2)?
     defer third.destroy()
     mock.third_produce_queued.complete()
-    try expect_window_offset(first, 0, 300)
-    try expect_window_offset(second, 1, 310)
-    try expect_window_offset(third, 2, 320)
+    expect_window_offset(first, 0, 300)?
+    expect_window_offset(second, 1, 310)?
+    expect_window_offset(third, 2, 320)?
     let mut g0 = make_record("events", 0, "small")
-    let grouped_first = try producer.send(mut g0)
+    let grouped_first = producer.send(mut g0)?
     defer grouped_first.destroy()
     let mut g1 = make_record("events", 1, "small")
-    let grouped_second = try producer.send(mut g1)
+    let grouped_second = producer.send(mut g1)?
     defer grouped_second.destroy()
-    try producer.flush()
-    try expect_window_offset(grouped_first, 0, 301)
-    try expect_window_offset(grouped_second, 1, 311)
-    let rejected = try producer.send(mut r2)
+    producer.flush()?
+    expect_window_offset(grouped_first, 0, 301)?
+    expect_window_offset(grouped_second, 1, 311)?
+    let rejected = producer.send(mut r2)?
     defer rejected.destroy()
     match rejected.await() {
         Ok(result) => { result.destroy(); require(false, "out-of-order sequence was accepted") },
@@ -1587,7 +1587,7 @@ fn fill_producer_window(producer: AsyncProducer, mock: KafkaProdMock) -> Result[
 }
 
 fn expect_window_offset(future: ProduceFuture, partition: i32, offset: i64) -> Result[void, KafkaError] {
-    let result = try future.await()
+    let result = future.await()?
     defer result.destroy()
     require(result.partition == partition && result.offset == offset, "multiplexed Produce delivered the correct offset")
     return Ok(void)
@@ -1596,12 +1596,12 @@ fn expect_window_offset(future: ProduceFuture, partition: i32, offset: i64) -> R
 fn exercise_unconfirmed_produce(mock: KafkaProdMock, fail_allocation: bool) -> Result[void, KafkaError] {
     let mut cfg = KafkaPoolConfig.create()
     cfg.client.request_timeout_ms = 1000
-    let pool = try KafkaBrokerPool.connect("127.0.0.1", builtin.to[i64](mock.first.port), mut cfg)
+    let pool = KafkaBrokerPool.connect("127.0.0.1", builtin.to[i64](mock.first.port), mut cfg)?
     defer pool.close()
     let mut config = AsyncProducerConfig.create()
     config.retries = if fail_allocation { 0 } else { 1 }
     config.linger_ms = 0
-    let producer = try AsyncProducer.start(pool, config)
+    let producer = AsyncProducer.start(pool, config)?
     let mut empty_rec = KafkaProduceRecord { topic: "events", partition: 0, key: None, value: None, headers: Vec[KafkaHeader].new() }
     let future = producer.send(mut empty_rec) catch error { producer.close() catch {}; return Err(error) }
     defer future.destroy()

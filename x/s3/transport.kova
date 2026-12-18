@@ -75,22 +75,22 @@ struct S3HttpReader {
 impl S3HttpReader {
     fn ensure_chunk(mut self) -> Result[void, S3Error] {
         if self.offset < self.chunk.len() { return Ok(void) }
-        self.chunk = try self.socket.recv()
+        self.chunk = self.socket.recv()?
         self.offset = 0
         return Ok(void)
     }
 
     fn line(mut self) -> Result[String, S3Error] {
-        let mut out = try s3_buffer(0)
+        let mut out = s3_buffer(0)?
         while true {
-            try self.ensure_chunk()
+            self.ensure_chunk()?
             let start = self.offset
             let chunk_len = self.chunk.len()
             if start == chunk_len { return Err(S3Error.Protocol("truncated HTTP line")) }
             let newline = self.chunk.index_of_byte(10, start)
             let end = newline ?? chunk_len
             if end - start > 65536 - out.len() { return Err(S3Error.Protocol("HTTP line exceeds limit")) }
-            try s3_append_range(mut out, mut self.chunk, start, end)
+            s3_append_range(mut out, mut self.chunk, start, end)?
             self.offset = if newline == None { end } else { end + 1 }
             if newline != None {
                 if out.at(out.len() - 1) != Some(builtin.truncate[u8](13)) { return Err(S3Error.Protocol("expected HTTP CRLF")) }
@@ -105,7 +105,7 @@ impl S3HttpReader {
         if count > limit - out.len() { return Err(S3Error.Protocol("HTTP response exceeds configured limit")) }
         let mut remaining = count
         while remaining != 0 {
-            try self.ensure_chunk()
+            self.ensure_chunk()?
             let start = self.offset
             let available = self.chunk.len() - start
             if available == 0 {
@@ -114,7 +114,7 @@ impl S3HttpReader {
             }
             let take = if remaining < 0 || available <= remaining { available } else { remaining }
             if take > limit - out.len() { return Err(S3Error.Protocol("HTTP response exceeds configured limit")) }
-            try s3_append_range(mut out, mut self.chunk, start, start + take)
+            s3_append_range(mut out, mut self.chunk, start, start + take)?
             self.offset = start + take
             if remaining > 0 { remaining -= take }
         }
@@ -124,7 +124,7 @@ impl S3HttpReader {
     fn headers(mut self) -> Result[String, S3Error] {
         let mut headers = ""
         while true {
-            let line = try self.line()
+            let line = self.line()?
             if line == "" { return Ok(headers) }
             let colon = find_byte_offset(line, ":", 0) ?? { return Err(S3Error.Protocol("invalid HTTP field")) }
             if byte_len(line) + byte_len(headers) > 65534 || !s3_http_token(byte_slice(line, 0, colon)) {
@@ -141,32 +141,32 @@ impl S3HttpReader {
 
     fn chunked(mut self, mut out: Bytes, limit: i64) -> Result[void, S3Error] {
         while true {
-            let line = try self.line()
+            let line = self.line()?
             let chars = find_byte_offset(line, ";", 0) ?? byte_len(line)
-            let size = try s3_unsigned_number(byte_slice(line, 0, chars), 16)
+            let size = s3_unsigned_number(byte_slice(line, 0, chars), 16)?
             if size == 0 {
-                let _ = try self.headers()
+                let _ = self.headers()?
                 return Ok(void)
             }
-            try self.read_body(mut out, size, limit)
-            if (try self.line()) != "" { return Err(S3Error.Protocol("invalid HTTP chunk delimiter")) }
+            self.read_body(mut out, size, limit)?
+            if (self.line()?) != "" { return Err(S3Error.Protocol("invalid HTTP chunk delimiter")) }
         }
         return Err(S3Error.Protocol("truncated HTTP chunks"))
     }
 
     fn response(mut self, head_only: bool, limit: i64) -> Result[S3Response, S3Error] {
         while true {
-            let line = try self.line()
+            let line = self.line()?
             if !(starts_with(line, "HTTP/1.1 ") || starts_with(line, "HTTP/1.0 ")) ||
                 byte_len(line) < 12 || (byte_len(line) > 12 && byte_at(line, 12) != 32) {
                 return Err(S3Error.Protocol("invalid HTTP status line"))
             }
-            let status = try s3_unsigned_number(byte_slice(line, 9, 12), 10)
-            let headers = try self.headers()
+            let status = s3_unsigned_number(byte_slice(line, 9, 12), 10)?
+            let headers = self.headers()?
             if status < 100 || status > 599 || status == 101 { return Err(S3Error.Protocol("unsupported HTTP status")) }
             if status >= 200 {
-                let mut out = try s3_buffer(0)
-                try self.response_body(mut out, headers, status, head_only, limit)
+                let mut out = s3_buffer(0)?
+                self.response_body(mut out, headers, status, head_only, limit)?
                 return Ok(S3Response { status: status, headers: headers, body: move out })
             }
         }
@@ -183,7 +183,7 @@ impl S3HttpReader {
             return self.chunked(mut out, limit)
         }
         let length = match s3_header_value(headers, "content-length") {
-            Some(value) => { try s3_unsigned_number(trim_ascii(value), 10) },
+            Some(value) => { s3_unsigned_number(trim_ascii(value), 10)? },
             None => { -1 },
         }
         return self.read_body(mut out, length, limit)
@@ -238,15 +238,15 @@ impl S3Client {
     }
 
     fn exchange(self, method: String, target: S3RequestTarget, query: String, headers: String, mut body: Bytes) -> Result[S3Response, S3Error] {
-        let mut socket = try self.open_socket(target)
+        let mut socket = self.open_socket(target)?
         defer socket.close()
         let path = target.path + (if query == "" { "" } else { "?" + query })
         let length = body.len()
         let head = method + " " + path + " HTTP/1.1\r\n" + headers +
             "Content-Length: " + fmt_i64(length) + "\r\nConnection: close\r\n\r\n"
         let mut wire = Bytes.from_str(head) catch e { return Err(S3Error.Bytes(e)) }
-        try socket.send(mut wire)
-        if !body.is_empty() { try socket.send(mut body) }
+        socket.send(mut wire)?
+        if !body.is_empty() { socket.send(mut body)? }
         let mut reader = S3HttpReader { socket: socket, chunk: Bytes.new(), offset: 0 }
         return reader.response(method == "HEAD", self.config.max_response_bytes)
     }

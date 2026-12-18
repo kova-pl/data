@@ -38,7 +38,7 @@ fn pg_uint(mut out: Bytes, word: u32, width: i64) -> Result[void, PgError] {
     let mut i = width
     while i > 0 {
         i -= 1
-        try pg_put(mut out, builtin.truncate[u8](word >> builtin.truncate[u32](i * 8)))
+        pg_put(mut out, builtin.truncate[u8](word >> builtin.truncate[u32](i * 8)))?
     }
     return Ok(void)
 }
@@ -56,14 +56,14 @@ fn pg_append_slice(mut out: Bytes, bytes: []u8) -> Result[void, PgError] {
 }
 
 fn pg_cstring(mut out: Bytes, text: String) -> Result[void, PgError] {
-    try pg_append(mut out, text)
+    pg_append(mut out, text)?
     return pg_put(mut out, 0)
 }
 
 fn pg_start(mut out: Bytes, tag: u8) -> Result[i64, PgError] {
-    try pg_put(mut out, tag)
+    pg_put(mut out, tag)?
     let offset = out.len()
-    try pg_uint(mut out, 0, 4)
+    pg_uint(mut out, 0, 4)?
     return Ok(offset)
 }
 
@@ -116,8 +116,8 @@ fn pg_cstring_end(mut input: Bytes, start: i64) -> Result[i64, PgError] {
 }
 
 fn pg_read_cstring(mut input: Bytes, start: i64) -> Result[PgText, PgError] {
-    let end = try pg_cstring_end(mut input, start)
-    return Ok(PgText { text: try pg_text(mut input, start, end), next: end + 1 })
+    let end = pg_cstring_end(mut input, start)?
+    return Ok(PgText { text: pg_text(mut input, start, end)?, next: end + 1 })
 }
 
 extern "C" fn keel_tls_send_buffer(handle: i64, data: i64, deadline_ns: u64) -> i64
@@ -158,7 +158,7 @@ impl PgWire {
     }
 
     fn write_until(self, mut bytes: Bytes, deadline: i64) -> Result[void, PgError] {
-        let mut written = try self.send(mut bytes, deadline)
+        let mut written = self.send(mut bytes, deadline)?
         if written <= 0 || written > bytes.len() {
             return Err(pg_error(PgErrorKind.Network(NetErr.IoFailed), "write made no progress"))
         }
@@ -168,7 +168,7 @@ impl PgWire {
             let end = if bytes.len() - written > 16384 { written + 16384 } else { bytes.len() }
             if !unsafe { keel_rt_audit_allow_alloc() } { return Err(pg_memory()) }
             let mut tail = bytes.slice_copy(written, end) catch { return Err(pg_memory()) }
-            let count = try self.send(mut tail, deadline)
+            let count = self.send(mut tail, deadline)?
             if count <= 0 || count > end - written {
                 return Err(pg_error(PgErrorKind.Network(NetErr.IoFailed), "write made no progress"))
             }
@@ -298,7 +298,7 @@ impl PgReader {
     fn fill(self, wire: PgWire) -> Result[void, PgError] {
         let off = unsafe { *self.offset_ptr }
         if off < pg_bytes_slot_len(self.chunk_ptr) { return Ok(void) }
-        let fresh = try wire.recv(8192)
+        let fresh = wire.recv(8192)?
         if !pg_bytes_slot_replace(self.chunk_ptr, fresh.as_slice()) {
             return Err(pg_memory())
         }
@@ -310,7 +310,7 @@ impl PgReader {
         let mut out = move output
         let mut left = size
         while left > 0 {
-            try self.fill(wire)
+            self.fill(wire)?
             let start = unsafe { *self.offset_ptr }
             let available = pg_bytes_slot_len(self.chunk_ptr) - start
             let count = if available < left { available } else { left }
@@ -336,9 +336,9 @@ impl PgReader {
     fn frame_mode(self, wire: PgWire, move header: Bytes, streamed_copy: bool) -> Result[PgFrame, PgError] {
         let mut hdr = move header
         hdr.clear()
-        hdr = try self.copy_into(wire, move hdr, 5)
+        hdr = self.copy_into(wire, move hdr, 5)?
         let tag = hdr.at(0) ?? { return Err(pg_protocol("missing backend message tag")) }
-        let length = (try pg_uint_at(mut hdr, 1, 4)) as i64
+        let length = (pg_uint_at(mut hdr, 1, 4)?) as i64
         if length < 4 { return Err(pg_protocol("invalid backend message length")) }
         let limit = if streamed_copy && tag == 100 { streamed_copy_frame_max() } else { max_frame() }
         if length > limit { return Err(pg_limit()) }
@@ -346,14 +346,14 @@ impl PgReader {
     }
 
     fn body(self, wire: PgWire, frame: PgFrame) -> Result[PgMessage, PgError] {
-        let mut body = try pg_bytes(frame.size)
-        body = try self.copy_into(wire, move body, frame.size)
+        let mut body = pg_bytes(frame.size)?
+        body = self.copy_into(wire, move body, frame.size)?
         return Ok(PgMessage { tag: frame.tag, body: move body })
     }
 
     fn message(self, wire: PgWire) -> Result[PgMessage, PgError] {
-        let header = try pg_bytes(5)
-        let frame = try self.frame(wire, move header)
+        let header = pg_bytes(5)?
+        let frame = self.frame(wire, move header)?
         return self.body(wire, frame)
     }
 }
@@ -372,9 +372,9 @@ fn pg_fields(mut input: Bytes) -> Result[PgError, PgError] {
             let detail = message ?? { return Err(pg_protocol("missing diagnostic message")) }
             return Ok(PgError { kind: PgErrorKind.Server, sqlstate: sqlstate, message: detail })
         }
-        let end = try pg_cstring_end(mut input, pos)
-        if tag == 67 { sqlstate = try pg_text(mut input, pos, end) }
-        if tag == 77 { message = Some(try pg_text(mut input, pos, end)) }
+        let end = pg_cstring_end(mut input, pos)?
+        if tag == 67 { sqlstate = pg_text(mut input, pos, end)? }
+        if tag == 77 { message = Some(pg_text(mut input, pos, end)?) }
         pos = end + 1
     }
     return Err(pg_protocol("unterminated PostgreSQL diagnostic"))
@@ -392,6 +392,6 @@ fn pg_ready(mut body: Bytes) -> Result[PgTxStatus, PgError] {
 }
 
 fn pg_empty_message(mut out: Bytes, tag: u8) -> Result[void, PgError] {
-    let offset = try pg_start(mut out, tag)
+    let offset = pg_start(mut out, tag)?
     return pg_finish(mut out, offset)
 }

@@ -18,7 +18,7 @@ impl PgClient {
     // are borrowed for the duration of this call.
     @io
     pub fn copy_from(self, sql: String, mut chunks: Vec[Bytes]) -> Result[String, PgError] {
-        let conn = try self.slot.acquire()
+        let conn = self.slot.acquire()?
         defer self.slot.release()
         let tag = conn.copy_from(sql, mut chunks) catch error {
             conn.on_error(error)
@@ -31,9 +31,9 @@ impl PgClient {
     // the vector and every returned buffer.
     @io
     pub fn copy_to(self, sql: String) -> Result[Vec[Bytes], PgError] {
-        let conn = try self.slot.acquire()
+        let conn = self.slot.acquire()?
         defer self.slot.release()
-        let mut chunks = try conn.copy_buffers()
+        let mut chunks = conn.copy_buffers()?
         conn.copy_to(sql, mut chunks) catch error {
             conn.on_error(error)
             return Err(error)
@@ -52,22 +52,22 @@ impl PgConn {
     }
 
     fn copy_from(self, sql: String, mut chunks: Vec[Bytes]) -> Result[String, PgError] {
-        let mut out = try pg_bytes(128)
-        let mut fail = try pg_bytes(64)
-        try pg_copy_fail(mut fail)
-        try self.send_copy_query(mut out, sql)
+        let mut out = pg_bytes(128)?
+        let mut fail = pg_bytes(64)?
+        pg_copy_fail(mut fail)?
+        self.send_copy_query(mut out, sql)?
         let mut reader = PgResponse.start(self)
         reader.copy_start(71, mut fail, None) catch error {
-            try reader.recover(error)
+            reader.recover(error)?
             return Err(error)
         }
 
-        try self.write_copy_chunks(mut out, mut fail, mut chunks)
+        self.write_copy_chunks(mut out, mut fail, mut chunks)?
         return reader.finish_copy_input(mut out)
     }
 
     fn send_copy_query(self, mut out: Bytes, sql: String) -> Result[void, PgError] {
-        try pg_simple(mut out, sql)
+        pg_simple(mut out, sql)?
         return self.wire.write_all(mut out)
     }
 
@@ -79,7 +79,7 @@ impl PgConn {
             }
             let sent = self.write_single_copy_chunk(mut out, mut fail, mut chunk)
             match chunks.replace(i, move chunk) { Ok(_) => {}, Err(_) => {} }
-            try sent
+            sent?
             i += 1
         }
         return Ok(void)
@@ -96,20 +96,20 @@ impl PgConn {
                 self.wire.write_until(mut fail, deadline) catch {}
                 return Err(error)
             }
-            try self.wire.write_all(mut out)
+            self.wire.write_all(mut out)?
             start = stop
         }
         return Ok(void)
     }
 
     fn copy_to(self, sql: String, mut chunks: Vec[Bytes]) -> Result[void, PgError] {
-        let mut out = try pg_bytes(128)
-        let mut fail = try pg_bytes(64)
-        try pg_copy_fail(mut fail)
-        try self.send_copy_query(mut out, sql)
+        let mut out = pg_bytes(128)?
+        let mut fail = pg_bytes(64)?
+        pg_copy_fail(mut fail)?
+        self.send_copy_query(mut out, sql)?
         let mut reader = PgResponse.start(self)
         reader.read_copy(mut chunks, mut fail) catch error {
-            try reader.recover(error)
+            reader.recover(error)?
             return Err(error)
         }
         return reader.ready()
@@ -119,33 +119,33 @@ impl PgConn {
 impl PgResponse {
     fn finish_copy_input(mut self, mut out: Bytes) -> Result[String, PgError] {
         out.clear()
-        try pg_empty_message(mut out, 99)
-        try self.conn.wire.write_all(mut out)
+        pg_empty_message(mut out, 99)?
+        self.conn.wire.write_all(mut out)?
 
         let tag = self.copy_complete() catch error {
-            try self.recover(error)
+            self.recover(error)?
             return Err(error)
         }
-        try self.ready()
+        self.ready()?
         return tag.copy()
     }
 
     fn copy_start(mut self, expected: u8, mut fail: Bytes, binary_columns: Option[i64]) -> Result[void, PgError] {
-        let mut message = try self.checked_message()
+        let mut message = self.checked_message()?
         if message.tag == 71 && expected != 71 {
             let deadline = monotonic_now_ns().checked_add(2000000000) ?? 1
-            try self.conn.wire.write_until(mut fail, deadline)
+            self.conn.wire.write_until(mut fail, deadline)?
         }
         if message.tag != expected { return Err(pg_protocol("unexpected COPY response")) }
-        let format = try pg_uint_at(mut message.body, 0, 1)
-        let count = (try pg_uint_at(mut message.body, 1, 2)) as i64
+        let format = pg_uint_at(mut message.body, 0, 1)?
+        let count = (pg_uint_at(mut message.body, 1, 2)?) as i64
         if format > 1 || message.body.len() != 3 + count * 2 { return Err(pg_protocol("invalid COPY format")) }
         if let Some(width) = binary_columns {
             if format != 1 || count != width { return Err(pg_protocol("unexpected binary COPY format or column count")) }
         }
         let mut i = 0
         while i < count {
-            let column_format = try pg_uint_at(mut message.body, 3 + i * 2, 2)
+            let column_format = pg_uint_at(mut message.body, 3 + i * 2, 2)?
             if column_format > 1 || (binary_columns.is_some() && column_format != 1) {
                 return Err(pg_protocol("invalid COPY column format"))
             }
@@ -155,21 +155,21 @@ impl PgResponse {
     }
 
     fn copy_complete(mut self) -> Result[PgOwnedText, PgError] {
-        let mut message = try self.checked_message()
+        let mut message = self.checked_message()?
         if message.tag != 67 { return Err(pg_protocol("missing COPY CommandComplete")) }
         return pg_owned_cstring(mut message.body)
     }
 
     fn read_copy(mut self, mut chunks: Vec[Bytes], mut fail: Bytes) -> Result[void, PgError] {
-        try self.copy_start(72, mut fail, None)
+        self.copy_start(72, mut fail, None)?
         while true {
-            let message = try self.checked_message()
+            let message = self.checked_message()?
             if message.tag == 100 {
-                try pg_push(mut chunks, move message.body)
+                pg_push(mut chunks, move message.body)?
                 continue
             }
             if message.tag != 99 || !message.body.is_empty() { return Err(pg_protocol("expected CopyData or CopyDone")) }
-            let _tag = try self.copy_complete()
+            let _tag = self.copy_complete()?
             return Ok(void)
         }
         return Err(pg_protocol("incomplete COPY OUT response"))
@@ -177,18 +177,18 @@ impl PgResponse {
 }
 
 fn pg_copy_data(mut out: Bytes, mut chunk: Bytes, start: i64, end: i64) -> Result[void, PgError] {
-    let frame = try pg_start(mut out, 100)
+    let frame = pg_start(mut out, 100)?
     if start == 0 && end == chunk.len() {
-        try pg_append_slice(mut out, chunk.as_slice())
+        pg_append_slice(mut out, chunk.as_slice())?
     } else {
         let slice = chunk.slice_copy(start, end) catch { return Err(pg_memory()) }
-        try pg_append_slice(mut out, slice.as_slice())
+        pg_append_slice(mut out, slice.as_slice())?
     }
     return pg_finish(mut out, frame)
 }
 
 fn pg_copy_fail(mut out: Bytes) -> Result[void, PgError] {
-    let frame = try pg_start(mut out, 102)
-    try pg_cstring(mut out, "client could not supply COPY data")
+    let frame = pg_start(mut out, 102)?
+    pg_cstring(mut out, "client could not supply COPY data")?
     return pg_finish(mut out, frame)
 }

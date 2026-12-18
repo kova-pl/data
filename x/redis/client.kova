@@ -51,7 +51,7 @@ impl RedisPipeline {
         let mut batch = self.state.get()
         if batch.count == max_commands() { return Err(RedisErr.FrameTooLarge) }
         let mut frame = Bytes.try_with_capacity(0) catch error { return Err(redis_memory(error)) }
-        try encode_args(mut frame, mut args)
+        encode_args(mut frame, mut args)?
         if batch.has_bytes {
             let existing = unsafe { (*self.bytes_ptr).len() }
             if frame.len() > max_wire_bytes() - existing { return Err(RedisErr.FrameTooLarge) }
@@ -284,8 +284,8 @@ impl RedisClient {
         while true {
             let before = self.reader.state.get().remaining
             let aggregates = self.reader.state.get().aggregates
-            let tag = try self.reader.byte(wire)
-            let raw_reply = try self.reader.value(wire, tag, 0, true)
+            let tag = self.reader.byte(wire)?
+            let raw_reply = self.reader.value(wire, tag, 0, true)?
             let (kind, move reply) = classify_reply(move raw_reply, subscription_ack)
             if kind == 2 {
                 let mut state = self.get_state()
@@ -315,7 +315,7 @@ impl RedisClient {
     fn exchange(self, move request: Bytes, subscription_ack: String) -> Result[RedisValue, RedisErr] {
         if !self.is_open() { return Err(RedisErr.Closed) }
         let wire = self.get_state().wire ?? { return Err(RedisErr.Closed) }
-        try self.write(wire, move request)
+        self.write(wire, move request)?
         let raw_reply = self.read_reply(wire, subscription_ack) catch error {
             self.disconnect()
             return Err(error)
@@ -341,7 +341,7 @@ impl RedisClient {
                 return Err(redis_memory(error))
             }
             redis_chunk_clear(pipeline.bytes_ptr)
-            try self.write(wire, move copy)
+            self.write(wire, move copy)?
         }
         let mut items = Vec[RedisValue].with_capacity(batch.count)
         while items.len() < batch.count {
@@ -373,7 +373,7 @@ impl RedisClient {
     fn command_raw(self, mut args: Vec[RedisArg]) -> Result[RedisValue, RedisErr] {
         if !self.is_open() { return Err(RedisErr.Closed) }
         let mut request = Bytes.try_with_capacity(0) catch error { return Err(redis_memory(error)) }
-        try encode_args(mut request, mut args)
+        encode_args(mut request, mut args)?
         let name = redis_command_name(mut args)
         if changes_session(name) { self.mark_session_changed() }
         return self.exchange(move request, redis_subscription_ack(name))
@@ -395,11 +395,11 @@ impl RedisClient {
     fn request_raw(self, name: String, args: [3]String, count: i64) -> Result[RedisValue, RedisErr] {
         let mut request = Bytes.try_with_capacity(0) catch error { return Err(redis_memory(error)) }
         if !self.is_open() { return Err(RedisErr.Closed) }
-        try write_count(mut request, "*", count + 1)
-        try write_text_arg(mut request, name)
+        write_count(mut request, "*", count + 1)?
+        write_text_arg(mut request, name)?
         let mut i = 0
         while i < count {
-            try write_text_arg(mut request, args[i])
+            write_text_arg(mut request, args[i])?
             i += 1
         }
         if name == "AUTH" { self.mark_session_changed() }
@@ -408,10 +408,10 @@ impl RedisClient {
 
     fn encode_set_bytes(key: String, value: []u8) -> Result[Bytes, RedisErr] {
         let mut request = Bytes.try_with_capacity(0) catch error { return Err(redis_memory(error)) }
-        try write_count(mut request, "*", 3)
-        try write_text_arg(mut request, "SET")
-        try write_text_arg(mut request, key)
-        try write_bytes_arg(mut request, value)
+        write_count(mut request, "*", 3)?
+        write_text_arg(mut request, "SET")?
+        write_text_arg(mut request, key)?
+        write_bytes_arg(mut request, value)?
         return Ok(move request)
     }
 
@@ -422,30 +422,30 @@ impl RedisClient {
 
     @io
     pub fn ping(self) -> Result[String, RedisErr] {
-        let reply = try self.request("PING", text_args("", "", ""), 0)
+        let reply = self.request("PING", text_args("", "", ""), 0)?
         if let RedisValue.Simple(text) = reply.data() { return Ok(text) }
         return Err(RedisErr.Protocol)
     }
 
     @io
     pub fn auth(self, password: String) -> Result[void, RedisErr] {
-        return status_reply(try self.request("AUTH", text_args(password, "", ""), 1))
+        return status_reply(self.request("AUTH", text_args(password, "", ""), 1)?)
     }
 
     @io
     pub fn auth_user(self, user: String, password: String) -> Result[void, RedisErr] {
-        return status_reply(try self.request("AUTH", text_args(user, password, ""), 2))
+        return status_reply(self.request("AUTH", text_args(user, password, ""), 2)?)
     }
 
     @io
     pub fn get(self, key: String) -> Result[Option[String], RedisErr] {
-        return text_reply(try self.request("GET", text_args(key, "", ""), 1))
+        return text_reply(self.request("GET", text_args(key, "", ""), 1)?)
     }
 
     // The caller owns a present buffer.
     @io
     pub fn get_bytes(self, key: String) -> Result[Option[Bytes], RedisErr] {
-        let reply = try self.request("GET", text_args(key, "", ""), 1)
+        let reply = self.request("GET", text_args(key, "", ""), 1)?
         return match reply.data() {
             RedisValue.Null => Ok(None),
             RedisValue.Bulk(move data) => Ok(Some(move data)),
@@ -455,12 +455,12 @@ impl RedisClient {
 
     @io
     pub fn set(self, key: String, value: String) -> Result[void, RedisErr] {
-        return status_reply(try self.request("SET", text_args(key, value, ""), 2))
+        return status_reply(self.request("SET", text_args(key, value, ""), 2)?)
     }
 
     @io
     pub fn set_bytes(self, key: String, value: []u8) -> Result[void, RedisErr] {
-        let request = try RedisClient.encode_set_bytes(key, value)
+        let request = RedisClient.encode_set_bytes(key, value)?
         if let Some(observer) = self.observer {
             let start = observer.start("redis", "SET", "SET", 2, self.observed_wait_ns)
             let result = self.request_set_bytes_raw(move request)
@@ -468,64 +468,64 @@ impl RedisClient {
                 Ok(_) => observer.finish(start, None, None),
                 Err(error) => observer.finish(start, None, Some(redis_hook_error(error))),
             }
-            return status_reply(try result)
+            return status_reply(result?)
         }
-        return status_reply(try self.request_set_bytes_raw(move request))
+        return status_reply(self.request_set_bytes_raw(move request)?)
     }
 
     @io
     pub fn set_ex(self, key: String, value: String, ttl_secs: i64) -> Result[void, RedisErr] {
-        return status_reply(try self.request("SETEX", text_args(key, fmt_i64(ttl_secs), value), 3))
+        return status_reply(self.request("SETEX", text_args(key, fmt_i64(ttl_secs), value), 3)?)
     }
 
     @io
     pub fn del(self, key: String) -> Result[i64, RedisErr] {
-        return integer_reply(try self.request("DEL", text_args(key, "", ""), 1))
+        return integer_reply(self.request("DEL", text_args(key, "", ""), 1)?)
     }
 
     @io
     pub fn incr(self, key: String) -> Result[i64, RedisErr] {
-        return integer_reply(try self.request("INCR", text_args(key, "", ""), 1))
+        return integer_reply(self.request("INCR", text_args(key, "", ""), 1)?)
     }
 
     @io
     pub fn decr(self, key: String) -> Result[i64, RedisErr] {
-        return integer_reply(try self.request("DECR", text_args(key, "", ""), 1))
+        return integer_reply(self.request("DECR", text_args(key, "", ""), 1)?)
     }
 
     @io
     pub fn expire(self, key: String, ttl_secs: i64) -> Result[bool, RedisErr] {
-        return boolean_reply(try self.request("EXPIRE", text_args(key, fmt_i64(ttl_secs), ""), 2))
+        return boolean_reply(self.request("EXPIRE", text_args(key, fmt_i64(ttl_secs), ""), 2)?)
     }
 
     @io
     pub fn ttl(self, key: String) -> Result[i64, RedisErr] {
-        return integer_reply(try self.request("TTL", text_args(key, "", ""), 1))
+        return integer_reply(self.request("TTL", text_args(key, "", ""), 1)?)
     }
 
     @io
     pub fn hset(self, key: String, field: String, value: String) -> Result[i64, RedisErr] {
-        return integer_reply(try self.request("HSET", text_args(key, field, value), 3))
+        return integer_reply(self.request("HSET", text_args(key, field, value), 3)?)
     }
 
     @io
     pub fn hget(self, key: String, field: String) -> Result[Option[String], RedisErr] {
-        return text_reply(try self.request("HGET", text_args(key, field, ""), 2))
+        return text_reply(self.request("HGET", text_args(key, field, ""), 2)?)
     }
 
     @io
     pub fn lpush(self, key: String, value: String) -> Result[i64, RedisErr] {
-        return integer_reply(try self.request("LPUSH", text_args(key, value, ""), 2))
+        return integer_reply(self.request("LPUSH", text_args(key, value, ""), 2)?)
     }
 
     @io
     pub fn sadd(self, key: String, member: String) -> Result[i64, RedisErr] {
-        return integer_reply(try self.request("SADD", text_args(key, member, ""), 2))
+        return integer_reply(self.request("SADD", text_args(key, member, ""), 2)?)
     }
 
     @io
     pub fn rpop(self, key: String) -> Result[Option[String], RedisErr] {
-        return text_reply(try self.request("RPOP", text_args(key, "", ""), 1))
+        return text_reply(self.request("RPOP", text_args(key, "", ""), 1)?)
     }
 }
 

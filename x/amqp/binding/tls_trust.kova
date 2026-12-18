@@ -45,9 +45,9 @@ const BINDING_SYSTEM_CA_FILE: String = ""
 const BINDING_SYSTEM_CA_FILE: String = "/etc/ssl/cert.pem"
 
 fn binding_c_string(value: String) -> Result[Bytes, AmqpTlsError] {
-    let mut data = try binding_buffer(value.len() + 1)
+    let mut data = binding_buffer(value.len() + 1)?
     data.append_str(value) catch e { return Err(binding_bytes_error(e)) }
-    try binding_write(mut data, 0, 1)
+    binding_write(mut data, 0, 1)?
     return Ok(move data)
 }
 
@@ -60,7 +60,7 @@ fn binding_snapshot_fd() -> Result[i32, AmqpTlsError] {
 
 @cfg(target_os: "macos")
 fn binding_snapshot_fd() -> Result[i32, AmqpTlsError] {
-    let mut pattern = try binding_c_string("/tmp/keel-amqp-ca.XXXXXX")
+    let mut pattern = binding_c_string("/tmp/keel-amqp-ca.XXXXXX")?
     let fd = unsafe { mkostemp(pattern.as_mut_ptr(), BINDING_O_CLOEXEC) }
     if fd < 0 { return Err(AmqpTlsError.Tls(TlsErr.IoFailed)) }
     if unsafe { remove(pattern.as_mut_ptr()) } != 0 {
@@ -122,7 +122,7 @@ fn binding_ca_capture_outcome(program: String, mut args: Vec[String], limit: i64
 }
 
 fn binding_ca_capture(program: String, mut args: Vec[String], limit: i64, deadline_ns: i64, skip_rejected_cert: bool) -> Result[Bytes, AmqpTlsError] {
-    let outcome = try binding_ca_capture_outcome(program, mut args, limit, deadline_ns, skip_rejected_cert)
+    let outcome = binding_ca_capture_outcome(program, mut args, limit, deadline_ns, skip_rejected_cert)?
     if let Some(move data) = outcome { return Ok(move data) }
     return Err(AmqpTlsError.Tls(TlsErr.BadConfig))
 }
@@ -170,7 +170,7 @@ fn binding_openssl(deadline_ns: i64) -> Result[String, AmqpTlsError] {
     let mut args = Vec[String].new()
     args.push("-c")
     args.push("if [ -x /usr/bin/openssl ]; then printf '%s' /usr/bin/openssl; fi")
-    let path = try binding_ca_capture("/bin/sh", mut args, 4096, deadline_ns, false)
+    let path = binding_ca_capture("/bin/sh", mut args, 4096, deadline_ns, false)?
     return Ok(path.to_str() catch e { return Err(binding_bytes_error(e)) })
 }
 
@@ -183,7 +183,7 @@ fn binding_openssl(deadline_ns: i64) -> Result[String, AmqpTlsError] {
         "    if [ -x \"$prefix/bin/openssl\" ]; then printf '%s' \"$prefix/bin/openssl\"; exit; fi\n" +
         "done\n" +
         "printf '%s' /usr/bin/openssl")
-    let path = try binding_ca_capture("/bin/sh", mut args, 4096, deadline_ns, false)
+    let path = binding_ca_capture("/bin/sh", mut args, 4096, deadline_ns, false)?
     return Ok(path.to_str() catch e { return Err(binding_bytes_error(e)) })
 }
 
@@ -215,7 +215,7 @@ fn binding_openssl_dir(openssl: String, deadline_ns: i64) -> Result[String, Amqp
     let mut args = Vec[String].new()
     args.push("version")
     args.push("-d")
-    let data = try binding_ca_capture(openssl, mut args, 4096, deadline_ns, false)
+    let data = binding_ca_capture(openssl, mut args, 4096, deadline_ns, false)?
     let line = data.to_str() catch e { return Err(binding_bytes_error(e)) }
     let prefix = "OPENSSLDIR: \""
     if !starts_with(line, prefix + "/") || !ends_with(line, "\"\n") {
@@ -228,7 +228,7 @@ fn binding_ca_append(mut bundle: Bytes, mut data: Bytes) -> Result[void, AmqpTls
     if data.is_empty() { return Ok(void) }
     // A PEM file can end without a newline. Keep the next source on its own line.
     if !bundle.is_empty() && bundle.at(bundle.len() - 1) != Some(builtin.truncate[u8](10)) {
-        try binding_write(mut bundle, 10, 1)
+        binding_write(mut bundle, 10, 1)?
     }
     if data.len() > BINDING_CA_MAX_BYTES - bundle.len() {
         return Err(AmqpTlsError.Tls(TlsErr.BadConfig))
@@ -239,7 +239,7 @@ fn binding_ca_append(mut bundle: Bytes, mut data: Bytes) -> Result[void, AmqpTls
 
 fn binding_default_ca_file(mut bundle: Bytes, path: String, deadline_ns: i64) -> Result[void, AmqpTlsError] {
     if path == "" { return Ok(void) }
-    let mut data = try binding_ca_file(path, true, BINDING_CA_MAX_BYTES - bundle.len(), deadline_ns)
+    let mut data = binding_ca_file(path, true, BINDING_CA_MAX_BYTES - bundle.len(), deadline_ns)?
     return binding_ca_append(mut bundle, mut data)
 }
 
@@ -264,13 +264,13 @@ fn binding_default_ca_dir(mut bundle: Bytes, openssl: String, dirs: String, dead
         "done")
     args.push("amqp-ca-dir")
     args.push(dirs)
-    let paths = try binding_ca_capture("/bin/sh", mut args, BINDING_CA_PATH_LIST_MAX_BYTES, deadline_ns, false)
+    let paths = binding_ca_capture("/bin/sh", mut args, BINDING_CA_PATH_LIST_MAX_BYTES, deadline_ns, false)?
     let mut start = 0
     while start < paths.len() {
         let end = paths.index_of_byte(0, start) ?? { return Err(AmqpTlsError.Tls(TlsErr.BadConfig)) }
         let bytes = paths.slice_copy(start, end) catch e { return Err(binding_bytes_error(e)) }
         let path = bytes.to_str() catch e { return Err(binding_bytes_error(e)) }
-        try binding_default_ca_cert(mut bundle, openssl, path, deadline_ns)
+        binding_default_ca_cert(mut bundle, openssl, path, deadline_ns)?
         start = end + 1
     }
     return Ok(void)
@@ -287,7 +287,7 @@ fn binding_default_ca_cert(mut bundle: Bytes, openssl: String, path: String, dea
     args.push("-trustout")
     let hash_line_size = 9
     // An entry OpenSSL rejects might never be queried during verification.
-    let data = try binding_ca_capture(openssl, mut args, BINDING_CA_MAX_BYTES - bundle.len() + hash_line_size, deadline_ns, true)
+    let data = binding_ca_capture(openssl, mut args, BINDING_CA_MAX_BYTES - bundle.len() + hash_line_size, deadline_ns, true)?
     if data.is_empty() { return Ok(void) }
     let hash_line = data.slice_copy(0, hash_line_size) catch e { return Err(binding_bytes_error(e)) }
     let prefix = hash_line.to_str() catch e { return Err(binding_bytes_error(e)) }
@@ -301,7 +301,7 @@ fn binding_default_ca_cert(mut bundle: Bytes, openssl: String, path: String, dea
 }
 
 fn binding_default_ca(deadline_ns: i64) -> Result[Bytes, AmqpTlsError] {
-    let openssl = try binding_openssl(deadline_ns)
+    let openssl = binding_openssl(deadline_ns)?
     let file = binding_ca_env("SSL_CERT_FILE")
     if openssl == "" {
         // Linux containers can have libssl and system roots without the CLI
@@ -309,27 +309,27 @@ fn binding_default_ca(deadline_ns: i64) -> Result[Bytes, AmqpTlsError] {
         return binding_linux_ca_bundle(file, deadline_ns)
     }
     let dirs = binding_ca_env("SSL_CERT_DIR")
-    let base = if file == None || dirs == None { try binding_openssl_dir(openssl, deadline_ns) } else { "" }
-    let mut bundle = try binding_buffer(0)
-    try binding_default_ca_file(mut bundle, file ?? { base + "/cert.pem" }, deadline_ns)
-    try binding_default_ca_file(mut bundle, BINDING_SYSTEM_CA_FILE, deadline_ns)
-    try binding_default_ca_dir(mut bundle, openssl, dirs ?? { base + "/certs" }, deadline_ns)
+    let base = if file == None || dirs == None { binding_openssl_dir(openssl, deadline_ns)? } else { "" }
+    let mut bundle = binding_buffer(0)?
+    binding_default_ca_file(mut bundle, file ?? { base + "/cert.pem" }, deadline_ns)?
+    binding_default_ca_file(mut bundle, BINDING_SYSTEM_CA_FILE, deadline_ns)?
+    binding_default_ca_dir(mut bundle, openssl, dirs ?? { base + "/certs" }, deadline_ns)?
     return Ok(move bundle)
 }
 
 fn binding_tls_trust(ca_file: String, deadline_ns: i64) -> Result[BindingTlsTrust, AmqpTlsError] {
     // Passing an empty path would let the worker open live default CA sources.
     let mut data = if ca_file == "" {
-        try binding_default_ca(deadline_ns)
+        binding_default_ca(deadline_ns)?
     } else {
-        try binding_ca_file(ca_file, false, BINDING_CA_MAX_BYTES, deadline_ns)
+        binding_ca_file(ca_file, false, BINDING_CA_MAX_BYTES, deadline_ns)?
     }
     let size = data.len()
     if size == 0 { return Err(AmqpTlsError.Tls(TlsErr.BadConfig)) }
 
     // std.tls takes a path. OpenSSL reads the anonymous snapshot through a
     // descriptor path, so it never reopens the original CA source.
-    let fd = try binding_snapshot_fd()
+    let fd = binding_snapshot_fd()?
     let file = unsafe { fdopen(fd, "w+") }
     if file == 0 {
         let _ = unsafe { close(fd) }

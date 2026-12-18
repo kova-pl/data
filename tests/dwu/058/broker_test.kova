@@ -37,7 +37,7 @@ fn tcp_send(mut stream: TcpStream, text: String) -> Result[void, NetErr] {
     while sent < data.len() {
         let part = data.slice_owned(sent, data.len()) catch { return Err(NetErr.OutOfMemory) }
         defer part.destroy()
-        let count = try stream.send_bytes(part)
+        let count = stream.send_bytes(part)?
         if count <= 0 { return Err(NetErr.IoFailed) }
         sent += count
     }
@@ -86,7 +86,7 @@ fn tls_line(stream: TlsStream) -> Result[String, NetErr] {
     let out = fixture_bytes("")
     defer out.destroy()
     while out.len() < 4096 {
-        let part = try tls_exact(stream, 1)
+        let part = tls_exact(stream, 1)?
         defer part.destroy()
         out.append_bytes(part) catch { return Err(NetErr.OutOfMemory) }
         if out.at(out.len() - 1) == Some(10 as u8) {
@@ -105,7 +105,7 @@ fn close_tls(stream: TlsStream) -> void {
 }
 
 fn broker_exchange(stream: TlsStream, mode: i64) -> Result[void, NetErr] {
-    let connect = try tls_line(stream)
+    let connect = tls_line(stream)?
     require(starts_with(connect, "CONNECT {"), "TLS broker received CONNECT")
     require(starts_with(connect,
         "CONNECT {\"verbose\":false,\"pedantic\":false,\"lang\":\"keel\",\"version\":\"0.1\",\"protocol\":1,",
@@ -118,9 +118,9 @@ fn broker_exchange(stream: TlsStream, mode: i64) -> Result[void, NetErr] {
     ),
         "TLS broker CONNECT auth and headers",
     )
-    require(try tls_line(stream) == "PING", "TLS broker initial PING")
-    try tls_send(stream, "+OK\r\nINFO {\"tls_required\":true,\"headers\":true}\r\nPING\r\nPONG\r\n")
-    require(try tls_line(stream) == "PONG", "TLS client answered server PING")
+    require(tls_line(stream)? == "PING", "TLS broker initial PING")
+    tls_send(stream, "+OK\r\nINFO {\"tls_required\":true,\"headers\":true}\r\nPING\r\nPONG\r\n")?
+    require(tls_line(stream)? == "PONG", "TLS client answered server PING")
 
     if mode == 6 {
         let eof = stream.recv_owned_bytes(1) catch { return Err(NetErr.IoFailed) }
@@ -130,25 +130,25 @@ fn broker_exchange(stream: TlsStream, mode: i64) -> Result[void, NetErr] {
         return Ok(void)
     }
 
-    require(try tls_line(stream) == "SUB events.* workers 1", "TLS broker SUB")
-    require(try tls_line(stream) == "PUB events.one 3", "TLS broker PUB")
-    let payload = try tls_exact(stream, 3)
+    require(tls_line(stream)? == "SUB events.* workers 1", "TLS broker SUB")
+    require(tls_line(stream)? == "PUB events.one 3", "TLS broker PUB")
+    let payload = tls_exact(stream, 3)?
     defer payload.destroy()
     require(payload.len() == 3 && payload.at(0) == Some(97 as u8) &&
         payload.at(1) == Some(98 as u8) && payload.at(2) == Some(99 as u8),
         "TLS broker payload",
     )
-    let terminator = try tls_exact(stream, 2)
+    let terminator = tls_exact(stream, 2)?
     defer terminator.destroy()
     require(terminator.at(0) == Some(13 as u8) && terminator.at(1) == Some(10 as u8),
         "TLS broker payload terminator",
     )
-    require(try tls_line(stream) == "PING", "TLS broker flush PING")
-    try tls_send(stream, "INFO {\"max_payload\":3}\r\nINFO {\"server_id\":\"fixture\"}\r\n" +
+    require(tls_line(stream)? == "PING", "TLS broker flush PING")
+    tls_send(stream, "INFO {\"max_payload\":3}\r\nINFO {\"server_id\":\"fixture\"}\r\n" +
         "MSG events.one 1 3\r\nxyz\r\nPONG\r\n",
-    )
+    )?
 
-    if mode == 8 { try tls_send(stream, "MSG events.one 1 3\r\nx") }
+    if mode == 8 { tls_send(stream, "MSG events.one 1 3\r\nx")? }
     if mode == 4 {
         stream.abort()
     } else {
@@ -160,22 +160,22 @@ fn broker_exchange(stream: TlsStream, mode: i64) -> Result[void, NetErr] {
 fn broker(mut listener: TcpListener, cert: String, key: String,
     mode: i64,
 ) -> Result[void, NetErr] {
-    let mut tcp = try listener.accept()
+    let mut tcp = listener.accept()?
     let mut owns_tcp = true
     defer {
         if owns_tcp { tcp.close() }
     }
     if mode == 7 {
-        let eof = try tcp.recv_owned_bytes(1)
+        let eof = tcp.recv_owned_bytes(1)?
         defer eof.destroy()
         require(eof.is_empty(), "stalled greeting client closed without sending data")
         return Ok(void)
     }
     if mode == 5 {
-        try tcp_send(tcp, "INFO {\"server_id\":\"fixture\",\"max_payload\":1024," +
+        tcp_send(tcp, "INFO {\"server_id\":\"fixture\",\"max_payload\":1024," +
             "\"tls_required\":false,\"tls_available\":false,\"headers\":true}\r\n",
-        )
-        let eof = try tcp.recv_owned_bytes(1)
+        )?
+        let eof = tcp.recv_owned_bytes(1)?
         defer eof.destroy()
         require(eof.is_empty(), "TLS downgrade client closed before CONNECT")
         return Ok(void)
@@ -183,13 +183,13 @@ fn broker(mut listener: TcpListener, cert: String, key: String,
     let greeting = "INFO {\"server_id\":\"fixture\",\"max_payload\":1024," +
         "\"tls_required\":true,\"headers\":true}\r"
     if mode == 6 {
-        try tcp_send(tcp, greeting)
+        tcp_send(tcp, greeting)?
         let reactor = Reactor.create()
         defer reactor.destroy()
         reactor.sleep_ns(100000000) catch { return Err(NetErr.IoFailed) }
-        try tcp_send(tcp, "\n")
+        tcp_send(tcp, "\n")?
     } else {
-        try tcp_send(tcp, greeting + "\n")
+        tcp_send(tcp, greeting + "\n")?
     }
     let deadline = monotonic_now_ns() + 8000000000
     let tls = TlsStream.accept(tcp, TlsServerConfig {
@@ -248,7 +248,7 @@ fn trusted_flow(mode: i64) -> Result[void, NatsTlsError] {
     defer scope.destroy()
     let cert = CERT_DIR + "server.pem"
     let key = CERT_DIR + "server.key"
-    try spawn_broker(scope, listener, cert, key, mode)
+    spawn_broker(scope, listener, cert, key, mode)?
 
     let mut config = NatsConfig.create()
     config.user = Some("fixture")
@@ -263,11 +263,11 @@ fn trusted_flow(mode: i64) -> Result[void, NatsTlsError] {
         "TLS client retained INFO capability",
     )
     require(client.server_info().max_payload == Some(1024), "handshake INFO retained max_payload")
-    require(try client.subscribe("events.*", Some("workers")) == 1, "TLS client SUB sid")
+    require(client.subscribe("events.*", Some("workers"))? == 1, "TLS client SUB sid")
     let payload = fixture_bytes("abc")
     defer payload.destroy()
-    try client.publish("events.one", payload)
-    try client.flush()
+    client.publish("events.one", payload)?
+    client.flush()?
     require(client.server_info().max_payload == Some(3), "partial INFO retained updated max_payload")
     let oversized = fixture_bytes("abcd")
     defer oversized.destroy()
@@ -275,7 +275,7 @@ fn trusted_flow(mode: i64) -> Result[void, NatsTlsError] {
         Err(NatsTlsError.Invalid(_)) => {},
         _ => { require(false, "publish enforced retained max_payload") },
     }
-    let message = try client.next_message()
+    let message = client.next_message()?
     let message_payload = message.payload
     require(message.subject == "events.one" && message.sid == 1 && message.reply_to == None &&
         message.headers == None, "TLS client queued MSG metadata",
@@ -312,7 +312,7 @@ fn trusted_flow(mode: i64) -> Result[void, NatsTlsError] {
             !client.peer_closed_cleanly(), "abrupt TLS EOF error state",
         )
     } else {
-        try client.wait_for_eof()
+        client.wait_for_eof()?
         require(client.state() == NatsTlsState.PeerClosed && client.peer_closed_cleanly() &&
             !client.failed() && !client.is_open(), "clean TLS shutdown state",
         )
@@ -349,9 +349,9 @@ fn rejected_handshake(mode: i64, cert_file: String, key_file: String, tls: NatsT
     defer manager.destroy()
     let scope = TaskScope.create(manager, monotonic_now_ns() + 8000000000)
     defer scope.destroy()
-    try spawn_broker(scope, listener, CERT_DIR + cert_file,
+    spawn_broker(scope, listener, CERT_DIR + cert_file,
         CERT_DIR + key_file, mode,
-    )
+    )?
     expect_verification(NatsTlsClient.connect_url(tls_url(port), NatsConfig.create(),
         Some(tls),
     ), label,
@@ -370,9 +370,9 @@ fn downgrade_rejected() -> Result[void, NatsTlsError] {
     defer manager.destroy()
     let scope = TaskScope.create(manager, monotonic_now_ns() + 8000000000)
     defer scope.destroy()
-    try spawn_broker(scope, listener, CERT_DIR + "server.pem",
+    spawn_broker(scope, listener, CERT_DIR + "server.pem",
         CERT_DIR + "server.key", 5,
-    )
+    )?
     match NatsTlsClient.connect_url(tls_url(port), NatsConfig.create(),
         Some(NatsTlsConfig.create(CERT_DIR + "ca.pem")),
     ) {
@@ -406,9 +406,9 @@ fn client_initiated_close() -> Result[void, NatsTlsError] {
     defer manager.destroy()
     let scope = TaskScope.create(manager, monotonic_now_ns() + 8000000000)
     defer scope.destroy()
-    try spawn_broker(scope, listener, CERT_DIR + "server.pem",
+    spawn_broker(scope, listener, CERT_DIR + "server.pem",
         CERT_DIR + "server.key", 6,
-    )
+    )?
     let mut config = NatsConfig.create()
     config.user = Some("fixture")
     let mut client = NatsTlsClient.connect("localhost", port, config,
@@ -416,7 +416,7 @@ fn client_initiated_close() -> Result[void, NatsTlsError] {
     ) catch error {
         return Err(error)
     }
-    try client.close()
+    client.close()?
     require(client.state() == NatsTlsState.Closed && !client.is_open(),
         "client-initiated TLS close state",
     )
@@ -433,7 +433,7 @@ fn stalled_greeting() -> Result[void, NatsTlsError] {
     defer manager.destroy()
     let scope = TaskScope.create(manager, monotonic_now_ns() + 2000000000)
     defer scope.destroy()
-    try spawn_broker(scope, listener, "", "", 7)
+    spawn_broker(scope, listener, "", "", 7)?
 
     let deadline = monotonic_now_ns() + 200000000
     let tls = NatsTlsConfig.create(CERT_DIR + "ca.pem").with_deadline_ns(deadline as u64)

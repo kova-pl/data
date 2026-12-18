@@ -48,9 +48,9 @@ impl PgClient {
         let decoder = PgBatchDecoder { handle: unsafe { keel_pg_copy_decoder_new(schema.fields.len(), batch_rows) } }
         if decoder.handle == 0 { return Err(pg_memory()) }
         defer unsafe { keel_pg_copy_decoder_destroy(decoder.handle) }
-        try decoder.configure(schema.fields.as_slice())
+        decoder.configure(schema.fields.as_slice())?
 
-        let conn = try self.slot.acquire()
+        let conn = self.slot.acquire()?
         defer self.slot.release()
         let sink_failed = UnsafeCell[bool].new(false)
         conn.copy_out_batches(sql, schema.fields.len(), decoder, |batch: RecordBatch| {
@@ -82,7 +82,7 @@ impl PgClient {
         if encoder == 0 { return Err(pg_memory()) }
         defer unsafe { keel_pg_copy_encoder_destroy(encoder) }
 
-        let conn = try self.slot.acquire()
+        let conn = self.slot.acquire()?
         defer self.slot.release()
         let tag = conn.copy_in_batch(sql, columns, encoder) catch error {
             conn.on_error(error)
@@ -128,8 +128,8 @@ impl PgBatchDecoder {
                 _ => DecimalType { precision: 0, scale: 0 },
             }
             let nullable: i32 = if field.nullable { 1 } else { 0 }
-            try pg_batch_status(unsafe { keel_pg_copy_decoder_field(self.handle, i, kind, nullable,
-                decimal.precision, decimal.scale, field.name, byte_len(field.name)) })
+            pg_batch_status(unsafe { keel_pg_copy_decoder_field(self.handle, i, kind, nullable,
+                decimal.precision, decimal.scale, field.name, byte_len(field.name)) })?
             i += 1
         }
         return Ok(void)
@@ -147,16 +147,16 @@ impl PgBatchDecoder {
     fn read_data(self, conn: PgConn, size: i64, pair: ArrowPair, sink: PgCopyBatchSink) -> Result[void, PgError] {
         let mut left = size
         while left > 0 {
-            try conn.reader.fill(conn.wire)
+            conn.reader.fill(conn.wire)?
             let start = unsafe { *conn.reader.offset_ptr }
             let available = pg_bytes_slot_len(conn.reader.chunk_ptr) - start
             let count = if available < left { available } else { left }
             let used = unsafe { keel_pg_copy_decoder_feed(self.handle, pg_bytes_slot_ptr(conn.reader.chunk_ptr), start, count) }
-            try pg_batch_status(used)
+            pg_batch_status(used)?
             unsafe { *conn.reader.offset_ptr = start + used }
             left -= used
             if unsafe { keel_pg_copy_decoder_ready(self.handle) } != 0 {
-                try self.deliver(pair, sink)
+                self.deliver(pair, sink)?
             }
         }
         return Ok(void)
@@ -165,22 +165,22 @@ impl PgBatchDecoder {
 
 impl PgConn {
     fn copy_in_batch(self, sql: String, columns: i64, encoder: i64) -> Result[String, PgError] {
-        let mut out = try pg_bytes(128)
-        let mut fail = try pg_bytes(64)
+        let mut out = pg_bytes(128)?
+        let mut fail = pg_bytes(64)?
         let capacity: i64 = 65536
         // Keep query formatting separate so a large query cannot grow the
         // reusable data frame midway through the exchange.
-        let mut frame = try pg_bytes(capacity + 5)
-        try pg_copy_fail(mut fail)
-        try self.send_copy_query(mut out, sql)
+        let mut frame = pg_bytes(capacity + 5)?
+        pg_copy_fail(mut fail)?
+        self.send_copy_query(mut out, sql)?
         let mut reader = PgResponse.start(self)
         reader.copy_start(71, mut fail, Some(columns)) catch error {
-            try reader.recover(error)
+            reader.recover(error)?
             return Err(error)
         }
         while true {
             frame.clear()
-            let offset = try pg_start(mut frame, 100)
+            let offset = pg_start(mut frame, 100)?
             let size = unsafe { keel_pg_copy_encoder_fill(encoder, frame.as_mut_ptr(), capacity) }
             pg_batch_status(size) catch error {
                 let deadline = monotonic_now_ns().checked_add(2000000000) ?? 1
@@ -189,26 +189,26 @@ impl PgConn {
             }
             if size == 0 { break }
             frame.set_len(size + 5)
-            try pg_finish(mut frame, offset)
-            try self.wire.write_all(mut frame)
+            pg_finish(mut frame, offset)?
+            self.wire.write_all(mut frame)?
         }
         return reader.finish_copy_input(mut out)
     }
 
     fn copy_out_batches(self, sql: String, columns: i64, decoder: PgBatchDecoder, sink: PgCopyBatchSink) -> Result[void, PgError] {
-        let mut out = try pg_bytes(128)
-        let mut fail = try pg_bytes(64)
-        let mut header = try pg_bytes(5)
+        let mut out = pg_bytes(128)?
+        let mut fail = pg_bytes(64)?
+        let mut header = pg_bytes(5)?
         let pair = ArrowPair.create() catch error { return Err(pg_batch_error(error)) }
         defer pair.destroy()
-        try pg_copy_fail(mut fail)
-        try self.send_copy_query(mut out, sql)
+        pg_copy_fail(mut fail)?
+        self.send_copy_query(mut out, sql)?
         let mut reader = PgResponse.start(self)
         reader.copy_start(72, mut fail, Some(columns)) catch error {
-            try reader.recover(error)
+            reader.recover(error)?
             return Err(error)
         }
-        try reader.read_copy_batches(decoder, pair, sink)
+        reader.read_copy_batches(decoder, pair, sink)?
         return decoder.deliver(pair, sink)
     }
 }
@@ -217,29 +217,29 @@ impl PgResponse {
     fn read_copy_batches(mut self, decoder: PgBatchDecoder,
         pair: ArrowPair, sink: PgCopyBatchSink) -> Result[void, PgError] {
         while true {
-            let header = try pg_bytes(5)
-            let frame = try self.conn.reader.streamed_copy_frame(self.conn.wire, move header)
+            let header = pg_bytes(5)?
+            let frame = self.conn.reader.streamed_copy_frame(self.conn.wire, move header)?
             // COPY data has a per-frame bound and is consumed incrementally.
             if frame.tag == 100 && frame.size != 0 {
-                try decoder.read_data(self.conn, frame.size, pair, sink)
+                decoder.read_data(self.conn, frame.size, pair, sink)?
                 continue
             }
-            try self.count_frame(frame.size)
+            self.count_frame(frame.size)?
             if frame.tag == 100 { continue }
             if frame.tag == 99 && frame.size == 0 {
                 if unsafe { keel_pg_copy_decoder_finished(decoder.handle) } == 0 {
                     return Err(pg_protocol("missing binary COPY trailer"))
                 }
                 let _tag = self.copy_complete() catch error {
-                    try self.recover(error)
+                    self.recover(error)?
                     return Err(error)
                 }
                 return self.ready()
             }
-            let mut raw = try self.conn.reader.body(self.conn.wire, frame)
-            if try self.side_message(mut raw, false) { continue }
+            let mut raw = self.conn.reader.body(self.conn.wire, frame)?
+            if self.side_message(mut raw, false)? { continue }
             let _message = pg_check_error(move raw) catch error {
-                try self.recover(error)
+                self.recover(error)?
                 return Err(error)
             }
             return Err(pg_protocol("expected binary CopyData or CopyDone"))

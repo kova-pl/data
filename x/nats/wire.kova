@@ -129,7 +129,7 @@ impl NatsWire {
         self.chunk = None
         self.offset = 0
         let chunk = if self.read_deadline_ns > 0 {
-            try self.recv_with_deadline(self.read_deadline_ns)
+            self.recv_with_deadline(self.read_deadline_ns)?
         } else {
             self.stream.recv_bytes(ByteSize.b(32768)) catch e { return Err(NatsError.Network(e)) }
         }
@@ -159,14 +159,14 @@ impl NatsWire {
     fn fill_line(mut self, move initial: Bytes) -> Result[Bytes, NatsError] {
         let mut out = move initial
         while true {
-            try self.ensure_available()
+            self.ensure_available()?
             let mut next_offset = self.offset
             let mut found = false
             if let Some(chunk) = self.chunk {
                 let newline = chunk.index_of_byte(10, self.offset)
                 let last = newline ?? chunk.len()
                 if last - self.offset > 65536 - out.len() { return Err(NatsError.Protocol("NATS control line exceeds limit")) }
-                try nats_copy(mut out, chunk.as_slice(), self.offset, last)
+                nats_copy(mut out, chunk.as_slice(), self.offset, last)?
                 next_offset = if newline == None { last } else { last + 1 }
                 found = newline != None
             }
@@ -181,24 +181,24 @@ impl NatsWire {
     }
 
     fn line(mut self) -> Result[Bytes, NatsError] {
-        let out = try nats_buffer(0)
+        let out = nats_buffer(0)?
         return self.fill_line(move out)
     }
 
     fn line_text(mut self) -> Result[String, NatsError] {
-        let line = try self.line()
+        let line = self.line()?
         return Ok(line.to_str() catch e { return Err(NatsError.Bytes(e)) })
     }
 
     fn fill(mut self, move initial: Bytes, size: i64) -> Result[Bytes, NatsError] {
         let mut out = move initial
         while out.len() < size {
-            try self.ensure_available()
+            self.ensure_available()?
             let mut next_offset = self.offset
             if let Some(chunk) = self.chunk {
                 let remaining = size - out.len()
                 let last = if remaining < chunk.len() - self.offset { self.offset + remaining } else { chunk.len() }
-                try nats_copy(mut out, chunk.as_slice(), self.offset, last)
+                nats_copy(mut out, chunk.as_slice(), self.offset, last)?
                 next_offset = last
             }
             self.offset = next_offset
@@ -207,12 +207,12 @@ impl NatsWire {
     }
 
     fn bytes(mut self, size: i64) -> Result[Bytes, NatsError] {
-        let out = try nats_buffer(0)
+        let out = nats_buffer(0)?
         return self.fill(move out, size)
     }
 
     fn terminator(mut self) -> Result[void, NatsError] {
-        let end = try self.bytes(2)
+        let end = self.bytes(2)?
         if end.at(0) != Some(builtin.truncate[u8](13)) || end.at(1) != Some(builtin.truncate[u8](10)) {
             return Err(NatsError.Protocol("invalid NATS payload delimiter"))
         }
@@ -221,26 +221,26 @@ impl NatsWire {
 
     fn message(mut self, move line: Bytes, text: String, limit: i64) -> Result[NatsPending, NatsError] {
         let mut fields = Vec[NatsSpan].with_capacity(7)
-        try nats_fields(text, mut fields)
+        nats_fields(text, mut fields)?
         let hmsg = byte_at(text, 0) == 72
         let minimum = if hmsg { 5 } else { 4 }
         if fields.len() < minimum || fields.len() > minimum + 1 {
             return Err(NatsError.Protocol("invalid NATS message fields"))
         }
         let subject = fields.iter_get(1)
-        let sid = try nats_number(text, fields.iter_get(2))
+        let sid = nats_number(text, fields.iter_get(2))?
         let has_reply = fields.len() > minimum
         let reply = if has_reply { fields.iter_get(3) } else { NatsSpan { first: 0, last: 0 } }
-        let total = try nats_number(text, fields.iter_get(fields.len() - 1))
-        let head_size = if hmsg { try nats_number(text, fields.iter_get(fields.len() - 2)) } else { 0 }
+        let total = nats_number(text, fields.iter_get(fields.len() - 1))?
+        let head_size = if hmsg { nats_number(text, fields.iter_get(fields.len() - 2))? } else { 0 }
         if sid <= 0 || total > limit || head_size > total || (hmsg && head_size == 0) ||
             !nats_subject(byte_slice(text, subject.first, subject.last), false) ||
             (has_reply && !nats_subject(byte_slice(text, reply.first, reply.last), false)) {
             return Err(NatsError.Protocol("invalid NATS message metadata"))
         }
-        let headers: Option[Bytes] = if hmsg { Some(try self.bytes(head_size)) } else { None }
-        let payload = try self.bytes(total - head_size)
-        try self.terminator()
+        let headers: Option[Bytes] = if hmsg { Some(self.bytes(head_size)?) } else { None }
+        let payload = self.bytes(total - head_size)?
+        self.terminator()?
         return Ok(NatsPending {
             line: move line, sid: sid, subject_first: subject.first, subject_last: subject.last,
             reply_first: reply.first, reply_last: reply.last, headers: move headers, payload: move payload,

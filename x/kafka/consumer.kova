@@ -135,24 +135,24 @@ impl AsyncConsumer {
            config.max_in_flight < 1 || config.max_in_flight > 1024 {
             return Err(protocol("invalid Kafka async consumer configuration"))
         }
-        let names = try copy_subscription_topics(topics.as_slice())
+        let names = copy_subscription_topics(topics.as_slice())?
         let mut transferred = false
         defer { if !transferred { names.destroy() } }
-        let session = try create_pooled_group(pool, group_id)
+        let session = create_pooled_group(pool, group_id)?
         let session_state = session.state
         defer { if !transferred { destroy_group_slot(session_state) } }
-        let group = try OwnedSlot[KafkaGroupSession].create(session)
+        let group = OwnedSlot[KafkaGroupSession].create(session)?
         defer { if !transferred { group.destroy() } }
-        let config_slot = try OwnedSlot[AsyncConsumerConfig].create(config)
+        let config_slot = OwnedSlot[AsyncConsumerConfig].create(config)?
         defer { if !transferred { config_slot.destroy() } }
-        let positions = try OwnedVec[KafkaConsumerPosition].create(0)
+        let positions = OwnedVec[KafkaConsumerPosition].create(0)?
         defer { if !transferred { positions.destroy() } }
-        let ready = try OwnedVec[KafkaPrefetchedBatch].create(config.max_prefetch_batches)
+        let ready = OwnedVec[KafkaPrefetchedBatch].create(config.max_prefetch_batches)?
         defer { if !transferred { ready.destroy() } }
-        let state = try OwnedSlot[KafkaConsumerState].create(KafkaConsumerState {
+        let state = OwnedSlot[KafkaConsumerState].create(KafkaConsumerState {
             stopping: false, wake: None, group_error: None, fetch_error: None,
             in_flight: 0, scan_from: 0, next_token: 1, assignment_lost: false,
-        })
+        })?
         let consumer = AsyncConsumer {
             pool: pool, group: group, topics: names, config_slot: config_slot, positions: positions, ready: ready, state: state,
             gate: Semaphore.new(1), group_gate: Semaphore.new(1), stop: Completion.new(), workers: TaskMgr.isolated(3, 0),
@@ -199,7 +199,7 @@ impl AsyncConsumer {
         self.group_gate.acquire()
         defer self.group_gate.release()
         let group = self.group.get()
-        try group.require_active()
+        group.require_active()?
         if !self.owns(KafkaConsumerPartition { topic: topic, partition: partition }) { return Err(broker_error(27)) }
         group.offset_commit_impl(topic, partition, next_offset) catch error {
             self.invalidate_on_membership_loss(error)
@@ -213,9 +213,9 @@ impl AsyncConsumer {
     pub fn group_metadata(self) -> Result[KafkaOwnedGroupMetadata, KafkaError] {
         self.group_gate.acquire()
         defer self.group_gate.release()
-        try self.group.get().require_active()
+        self.group.get().require_active()?
         let state = self.group.get().state.get()
-        let group = try own_text(state.id)
+        let group = own_text(state.id)?
         let member = own_text(state.member) catch error { free_text(group); return Err(error) }
         return Ok(KafkaOwnedGroupMetadata { value: KafkaTxnGroupMetadata {
             group_id: group, member_id: member, generation_id: state.generation, instance_id: None,
@@ -352,22 +352,22 @@ impl AsyncConsumer {
     }
 
     fn rebalance(self) -> Result[i64, KafkaError] {
-        try self.revoke_lost_assignment()
-        let owned = try OwnedVec[KafkaTopicAssignment].from_vec(try self.owned_partitions())
+        self.revoke_lost_assignment()?
+        let owned = OwnedVec[KafkaTopicAssignment].from_vec(self.owned_partitions()?)?
         defer owned.destroy()
-        let revoked_buf = try self.revocation_buffer()
+        let revoked_buf = self.revocation_buffer()?
         defer revoked_buf.destroy()
-        let assigned = try OwnedVec[KafkaTopicAssignment].from_vec(try self.join_and_sync(owned, revoked_buf))
+        let assigned = OwnedVec[KafkaTopicAssignment].from_vec(self.join_and_sync(owned, revoked_buf)?)?
         defer assigned.destroy()
         let heartbeat_at = self.next_heartbeat()
         let had_revoked = !revoked_buf.is_empty()
         if had_revoked {
             if let Some(on_revoked) = self.config_slot.get().on_partitions_revoked {
-                let revoked_vec = try clone_scalar_owned(revoked_buf)
+                let revoked_vec = clone_scalar_owned(revoked_buf)?
                 on_revoked(revoked_vec.as_slice())
             }
         }
-        let next_heartbeat = try self.install_partitions(assigned, heartbeat_at)
+        let next_heartbeat = self.install_partitions(assigned, heartbeat_at)?
         // A cooperative revocation requires another JoinGroup immediately.
         return Ok(if !had_revoked { next_heartbeat } else { 0 })
     }
@@ -382,13 +382,13 @@ impl AsyncConsumer {
             self.invalidate_on_membership_loss(error)
             return Err(error)
         }
-        let members = try OwnedVec[KafkaGroupMember].from_vec(move join.members)
+        let members = OwnedVec[KafkaGroupMember].from_vec(move join.members)?
         defer members.destroy()
         let assigned_vec = group.sync_impl(join.member_id, join.leader_id, join.generation, members) catch error {
             self.invalidate_on_membership_loss(error)
             return Err(error)
         }
-        let assigned = try OwnedVec[KafkaTopicAssignment].from_vec(move assigned_vec)
+        let assigned = OwnedVec[KafkaTopicAssignment].from_vec(move assigned_vec)?
         // Publish the revocation before a commit can use the new generation.
         self.gate.acquire()
         self.revoke_partitions(true, assigned, revoked)
@@ -428,9 +428,9 @@ impl AsyncConsumer {
 
     fn revoke_lost_assignment(self) -> Result[void, KafkaError] {
         if !self.assignment_lost() { return Ok(void) }
-        let revoked = try self.revocation_buffer()
+        let revoked = self.revocation_buffer()?
         defer revoked.destroy()
-        let empty = try OwnedVec[KafkaTopicAssignment].create(0)
+        let empty = OwnedVec[KafkaTopicAssignment].create(0)?
         defer empty.destroy()
         self.gate.acquire()
         self.revoke_partitions(false, empty, revoked)
@@ -440,7 +440,7 @@ impl AsyncConsumer {
         self.gate.release()
         if !revoked.is_empty() {
             if let Some(on_revoked) = self.config_slot.get().on_partitions_revoked {
-                let revoked_vec = try clone_scalar_owned(revoked)
+                let revoked_vec = clone_scalar_owned(revoked)?
                 on_revoked(revoked_vec.as_slice())
             }
         }
@@ -483,7 +483,7 @@ impl AsyncConsumer {
     }
 
     fn install_partitions(self, assigned: OwnedVec[KafkaTopicAssignment], heartbeat_at: i64) -> Result[i64, KafkaError] {
-        let added = try OwnedVec[KafkaConsumerPartition].create(0)
+        let added = OwnedVec[KafkaConsumerPartition].create(0)?
         defer added.destroy()
         defer self.finish_install(added)
         let mut next_heartbeat = heartbeat_at
@@ -493,16 +493,16 @@ impl AsyncConsumer {
             let topic_raw = assignment_topic_raw(inner.as_slice(), index)
             let parts_res = copy_assignment_parts(inner.as_slice(), index)
             assigned.restore_inner(move inner)
-            let partitions = try parts_res
-            let topic = try raw_text_copy(topic_raw)
-            let name = try self.subscription_name(topic)
+            let partitions = parts_res?
+            let topic = raw_text_copy(topic_raw)?
+            let name = self.subscription_name(topic)?
             for partition_index in 0..partitions.len() {
                 let target = KafkaConsumerPartition { topic: name, partition: partitions.index_get(partition_index) }
                 if self.owns(target) { continue }
-                let initialized = try self.start_offset(target, next_heartbeat)
+                let initialized = self.start_offset(target, next_heartbeat)?
                 next_heartbeat = initialized.heartbeat_at
-                try self.add_position(target, initialized.offset)
-                try added.push(target)
+                self.add_position(target, initialized.offset)?
+                added.push(target)?
             }
         }
         return Ok(next_heartbeat)
@@ -562,8 +562,8 @@ impl AsyncConsumer {
     }
 
     fn start_offset(self, target: KafkaConsumerPartition, heartbeat_at: i64) -> Result[KafkaInitializedOffset, KafkaError] {
-        let source = try self.offset_source()
-        let result = try OwnedSlot[KafkaOffsetOutcome].create(KafkaOffsetOutcome { value: Err(disconnected()) })
+        let source = self.offset_source()?
+        let result = OwnedSlot[KafkaOffsetOutcome].create(KafkaOffsetOutcome { value: Err(disconnected()) })?
         defer result.destroy()
         let done = Completion.new()
         defer done.destroy()
@@ -583,7 +583,7 @@ impl AsyncConsumer {
         while true {
             if self.stopping() { return Err(closed()) }
             if monotonic_now_ns() >= deadline {
-                try self.heartbeat()
+                self.heartbeat()?
                 deadline = self.next_heartbeat()
             }
             if let Ok(_) = done.wait_until(Deadline.at_ns(deadline)) { break }
@@ -592,7 +592,7 @@ impl AsyncConsumer {
             self.group_gate.acquire()
             defer self.group_gate.release()
             self.invalidate_on_membership_loss(error)
-            try self.group.get().status(error.code)
+            self.group.get().status(error.code)?
             return Err(error)
         }
         return Ok(KafkaInitializedOffset { offset: offset, heartbeat_at: deadline })
@@ -602,17 +602,17 @@ impl AsyncConsumer {
         self.group_gate.acquire()
         defer self.group_gate.release()
         let group = self.group.get()
-        return Ok(KafkaOffsetSource { peer: try group.pooled_coordinator(), group_id: group.state.get().id })
+        return Ok(KafkaOffsetSource { peer: group.pooled_coordinator()?, group_id: group.state.get().id })
     }
 
     fn resolve_offset(self, source: KafkaOffsetSource, target: KafkaConsumerPartition, cancel: Completion) -> Result[i64, KafkaError] {
         let peer = source.peer
         let stable = self.config_slot.get().isolation_level == KafkaIsolationLevel.ReadCommitted
-        let version = if stable { try peer.version(self.pool, 9, 7, 7) } else { try peer.version(self.pool, 9, 1, 7) }
+        let version = if stable { peer.version(self.pool, 9, 7, 7)? } else { peer.version(self.pool, 9, 1, 7)? }
         let backoff = if self.pool.reconnect_backoff_ms > 10 { self.pool.reconnect_backoff_ms } else { 10 }
         while true {
-            let body = try group_offset_fetch_body(source.group_id, target.topic, target.partition, version, stable)
-            let reply = try peer.request(self.pool, 9, version, version >= 6, move body)
+            let body = group_offset_fetch_body(source.group_id, target.topic, target.partition, version, stable)?
+            let reply = peer.request(self.pool, 9, version, version >= 6, move body)?
             let committed = read_group_offset_raw(bytes_addr(reply.as_slice()), reply.len(), version, target.topic, target.partition) catch error {
                 if !stable || error.code != 88 { return Err(error) }
                 if let Ok(_) = cancel.wait_until(Deadline.at_ns(monotonic_now_ns() + backoff * 1000000)) { return Err(closed()) }
@@ -631,7 +631,7 @@ impl AsyncConsumer {
             KafkaOffsetReset.Latest => -1,
             KafkaOffsetReset.Error => { return Err(broker_error(1)) },
         }
-        let result = try self.pool.list_offset(target.topic, target.partition, timestamp, cfg.isolation_level)
+        let result = self.pool.list_offset(target.topic, target.partition, timestamp, cfg.isolation_level)?
         if result.offset < 0 { return Err(protocol("Kafka offset reset returned an invalid offset")) }
         return Ok(result.offset)
     }
@@ -641,9 +641,9 @@ impl AsyncConsumer {
         defer self.gate.release()
         let mut state = self.state.get()
         if state.next_token == 9223372036854775807 { return Err(limit()) }
-        try self.positions.push(KafkaConsumerPosition {
+        self.positions.push(KafkaConsumerPosition {
             target: target, token: state.next_token, offset: offset, eligible_at: 0, enabled: false, busy: false, queued: false,
-        })
+        })?
         state.next_token += 1
         self.state.set(state)
         self.wake_prefetch()
@@ -804,7 +804,7 @@ impl AsyncConsumer {
 }
 
 fn copy_subscription_topics(topics: []String) -> Result[OwnedVec[String], KafkaError] {
-    let names = try OwnedVec[String].create(topics.len())
+    let names = OwnedVec[String].create(topics.len())?
     for index in 0..topics.len() {
         let name = topics[index]
         if name == "" || byte_len(name) > 32767 || owned_has_topic(names, name) {

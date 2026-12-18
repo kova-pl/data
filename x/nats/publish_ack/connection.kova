@@ -133,7 +133,7 @@ impl JsConnection {
     fn connect_resolved(host: String, port: i64, config: NatsConfig,
         tls_config: Option[TlsClientConfig],
     ) -> Result[JsConnection, PubAckError] {
-        try js_validate_settings(host, port, config)
+        js_validate_settings(host, port, config)?
         let reader = TaskMgr.isolated(1, 1)
         let stream = TcpStream.connect(host, builtin.truncate[u16](port)) catch error {
             reader.destroy()
@@ -201,13 +201,13 @@ impl JsConnection {
         }
         self.plain = None
         self.tls = Some(tls)
-        try self.apply_info(info)
+        self.apply_info(info)?
         return Ok(void)
     }
 
     @io
     fn read_initial_info(mut self, timeout_ms: i64) -> Result[void, PubAckError] {
-        let line = try self.read_line(js_deadline_after_ms(timeout_ms))
+        let line = self.read_line(js_deadline_after_ms(timeout_ms))?
         if !starts_with(line, "INFO ") {
             return Err(PubAckError.Protocol("expected initial NATS INFO"))
         }
@@ -222,20 +222,20 @@ impl JsConnection {
         let connect = nats_tls_connect_line(config, self.headers) catch error {
             return Err(js_nats_tls_error(error))
         }
-        try self.send_text(connect)
-        try self.send_text("PING\r\n")
+        self.send_text(connect)?
+        self.send_text("PING\r\n")?
         let deadline_ns = js_deadline_after_ms(config.request_timeout_ms)
         while true {
-            let line = try self.read_line(deadline_ns)
+            let line = self.read_line(deadline_ns)?
             if line == "PONG" { return Ok(void) }
             if line == "PING" {
-                try self.send_text_until("PONG\r\n", deadline_ns)
+                self.send_text_until("PONG\r\n", deadline_ns)?
             } else if line == "+OK" {
             } else if starts_with(line, "INFO ") {
                 let info = parse_nats_tls_info(byte_slice(line, 5, byte_len(line))) catch error {
                     return Err(js_nats_tls_error(error))
                 }
-                try self.apply_info(info)
+                self.apply_info(info)?
             } else if line == "-ERR" || starts_with(line, "-ERR ") {
                 let message = trim_ascii(byte_slice(line, 4, byte_len(line)))
                 return Err(PubAckError.Server(js_quote_strip(message)))
@@ -260,7 +260,7 @@ impl JsConnection {
         let token = random_hex(16) catch error { return Err(PubAckError.Random(error)) }
         self.inbox_prefix = "_INBOX." + token
         let command = "SUB " + self.inbox_prefix + ".* " + fmt_i64(self.sid) + "\r\n"
-        try self.send_text(command)
+        self.send_text(command)?
         return Ok(void)
     }
 
@@ -285,11 +285,11 @@ impl JsConnection {
     ) -> Result[void, PubAckError] {
         if !self.is_open() { return Err(PubAckError.Closed) }
         if !js_subject(subject) { return Err(PubAckError.Invalid("invalid JetStream publish subject")) }
-        try options.validate()
+        options.validate()?
         let mut header_len = 0
         if !options.is_empty() {
             if !self.headers { return Err(PubAckError.HeadersUnsupported) }
-            let block = try options.header_block()
+            let block = options.header_block()?
             header_len = block.len()
         }
         let total = header_len + payload_len
@@ -311,17 +311,17 @@ impl JsConnection {
         self.write_interrupted = false
         if options.is_empty() {
             let command = "PUB " + subject + " " + reply + " " + fmt_i64(payload.len()) + "\r\n"
-            try self.send_text_until(command, deadline_ns)
-            try self.send_bytes_until(mut payload, deadline_ns)
+            self.send_text_until(command, deadline_ns)?
+            self.send_bytes_until(mut payload, deadline_ns)?
             return self.send_text_until("\r\n", deadline_ns)
         }
-        let mut block = try options.header_block()
+        let mut block = options.header_block()?
         let total = block.len() + payload.len()
         let command = "HPUB " + subject + " " + reply + " " +
         fmt_i64(block.len()) + " " + fmt_i64(total) + "\r\n"
-        try self.send_text_until(command, deadline_ns)
-        try self.send_bytes_until(mut block, deadline_ns)
-        try self.send_bytes_until(mut payload, deadline_ns)
+        self.send_text_until(command, deadline_ns)?
+        self.send_bytes_until(mut block, deadline_ns)?
+        self.send_bytes_until(mut payload, deadline_ns)?
         return self.send_text_until("\r\n", deadline_ns)
     }
 
@@ -333,17 +333,17 @@ impl JsConnection {
         if !self.is_open() { return Err(PubAckError.Closed) }
         while true {
             if self.has_frame {
-                let message = try self.read_frame(deadline_ns)
+                let message = self.read_frame(deadline_ns)?
                 let own_inbox = self.inbox_prefix + "."
                 if starts_with(message.subject, own_inbox) {
                     return Ok(move message)
                 }
                 continue
             }
-            let line = try self.read_line(deadline_ns)
+            let line = self.read_line(deadline_ns)?
             if starts_with(line, "MSG ") || starts_with(line, "MSG\t") ||
             starts_with(line, "HMSG ") || starts_with(line, "HMSG\t") {
-                try self.begin_frame(line)
+                self.begin_frame(line)?
             } else if line == "PING" {
                 self.send_text_until("PONG\r\n", deadline_ns) catch error {
                     if error == PubAckError.TimedOut { self.release(false) }
@@ -354,7 +354,7 @@ impl JsConnection {
                 let info = parse_nats_tls_info(byte_slice(line, 5, byte_len(line))) catch error {
                     return Err(js_nats_tls_error(error))
                 }
-                try self.apply_info(info)
+                self.apply_info(info)?
             } else if line == "-ERR" || starts_with(line, "-ERR ") {
                 let message = trim_ascii(byte_slice(line, 4, byte_len(line)))
                 return Err(PubAckError.Server(js_quote_strip(message)))
@@ -370,7 +370,7 @@ impl JsConnection {
             return Err(PubAckError.Protocol("overlapping NATS message frames"))
         }
         let mut fields = Vec[JsSpan].with_capacity(7)
-        try js_fields(line, mut fields)
+        js_fields(line, mut fields)?
         let hmsg = byte_at(line, 0) == 72
         let minimum = if hmsg { 5 } else { 4 }
         if fields.len() < minimum || fields.len() > minimum + 1 {
@@ -378,16 +378,16 @@ impl JsConnection {
         }
         let subject_field = fields.iter_get(1)
         let subject = byte_slice(line, subject_field.first, subject_field.last)
-        let sid = try js_number(line, fields.iter_get(2))
+        let sid = js_number(line, fields.iter_get(2))?
         let has_reply = fields.len() > minimum
         let reply_field = if has_reply {
             fields.iter_get(3)
         } else {
             JsSpan { first: 0, last: 0 }
         }
-        let total = try js_number(line, fields.iter_get(fields.len() - 1))
+        let total = js_number(line, fields.iter_get(fields.len() - 1))?
         let head_size = if hmsg {
-            try js_number(line, fields.iter_get(fields.len() - 2))
+            js_number(line, fields.iter_get(fields.len() - 2))?
         } else {
             0
         }
@@ -398,9 +398,9 @@ impl JsConnection {
         }
         self.frame_subject = subject
         self.frame_has_headers = hmsg
-        self.frame_headers = if hmsg { try js_buffer(head_size) } else { Bytes.new() }
-        self.frame_payload = try js_buffer(total - head_size)
-        self.frame_terminator = try js_buffer(2)
+        self.frame_headers = if hmsg { js_buffer(head_size)? } else { Bytes.new() }
+        self.frame_payload = js_buffer(total - head_size)?
+        self.frame_terminator = js_buffer(2)?
         self.frame_head_size = head_size
         self.frame_payload_size = total - head_size
         self.has_frame = true
@@ -428,7 +428,7 @@ impl JsConnection {
     @io
     fn fill_frame_headers(mut self, deadline_ns: i64) -> Result[void, PubAckError] {
         while self.frame_headers.len() < self.frame_head_size {
-            try self.ensure_available(deadline_ns)
+            self.ensure_available(deadline_ns)?
             let mut next_offset = self.offset
             if let Some(chunk) = self.chunk {
                 let remaining = self.frame_head_size - self.frame_headers.len()
@@ -437,7 +437,7 @@ impl JsConnection {
                 } else {
                     chunk.len()
                 }
-                try js_copy(mut self.frame_headers, chunk.as_slice(), self.offset, last)
+                js_copy(mut self.frame_headers, chunk.as_slice(), self.offset, last)?
                 next_offset = last
             }
             self.offset = next_offset
@@ -448,7 +448,7 @@ impl JsConnection {
     @io
     fn fill_frame_payload(mut self, deadline_ns: i64) -> Result[void, PubAckError] {
         while self.frame_payload.len() < self.frame_payload_size {
-            try self.ensure_available(deadline_ns)
+            self.ensure_available(deadline_ns)?
             let mut next_offset = self.offset
             if let Some(chunk) = self.chunk {
                 let remaining = self.frame_payload_size - self.frame_payload.len()
@@ -457,7 +457,7 @@ impl JsConnection {
                 } else {
                     chunk.len()
                 }
-                try js_copy(mut self.frame_payload, chunk.as_slice(), self.offset, last)
+                js_copy(mut self.frame_payload, chunk.as_slice(), self.offset, last)?
                 next_offset = last
             }
             self.offset = next_offset
@@ -468,7 +468,7 @@ impl JsConnection {
     @io
     fn fill_frame_terminator(mut self, deadline_ns: i64) -> Result[void, PubAckError] {
         while self.frame_terminator.len() < 2 {
-            try self.ensure_available(deadline_ns)
+            self.ensure_available(deadline_ns)?
             let mut next_offset = self.offset
             if let Some(chunk) = self.chunk {
                 let remaining = 2 - self.frame_terminator.len()
@@ -477,7 +477,7 @@ impl JsConnection {
                 } else {
                     chunk.len()
                 }
-                try js_copy(mut self.frame_terminator, chunk.as_slice(), self.offset, last)
+                js_copy(mut self.frame_terminator, chunk.as_slice(), self.offset, last)?
                 next_offset = last
             }
             self.offset = next_offset
@@ -529,7 +529,7 @@ impl JsConnection {
     @io
     fn read_line(mut self, deadline_ns: i64) -> Result[String, PubAckError] {
         while true {
-            try self.ensure_available(deadline_ns)
+            self.ensure_available(deadline_ns)?
             let mut next_offset = self.offset
             let mut found = false
             if let Some(chunk) = self.chunk {
@@ -538,7 +538,7 @@ impl JsConnection {
                 if last - self.offset > 65536 - self.line_buf.len() {
                     return Err(PubAckError.Protocol("NATS control line exceeds limit"))
                 }
-                try js_copy(mut self.line_buf, chunk.as_slice(), self.offset, last)
+                js_copy(mut self.line_buf, chunk.as_slice(), self.offset, last)?
                 next_offset = if newline == None { last } else { last + 1 }
                 found = newline != None
             }
@@ -568,7 +568,7 @@ impl JsConnection {
         if deadline_ns > 0 && monotonic_now_ns() >= deadline_ns {
             return Err(PubAckError.TimedOut)
         }
-        let chunk = try self.recv_chunk(deadline_ns)
+        let chunk = self.recv_chunk(deadline_ns)?
         if chunk.is_empty() {
             return Err(PubAckError.Closed)
         }
@@ -677,7 +677,7 @@ impl JsConnection {
     fn send_bytes_until(mut self, mut data: Bytes,
         deadline_ns: i64,
     ) -> Result[void, PubAckError] {
-        try self.check_before_send(deadline_ns)
+        self.check_before_send(deadline_ns)?
         let mut sent = 0
         while sent < data.len() {
             let last = if data.len() - sent > 65536 { sent + 65536 } else { data.len() }
@@ -721,7 +721,7 @@ impl JsConnection {
     fn send_part_until(mut self, move data: Bytes,
         deadline_ns: i64,
     ) -> Result[i64, PubAckError] {
-        try self.check_before_send(deadline_ns)
+        self.check_before_send(deadline_ns)?
         if let Some(stream) = self.plain {
             if deadline_ns <= 0 {
                 let mut owned = move data
@@ -1023,10 +1023,10 @@ fn js_number(text: String, field: JsSpan) -> Result[i64, PubAckError] {
 
 @io
 fn js_read_info_line(mgr: TaskMgr, stream: TcpStream, deadline_ns: i64) -> Result[String, PubAckError] {
-    let mut out = try js_buffer(0)
+    let mut out = js_buffer(0)?
     while out.len() <= 65536 {
         let chunk = if deadline_ns > 0 {
-            try js_recv_plain_chunk(mgr, stream, deadline_ns)
+            js_recv_plain_chunk(mgr, stream, deadline_ns)?
         } else {
             stream.recv_bytes(ByteSize.b(32768)) catch error {
                 if error == NetErr.OutOfMemory { return Err(PubAckError.OutOfMemory) }

@@ -21,7 +21,7 @@ fn upsert(q: PgQueryBuilder) -> Result[void, PgBuildError] {
         conflict: Some(action),
         returning: Some(q.list([q.name("id"), q.alias(audit, "action")])),
     })
-    let mut query = try q.build(q.with_ctes(false, [q.cte("audit", [], q.select(PgSelect { projection: audit }))], statement))
+    let mut query = q.build(q.with_ctes(false, [q.cte("audit", [], q.select(PgSelect { projection: audit }))], statement))?
     assert_eq(query.sql, "WITH \"audit\" AS (SELECT $1) INSERT INTO \"app\".\"jobs\" AS \"j\" (\"id\", \"payload\", \"attempts\") VALUES ($2, $3, DEFAULT), ($4, $5, DEFAULT) ON CONFLICT (\"id\") DO UPDATE SET \"payload\" = \"excluded\".\"payload\", \"attempts\" = $6 WHERE (\"j\".\"attempts\" < $7) RETURNING \"id\", $8 AS \"action\"")
     assert_eq(query.params.len(), 8)
     let numbers = [0, 7, 0, 9, 0, 1, 5, 0]
@@ -47,7 +47,7 @@ fn upsert(q: PgQueryBuilder) -> Result[void, PgBuildError] {
 fn insert_select(q: PgQueryBuilder) -> Result[void, PgBuildError] {
     let ids = q.cast(q.param(PgParam.Text("{7,9}")), q.array_type(q.builtin_type(PgBuiltinType.BigInt)))
     let states = q.cast(q.param(PgParam.Text("{ready,done}")), q.array_type(q.builtin_type(PgBuiltinType.Text)))
-    let mut query = try q.build(q.insert(PgInsert {
+    let mut query = q.build(q.insert(PgInsert {
         target: q.name("jobs"),
         columns: Some(q.identifiers(["id", "state"])),
         source: q.select(PgSelect {
@@ -56,7 +56,7 @@ fn insert_select(q: PgQueryBuilder) -> Result[void, PgBuildError] {
         }),
         conflict: Some(q.conflict_nothing(Some(PgConflictTarget.Constraint("jobs_pkey")))),
         returning: Some(q.name("id")),
-    }))
+    }))?
     assert_eq(query.sql, "INSERT INTO \"jobs\" (\"id\", \"state\") SELECT \"id\", \"state\" FROM UNNEST(CAST($1 AS bigint[]), CAST($2 AS text[])) AS \"batch\" (\"id\", \"state\") ON CONFLICT ON CONSTRAINT \"jobs_pkey\" DO NOTHING RETURNING \"id\"")
     assert_eq(query.params.len(), 2)
     let expected = ["{7,9}", "{ready,done}"]
@@ -66,11 +66,11 @@ fn insert_select(q: PgQueryBuilder) -> Result[void, PgBuildError] {
             _ => assert_msg(false, "expected text-encoded array parameter"),
         }
     }
-    let defaults = try q.build(q.insert(PgInsert {
+    let defaults = q.build(q.insert(PgInsert {
         target: q.name("jobs"),
         source: q.default_values(),
         conflict: Some(q.conflict_nothing(None)),
-    }))
+    }))?
     assert_eq(defaults.sql, "INSERT INTO \"jobs\" DEFAULT VALUES ON CONFLICT DO NOTHING")
     assert(defaults.params.is_empty())
     return Ok(void)
@@ -82,13 +82,13 @@ fn update_and_delete(q: PgQueryBuilder) -> Result[void, PgBuildError] {
     let matched = q.binary(q.qualified(["j", "id"]), PgOp.Eq, q.qualified(["n", "id"]))
     let selected = q.binary(q.qualified(["n", "region"]), PgOp.Eq, q.param(PgParam.Text("west")))
     let predicate = q.all_of([matched, selected])
-    let mut update = try q.build(q.update(PgUpdate {
+    let mut update = q.build(q.update(PgUpdate {
         target: jobs,
         source: Some(names),
         assignments: q.list([q.assign("state", q.param(PgParam.Text("done"))), q.assign("claim", q.param(PgParam.Null))]),
         predicate: Some(predicate),
         returning: Some(q.qualified(["j", "id"])),
-    }))
+    }))?
     assert_eq(update.sql, "UPDATE \"jobs\" AS \"j\" SET \"state\" = $1, \"claim\" = $2 FROM \"names\" AS \"n\" WHERE ((\"j\".\"id\" = \"n\".\"id\") AND (\"n\".\"region\" = $3)) RETURNING \"j\".\"id\"")
     assert_eq(update.params.len(), 3)
     match update.params.remove(0) {
@@ -104,12 +104,12 @@ fn update_and_delete(q: PgQueryBuilder) -> Result[void, PgBuildError] {
         _ => assert_msg(false, "incorrect UPDATE predicate parameter"),
     }
 
-    let mut delete = try q.build(q.delete(PgDelete {
+    let mut delete = q.build(q.delete(PgDelete {
         target: jobs,
         source: Some(names),
         predicate: Some(predicate),
         returning: Some(q.qualified(["j", "id"])),
-    }))
+    }))?
     assert_eq(delete.sql, "DELETE FROM \"jobs\" AS \"j\" USING \"names\" AS \"n\" WHERE ((\"j\".\"id\" = \"n\".\"id\") AND (\"n\".\"region\" = $1)) RETURNING \"j\".\"id\"")
     assert_eq(delete.params.len(), 1)
     match delete.params.remove(0) {
@@ -120,9 +120,9 @@ fn update_and_delete(q: PgQueryBuilder) -> Result[void, PgBuildError] {
 }
 
 fn run(arena: ArenaMgr) -> Result[void, PgBuildError] {
-    let q = try PgQueryBuilder.create(arena)
-    try upsert(q)
-    try insert_select(q)
+    let q = PgQueryBuilder.create(arena)?
+    upsert(q)?
+    insert_select(q)?
     return update_and_delete(q)
 }
 

@@ -37,7 +37,7 @@ struct CachedClusterMetadata {
 
 impl CachedClusterMetadata {
     fn from_cluster(move cluster: KafkaClusterMetadata) -> Result[CachedClusterMetadata, KafkaError] {
-        let data = try CachedMetadata.from_metadata(move cluster.data)
+        let data = CachedMetadata.from_metadata(move cluster.data)?
         return Ok(CachedClusterMetadata { data: data, controller: cluster.controller })
     }
 
@@ -126,7 +126,7 @@ impl KafkaBrokerPool {
         if config.client.sasl_user != "" || config.client.sasl_password != "" {
             return Err(auth_error(0, "Kafka broker pool requires a plaintext listener"))
         }
-        let name = try own_text(config.client.client_id)
+        let name = own_text(config.client.client_id)?
         let seeds = copy_seeds_owned(host, port, config.client.brokers.as_slice()) catch error { free_text(name); return Err(error) }
         let peers = OwnedVec[KafkaPeerEntry].create(0) catch error {
             free_text(name)
@@ -208,8 +208,8 @@ impl KafkaBrokerPool {
         // Readers can continue routing from it while the broker request runs.
         self.refresh_gate.acquire()
         defer self.refresh_gate.release()
-        let raw_next = try self.load_cluster()
-        let next = try CachedClusterMetadata.from_cluster(move raw_next)
+        let raw_next = self.load_cluster()?
+        let next = CachedClusterMetadata.from_cluster(move raw_next)?
         self.discovery.acquire()
         let previous = self.cluster.get()
         self.cluster.set(Some(next))
@@ -231,7 +231,7 @@ impl KafkaBrokerPool {
     pub fn leader_id(self, topic: String, partition: i32) -> Result[i32, KafkaError] {
         return Ok(self.cached_leader(topic, partition) catch error {
             if !retry_leader(error.code) { return Err(error) }
-            try self.refresh_metadata()
+            self.refresh_metadata()?
             return self.cached_leader(topic, partition)
         })
     }
@@ -243,7 +243,7 @@ impl KafkaBrokerPool {
         for index in 0..cluster.data.partitions.len() {
             let row = cluster.data.partitions.index_get(index)
             if row.topic == topic && (row.partition == partition || row.partition == -1) {
-                try check_broker(row.error_code)
+                check_broker(row.error_code)?
                 if row.leader >= 0 { return Ok(row.leader) }
                 return Err(broker_error(5))
             }
@@ -278,9 +278,9 @@ impl KafkaBrokerPool {
     @io
     pub fn request(self, broker_id: i32, key: i16, version: i16, flexible: bool,
                    mut body: Bytes) -> Result[Bytes, KafkaError] {
-        let copy = try copy_bytes(body.as_slice(), 0, body.len())
-        let peer = try self.broker(broker_id)
-        let res = try peer.request(self, key, version, flexible, move copy)
+        let copy = copy_bytes(body.as_slice(), 0, body.len())?
+        let peer = self.broker(broker_id)?
+        let res = peer.request(self, key, version, flexible, move copy)?
         return Ok(res)
     }
 
@@ -311,7 +311,7 @@ impl KafkaBrokerPool {
         }
         let id = self.next_peer_id.get()
         if id == 9223372036854775807 { return Err(limit()) }
-        let address = try broker.copy()
+        let address = broker.copy()?
         let state = OwnedSlot[KafkaPeerState].create(KafkaPeerState {
             connection: None, generation: 0, reconnect_at: 0, backoff_ms: self.reconnect_backoff_ms,
         }) catch error { address.destroy(); return Err(error) }
@@ -386,13 +386,13 @@ impl KafkaBrokerPool {
         let mut failure = disconnected()
         if let Some(cluster) = self.cluster.get() {
             for index in 0..cluster.data.brokers.len() {
-                let peer = try self.peer(cluster.data.brokers.index_get(index))
+                let peer = self.peer(cluster.data.brokers.index_get(index))?
                 let result = self.metadata_on(peer) catch error { failure = error; continue }
                 return Ok(result)
             }
         }
         for index in 0..self.seeds.len() {
-            let peer = try self.peer(self.seeds.index_get(index))
+            let peer = self.peer(self.seeds.index_get(index))?
             let result = self.metadata_on(peer) catch error { failure = error; continue }
             return Ok(result)
         }
@@ -400,10 +400,10 @@ impl KafkaBrokerPool {
     }
 
     fn metadata_on(self, peer: KafkaPoolPeer) -> Result[KafkaClusterMetadata, KafkaError] {
-        let version = try peer.version(self, 3, 0, 9)
-        let body = try metadata_body_owned(None, version)
-        let mut reply = try peer.request(self, 3, version, version >= 9, move body)
-        let r = try kafka_response_body_raw(bytes_addr_mut(mut reply), reply.len(), version >= 9)
+        let version = peer.version(self, 3, 0, 9)?
+        let body = metadata_body_owned(None, version)?
+        let mut reply = peer.request(self, 3, version, version >= 9, move body)?
+        let r = kafka_response_body_raw(bytes_addr_mut(mut reply), reply.len(), version >= 9)?
         defer r.destroy()
         return read_cluster_metadata(r, version)
     }
@@ -422,7 +422,7 @@ fn contains_peer_owned(brokers: OwnedVec[KafkaBroker], address: KafkaBroker) -> 
 
 impl KafkaPoolPeer {
     fn version(self, pool: KafkaBrokerPool, key: i16, minimum: i16, preferred: i16) -> Result[i16, KafkaError] {
-        let peer = try pool.acquire_peer(self)
+        let peer = pool.acquire_peer(self)?
         defer pool.release_peer(self)
         return peer.version(pool, key, minimum, preferred)
     }
@@ -434,14 +434,14 @@ impl KafkaPoolPeer {
 
     fn request_with_timeout(self, pool: KafkaBrokerPool, key: i16, version: i16, flexible: bool,
                             move body: Bytes, timeout_ms: i64) -> Result[Bytes, KafkaError] {
-        let peer = try pool.acquire_peer(self)
+        let peer = pool.acquire_peer(self)?
         defer pool.release_peer(self)
         return peer.request(pool, key, version, flexible, move body, timeout_ms)
     }
 
     fn send_unacknowledged(self, pool: KafkaBrokerPool, key: i16, version: i16,
                            move body: Bytes) -> Result[void, KafkaError] {
-        let peer = try pool.acquire_peer(self)
+        let peer = pool.acquire_peer(self)?
         defer pool.release_peer(self)
         return peer.send_unacknowledged(pool, key, version, move body)
     }
@@ -463,7 +463,7 @@ impl KafkaPeer {
     fn version(self, pool: KafkaBrokerPool, key: i16, minimum: i16, preferred: i16) -> Result[i16, KafkaError] {
         self.writer.acquire()
         defer self.writer.release()
-        let connection = try self.connect(pool)
+        let connection = self.connect(pool)?
         return select_api_version_owned(connection.versions, key, minimum, preferred)
     }
 
@@ -475,9 +475,9 @@ impl KafkaPeer {
         defer self.permits.release()
         let completion = Completion.new()
         defer completion.destroy()
-        let result = try OwnedSlot[KafkaReplyOutcome].create_move(KafkaReplyOutcome { value: Err(disconnected()) })
+        let result = OwnedSlot[KafkaReplyOutcome].create_move(KafkaReplyOutcome { value: Err(disconnected()) })?
         defer result.destroy()
-        let generation = try self.submit(pool, key, version, flexible, move body, completion, result)
+        let generation = self.submit(pool, key, version, flexible, move body, completion, result)?
         let deadline = monotonic_now_ns() + timeout_ms * 1000000
         completion.wait_until(Deadline.at_ns(deadline)) catch {
             self.writer.acquire()
@@ -502,13 +502,13 @@ impl KafkaPeer {
               done: Completion, result: OwnedSlot[KafkaReplyOutcome]) -> Result[i64, KafkaError] {
         self.writer.acquire()
         defer self.writer.release()
-        let connection = try self.connect(pool)
-        let _supported = try select_api_version_owned(connection.versions, key, version, version)
+        let connection = self.connect(pool)?
+        let _supported = select_api_version_owned(connection.versions, key, version, version)?
         let previous = connection.next_id.get()
         let correlation = if previous == 2147483647 { builtin.truncate[i32](1) } else { previous + 1 }
-        let mut frame = try kafka_request_frame(pool.client_id, key, version, flexible, correlation, body.as_slice())
+        let mut frame = kafka_request_frame(pool.client_id, key, version, flexible, correlation, body.as_slice())?
         connection.next_id.set(correlation)
-        try connection.register(KafkaPendingReply { correlation: correlation, completion: done, result: result })
+        connection.register(KafkaPendingReply { correlation: correlation, completion: done, result: result })?
         let wire = connection.wire
         let status = broker_write_io(pool, wire, bytes_addr_mut(mut frame), frame.len())
         status catch error {
@@ -547,7 +547,7 @@ impl KafkaPeer {
     fn open(self, pool: KafkaBrokerPool, generation: i64) -> Result[KafkaMultiplex, KafkaError] {
         let broker = self.broker
         let client_id = pool.client_id
-        let opened = try broker_dial_io(pool, broker, client_id)
+        let opened = broker_dial_io(pool, broker, client_id)?
         let connection = start_multiplex(opened.wire, opened.versions, pool, generation) catch error {
             opened.versions.destroy()
             opened.wire.close()
@@ -573,7 +573,7 @@ struct KafkaBrokerIoOutcome[T] {
 }
 
 fn dial_kafka_broker(broker: KafkaBroker, client_id: String) -> Result[KafkaOpenedBroker, KafkaError] {
-    let wire = try KafkaWire.connect(broker.host, broker.port, None)
+    let wire = KafkaWire.connect(broker.host, broker.port, None)?
     let versions = pooled_versions(wire, client_id, 3) catch error { wire.close(); return Err(error) }
     return Ok(KafkaOpenedBroker { wire: wire, versions: versions })
 }
@@ -583,7 +583,7 @@ fn broker_write_io(pool: KafkaBrokerPool, wire: KafkaWire, addr: usize, total_le
     if worker_index() >= 0 {
         return timed_broker_io(timeout, || { wire.write_all_raw(addr, total_len) })
     }
-    let result = try OwnedSlot[KafkaBrokerIoOutcome[void]].create(KafkaBrokerIoOutcome[void] { result: Err(disconnected()) })
+    let result = OwnedSlot[KafkaBrokerIoOutcome[void]].create(KafkaBrokerIoOutcome[void] { result: Err(disconnected()) })?
     defer result.destroy()
     let done = Completion.new()
     defer done.destroy()
@@ -600,7 +600,7 @@ fn broker_dial_io(pool: KafkaBrokerPool, broker: KafkaBroker, client_id: String)
     if worker_index() >= 0 {
         return timed_broker_io(timeout, || { dial_kafka_broker(broker, client_id) })
     }
-    let result = try OwnedSlot[KafkaBrokerIoOutcome[KafkaOpenedBroker]].create(KafkaBrokerIoOutcome[KafkaOpenedBroker] { result: Err(disconnected()) })
+    let result = OwnedSlot[KafkaBrokerIoOutcome[KafkaOpenedBroker]].create(KafkaBrokerIoOutcome[KafkaOpenedBroker] { result: Err(disconnected()) })?
     defer result.destroy()
     let done = Completion.new()
     defer done.destroy()
@@ -623,11 +623,11 @@ fn timed_broker_io[T](timeout: i64, operation: fn() -> Result[T, KafkaError]) ->
 }
 
 fn pooled_versions(wire: KafkaWire, client_id: String, version: i16) -> Result[OwnedVec[KafkaApiVersion], KafkaError] {
-    let body = try api_versions_body(version)
-    let frame = try kafka_request_frame(client_id, 18, version, version >= 3, 0, body.as_slice())
-    try wire.write_all(move frame)
-    let reply = try wire.response(0)
-    let negotiation = try decode_api_versions_owned(reply.as_slice(), version)
+    let body = api_versions_body(version)?
+    let frame = kafka_request_frame(client_id, 18, version, version >= 3, 0, body.as_slice())?
+    wire.write_all(move frame)?
+    let reply = wire.response(0)?
+    let negotiation = decode_api_versions_owned(reply.as_slice(), version)?
     if let Some(fallback) = negotiation.fallback { return pooled_versions(wire, client_id, fallback) }
     return Ok(negotiation.versions ?? { return Err(protocol("missing Kafka API versions")) })
 }
@@ -643,7 +643,7 @@ fn kafka_pause_until(deadline: i64) -> void {
 
 fn start_multiplex(wire: KafkaWire, versions: OwnedVec[KafkaApiVersion], pool: KafkaBrokerPool,
                    generation: i64) -> Result[KafkaMultiplex, KafkaError] {
-    let pending = try OwnedVec[KafkaPendingReply].create(pool.max_in_flight)
+    let pending = OwnedVec[KafkaPendingReply].create(pool.max_in_flight)?
     let next_id = OwnedSlot[i32].create(0) catch error { pending.destroy(); return Err(error) }
     let failed = OwnedSlot[Option[KafkaError]].create(None) catch error {
         pending.destroy()
@@ -699,7 +699,7 @@ impl KafkaMultiplex {
         self.lock.acquire()
         defer self.lock.release()
         if let Some(error) = self.failed.get() { return Err(error) }
-        try self.pending.push(pending)
+        self.pending.push(pending)?
         return Ok(void)
     }
 
@@ -745,7 +745,7 @@ impl KafkaMultiplex {
 
 fn pool_discover[C, T](pool: KafkaBrokerPool, input: C,
                        send: fn(KafkaPoolPeer, KafkaBrokerPool, C) -> Result[T, KafkaError]) -> Result[T, KafkaError] {
-    let metadata = try pool.metadata()
+    let metadata = pool.metadata()?
     let mut failure = disconnected()
     for index in 0..metadata.brokers.len() {
         let peer = pool.broker(metadata.brokers.index_get(index).id) catch error { failure = error; continue }
@@ -766,11 +766,11 @@ impl KafkaPeer {
         defer self.permits.release()
         self.writer.acquire()
         defer self.writer.release()
-        let connection = try self.connect(pool)
-        let _supported = try select_api_version_owned(connection.versions, key, version, version)
+        let connection = self.connect(pool)?
+        let _supported = select_api_version_owned(connection.versions, key, version, version)?
         let previous = connection.next_id.get()
         let correlation = if previous == 2147483647 { builtin.truncate[i32](1) } else { previous + 1 }
-        let mut frame = try kafka_request_frame(pool.client_id, key, version, false, correlation, body.as_slice())
+        let mut frame = kafka_request_frame(pool.client_id, key, version, false, correlation, body.as_slice())?
         connection.next_id.set(correlation)
         let wire = connection.wire
         broker_write_io(pool, wire, bytes_addr_mut(mut frame), frame.len()) catch error {

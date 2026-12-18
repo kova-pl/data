@@ -41,7 +41,7 @@ impl PgClient {
     }
 
     fn query_binary_raw(self, sql: String, mut params: Vec[PgParam]) -> Result[PgRows, PgError] {
-        let conn = try self.slot.acquire()
+        let conn = self.slot.acquire()?
         defer self.slot.release()
         return conn.pg_scan_query_binary(sql, "", mut params)
     }
@@ -74,14 +74,14 @@ impl PgStmt {
     fn query_binary_acquired(self, conn: PgConn, index: Option[i64], mut params: Vec[PgParam]) -> Result[PgRows, PgError] {
         defer self.slot.release()
         let i = index ?? { return Err(pg_closed()) }
-        let entry = try conn.touch_statement(i)
+        let entry = conn.touch_statement(i)?
         return conn.pg_scan_query_binary("", entry.name, mut params)
     }
 }
 
 impl PgConn {
     fn pg_scan_query_binary(self, sql: String, name: String, mut params: Vec[PgParam]) -> Result[PgRows, PgError] {
-        let mut out = try self.output(128)
+        let mut out = self.output(128)?
         pg_scan_bind_binary(mut out, sql, name, mut params) catch error {
             if error.kind == PgErrorKind.OutOfMemory { self.disconnect(false) }
             return Err(error)
@@ -92,7 +92,7 @@ impl PgConn {
 }
 
 fn pg_scan_bind_binary(mut out: Bytes, sql: String, name: String, mut params: Vec[PgParam]) -> Result[void, PgError] {
-    try pg_pipeline_typed(mut out, sql, name, mut params, true)
+    pg_pipeline_typed(mut out, sql, name, mut params, true)?
     return pg_empty_message(mut out, 83)
 }
 
@@ -134,13 +134,13 @@ fn pg_scan_text(oid: u32, text: String) -> Result[SqlValue, ScanErr] {
             let integer = pg_parse_i64(text) ?? { return Err(ScanErr.InvalidValue) }
             Ok(SqlValue.Int(integer))
         },
-        700 | 701 => Ok(SqlValue.Float(try pg_scan_float_text(text))),
-        1082 => Ok(SqlValue.Date(try pg_scan_date(text))),
+        700 | 701 => Ok(SqlValue.Float(pg_scan_float_text(text)?)),
+        1082 => Ok(SqlValue.Date(pg_scan_date(text)?)),
         1083 => {
             let clock = Time.parse(text) catch error { return Err(ScanErr.Temporal(error)) }
             Ok(SqlValue.Time(clock))
         },
-        1114 | 1184 => Ok(SqlValue.Timestamp(try pg_scan_timestamp(text))),
+        1114 | 1184 => Ok(SqlValue.Timestamp(pg_scan_timestamp(text)?)),
         1700 => pg_scan_decimal(text),
         2950 => {
             let uuid = Uuid.parse(text) catch error { return Err(ScanErr.Uuid(error)) }
@@ -160,8 +160,8 @@ fn pg_scan_date(raw: String) -> Result[Date, ScanErr] {
         }
         let year = parse_i64(byte_slice(text, 0, dash)) ?? { return Err(ScanErr.InvalidValue) }
         if year < 1 { return Err(ScanErr.InvalidValue) }
-        let month = try pg_scan_offset_digits(text, dash + 1)
-        let day = try pg_scan_offset_digits(text, dash + 4)
+        let month = pg_scan_offset_digits(text, dash + 1)?
+        let day = pg_scan_offset_digits(text, dash + 4)?
         let date = Date.create(1 - year, month, day) catch error { return Err(ScanErr.Temporal(error)) }
         return Ok(date)
     }
@@ -189,9 +189,9 @@ fn pg_scan_offset(text: String, start: i64) -> Result[i64, ScanErr] {
     if (width >= 6 && byte_at(text, start + 3) != 58) || (width == 9 && byte_at(text, start + 6) != 58) {
         return Err(ScanErr.InvalidValue)
     }
-    let hours = try pg_scan_offset_digits(text, start + 1)
-    let minutes = if width >= 6 { try pg_scan_offset_digits(text, start + 4) } else { 0 }
-    let seconds = if width == 9 { try pg_scan_offset_digits(text, start + 7) } else { 0 }
+    let hours = pg_scan_offset_digits(text, start + 1)?
+    let minutes = if width >= 6 { pg_scan_offset_digits(text, start + 4)? } else { 0 }
+    let seconds = if width == 9 { pg_scan_offset_digits(text, start + 7)? } else { 0 }
     if hours > 23 || minutes > 59 || seconds > 59 { return Err(ScanErr.InvalidValue) }
     return Ok((if sign == 45 { -1 } else { 1 }) * (hours * 3600 + minutes * 60 + seconds))
 }
@@ -205,7 +205,7 @@ fn pg_scan_timestamp(raw: String) -> Result[SqlTimestamp, ScanErr] {
     }
     if text.len() - split < 9 { return Err(ScanErr.InvalidValue) }
     let date_text = byte_slice(text, 0, split)
-    let date = try pg_scan_date(if bc { date_text + " BC" } else { date_text })
+    let date = pg_scan_date(if bc { date_text + " BC" } else { date_text })?
     let mut zone = split + 9
     while zone < text.len() {
         let ch = byte_at(text, zone)
@@ -213,7 +213,7 @@ fn pg_scan_timestamp(raw: String) -> Result[SqlTimestamp, ScanErr] {
         zone += 1
     }
     let clock = Time.parse(byte_slice(text, split + 1, zone)) catch error { return Err(ScanErr.Temporal(error)) }
-    let offset = try pg_scan_offset(text, zone)
+    let offset = pg_scan_offset(text, zone)?
     if offset % 60 == 0 {
         let stamp = SqlTimestamp.from_date_time(date, clock, Some(builtin.truncate[i32](offset))) catch error { return Err(ScanErr.Temporal(error)) }
         return Ok(stamp)
@@ -238,39 +238,39 @@ fn pg_scan_uint(mut bytes: Bytes, offset: i64, width: i64) -> Result[u32, ScanEr
 fn pg_scan_word(mut bytes: Bytes, width: i64) -> Result[u64, ScanErr] {
     if bytes.len() != width { return Err(ScanErr.InvalidValue) }
     if width == 8 {
-        let high = (try pg_scan_uint(mut bytes, 0, 4)) as u64
-        return Ok((high << 32) | (try pg_scan_uint(mut bytes, 4, 4)) as u64)
+        let high = (pg_scan_uint(mut bytes, 0, 4)?) as u64
+        return Ok((high << 32) | (pg_scan_uint(mut bytes, 4, 4)?) as u64)
     }
-    return Ok((try pg_scan_uint(mut bytes, 0, width)) as u64)
+    return Ok((pg_scan_uint(mut bytes, 0, width)?) as u64)
 }
 
 fn pg_scan_binary(oid: u32, mut bytes: Bytes) -> Result[SqlValue, ScanErr] {
     return match oid {
         16 => {
-            let flag = try pg_scan_word(mut bytes, 1)
+            let flag = pg_scan_word(mut bytes, 1)?
             if flag > 1 { return Err(ScanErr.InvalidValue) }
             Ok(SqlValue.Bool(flag == 1))
         },
-        20 => Ok(SqlValue.Int(builtin.bitcast[i64](try pg_scan_word(mut bytes, 8)))),
-        21 => Ok(SqlValue.Int(builtin.truncate[i16](try pg_scan_word(mut bytes, 2)) as i64)),
-        23 => Ok(SqlValue.Int(builtin.truncate[i32](try pg_scan_word(mut bytes, 4)) as i64)),
-        26 => Ok(SqlValue.Int(builtin.bitcast[i64](try pg_scan_word(mut bytes, 4)))),
-        700 => Ok(SqlValue.Float(try pg_scan_float_bits(try pg_scan_word(mut bytes, 4), false))),
-        701 => Ok(SqlValue.Float(try pg_scan_float_bits(try pg_scan_word(mut bytes, 8), true))),
+        20 => Ok(SqlValue.Int(builtin.bitcast[i64](pg_scan_word(mut bytes, 8)?))),
+        21 => Ok(SqlValue.Int(builtin.truncate[i16](pg_scan_word(mut bytes, 2)?) as i64)),
+        23 => Ok(SqlValue.Int(builtin.truncate[i32](pg_scan_word(mut bytes, 4)?) as i64)),
+        26 => Ok(SqlValue.Int(builtin.bitcast[i64](pg_scan_word(mut bytes, 4)?))),
+        700 => Ok(SqlValue.Float(pg_scan_float_bits(pg_scan_word(mut bytes, 4)?, false)?)),
+        701 => Ok(SqlValue.Float(pg_scan_float_bits(pg_scan_word(mut bytes, 8)?, true)?)),
         1082 => {
-            let days = builtin.truncate[i32](try pg_scan_word(mut bytes, 4)) as i64
+            let days = builtin.truncate[i32](pg_scan_word(mut bytes, 4)?) as i64
             if days == -2147483648 || days == 2147483647 { return Err(ScanErr.InvalidValue) }
             let date = Date.from_epoch_days(days + 10957) catch error { return Err(ScanErr.Temporal(error)) }
             Ok(SqlValue.Date(date))
         },
         1083 => {
-            let micros = builtin.bitcast[i64](try pg_scan_word(mut bytes, 8))
+            let micros = builtin.bitcast[i64](pg_scan_word(mut bytes, 8)?)
             if micros < 0 || micros >= 86400000000 { return Err(ScanErr.InvalidValue) }
             let clock = Time.from_day_nanos(micros * 1000) catch error { return Err(ScanErr.Temporal(error)) }
             Ok(SqlValue.Time(clock))
         },
         1114 | 1184 => {
-            let micros = builtin.bitcast[i64](try pg_scan_word(mut bytes, 8))
+            let micros = builtin.bitcast[i64](pg_scan_word(mut bytes, 8)?)
             if micros == -9223372036854775807 - 1 || micros == 9223372036854775807 { return Err(ScanErr.InvalidValue) }
             let pg_epoch = SqlTimestamp.from_unix_micros(micros)
             // Convert the epoch in seconds so the microsecond word can use
@@ -327,17 +327,17 @@ impl PgNumericMeta {
     fn group(self, mut bytes: Bytes, exponent: i64) -> Result[i64, ScanErr] {
         let index = self.weight - exponent
         if index < 0 || index >= self.count { return Ok(0) }
-        let group = (try pg_scan_uint(mut bytes, 8 + 2 * index, 2)) as i64
+        let group = (pg_scan_uint(mut bytes, 8 + 2 * index, 2)?) as i64
         if group > 9999 { return Err(ScanErr.InvalidValue) }
         return Ok(group)
     }
 }
 
 fn pg_scan_numeric(mut bytes: Bytes) -> Result[SqlValue, ScanErr] {
-    let count = (try pg_scan_uint(mut bytes, 0, 2)) as i64
-    let weight = builtin.truncate[i16](try pg_scan_uint(mut bytes, 2, 2)) as i64
-    let sign = try pg_scan_uint(mut bytes, 4, 2)
-    let scale = (try pg_scan_uint(mut bytes, 6, 2)) as i64
+    let count = (pg_scan_uint(mut bytes, 0, 2)?) as i64
+    let weight = builtin.truncate[i16](pg_scan_uint(mut bytes, 2, 2)?) as i64
+    let sign = pg_scan_uint(mut bytes, 4, 2)?
+    let scale = (pg_scan_uint(mut bytes, 6, 2)?) as i64
     if bytes.len() != 8 + 2 * count || (sign != 0 && sign != 0x4000) { return Err(ScanErr.InvalidValue) }
     if scale > 128 { return Err(ScanErr.Decimal(DecimalErr.InvalidScale)) }
     let numeric = PgNumericMeta { count: count, weight: weight, scale: scale, negative: sign != 0 }
@@ -350,7 +350,7 @@ fn pg_scan_numeric_digits(mut bytes: Bytes, numeric: PgNumericMeta) -> Result[Sq
     let mut i = 0
     while i < numeric.count {
         let exponent = numeric.weight - i
-        let group = try numeric.group(mut bytes, exponent)
+        let group = numeric.group(mut bytes, exponent)?
         if group != 0 {
             if exponent > 31 { return Err(ScanErr.Decimal(DecimalErr.Overflow)) }
             if exponent < -fraction { return Err(ScanErr.InvalidValue) }
@@ -359,16 +359,16 @@ fn pg_scan_numeric_digits(mut bytes: Bytes, numeric: PgNumericMeta) -> Result[Sq
         i += 1
     }
     let mut out = pg_bytes(2 + 4 * (integer + 1 + fraction)) catch { return Err(ScanErr.DriverError) }
-    if numeric.negative { try pg_numeric_put(mut out, 45) }
+    if numeric.negative { pg_numeric_put(mut out, 45)? }
     let mut group = integer
     while group >= -fraction {
-        if group == -1 { try pg_numeric_put(mut out, 46) }
+        if group == -1 { pg_numeric_put(mut out, 46)? }
         let digits = if group < 0 && group == -fraction && numeric.scale % 4 != 0 { numeric.scale % 4 } else { 4 }
-        let mut value = try numeric.group(mut bytes, group)
+        let mut value = numeric.group(mut bytes, group)?
         let mut place = 1000
         let mut digit = 0
         while digit < digits {
-            try pg_numeric_put(mut out, builtin.truncate[u8](48 + value / place))
+            pg_numeric_put(mut out, builtin.truncate[u8](48 + value / place))?
             value %= place
             place /= 10
             digit += 1

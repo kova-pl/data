@@ -81,27 +81,27 @@ fn gated_pread(fd: i32, out: *mut u8, count: usize, offset: i64) -> i64 {
 }
 
 fn verify_winning_read(cwd: OsFs, root: String, entered: String, finished: String) -> Result[void, BlobErr] {
-    let fs = try FsBlob.open(root)
+    let fs = FsBlob.open(root)?
     defer fs.destroy()
     let data = Bytes.owned_with_capacity(733) catch { return Err(BlobErr.Corrupt) }
     defer data.destroy()
     data.set_len(733)
     data.set(732, 37) catch { return Err(BlobErr.Corrupt) }
-    let _ = try fs.put("blocking", data)
+    let _ = fs.put("blocking", data)?
 
     let mut config = BlobPolicyConfig.create()
     config.max_concurrent = 2
     config.hedge_after_ns = 100000000
     let policy = BlobPolicy.create(fs, config)
     defer policy.destroy()
-    let output = try policy.read("blocking", 733)
+    let output = policy.read("blocking", 733)?
     defer output.destroy()
     assert_msg(cwd.exists(entered), "primary must enter the gated pread")
     assert_msg(!cwd.exists(finished), "winner waited for the blocked pread")
     assert_msg(output.eq(data), "hedge must return the complete payload")
     assert_eq(policy.stats().hedges_won, 1)
     assert_eq(policy.stats().active, 0)
-    try fs.delete("blocking")
+    fs.delete("blocking")?
     return Ok(void)
 }
 
@@ -156,7 +156,7 @@ fn wait_for_gates(cwd: OsFs, gates: String, stage: String) -> Result[void, BlobE
 }
 
 fn abandon_saturated_reads(cwd: OsFs, root: String, gates: String) -> Result[void, BlobErr] {
-    let fs = try FsBlob.open(root)
+    let fs = FsBlob.open(root)?
     defer fs.destroy()
     let workers = TaskMgr.isolated(4, 64)
     defer workers.destroy()
@@ -179,7 +179,7 @@ fn abandon_saturated_reads(cwd: OsFs, root: String, gates: String) -> Result[voi
         }) catch { return Err(BlobErr.Corrupt) }
         index += 1
     }
-    try wait_for_gates(cwd, gates, "entered")
+    wait_for_gates(cwd, gates, "entered")?
     scope.cancel()
     assert_eq(scope.join(), -1)
     return Ok(void)
@@ -188,21 +188,21 @@ fn abandon_saturated_reads(cwd: OsFs, root: String, gates: String) -> Result[voi
 fn verify_root_isolation(cwd: OsFs, root: String, healthy_root: String, gates: String) -> Result[void, BlobErr] {
     // Keep only the snapshot alive across cancellation and root teardown.
     using let mut reader = {
-        let fs = try FsBlob.open(root)
+        let fs = FsBlob.open(root)?
         defer fs.destroy()
         let data = Bytes.owned_with_capacity(900) catch { return Err(BlobErr.Corrupt) }
         defer data.destroy()
         data.set_len(900)
-        let _ = try fs.put("stalled", data)
-        try fs.get_reader("stalled")
+        let _ = fs.put("stalled", data)?
+        fs.get_reader("stalled")?
     }
-    let healthy = try FsBlob.open(healthy_root)
+    let healthy = FsBlob.open(healthy_root)?
     defer healthy.destroy()
     let input = Bytes.owned_from_str("healthy") catch { return Err(BlobErr.Corrupt) }
     defer input.destroy()
-    let tag = try healthy.put_with("healthy", input, PutOpts.create_only("text/plain"))
+    let tag = healthy.put_with("healthy", input, PutOpts.create_only("text/plain"))?
 
-    try abandon_saturated_reads(cwd, root, gates)
+    abandon_saturated_reads(cwd, root, gates)?
     match reader.read_all(900) {
         Err(error) => assert_msg(error == BlobErr.RateLimited, "snapshot shares its original root's worker limit"),
         Ok(data) => {
@@ -211,22 +211,22 @@ fn verify_root_isolation(cwd: OsFs, root: String, healthy_root: String, gates: S
         },
     }
     reader.close()
-    let reopened = try FsBlob.open(root + "/.")
+    let reopened = FsBlob.open(root + "/.")?
     defer reopened.destroy()
     match reopened.stat("stalled") {
         Err(error) => assert_msg(error == BlobErr.RateLimited, "reopened root shares the worker limit"),
         Ok(_) => assert_msg(false, "saturated root admitted another snapshot open"),
     }
-    let info = try healthy.stat("healthy")
+    let info = healthy.stat("healthy")?
     assert_eq(info.etag, tag)
     assert_eq(info.content_type, "text/plain")
-    let output = try healthy.read("healthy", 7)
+    let output = healthy.read("healthy", 7)?
     defer output.destroy()
     assert_msg(output.eq(input), "healthy root must read while the first root is saturated")
     assert_msg(!cwd.exists(gates + "/finished-47"), "stalled workers must still hold their slots")
 
     cwd.mkdir_all(gates + "/release") catch { return Err(BlobErr.Corrupt) }
-    try wait_for_gates(cwd, gates, "finished")
+    wait_for_gates(cwd, gates, "finished")?
     let reactor = Reactor.create()
     defer reactor.destroy()
     let deadline = monotonic_now_ns() + 5000000000
