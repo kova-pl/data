@@ -1,0 +1,180 @@
+//! Deterministic driver boundaries. No server, wall clock or sleeps.
+import x.sql
+import std.bytes.bytesize.{ByteSize}
+import std.mem.{ArenaMgr}
+
+fn succeed(attempt: i64) -> i64 { return attempt }
+
+fn retries(limit: i64) -> RetryPolicy {
+    return RetryPolicy { max_attempts: limit, base_delay_ms: 10, max_delay_ms: 80, jitter: true }
+}
+
+fn mixed(seed: u64) -> DbFaultPolicy {
+    let mut p = DbFaultPolicy.new(seed, DbFaultDomain.Sql, 64)
+    p.deadlock_bp = 2000
+    p.serialization_failure_bp = 2500
+    p.replica_lag_bp = 3000
+    p.replica_lag_ms = 37
+    p.half_open_socket_drop_bp = 4000
+    p.partial_fsync_crash_bp = 5000
+    p.busy_timeout_bp = 10000
+    return p
+}
+
+fn replay(input: DbFaultInjector) -> DbFaultInjector {
+    let mut db = input
+    for i in 0..64 {
+        let _ = db.retry_with_faults(DbFaultDomain.Sql, retries(4), succeed) catch { 0 }
+    }
+    return db
+}
+
+// Include the payload so two lag events must agree in milliseconds too.
+fn tag(kind: DbFaultKind) -> i64 {
+    return match kind {
+        DbFaultKind.Deadlock => 1,
+        DbFaultKind.SerializationFailure => 2,
+        DbFaultKind.HalfOpenSocketDrop => 3,
+        DbFaultKind.PartialFsyncCrash => 4,
+        DbFaultKind.BusyTimeout => 5,
+        DbFaultKind.ReplicaLag(ms) => 6 + ms,
+    }
+}
+
+@test("SplitMix64 zero seed and exact trace replay including jitter")
+fn exact_replay() -> void {
+    let mut rng = DstRng.new(0)
+    assert_eq(rng.next_u64(), 0xe220a8397b1dcdaf)
+    assert_eq(rng.next_u64(), 0x6e789e6aa1b965f4)
+    let a = with_db_faults(mixed(0), replay)
+    let b = with_db_faults(mixed(0), replay)
+    assert_eq(a.count(), 64)
+    assert_eq(b.count(), a.count())
+    let mut seen: i64 = 0
+    for i in 0..64 {
+        let x = a.trace(i)
+        let y = b.trace(i)
+        seen = seen | (1 << tag(x.fault))
+        assert_eq(x.domain == y.domain, true)
+        assert_eq(tag(x.fault), tag(y.fault))
+        assert_eq(x.sqlstate ?? "", y.sqlstate ?? "")
+        assert_eq(x.attempt, y.attempt)
+        assert_eq(x.retry_delay_ms ?? -1, y.retry_delay_ms ?? -1)
+    }
+    assert_eq(seen, 62 | (1 << 43))
+}
+
+@test("changing the seed changes fault kinds")
+fn distinct_seeds() -> void {
+    let a = with_db_faults(mixed(7), replay)
+    let b = with_db_faults(mixed(8), replay)
+    let mut different = false
+    for i in 0..64 {
+        if tag(a.trace(i).fault) != tag(b.trace(i).fault) { different = true }
+    }
+    assert_eq(different, true)
+}
+
+fn transient(input: DbFaultInjector) -> FaultTrace {
+    let mut db = input
+    let n = db.retry_with_faults(DbFaultDomain.Pg, retries(3), succeed) catch { 0 }
+    assert_eq(n, 3)
+    assert_eq(db.count(), 2)
+    let first = db.trace(0)
+    let last = db.trace(1)
+    assert_eq(first.attempt, 1)
+    assert_eq(last.attempt, 2)
+    let delay = last.retry_delay_ms ?? -1
+    assert_eq(delay >= 10 && delay <= 20, true)
+    return last
+}
+
+@test("deadlock, serialization and dropped connections succeed on the last allowed attempt")
+fn pg_transient() -> void {
+    let mut p = DbFaultPolicy.new(22, DbFaultDomain.Pg, 2)
+    p.deadlock_bp = 10000
+    assert_eq(with_db_faults(p, transient).sqlstate ?? "", "40P01")
+    p.deadlock_bp = 0
+    p.serialization_failure_bp = 10000
+    assert_eq(with_db_faults(p, transient).sqlstate ?? "", "40001")
+    p.serialization_failure_bp = 0
+    p.half_open_socket_drop_bp = 10000
+    assert_eq(with_db_faults(p, transient).sqlstate ?? "", "08006")
+}
+
+fn crash(input: DbFaultInjector) -> i64 {
+    let mut db = input
+    let result = db.retry_with_faults(DbFaultDomain.Kv, retries(8), succeed)
+    match result {
+        Ok(_) => { return -1 },
+        Err(fault) => assert_eq(fault.error_class() == SqlErrorClass.Fatal, true),
+    }
+    assert_eq(db.count(), 1)
+    assert_eq(db.trace(0).retry_delay_ms ?? -1, -1)
+    return tag(db.trace(0).fault)
+}
+
+@test("partial page fsync aborts immediately for caller recovery")
+fn fsync_abort() -> void {
+    let mut p = DbFaultPolicy.new(1, DbFaultDomain.Kv, 8)
+    p.partial_fsync_crash_bp = 10000
+    assert_eq(with_db_faults(p, crash), 4)
+}
+
+fn busy(input: DbFaultInjector) -> i64 {
+    let mut db = input
+    let result = db.retry_with_faults(DbFaultDomain.Sqlite, retries(2), succeed)
+    assert_eq(db.count(), 2)
+    assert_eq(db.trace(1).retry_delay_ms ?? -1, -1)
+    return match result {
+        Ok(_) => -1,
+        Err(fault) => fault.sqlite_code() ?? -1,
+    }
+}
+
+@test("SQLite busy exhausts the attempt limit before the injection budget")
+fn busy_limit() -> void {
+    let mut p = DbFaultPolicy.new(1, DbFaultDomain.Sqlite, 5)
+    p.busy_timeout_bp = 10000
+    assert_eq(with_db_faults(p, busy), 5)
+}
+
+fn redis(input: DbFaultInjector) -> i64 {
+    let mut db = input
+    let _ = db.pg_exchange()
+    let _ = db.sqlite_write()
+    let _ = db.kv_page_fsync()
+    assert_eq(db.count(), 0)
+    let kind = db.redis_exchange() ?? { return -1 }
+    if let Some(_) = db.redis_exchange() { return -1 }
+    assert_eq(db.count(), 1)
+    return tag(kind)
+}
+
+@test("only matching exchanges consume the budget in a scoped arena")
+fn redis_filter() -> void {
+    let arena = ArenaMgr.new(ByteSize.b(65536))
+    defer arena.destroy()
+    let mut p = DbFaultPolicy.new(1, DbFaultDomain.Redis, 1)
+    p.deadlock_bp = 10000
+    p.replica_lag_bp = 10000
+    p.replica_lag_ms = 37
+    assert_eq(with_db_fault_arena(arena, p, redis), 43)
+    p.replica_lag_bp = 0
+    p.half_open_socket_drop_bp = 10000
+    assert_eq(with_db_faults(p, redis), 3)
+}
+
+fn sqlite_fsync(input: DbFaultInjector) -> i64 {
+    let mut db = input
+    let fault = db.sqlite_write() ?? { return -1 }
+    assert_eq(fault.error_class() == SqlErrorClass.Fatal, true)
+    return fault.sqlite_code() ?? -1
+}
+
+@test("SQLite maps a torn sync to SQLITE_IOERR_FSYNC")
+fn sqlite_crash() -> void {
+    let mut p = DbFaultPolicy.new(0, DbFaultDomain.Sqlite, 1)
+    p.partial_fsync_crash_bp = 10000
+    assert_eq(with_db_faults(p, sqlite_fsync), 1034)
+}
