@@ -5,24 +5,11 @@ package x.kv
 import std.bytes.bytesize.{ByteSize}
 import std.mem.{ArenaMgr, ArenaRef}
 
-pub enum KvErr {
-    Io,
-    Busy,
-    Corrupt,
-    UnsupportedVersion,
-    Limit,
-    OutOfMemory,
-    FailedTransaction,
-    CommitUncertain,
-    BufferTooSmall,
-    Codec,
-}
+import storage
 
-pub const PAGE_SIZE: i64 = 4096
 const CHECKSUM_OFFSET: i64 = 4092
-const MAX_PAGE_COUNT: i64 = 2251799813685247
 const SUPER_MAGIC: u64 = 0x0031564b4c45454b // "KEELKV1\0"
-const FORMAT_VERSION: u64 = 1
+const RAW_FORMAT_VERSION: u64 = 1
 
 // Per-operation scratch stays outside the caller's memory scope. Every
 // address is confined to the lifetime of the owning Scratch.
@@ -109,7 +96,7 @@ fn crc32c(data: i64, length: i64) -> u32 {
 
 @no_suspend
 @no_alloc
-fn seal_page(data: i64) -> void {
+fn seal_raw_page(data: i64) -> void {
     store_le(data, CHECKSUM_OFFSET, 4, crc32c(data, CHECKSUM_OFFSET) as u64)
 }
 
@@ -121,19 +108,19 @@ fn valid_page(data: i64) -> bool {
 
 fn encode_root(data: i64, root: Root) -> void {
     store_le(data, 0, 8, SUPER_MAGIC)
-    store_le(data, 8, 4, FORMAT_VERSION)
+    store_le(data, 8, 4, RAW_FORMAT_VERSION)
     store_le(data, 12, 4, builtin.bitcast[u64](root.tx_id % 2))
     store_le(data, 16, 8, builtin.bitcast[u64](root.tx_id))
     store_le(data, 24, 8, builtin.bitcast[u64](root.page_id))
     store_le(data, 32, 8, builtin.bitcast[u64](root.page_count))
-    seal_page(data)
+    seal_raw_page(data)
 }
 
 fn decode_root(data: i64, slot: i64, file_pages: i64) -> Result[Root, KvErr] {
     if !valid_page(data) || load_le(data, 0, 8) != SUPER_MAGIC {
         return Err(KvErr.Corrupt)
     }
-    if load_le(data, 8, 4) != FORMAT_VERSION { return Err(KvErr.UnsupportedVersion) }
+    if load_le(data, 8, 4) != RAW_FORMAT_VERSION { return Err(KvErr.UnsupportedVersion) }
     let tx_id = builtin.bitcast[i64](load_le(data, 16, 8))
     let page_id = builtin.bitcast[i64](load_le(data, 24, 8))
     let page_count = builtin.bitcast[i64](load_le(data, 32, 8))
@@ -192,12 +179,12 @@ fn __test_x_kv_page_0_4() -> void {
     assert(match decode_root(data, 0, 3) { Err(KvErr.Corrupt) => true, _ => false })
     assert(match decode_root(data, 1, 2) { Err(KvErr.Corrupt) => true, _ => false })
 
-    store_le(data, 8, 4, FORMAT_VERSION + 1)
-    seal_page(data)
+    store_le(data, 8, 4, RAW_FORMAT_VERSION + 1)
+    seal_raw_page(data)
     assert(match decode_root(data, 1, 3) { Err(KvErr.UnsupportedVersion) => true, _ => false })
 
     encode_root(data, root)
     store_le(data, 0, 8, 0)
-    seal_page(data)
+    seal_raw_page(data)
     assert(match decode_root(data, 1, 3) { Err(KvErr.Corrupt) => true, _ => false })
 }

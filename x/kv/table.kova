@@ -27,14 +27,13 @@ impl[K, V] TableDef[K, V] {
     fn key_bytes(self, key: K) -> Result[Bytes, KvErr] {
         let size = self.name.len
         if size > MAX_RECORD_SIZE - 4 { return Err(KvErr.Limit) }
-        let out = owned_bytes(size + 4)?
-        errdefer out.destroy()
+        let mut out = owned_bytes(size + 4)?
         for index in 0..4 {
-            out.push_byte(((size >> (index * 8)) & 255) as u8) catch { return Err(KvErr.OutOfMemory) }
+            out.push_byte(builtin.truncate[u8]((size >> (index * 8)) & 255)) catch { return Err(KvErr.OutOfMemory) }
         }
         out.append_str(self.name) catch { return Err(KvErr.OutOfMemory) }
         self.encode_key(key, out)?
-        return Ok(out)
+        return Ok(move out)
     }
 }
 
@@ -44,11 +43,8 @@ impl ReadTxn {
     pub fn get_into[K, V](self, table: TableDef[K, V], key: K, arena: ArenaMgr) -> Result[Option[V], KvErr] {
         let bytes = table.key_bytes(key)?
         defer bytes.destroy()
-        let reader = self.reader()
-        let record = (reader.find_buffer(self.root.page_id, bytes)?) ?? { return Ok(None) }
         with (mem: arena) {
-            let value = Bytes.with_capacity(record.value_len) catch { return Err(KvErr.OutOfMemory) }
-            reader.copy_out(record, record.key_len, record.value_len, value)?
+            let value = self.get(bytes)? ?? { return Ok(None) }
             return Ok(Some(table.decode_value(value)?))
         }
         return Err(KvErr.Codec)
