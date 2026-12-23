@@ -2,11 +2,31 @@
 
 package x.sqlite
 
-import x.sql.{ConnManager, PoolConfig, PoolErr, SqlPoolErr, PoolStats, Pooled, RecycleAction, SqlConnPool, SqlObserver, sql_pool_open, sql_pool_with_conn}
+import x.sql.{reconnect_policy, wait_reconnect, ConnManager, PoolConfig, PoolErr, SqlPoolErr, PoolStats, Pooled, RecycleAction, SqlConnPool, SqlObserver, sql_pool_open, sql_pool_with_conn}
 
 // Cross-package trait specialization requires public manager methods.
 pub struct SqlitePoolManager {
     config: SqliteConfig,
+}
+
+impl SqliteDb {
+    @io
+    pub fn health_check(self) -> Result[void, SqliteError] {
+        if !self.is_open() { return Err(sqlite_closed()) }
+        return self.command("PRAGMA schema_version")
+    }
+}
+
+impl SqlitePoolManager {
+    @io
+    fn connect_once(self) -> Result[SqliteDb, SqliteError] {
+        let db = SqliteDb.open_with_config(self.config)?
+        db.health_check() catch error {
+            db.close() catch {}
+            return Err(error)
+        }
+        return Ok(db)
+    }
 }
 
 impl ConnManager for SqlitePoolManager {
@@ -15,20 +35,24 @@ impl ConnManager for SqlitePoolManager {
 
     @io
     pub fn connect(self) -> Result[SqliteDb, SqliteError] {
-        let db = SqliteDb.open_with_config(self.config)?
-        if !self.config.read_only {
-            // A WAL read transaction initializes the sidecars on systems
-            // where a read-only handle cannot create them.
-            db.command("PRAGMA schema_version") catch error {
-                db.close() catch {}
-                return Err(error)
+        let mut attempt = 1
+        while true {
+            let connection = self.connect_once() catch error {
+                if !(error.is_retryable() || error.kind == SqliteErrorKind.OpenFailed) || !wait_reconnect(reconnect_policy(), attempt) {
+                    return Err(error)
+                }
+                attempt += 1
+                continue
             }
+            return Ok(connection)
         }
-        return Ok(db)
     }
 
     @io
-    pub fn is_broken(self, db: SqliteDb) -> bool { return !db.is_open() }
+    pub fn is_broken(self, db: SqliteDb) -> bool {
+        db.health_check() catch { return true }
+        return false
+    }
 
     @io
     pub fn recycle(self, db: SqliteDb) -> RecycleAction {

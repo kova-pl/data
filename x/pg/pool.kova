@@ -2,7 +2,7 @@
 
 package x.pg
 
-import x.sql.{ConnManager, PoolConfig, PoolErr, PoolStats, Pooled, RecycleAction, SqlConnPool, SqlObserver, SqlWireResult}
+import x.sql.{reconnect_policy, wait_reconnect, ConnManager, PoolConfig, PoolErr, PoolStats, Pooled, RecycleAction, SqlConnPool, SqlObserver, SqlWireResult}
 import std.tls.{TlsClientConfig}
 
 // Cross-package trait specialization requires public manager methods.
@@ -13,18 +13,48 @@ pub struct PgPoolManager {
     tls: Option[TlsClientConfig],
 }
 
+impl PgClient {
+    @io
+    pub fn health_check(self) -> Result[void, PgError] {
+        if !self.is_open() { return Err(pg_closed()) }
+        // A failed transaction can only be rolled back. Recycle does that.
+        if self.transaction_status() == PgTxStatus.FailedTransaction { return Ok(void) }
+        return self.ping()
+    }
+}
+
+impl PgPoolManager {
+    @io
+    fn connect_once(self) -> Result[PgClient, PgError] {
+        if let Some(tls) = self.tls { return PgClient.connect_tls(self.host, self.port, self.config, tls) }
+        return PgClient.connect(self.host, self.port, self.config)
+    }
+}
+
 impl ConnManager for PgPoolManager {
     type Connection = PgClient
     type Error = PgError
 
     @io
     pub fn connect(self) -> Result[PgClient, PgError] {
-        if let Some(tls) = self.tls { return PgClient.connect_tls(self.host, self.port, self.config, tls) }
-        return PgClient.connect(self.host, self.port, self.config)
+        let mut attempt = 1
+        while true {
+            let connection = self.connect_once() catch error {
+                if !(error.is_connection_lost()) || !wait_reconnect(reconnect_policy(), attempt) {
+                    return Err(error)
+                }
+                attempt += 1
+                continue
+            }
+            return Ok(connection)
+        }
     }
 
     @io
-    pub fn is_broken(self, client: PgClient) -> bool { return !client.is_open() }
+    pub fn is_broken(self, client: PgClient) -> bool {
+        client.health_check() catch { return true }
+        return false
+    }
 
     @io
     pub fn recycle(self, client: PgClient) -> RecycleAction {
