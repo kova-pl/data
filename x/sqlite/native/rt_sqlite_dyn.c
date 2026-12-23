@@ -36,6 +36,10 @@ SQLITE_WASM_ABI const char* keel_sqlite_status_message(int32_t status) {
 }
 STUB1(int32_t, get_autocommit, db, 0)
 STUB1(int32_t, reset_session, db, KEEL_SQLITE_UNAVAILABLE)
+STUB1(int32_t, clear_cache, db, KEEL_SQLITE_UNAVAILABLE)
+SQLITE_WASM_ABI int64_t keel_sqlite_prepare_cached(int64_t db, const char* sql, int64_t capacity) {
+    (void)db; (void)sql; (void)capacity; return 0;
+}
 STUB1(int32_t, interrupt, db, KEEL_SQLITE_UNAVAILABLE)
 SQLITE_WASM_ABI int32_t keel_sqlite_wal_checkpoint(int64_t db, int32_t mode, keel_sqlite_checkpoint_frames_t* frames) {
     (void)db; (void)mode;
@@ -392,6 +396,7 @@ struct sqlite_statement {
     bool on_row;
     bool done;
     bool dml;
+    bool cached;
 };
 
 struct sqlite_blob {
@@ -1420,6 +1425,52 @@ static int finalize(sqlite_statement_t* stmt) {
     sqlite_audit_free(stmt, sizeof(*stmt));
     return rollback == KEEL_SQLITE_OK ? native_status(db, status) : record(db, rollback, NULL);
 }
+
+/* The existing connection-owned list doubles as the MRU list. SQLite owns
+ * the SQL text. Explicit finalize and connection close unlink entries too. */
+static int trim_cache(sqlite_db_t* db, int64_t capacity) {
+    sqlite_statement_t* next;
+    for (sqlite_statement_t* stmt = db->first; stmt; stmt = next) {
+        next = stmt->next;
+        if (stmt->cached && capacity-- <= 0) {
+            int status = finalize(stmt);
+            if (status != KEEL_SQLITE_OK) return status;
+        }
+    }
+    return KEEL_SQLITE_OK;
+}
+
+static int64_t prepare_cached(sqlite_db_t* db, const char* sql, int64_t capacity) {
+    if (!sql || capacity <= 0) {
+        record(db, KEEL_SQLITE_MISUSE, "invalid SQLite statement cache request");
+        return 0;
+    }
+    if (db->row_writer) {
+        collecting_rows(db);
+        return 0;
+    }
+    const char* key = skip_empty_statements(sql);
+    for (sqlite_statement_t* stmt = db->first; stmt; stmt = stmt->next) {
+        if (!stmt->cached || !*key || strcmp(statement_sql(stmt->native), key)) continue;
+        if (reset(stmt) != KEEL_SQLITE_OK ||
+            native_status(db, sqlite.sqlite3_clear_bindings(stmt->native)) != KEEL_SQLITE_OK) return 0;
+        *stmt->prev_link = stmt->next;
+        if (stmt->next) stmt->next->prev_link = stmt->prev_link;
+        stmt->next = db->first;
+        stmt->prev_link = &db->first;
+        if (stmt->next) stmt->next->prev_link = &stmt->next;
+        db->first = stmt;
+        return trim_cache(db, capacity) == KEEL_SQLITE_OK ? stmt->handle : 0;
+    }
+    int64_t handle = prepare(db, sql, 0, true);
+    if (!handle) return 0;
+    db->first->cached = true;
+    return trim_cache(db, capacity) == KEEL_SQLITE_OK ? handle : 0;
+}
+
+DB_CALL(int64_t, prepare_cached, (int64_t handle, const char* sql, int64_t capacity), 0,
+        prepare_cached(db, sql, capacity))
+DB_CALL(int32_t, clear_cache, (int64_t handle), KEEL_SQLITE_CLOSED, trim_cache(db, 0))
 
 STMT_CALL(int32_t, step, (int64_t handle), KEEL_SQLITE_CLOSED, step(stmt))
 STMT_CALL(int32_t, step_rows, (int64_t handle), KEEL_SQLITE_CLOSED, step_rows(stmt))

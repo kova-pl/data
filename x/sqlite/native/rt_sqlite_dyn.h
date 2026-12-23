@@ -90,6 +90,8 @@ int64_t keel_sqlite_last_insert_rowid(int64_t db);
 /* Prepare one statement, allowing trailing whitespace, semicolons and comments.
  * Prepare_next is for scripts. Its input and next_offset are byte offsets into
  * the original SQL. A zero handle with an OK diagnostic marks end of script. */
+int64_t keel_sqlite_prepare_cached(int64_t db, const char* sql, int64_t capacity);
+int32_t keel_sqlite_clear_cache(int64_t db);
 int64_t keel_sqlite_prepare(int64_t db, const char* sql);
 int64_t keel_sqlite_prepare_next(int64_t db, const char* sql, int64_t offset);
 int64_t keel_sqlite_next_offset(int64_t stmt);

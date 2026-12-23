@@ -512,3 +512,42 @@ impl SqliteCursor {
         return Ok(rows)
     }
 }
+
+// All cache views share the connection's LRU. A lookup resets the matching
+// statement and clears bindings. Finish using it before the next lookup.
+// Explicit statement close removes that entry. Connection close finalizes all.
+pub struct SqliteStmtCache {
+    db: SqliteDb,
+    capacity: i64,
+}
+
+impl SqliteDb {
+    pub fn statement_cache(self, capacity: i64) -> SqliteStmtCache {
+        return SqliteStmtCache { db: self, capacity: capacity }
+    }
+
+    @io
+    pub fn prepare_cached(self, sql: String) -> Result[SqliteStmt, SqliteError] {
+        return self.statement_cache(32).prepare(sql)
+    }
+
+    @io
+    pub fn clear_statement_cache(self) -> Result[void, SqliteError] {
+        return self.check(unsafe { keel_sqlite_clear_cache(self.handle) })
+    }
+}
+
+impl SqliteStmtCache {
+    @io
+    pub fn prepare(self, sql: String) -> Result[SqliteStmt, SqliteError] {
+        let db = self.db.require_open()?
+        let handle = unsafe { keel_sqlite_prepare_cached(db, sql, self.capacity) }
+        if handle == 0 { return Err(self.db.failure()) }
+        return Ok(SqliteStmt { db: self.db, handle: handle })
+    }
+
+    @io
+    pub fn close(self) -> Result[void, SqliteError] {
+        return self.db.clear_statement_cache()
+    }
+}
