@@ -1509,7 +1509,7 @@ static int cursor_timeout(void* context, int count, char** values, char** names)
 }
 
 /* Progress callbacks do not run while SQLite waits for a file lock.
- * Recheck the absolute deadline on each retry, even after a partial wait. */
+ * Check task cancellation on every retry, even without a deadline. */
 static int cursor_busy(void* context, int attempts) {
     cursor_limit_t* limit = context;
     if (!attempts) limit->waited_ms = 0;
@@ -1525,14 +1525,12 @@ static int step_until(sqlite_statement_t* stmt, int64_t deadline) {
     sqlite_db_t* db = stmt->db;
     cursor_limit_t limit = {.db = db->handle, .deadline = deadline};
     if (cursor_progress(&limit)) return record(db, KEEL_SQLITE_INTERRUPT, NULL);
-    if (deadline) {
-        /* SQL can change the timeout independently of the bridge setter. */
-        int rc = sqlite.sqlite3_exec(db->native, "PRAGMA busy_timeout", cursor_timeout, &limit, NULL);
+    /* SQL can change the timeout independently of the bridge setter. */
+    int rc = sqlite.sqlite3_exec(db->native, "PRAGMA busy_timeout", cursor_timeout, &limit, NULL);
+    if (rc != KEEL_SQLITE_OK) return native_status(db, rc);
+    if (limit.timeout_ms > 0) {
+        rc = sqlite.sqlite3_busy_handler(db->native, cursor_busy, &limit);
         if (rc != KEEL_SQLITE_OK) return native_status(db, rc);
-        if (limit.timeout_ms > 0) {
-            rc = sqlite.sqlite3_busy_handler(db->native, cursor_busy, &limit);
-            if (rc != KEEL_SQLITE_OK) return native_status(db, rc);
-        }
     }
     sqlite.sqlite3_progress_handler(db->native, 512, cursor_progress, &limit);
     int status = step_rows(stmt);

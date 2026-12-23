@@ -397,3 +397,44 @@ fn pg_stalled_write() -> Result[void, PgError] {
     assert_msg(false, "stalled peer accepted cursor")
     return Ok(void)
 }
+
+@test
+fn sqlite_busy_cancel_without_deadline() -> Result[void, SqliteError] {
+    let path = env_get("KOVA_POOL_SQLITE_PATH") ?? { return Ok(void) }
+    let db = SqliteDb.open(path + ".cancel")?
+    defer { db.close() catch {} }
+    let other = SqliteDb.open(path + ".cancel")?
+    defer { other.close() catch {} }
+    db.set_busy_timeout(3000)?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS locked(id INTEGER)")?
+    let stmt = db.prepare("SELECT * FROM locked")?
+    let _ = other.exec("BEGIN EXCLUSIVE")?
+    let mgr = TaskMgr.new(1)
+    defer mgr.destroy()
+    let scope = TaskScope.new(mgr, Deadline.none())
+    defer scope.destroy()
+    let started = Completion.new()
+    defer started.destroy()
+    let observed = Completion.new()
+    defer observed.destroy()
+    scope.spawn(|| {
+        let mut cursor = stmt.cursor(CursorConfig { batch_size: 1, max_buffered_rows: 1, fetch_timeout_ms: 0 }) catch { return }
+        defer { cursor.close() catch {} }
+        started.complete()
+        let _ = cursor.next() catch error {
+            if sql_canceled() && error.code == 9 { observed.complete() }
+            return
+        }
+    }) catch { assert_msg(false, "spawn") }
+    started.wait_until(Deadline.after(Duration.from_secs(5))) catch { assert_msg(false, "start") }
+    // Let sqlite3_step enter the busy handler before canceling.
+    observed.wait_until(Deadline.after(Duration.from_ms(100))) catch {}
+    scope.cancel()
+    observed.wait_until(Deadline.after(Duration.from_secs(1))) catch { assert_msg(false, "SQLite lock wait ignored cancellation") }
+    scope.join() catch {}
+    other.rollback()?
+    let rows = db.query("PRAGMA busy_timeout")?
+    defer rows.destroy()
+    assert_eq(rows.get_i64(0, 0) ?? -1, 3000)
+    return Ok(void)
+}
