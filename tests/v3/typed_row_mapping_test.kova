@@ -1,0 +1,159 @@
+package typed_rows
+
+import x.sql.{
+    SqlRow, SqlRowView, ScanErr, SqlValue, SqlScanner, RowDecoder, FromRow, Null,
+    SqlRowModel, SqlRowField, TypedRowStream, SqlRowMapping, scan_bytes_view, scan_str_view,
+    SqlParam, SqlQuery, SqlSafeStr, DbErr, sql_select_eq, sql_validate_query,
+}
+import std.collections.{Vec}
+import std.bytes.{Bytes}
+
+struct Sample { id: i64 }
+
+impl SqlRow for Sample {
+    pub fn column_count(self) -> i64 { return 7 }
+    @io
+    pub fn column_name(self, index: i64) -> Option[String] {
+        return match index {
+            0 => Some("id"),
+            1 => Some("name"),
+            2 => Some("rank"),
+            3 => Some("data"),
+            4 => Some("payload"),
+            5 => Some("duplicate"),
+            6 => Some("duplicate"),
+            _ => None,
+        }
+    }
+    @io
+    pub fn value_at(self, index: i64) -> Result[SqlValue, ScanErr] {
+        if index == 0 { return Ok(SqlValue.Int(self.id)) }
+        if index == 1 { return Ok(SqlValue.Text("hello")) }
+        if index == 2 { return Ok(SqlValue.Null) }
+        if index >= 4 { return Ok(SqlValue.Text("42")) }
+        let bytes = Bytes.from_str("abc") catch { return Err(ScanErr.DriverError) }
+        return Ok(SqlValue.Bytes(move bytes))
+    }
+}
+
+struct User {
+    id: i64,
+    name: Option[String],
+    rank: Null[i64],
+    data: Bytes,
+}
+
+impl FromRow for User {
+    @io
+    pub fn from_row[R: SqlRow](row: RowDecoder[R]) -> Result[User, ScanErr] {
+        let id = row.col_at[i64](0)?
+        let name = row.col_opt[String]("name")?
+        let rank = row.col[Null[i64]]("rank")?
+        let data = row.col_bytes_slice("data")?
+        return Ok(User { id: id, name: name, rank: rank, data: move data })
+    }
+}
+
+@derive(SqlRow)
+struct Key { id: i64 }
+
+@test("decode typed rows")
+fn test_decode() -> void {
+    let row = SqlRowView[Sample].create(Sample { id: 42 })
+    let user = User.from_row[Sample](RowDecoder[Sample].new(row)) catch { assert(false); return }
+    assert_eq(user.id, 42)
+    assert(user.rank.is_null())
+    assert(user.name == Some("hello"))
+    assert_eq(user.data.as_slice().len(), 3)
+}
+
+@test("stream a derived model with a single header binding")
+fn test_stream() -> void {
+    let row = SqlRowView[Sample].create(Sample { id: 42 })
+    let mut fields = Vec[SqlRowField].new()
+    Key.sql_fields(mut fields)
+    assert_msg(fields.len() == 1, "direct fields")
+    let mapping = SqlRowMapping[Key].bind_fields(row.column_count(), |i| row.column_name(i), fields.as_slice()) catch { assert(false); return }
+    let mut stream = TypedRowStream[Key].new(move mapping)
+    let rows = [row, SqlRowView[Sample].create(Sample { id: 77 })]
+    let item = stream.next[Sample](rows[0..2]) catch { assert(false); return }
+    assert_eq((item ?? { assert(false); return }).id, 42)
+    let second = stream.next[Sample](rows[0..2]) catch { assert(false); return }
+    assert_eq((second ?? { assert(false); return }).id, 77)
+    match stream.next[Sample](rows[0..2]) { Ok(None) => {}, _ => assert(false) }
+}
+
+@test("borrow views")
+fn test_views() -> void {
+    let sample = Sample { id: 42 }
+    let text = sample.value_at(1) catch { assert(false); return }
+    assert_eq(scan_str_view(text) catch { assert(false); return }, "hello")
+    let blob = RowDecoder[Sample].new(SqlRowView[Sample].create(sample)).col_bytes_slice("data") catch { assert(false); return }
+    let view = scan_bytes_view(blob)
+    assert_eq(view.len(), 3)
+    assert(view[0] == 97)
+    assert(view.as_ptr() == blob.as_slice().as_ptr())
+}
+
+fn decode_number(text: String) -> Result[i64, ScanErr] {
+    if text == "42" { return Ok(42) }
+    return Err(ScanErr.InvalidValue)
+}
+
+@test("nullable columns and JSON")
+fn test_nullable() -> void {
+    let decoder = RowDecoder[Sample].new(SqlRowView[Sample].create(Sample { id: 7 }))
+    match decoder.col_at_opt[i64](2) { Ok(None) => {}, _ => assert(false) }
+    match decoder.col_opt[i64]("id") { Ok(Some(n)) => assert_eq(n, 7), _ => assert(false) }
+    let id = decoder.col_at[Null[i64]](0) catch { assert(false); return }
+    assert_eq(id.unwrap_or(-1), 7)
+    assert_eq(decoder.col_json[i64]("payload", decode_number) catch { assert(false); return }, 42)
+    match decoder.col_json[i64]("name", decode_number) {
+        Err(ScanErr.InvalidValue) => {},
+        _ => assert(false),
+    }
+}
+
+@test("distinguish column lookup, type, bounds and NULL failures")
+fn test_errors() -> void {
+    let decoder = RowDecoder[Sample].new(SqlRowView[Sample].create(Sample { id: 7 }))
+    match decoder.col_opt[String]("missing") {
+        Err(ScanErr.MissingColumn(name)) => assert_eq(name, "missing"),
+        _ => assert(false),
+    }
+    match decoder.col[String]("duplicate") {
+        Err(ScanErr.AmbiguousColumn(name)) => assert_eq(name, "duplicate"),
+        _ => assert(false),
+    }
+    match decoder.col[i64]("name") { Err(ScanErr.TypeMismatch) => {}, _ => assert(false) }
+    match decoder.col[i64]("rank") { Err(ScanErr.NullValue) => {}, _ => assert(false) }
+    match decoder.col_at[i64](-1) { Err(ScanErr.IndexOutOfBounds) => {}, _ => assert(false) }
+}
+
+@test("typed parameters stay separate from SQL text")
+fn test_select() -> void {
+    let table = SqlSafeStr.identifier("users") catch { assert(false); return }
+    let id = SqlSafeStr.identifier("id") catch { assert(false); return }
+    let name = SqlSafeStr.identifier("name") catch { assert(false); return }
+    let input = "a' OR 1=1; -- $3"
+    let values = [SqlParam.Signed(7), SqlParam.Text(input)]
+    let owner = sql_select_eq[2](table, [id, name], values) catch { assert(false); return }
+    let query = owner.query()
+    assert_eq(query.sql, "SELECT * FROM \"users\" WHERE \"id\" = $1 AND \"name\" = $2")
+    assert_eq(query.params.len(), 2)
+    match query.params[1] { SqlParam.Text(s) => assert_eq(s, input), _ => assert(false) }
+    match SqlSafeStr.identifier(input) { Err(DbErr.InvalidQuery) => {}, _ => assert(false) }
+}
+
+@test("check sequential markers, quoted literals and exact arity")
+fn test_validate() -> void {
+    let values = [SqlParam.Signed(7), SqlParam.Text("x")]
+    let query = SqlQuery.new("SELECT '$9', $1, $2", values[0..2])
+    assert_eq(sql_validate_query(query) catch { assert(false); return }, 2)
+    for sql in ["SELECT $1", "SELECT $2, $1", "SELECT $1, $1", "SELECT $1, $2, $3"] {
+        match sql_validate_query(SqlQuery.new(sql, values[0..2])) {
+            Err(DbErr.ParameterMismatch) => {},
+            _ => assert(false),
+        }
+    }
+}
