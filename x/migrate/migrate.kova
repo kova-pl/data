@@ -142,6 +142,27 @@ impl Migrate {
         return Ok(table)
     }
 
+    // Always audit actual SQL, even when verification is disabled for normal runs.
+    @io
+    pub fn checksum_drift_report(self) -> Result[ChecksumDriftReport, MigrateErr] {
+        let _table = self.validate_catalog()?
+        let history = self.backend.query_applied(self.config.table_name)?
+        let mut drifts = Vec[ChecksumDrift].new()
+        let mut unknown = Vec[i64].new()
+        let mut previous = 0
+        for i in 0..history.len() {
+            let row = history.index_get(i)
+            if row.version <= previous { return Err(MigrateErr.DriverError("invalid migration history order")) }
+            previous = row.version
+            let migration = self.find_migration(row.version) catch {
+                unknown.push(row.version)
+                continue
+            }
+            if let Some(drift) = row.drift(migration) { drifts.push(drift) }
+        }
+        return Ok(ChecksumDriftReport { drifts: move drifts, unknown_versions: move unknown })
+    }
+
     fn read_status(self) -> Result[MigrationStatus, MigrateErr] {
         let history = self.backend.query_applied(self.config.table_name)?
         let mut applied = Vec[i64].with_capacity(history.len())
@@ -161,9 +182,8 @@ impl Migrate {
                 let migration = self.migrations.index_get(index)
                 if migration.version == row.version {
                     if self.config.verify_checksums {
-                        let checksum = migration_checksum(migration.up_sql)
-                        if checksum != row.checksum {
-                            return Err(MigrateErr.ChecksumDrift(row.version, checksum, row.checksum))
+                        if let Some(drift) = row.drift(migration) {
+                            return Err(MigrateErr.ChecksumDrift(row.version, drift.local, drift.stored))
                         }
                     }
                     index += 1

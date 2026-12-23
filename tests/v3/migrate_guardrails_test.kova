@@ -58,3 +58,31 @@ fn ddl_overrides() -> void {
         annotated.validate() catch { assert_msg(false, "annotation override") }
     }
 }
+
+@test
+fn drift_after_apply() -> void {
+    let db = SqliteDb.open(":memory:") catch { assert_msg(false, "open"); return }
+    defer { db.close() catch {} }
+    let backend = SqliteMigrateBackend.create(db)
+    let original = backend.migrator(move catalog("INSERT INTO t VALUES(1)"), MigrateConfig {})
+    let applied = original.up() catch { assert_msg(false, "apply"); return }
+    assert(applied.applied.len() == 2)
+    let mut changed = catalog("DROP TABLE t")
+    let sql = "CREATE TABLE t(id TEXT)"
+    let _old = changed.set(0, Migration.create(1, "first", sql, ""))
+    let engine = backend.migrator(move changed, MigrateConfig {})
+    let expected = MigrateErr.ChecksumDrift(1, migration_checksum(sql), migration_checksum("CREATE TABLE t(id INTEGER)"))
+    match move engine.status() {
+        Err(error) => assert(error == expected),
+        Ok(move status) => assert_msg(false, "status missed drift"),
+    }
+    match move engine.up() {
+        Err(error) => assert(error == expected),
+        Ok(move report) => assert_msg(false, "up missed drift"),
+    }
+    let audit = engine.checksum_drift_report() catch { assert_msg(false, "audit"); return }
+    assert(audit.drifts.len() == 2 && audit.unknown_versions.len() == 0)
+    assert(audit.drifts.index_get(1).version == 2)
+    assert(audit.drifts.index_get(1).local == migration_checksum("DROP TABLE t"))
+    assert(audit.drifts.index_get(1).stored == migration_checksum("INSERT INTO t VALUES(1)"))
+}
