@@ -15,8 +15,34 @@ import std.bytes.{Bytes}
 import std.collections.{Vec}
 import x.sql.{SqlObserver}
 
-const PG_CACHE_CAPACITY: i64 = 32
+pub const PG_CACHE_CAPACITY: i64 = 32
 const PG_PREPARED_LIMIT: i64 = 1024
+
+// Scan only cached entries. Explicitly named statements may occupy gaps.
+pub struct PgCacheLru {
+    count: i64,
+    oldest: Option[i64],
+    last_used: u64,
+}
+
+impl PgCacheLru {
+    pub fn new() -> PgCacheLru {
+        return PgCacheLru { count: 0, oldest: None, last_used: 0 }
+    }
+
+    pub fn visit(mut self, index: i64, last_used: u64) -> void {
+        self.count += 1
+        if self.oldest == None || last_used < self.last_used {
+            self.oldest = Some(index)
+            self.last_used = last_used
+        }
+    }
+
+    pub fn victim(self) -> Option[i64] {
+        if self.count < PG_CACHE_CAPACITY { return None }
+        return self.oldest
+    }
+}
 
 // Statement IDs are never reused within a session. Handles remain safe
 // after deallocation, cache eviction, DISCARD ALL, or connection close.
@@ -93,9 +119,7 @@ impl PgClient {
         defer self.slot.release()
         let len = unsafe { (*conn.prepared_ptr).len() }
         let mut i = 0
-        let mut count = 0
-        let mut oldest: Option[i64] = None
-        let mut last_used: u64 = 0
+        let mut lru = PgCacheLru.new()
         while i < len {
             let entry = unsafe { (*conn.prepared_ptr).index_get(i) }
             if entry.cached {
@@ -103,16 +127,11 @@ impl PgClient {
                     let used = conn.touch_statement(i)?
                     return Ok(self.statement_handle(used.id))
                 }
-                count += 1
-                if oldest == None || entry.last_used < last_used {
-                    oldest = Some(i)
-                    last_used = entry.last_used
-                }
+                lru.visit(i, entry.last_used)
             }
             i += 1
         }
-        if count == PG_CACHE_CAPACITY {
-            let index = oldest ?? { return Err(pg_protocol("missing cached statement")) }
+        if let Some(index) = lru.victim() {
             conn.close_statement(index)?
         }
         let name = conn.cache_name() catch error {
@@ -245,7 +264,11 @@ impl PgConn {
             self.on_error(error)
             return Err(error)
         }
+        // Each slot owns two buffers in insertion order. Remove SQL first
+        // so the last name/SQL pair follows the swapped-in metadata.
         let _ = unsafe { (*self.prepared_ptr).swap_remove(index) }
+        let _ = unsafe { (*self.prepared_bytes_ptr).swap_remove(index * 2 + 1) }
+        let _ = unsafe { (*self.prepared_bytes_ptr).swap_remove(index * 2) }
         return Ok(void)
     }
 

@@ -1,9 +1,13 @@
+import std.fmt.{fmt_i64}
+import std.process.{env_get}
+import std.text.{parse_i64}
+import x.pg.{PgClient, PgConfig, PgError}
 import std.task.{TaskMgr, TaskScope}
 import std.time.{Deadline, Duration}
 import std.sync.{Completion}
 import x.sql.{RowCursor, sql_canceled}
 import x.sqlite.{SqliteDb, SqliteError}
-import x.pg.{PgPool}
+import x.pg.{PgCacheLru, PG_CACHE_CAPACITY}
 import x.sql.{CursorConfig, RetryPolicy, wait_reconnect}
 
 @test
@@ -109,4 +113,39 @@ fn scope_cancel() -> void {
     scope.cancel()
     scope.join() catch {}
     observed.wait_until(Deadline.after(Duration.from_secs(1))) catch { assert_msg(false, "scope cancellation visible") }
+}
+
+@test
+fn pg_lru() -> void {
+    let mut lru = PgCacheLru.new()
+    lru.visit(0, 100) // most recently touched
+    lru.visit(2, 1)   // slot 1 is explicitly named
+    for i in 2..PG_CACHE_CAPACITY {
+        assert_msg(lru.victim() == None, "capacity remaining")
+        lru.visit(i + 1, builtin.lossy_to[u64](i))
+    }
+    assert_eq(lru.victim() ?? -1, 2)
+}
+
+// Optional integration check against a disposable loopback trust cluster.
+@test
+fn pg_cache_live() -> Result[void, PgError] {
+    let port = parse_i64(env_get("KOVA_POOL_PG_PORT") ?? "") ?? { return Ok(void) }
+    let client = PgClient.connect("127.0.0.1", port, PgConfig.create("pooltest", "postgres", ""))?
+    defer { client.close() catch {} }
+    let first = client.prepare_cached("SELECT 0")?
+    for i in 1..PG_CACHE_CAPACITY {
+        let _ = client.prepare_cached("SELECT " + fmt_i64(i))?
+    }
+    let _ = client.prepare_cached("SELECT 0")?
+    let _ = client.prepare_cached("SELECT 99")?
+    let rows = client.query("SELECT count(*) FROM pg_prepared_statements WHERE statement <> 'SELECT 1'")?
+    defer rows.destroy()
+    assert_eq(rows.get_i64(0, 0) ?? -1, PG_CACHE_CAPACITY)
+    first.close()?
+    client.reset_session()?
+    let empty = client.query("SELECT count(*) FROM pg_prepared_statements")?
+    defer empty.destroy()
+    assert_eq(empty.get_i64(0, 0) ?? -1, 0)
+    return Ok(void)
 }
