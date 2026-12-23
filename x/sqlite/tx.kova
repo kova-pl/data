@@ -1,0 +1,93 @@
+//! The caller owns the connection. Use it exclusively until the transaction
+//! finishes, and finish savepoints in reverse creation order.
+
+package x.sqlite
+
+@unique
+pub struct SqliteTx {
+    db: SqliteDb,
+}
+
+impl SqliteTx {
+    @io
+    pub fn begin(db: SqliteDb) -> Result[SqliteTx, SqliteError] {
+        db.begin()?
+        return Ok(SqliteTx { db: db })
+    }
+
+    @io
+    pub fn begin_immediate(db: SqliteDb) -> Result[SqliteTx, SqliteError] {
+        db.begin_immediate()?
+        return Ok(SqliteTx { db: db })
+    }
+
+    @io
+    pub fn exec(self, statement: String) -> Result[SqliteExecResult, SqliteError] {
+        return self.db.exec(statement)
+    }
+
+    @io
+    pub fn savepoint(self, name: String) -> Result[SqliteSavepoint, SqliteError] {
+        self.db.savepoint(name)?
+        return Ok(SqliteSavepoint { db: self.db, name: name })
+    }
+
+    @io
+    pub fn commit(move self) -> Result[void, SqliteError] {
+        let SqliteTx { db: db } = move self
+        db.commit() catch error {
+            rollback_guard(db) catch {}
+            return Err(error)
+        }
+        return Ok(void)
+    }
+
+    @io
+    pub fn rollback(move self) -> Result[void, SqliteError] {
+        let SqliteTx { db: db } = move self
+        return rollback_guard(db)
+    }
+}
+
+impl Drop for SqliteTx {
+    fn drop(move self) -> void { rollback_guard(self.db) catch {} }
+}
+
+// A failed statement may already have ended the transaction.
+fn rollback_guard(db: SqliteDb) -> Result[void, SqliteError] {
+    if db.autocommit()? { return Ok(void) }
+    db.rollback() catch error {
+        db.close() catch {}
+        return Err(error)
+    }
+    return Ok(void)
+}
+
+@unique
+pub struct SqliteSavepoint {
+    db: SqliteDb,
+    name: String,
+}
+
+impl SqliteSavepoint {
+    @io
+    pub fn release(move self) -> Result[void, SqliteError] {
+        let SqliteSavepoint { db: db, name: name } = move self
+        db.release_savepoint(name) catch error {
+            rollback_guard(db) catch {}
+            return Err(error)
+        }
+        return Ok(void)
+    }
+}
+
+impl Drop for SqliteSavepoint {
+    fn drop(move self) -> void {
+        self.db.rollback_to(self.name) catch {
+            rollback_guard(self.db) catch {}
+            return
+        }
+        // ROLLBACK TO keeps the named savepoint active.
+        self.db.release_savepoint(self.name) catch { rollback_guard(self.db) catch {} }
+    }
+}
