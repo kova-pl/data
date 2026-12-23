@@ -33,12 +33,21 @@ impl[T: SqlRowModel] SqlRowMapping[T] {
     // Bind once per result header. Rows passed to decode must share this header.
     @io
     pub fn bind[R: SqlRow](header: SqlRowView[R]) -> Result[SqlRowMapping[T], ScanErr] {
-        return Self.bind_header(header.column_count(), |index| header.column_name(index))
+        return SqlRowMapping[T].bind_header(header.column_count(), |index| header.column_name(index))
     }
 
     // Use the driver result's header directly, including for empty results.
     @io
     pub fn bind_header(width: i64, column_name: fn(i64) -> Option[String]) -> Result[SqlRowMapping[T], ScanErr] {
+        let mut fields = Vec[SqlRowField].new()
+        T.sql_fields(mut fields)
+        if fields.len() == 0 { return Err(ScanErr.InvalidValue) }
+        return SqlRowMapping[T].bind_fields(width, column_name, fields.as_slice())
+    }
+
+    @io
+    // Pass the complete field list from the concrete model’s sql_fields.
+    pub fn bind_fields(width: i64, column_name: fn(i64) -> Option[String], fields: []SqlRowField) -> Result[SqlRowMapping[T], ScanErr] {
         if width < 0 { return Err(ScanErr.IndexOutOfBounds) }
         let mut names = HashMap[String, i64].with_capacity(width)
         for index in 0..width {
@@ -47,11 +56,9 @@ impl[T: SqlRowModel] SqlRowMapping[T] {
                 let _previous = names.insert(name, entry)
             }
         }
-        let mut fields = Vec[SqlRowField].new()
-        T.sql_fields(mut fields)
         let mut columns = Vec[i64].with_capacity(fields.len())
         for i in 0..fields.len() {
-            let field = fields.index_get(i)
+            let field = fields[i]
             let entry = names.get(field.name) ?? { return Err(ScanErr.MissingColumn(field.name)) }
             let index = entry[0]
             if index < 0 { return Err(ScanErr.AmbiguousColumn(field.name)) }
@@ -93,5 +100,26 @@ pub fn sql_decode_optional_json[T, E](move value: SqlValue, decode: fn(String) -
     return match move value {
         SqlValue.Null => Ok(None),
         move other => Ok(Some(sql_decode_json[T, E](move other, decode)?)),
+    }
+}
+
+// A forward cursor over views from a single result. Bind the header once,
+// then read only the requested row. The driver result must outlive the cursor.
+pub struct TypedRowStream[T] {
+    mapping: SqlRowMapping[T],
+    position: i64,
+}
+
+impl[T: SqlRowModel] TypedRowStream[T] {
+    pub fn new(move mapping: SqlRowMapping[T]) -> TypedRowStream[T] {
+        return TypedRowStream[T] { mapping: move mapping, position: 0 }
+    }
+
+    @io
+    pub fn next[R: SqlRow](mut self, rows: []SqlRowView[R]) -> Result[Option[T], ScanErr] {
+        if self.position >= rows.len() { return Ok(None) }
+        let row = self.mapping.decode[R](rows[self.position])?
+        self.position += 1
+        return Ok(Some(move row))
     }
 }

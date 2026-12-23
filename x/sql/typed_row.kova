@@ -1,0 +1,80 @@
+//! Decode driver rows directly from Kova model implementations.
+
+package x.sql
+
+import scanner
+import row_mapping
+import std.bytes.{Bytes}
+
+pub struct RowDecoder[R] {
+    row: SqlRowView[R],
+}
+
+impl[R: SqlRow] RowDecoder[R] {
+    pub fn new(row: SqlRowView[R]) -> RowDecoder[R] {
+        return RowDecoder[R] { row: row }
+    }
+
+    @io
+    pub fn col_at[T: SqlScanner](self, index: i64) -> Result[T, ScanErr] {
+        return self.row.scan[T](index)
+    }
+}
+
+pub trait FromRow {
+    @io
+    fn from_row[R: SqlRow](row: RowDecoder[R]) -> Result[Self, ScanErr]
+}
+
+pub fn scan_str_view(value: SqlValue) -> Result[String, ScanErr] {
+    return match value {
+        SqlValue.Text(text) => Ok(text),
+        SqlValue.Null => Err(ScanErr.NullValue),
+        _ => Err(ScanErr.TypeMismatch),
+    }
+}
+
+// Borrow from the caller's live value. Never take a slice of a temporary
+// returned by value_at: a driver may transfer ownership of the buffer.
+pub fn scan_bytes_view(bytes: Bytes) -> []u8 { return bytes.as_slice() }
+
+impl[R: SqlRow] RowDecoder[R] {
+    @io
+    fn index(self, name: String) -> Result[i64, ScanErr] {
+        let mut found = -1
+        for i in 0..self.row.column_count() {
+            if self.row.column_name(i) == Some(name) {
+                if found >= 0 { return Err(ScanErr.AmbiguousColumn(name)) }
+                found = i
+            }
+        }
+        if found < 0 { return Err(ScanErr.MissingColumn(name)) }
+        return Ok(found)
+    }
+
+    @io
+    pub fn col[T: SqlScanner](self, name: String) -> Result[T, ScanErr] {
+        return self.col_at[T](self.index(name)?)
+    }
+
+    @io
+    pub fn col_at_opt[T: SqlScanner](self, index: i64) -> Result[Option[T], ScanErr] {
+        return sql_scan_optional[T](self.row.value_at(index)?)
+    }
+
+    @io
+    pub fn col_opt[T: SqlScanner](self, name: String) -> Result[Option[T], ScanErr] {
+        return self.col_at_opt[T](self.index(name)?)
+    }
+
+    @io
+    pub fn col_json[T](self, name: String, decode: fn(String) -> Result[T, ScanErr]) -> Result[T, ScanErr] {
+        return sql_decode_json[T, ScanErr](self.row.value_at(self.index(name)?)?, decode)
+    }
+
+    // Keep the returned Bytes alive while using its read-only as_slice().
+    @io
+    pub fn col_bytes_slice(self, name: String) -> Result[Bytes, ScanErr] {
+        return self.col[Bytes](name)
+    }
+}
