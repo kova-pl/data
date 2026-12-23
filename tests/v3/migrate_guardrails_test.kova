@@ -13,6 +13,9 @@ fn safe_sql() -> void {
 fn dangerous_sql() -> void {
     assert(!analyze_ddl_safety("drop /* comment */ TaBlE IF EXISTS t").safe)
     assert(!analyze_ddl_safety("ALTER TABLE t DROP\n COLUMN x").safe)
+    assert(!analyze_ddl_safety("ALTER TABLE accounts DROP email").safe)
+    assert(!analyze_ddl_safety("ALTER TABLE public.t ADD x int, DROP IF EXISTS \"old\"").safe)
+    assert(analyze_ddl_safety("ALTER TABLE t ALTER COLUMN id DROP DEFAULT").safe)
     assert(!analyze_ddl_safety("SELECT 1; truncate t").safe)
     assert(!analyze_ddl_safety("ALTER TABLE t ALTER COLUMN n TYPE text").safe)
     assert(!analyze_ddl_safety("ALTER TABLE t ADD COLUMN a int DEFAULT 1, ADD COLUMN b numeric(9,2) NOT NULL").safe)
@@ -34,6 +37,11 @@ fn ddl_preflight() -> void {
     let db = SqliteDb.open(":memory:") catch { assert_msg(false, "open"); return }
     defer { db.close() catch {} }
     let backend = SqliteMigrateBackend.create(db)
+    let abbreviated = backend.migrator(move catalog("ALTER TABLE t DROP id"), MigrateConfig {})
+    match move abbreviated.up() {
+        Err(error) => assert(error == MigrateErr.DestructiveDdlBlocked(2, "DROP COLUMN")),
+        Ok(move report) => assert_msg(false, "abbreviated DROP ran"),
+    }
     let sql = "DROP TABLE t"
     let blocked = backend.migrator(move catalog(sql), MigrateConfig {})
     let expected = MigrateErr.DestructiveDdlBlocked(2, "DROP TABLE")
@@ -53,7 +61,7 @@ fn ddl_overrides() -> void {
     let db = SqliteDb.open(":memory:") catch { assert_msg(false, "open"); return }
     defer { db.close() catch {} }
     let backend = SqliteMigrateBackend.create(db)
-    for sql in ["DROP TABLE t", "ALTER TABLE t DROP COLUMN id", "TRUNCATE t"] {
+    for sql in ["DROP TABLE t", "ALTER TABLE t DROP COLUMN id", "ALTER TABLE t DROP IF EXISTS id", "TRUNCATE t"] {
         let explicit = backend.migrator(move catalog(sql), MigrateConfig { allow_destructive_ddl: true })
         explicit.validate() catch { assert_msg(false, "config override") }
         let annotated = backend.migrator(move catalog("-- kova-migrate: allow-destructive\n" + sql), MigrateConfig {})
