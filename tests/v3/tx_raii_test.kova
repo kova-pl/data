@@ -1,4 +1,5 @@
 import std.sync.{Mutex}
+import x.sqlite.{SqliteDb, SqliteError, SqliteTx}
 import x.sql.{DbDriver, DbErr, DbPool, SqlQuery, Tx, db_pool_open}
 
 // Record ordered calls as digits so an extra callback fails the assertion.
@@ -89,4 +90,98 @@ fn pooled_guards() -> void {
     exercise_pool(pool, events) catch { assert(false) }
     pool.destroy() catch { assert(false) }
     assert_eq(events.get(), 161234245167)
+}
+
+fn fail_sqlite_tx(db: SqliteDb) -> Result[void, SqliteError] {
+    let tx = SqliteTx.begin(db)?
+    let _first = tx.exec("INSERT INTO items VALUES (1)")?
+    let _duplicate = tx.exec("INSERT INTO items VALUES (1)")?
+    return tx.commit()
+}
+
+fn fail_sqlite_savepoint(tx: SqliteTx) -> Result[void, SqliteError] {
+    let sp = tx.savepoint("sp_1")?
+    let _second = tx.exec("INSERT INTO items VALUES (2)")?
+    let _duplicate = tx.exec("INSERT INTO items VALUES (1)")?
+    return sp.release()
+}
+
+fn leave_sqlite_tx(db: SqliteDb) -> Result[void, SqliteError] {
+    let tx = SqliteTx.begin(db)?
+    let _insert = tx.exec("INSERT INTO items VALUES (9)")?
+    return Ok(void)
+}
+
+fn check_items(db: SqliteDb, count: i64, total: i64) -> Result[void, SqliteError] {
+    let rows = db.query("SELECT count(*), coalesce(sum(id), 0) FROM items")?
+    defer rows.destroy()
+    assert_eq(rows.get_i64(0, 0) ?? -1, count)
+    assert_eq(rows.get_i64(0, 1) ?? -1, total)
+    return Ok(void)
+}
+
+fn exercise_sqlite(db: SqliteDb) -> Result[void, SqliteError] {
+    let _create = db.exec("CREATE TABLE items(id INTEGER PRIMARY KEY)")?
+    match fail_sqlite_tx(db) {
+        Err(error) => assert(error.is_constraint()),
+        Ok(_) => assert(false),
+    }
+    assert(db.autocommit()?)
+    leave_sqlite_tx(db)?
+    assert(db.autocommit()?)
+    check_items(db, 0, 0)?
+
+    let tx = SqliteTx.begin_immediate(db)?
+    let _first = tx.exec("INSERT INTO items VALUES (1)")?
+    let outer = tx.savepoint("outer_sp")?
+    match fail_sqlite_savepoint(tx) {
+        Err(error) => assert(error.is_constraint()),
+        Ok(_) => assert(false),
+    }
+    assert(!db.autocommit()?)
+    check_items(db, 1, 1)?
+    let keep = tx.savepoint("sp_1")?
+    let _third = tx.exec("INSERT INTO items VALUES (3)")?
+    keep.release()?
+    outer.release()?
+    tx.commit()?
+    assert(db.autocommit()?)
+    check_items(db, 2, 4)?
+
+    let explicit = SqliteTx.begin(db)?
+    let _fourth = explicit.exec("INSERT INTO items VALUES (4)")?
+    explicit.rollback()?
+    assert(db.autocommit()?)
+    return check_items(db, 2, 4)
+}
+
+@test("SQLite guards preserve outer writes and released changes only")
+fn sqlite_guards() -> void {
+    let db = SqliteDb.open_memory() catch { assert(false); return }
+    defer { db.close() catch { assert(false) } }
+    exercise_sqlite(db) catch { assert(false) }
+}
+
+fn deferred_constraint(db: SqliteDb) -> Result[void, SqliteError] {
+    let _enable = db.exec("PRAGMA foreign_keys = ON")?
+    let _parent = db.exec("CREATE TABLE parent(id INTEGER PRIMARY KEY)")?
+    let _child = db.exec("CREATE TABLE child(id REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)")?
+    let tx = SqliteTx.begin(db)?
+    let _insert = tx.exec("INSERT INTO child VALUES (1)")?
+    match tx.commit() {
+        Err(error) => assert(error.is_constraint()),
+        Ok(_) => assert(false),
+    }
+    assert(db.autocommit()?)
+    let rows = db.query("SELECT * FROM child")?
+    defer rows.destroy()
+    assert_eq(rows.row_count(), 0)
+    return Ok(void)
+}
+
+@test("SQLite failed commit rolls back a deferred constraint violation")
+fn sqlite_failed_commit() -> void {
+    let db = SqliteDb.open_memory() catch { assert(false); return }
+    defer { db.close() catch { assert(false) } }
+    deferred_constraint(db) catch { assert(false) }
 }
