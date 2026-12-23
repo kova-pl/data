@@ -173,3 +173,34 @@ fn sqlite_contention_and_rollback() -> void {
     holder.acquire_lock("again", 0) catch { assert_msg(false, "lock leaked"); return }
     holder.release_lock("again") catch { assert_msg(false, "unlock"); return }
 }
+
+fn populate_ephemeral(temp: EphemeralMigrationDb) -> Result[void, MigrateErr] {
+    let backend = SqliteMigrateBackend.create(temp.db)
+    let engine = backend.migrator(move catalog("INSERT INTO t VALUES(1)"), MigrateConfig {})
+    let before = engine.status()?
+    assert(before.current_version == 0)
+    let report = engine.up()?
+    assert(report.applied.len() == 2)
+    return Ok(void)
+}
+
+@test
+fn isolated_sqlite_lifetime() -> void {
+    let saved = UnsafeCell[Option[SqliteDb]].create(None)
+    for i in 0..2 {
+        with_ephemeral_sqlite_db(|temp: EphemeralMigrationDb| {
+            saved.set(Some(temp.db))
+            return populate_ephemeral(temp)
+        }) catch { assert_msg(false, "fresh DB") }
+        let handle = saved.get() ?? { assert_msg(false, "missing handle"); return }
+        assert(!handle.is_open())
+        saved.set(None)
+    }
+    let result = with_ephemeral_sqlite_db(|temp: EphemeralMigrationDb| {
+        saved.set(Some(temp.db))
+        return Err(MigrateErr.DriverError("injected"))
+    })
+    assert(result == Err(MigrateErr.DriverError("injected")))
+    let closed = saved.get() ?? { assert_msg(false, "missing handle"); return }
+    assert(!closed.is_open())
+}

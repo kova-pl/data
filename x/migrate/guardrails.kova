@@ -3,6 +3,7 @@
 package x.migrate
 
 import std.collections.{Vec}
+import x.sqlite.{SqliteDb}
 import std.text.{byte_at, byte_len, byte_slice, to_upper, trim_ascii}
 
 pub struct DdlSafetyReport {
@@ -124,4 +125,24 @@ pub fn analyze_ddl_safety(sql: String) -> DdlSafetyReport {
         prev = word
     }
     return DdlSafetyReport { safe: true, reason: "" }
+}
+
+// The callback borrows the database. All copies of the handle are invalid
+// after the callback returns, including on a migration error.
+pub struct EphemeralMigrationDb {
+    pub db: SqliteDb,
+}
+
+// On Kova 0.5.0 pass a closure, e.g. |temp: EphemeralMigrationDb| run_test(temp).
+@io
+pub fn with_ephemeral_sqlite_db(run: fn(EphemeralMigrationDb) -> Result[void, MigrateErr]) -> Result[void, MigrateErr] {
+    let db = SqliteDb.open(":memory:") catch error { return Err(sqlite_migrate_error(error)) }
+    let mut close_error: Option[MigrateErr] = None
+    let result = {
+        defer { db.close() catch error { close_error = Some(sqlite_migrate_error(error)) } }
+        run(EphemeralMigrationDb { db: db })
+    }
+    result?
+    if let Some(error) = close_error { return Err(error) }
+    return Ok(void)
 }
