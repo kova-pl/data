@@ -51,7 +51,7 @@ trap 'rm -rf -- "$scratch"' EXIT
 mkdir "$scratch/project" "$scratch/tmp"
 (
     cd -- "$repo"
-    tar -c --exclude=.kova-cache --exclude=.keel-cache -f - mod.kova x tests/test_rt_sqlite.cpp tests/fixtures tests/obs_sketches "$issue_dir"
+    tar -c --exclude=.kova-cache --exclude=.keel-cache -f - mod.kova x tests/test_rt_sqlite.cpp scripts/test-migrate.sh tests/v3/migrate_guardrails_test.kova tests/fixtures tests/obs_sketches "$issue_dir"
 ) | tar -x -f - -C "$scratch/project"
 cd -- "$scratch/project"
 export TMPDIR="$scratch/tmp"
@@ -116,7 +116,7 @@ run_fixture x_sql_pool_demo
 run_fixture x_sql_hook_demo
 run_fixture x_obs_demo
 run_fixture x_sql_types_demo
-run_fixture x_migrate_demo
+KOVA_BIN="$kova_bin" bash scripts/test-migrate.sh
 run_fixture x_driver_pools_demo
 run_fixture std_data_demo
 run_fixture x_pg_prod_demo
@@ -160,4 +160,4 @@ assert_no_matches() {
 printf '\n'
 assert_no_matches 'std.internal'
 assert_no_matches 'keel/runtime/'
-printf '\nPASS 2 native builds, 1 SQLite C++ runtime test, 3 sketch test files in both modes, 20 fixtures, %d issue 002 test files in both modes, and 2 source scans\n' "$issue_tests"
+printf '\nPASS 2 native builds, 1 SQLite C++ runtime test, 3 sketch test files in both modes, migration guardrails in both modes, 20 fixtures, %d issue 002 test files in both modes, and 2 source scans\n' "$issue_tests"
