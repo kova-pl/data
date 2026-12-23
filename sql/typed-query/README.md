@@ -1,4 +1,38 @@
-# Offline SQL typed-query verifier
+# Typed SQL in Kova
+
+## Parameterized queries without Python
+
+Use `sql_select_eq[N]` for a SELECT with equality predicates. The compiler
+requires exactly N identifiers and N typed parameters. The builder emits
+sequential placeholders and calls `sql_validate_query` before returning.
+Only `SqlSafeStr` identifiers enter the statement. Values always travel in
+the parameter array, including strings containing quotes or SQL syntax.
+
+```kova
+import x.sql.{DbErr, SafeQuery, SqlParam, SqlSafeStr, sql_select_eq}
+
+fn find_user(tenant: i64, email: String) -> Result[SafeQuery, DbErr] {
+    let table = SqlSafeStr.identifier("users")?
+    let columns = [SqlSafeStr.identifier("tenant_id")?, SqlSafeStr.identifier("email")?]
+    let values = [SqlParam.Signed(tenant), SqlParam.Text(email)]
+    return sql_select_eq[2](table, columns, values)
+}
+```
+
+Keep the returned owner alive while passing `owner.query()` to a driver.
+The generated predicate is `WHERE "tenant_id" = $1 AND "email" = $2`.
+Use an application allowlist when users can choose which tables to read.
+
+For other query shapes, use trusted static SQL with `SqlQuery.new` and
+a live `[]SqlParam`, then call `sql_validate_query(query)?`. This lower-level
+check runs at runtime. It checks statement shape and placeholder order and
+count. It cannot detect how a string was constructed. Never concatenate or
+interpolate untrusted values into SQL.
+
+Run `kova test tests/v3/typed_row_mapping_test.kova` from the repository root.
+See [row mapping](../../x/sql/ROW_MAPPING.md) for decoding.
+
+## Optional offline SQL typed-query verifier
 
 This directory is a standalone, standard-library-only verifier for the frozen
 `contracts/data-protocols/sql/` contract. It does not import `verifylib`, does
