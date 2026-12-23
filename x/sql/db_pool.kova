@@ -5,7 +5,9 @@ package x.sql
 import std.bytes.{Bytes}
 import std.bytes.bytesize.{ByteSize}
 import std.mem.{ArenaMgr, ArenaRef}
-import std.task.{is_canceled}
+import std.task.{is_canceled, deadline, monotonic_now_ns}
+import std.time.{Deadline}
+import std.sync.{Completion}
 
 // Drivers bind query.params through the protocol and discard outstanding
 // work on disconnect. Return ConnectionLost when execution leaves protocol
@@ -201,6 +203,19 @@ impl DbPool {
         return self.exec_lease(conn.lease, query, false)
     }
 
+    // Uses the current TaskScope. Never retry a possibly committed write.
+    @io
+    pub fn exec_with_cancel(self, conn: DbConn, query: SqlQuery) -> Result[i64, DbErr] {
+        if sql_canceled() { return Err(DbErr.Canceled) }
+        return self.exec(conn, query)
+    }
+
+    @io
+    pub fn health_check(self, conn: DbConn) -> Result[void, DbErr] {
+        let _ = self.exec_with_cancel(conn, SqlQuery.raw("SELECT 1"))?
+        return Ok(void)
+    }
+
     fn exec_lease(self, lease: Pooled[i64, DbErr], query: SqlQuery, transaction: bool) -> Result[i64, DbErr] {
         let statement = query.sql
         let param_count = query.params.len()
@@ -229,7 +244,7 @@ impl DbPool {
         }
         if slot.in_flight_wire { return Err(DbErr.ConnectionLost) }
         let _count = sql_validate_query(load_pending_query(mut pending))?
-        if is_canceled() { return Err(DbErr.Canceled) }
+        if sql_canceled() { return Err(DbErr.Canceled) }
 
         state.set_wire(lease.slot_index, true)
         let driver = self.load_extra().driver
@@ -442,3 +457,51 @@ fn db_hook_error(error: DbErr) -> SqlHookError {
 }
 
 fn _sql_query_cgu_anchor() -> SqlQuery { return SqlQuery.raw("SELECT 1") }
+
+pub type ReconnectPolicy = RetryPolicy
+
+pub struct CursorConfig {
+    pub batch_size: i64,
+    pub max_buffered_rows: i64,
+    pub fetch_timeout_ms: i64,
+}
+
+impl CursorConfig {
+    pub fn fetch_limit(self) -> i64 {
+        if self.batch_size <= 0 || self.max_buffered_rows <= 0 || self.fetch_timeout_ms < 0 { return 0 }
+        if self.batch_size < self.max_buffered_rows { return self.batch_size }
+        return self.max_buffered_rows
+    }
+}
+
+// Pull one row at a time. Close before returning the connection to its pool.
+pub trait RowCursor {
+    type Row
+    type Error
+    @io
+    fn next(mut self) -> Result[Option[Self.Row], Self.Error]
+    @io
+    fn close(mut self) -> Result[void, Self.Error]
+}
+
+// TaskScope cancellation and its inherited monotonic deadline.
+pub fn sql_canceled() -> bool {
+    return is_canceled() || (deadline() ?? Deadline.none()).expired()
+}
+
+pub fn reconnect_policy() -> ReconnectPolicy {
+    return RetryPolicy { max_attempts: 4, base_delay_ms: 25, max_delay_ms: 100, jitter: true }
+}
+
+// A timed completion wait is a cancellation point even on a single worker.
+@io
+pub fn wait_reconnect(policy: ReconnectPolicy, attempt: i64) -> bool {
+    if sql_canceled() { return false }
+    let delay = policy.next_delay_ms(attempt) ?? { return false }
+    if delay == 0 { return true }
+    let timer = Completion.try_create() ?? { return false }
+    defer timer.destroy()
+    let end = monotonic_now_ns().saturating_add(pool_ns(delay))
+    timer.wait_until(Deadline.at_ns(end)) catch {}
+    return !sql_canceled() && monotonic_now_ns() >= end
+}
