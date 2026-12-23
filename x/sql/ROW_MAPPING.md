@@ -1,48 +1,60 @@
-# SQL row mapping
+# SQL row mapping in Kova 0.5
 
-Put model declarations in a file such as `models.kova.in`. Import
-`x.sql.{sql}` for field annotations. This repository's `scripts/test.sh`
-uses Python 3 to generate the issue 002 models from their annotated sources
-in a scratch workspace, then compiles and tests those models in both modes.
-Edit the `.kova.in` source when changing a fixture model.
+Use a driver’s `sql_row` view with a hand-written `FromRow` implementation.
+This path needs only Kova. The optional Python generator is for legacy
+`.kova.in` fixtures.
 
-For a consuming project, add this command to the build before invoking
-`kova` on sources that import the generated module.
+```kova
+import x.sql.{FromRow, Null, RowDecoder, ScanErr, SqlRow}
 
-```sh
-python3 x/sql/derive_sql_row.py src/models.kova.in src/models.kova --keelc keelc
+struct Account { id: i64, note: Option[String], rank: Null[i64] }
+
+impl FromRow for Account {
+    @io
+    pub fn from_row[R: SqlRow](row: RowDecoder[R]) -> Result[Account, ScanErr] {
+        let id = row.col[i64]("account_id")?
+        let note = row.col_opt[String]("note")?
+        let rank = row.col[Null[i64]]("rank")?
+        return Ok(Account { id: id, note: note, rank: rank })
+    }
+}
 ```
 
-Keel 0.2 has a fixed set of built-in derive recipes. The generator reads
-typed field metadata from `keelc check --emit-analysis` and emits ordinary
-`SqlRowModel` implementations. Keep calls to the generated implementations
-outside the declaration input so the compiler can analyze it before generation.
+Call `Account.from_row[R](RowDecoder[R].new(view))`. Named lookups require
+one exact match. Use `col_at[T]` or `col_at_opt[T]` for zero-based positions.
+Only SQL NULL yields an empty nullable field. Missing columns and failed
+conversions propagate errors. For JSON, pass a decoder returning
+`Result[T, ScanErr]` to `col_json[T]`.
 
-```keel
-@derive(Json)
-pub struct Payload { pub n: i64 }
+Keep the driver result alive for borrowed strings. `scan_str_view` reads a
+text value directly. `col_bytes_slice` transfers the driver's Bytes owner.
+Keep it alive and unmodified while reading `scan_bytes_view(bytes)`.
+Neither helper copies the payload. Drivers may allocate when reading a cell.
 
-pub struct Account {
-    @sql(name: "account_id") pub id: i64,
-    pub note: Option[String],
-}
+## Bind once for repeated rows
+
+Kova's built-in `@derive(SqlRow)` generates `SqlRowModel` for concrete models.
+On stage1 0.5.0 use the concrete model's metadata directly, since generic
+dispatch of `sql_fields(mut fields)` can leave the vector empty.
+
+```kova
+import std.collections.{Vec}
+import x.sql.{ScanErr, SqlRow, SqlRowField, SqlRowMapping, SqlRowModel,
+              SqlRowView, SqlScanner, SqlValue, TypedRowStream}
 
 @derive(SqlRow)
-pub struct Model {
-    @sql(flatten: true) pub account: Account,
-    @sql(json: true) pub detail: Null[Payload],
+struct Key { id: i64 }
+
+@io
+fn keys[R: SqlRow](header: SqlRowView[R]) -> Result[TypedRowStream[Key], ScanErr] {
+    let mut fields = Vec[SqlRowField].new()
+    Key.sql_fields(mut fields)
+    let mapping = SqlRowMapping[Key].bind_fields(header.column_count(),
+        |i| header.column_name(i), fields.as_slice())?
+    return Ok(TypedRowStream[Key].new(move mapping))
 }
 ```
 
-Bind `SqlRowMapping[Model]` to the first `sql_row` view or use `bind_header`
-with the result's column count and name accessor. Call `decode` on each view
-from that same result and `destroy` when finished. PostgreSQL, MySQL, and
-SQLite expose this view through their existing `sql_row` methods. A missing
-or ambiguous column fails binding. A SQL NULL fails decoding for required
-fields and produces an empty `Option` or `Null` for nullable fields.
-Text and bytes follow the ownership rules of the driver's row view.
-
-Flattening expands a concrete nested struct into the same header. A JSON
-field decodes text, UTF-8 bytes, or PostgreSQL binary jsonb (version 1)
-through its type's `from_json(String)` method. `Option` and `Null` can wrap
-JSON field types.
+Pass the same slice of views to each `stream.next[R](rows)` call.
+A successful read advances the cursor. End of input yields `Ok(None)`.
+All views must share the bound header.
