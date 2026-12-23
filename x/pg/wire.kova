@@ -120,6 +120,10 @@ fn pg_read_cstring(mut input: Bytes, start: i64) -> Result[PgText, PgError] {
     return Ok(PgText { text: pg_text(mut input, start, end)?, next: end + 1 })
 }
 
+extern "C" fn keel_default_reactor() -> usize
+extern "C" fn keel_cancel_current() -> usize
+extern "C" fn keel_reactor_wait_fd(reactor: usize, fd: i64, events: u32, cancel: usize, deadline: u64) -> i32
+extern "C" fn keel_tls_recv_buffer(handle: i64, data: i64, deadline_ns: u64) -> i64
 extern "C" fn keel_tls_send_buffer(handle: i64, data: i64, deadline_ns: u64) -> i64
 
 enum PgWire {
@@ -178,6 +182,32 @@ impl PgWire {
     }
 
     fn recv(self, limit: i64) -> Result[Bytes, PgError] {
+        return self.recv_until(limit, 0)
+    }
+
+    fn recv_until(self, limit: i64, deadline: i64) -> Result[Bytes, PgError] {
+        if deadline > 0 {
+            let ticks = builtin.bitcast[u64](deadline)
+            match self {
+                PgWire.Tcp(tcp) => {
+                    // The reader owns this socket exclusively until recv.
+                    let status = unsafe { keel_reactor_wait_fd(keel_default_reactor(), tcp.__borrow_fd(), 1, keel_cancel_current(), ticks) }
+                    if status != 0 {
+                        let reason = if status == 9 { NetErr.Timeout } else if status == 4 { NetErr.Canceled } else { NetErr.IoFailed }
+                        return Err(pg_error(PgErrorKind.Network(reason), "PostgreSQL read wait failed"))
+                    }
+                },
+                PgWire.Tls(tls) => {
+                    let mut data = pg_bytes(limit)?
+                    let count = unsafe { keel_tls_recv_buffer(tls.runtime_handle(), data.runtime_handle(), ticks) }
+                    if count == -7 { return Err(pg_error(PgErrorKind.Tls(TlsErr.TimedOut), "TLS read timed out")) }
+                    if count == -6 { return Err(pg_error(PgErrorKind.Tls(TlsErr.Canceled), "TLS read canceled")) }
+                    if count <= 0 { return Err(pg_error(PgErrorKind.Tls(TlsErr.IoFailed), "TLS read failed")) }
+                    data.set_len(count)
+                    return Ok(move data)
+                },
+            }
+        }
         if !unsafe { keel_rt_audit_allow_alloc() } { return Err(pg_memory()) }
         let size = ByteSize.b(builtin.lossy_to[u64](limit))
         let bytes = match self {
@@ -260,6 +290,7 @@ fn pg_bytes_append_chunk(mut output: Bytes, chunk: *mut Bytes, start: i64, count
 }
 
 struct PgReader {
+    deadline_ns: i64,
     chunk_ptr: *mut Bytes,
     offset_ptr: *mut i64,
 }
@@ -283,7 +314,7 @@ impl PgReader {
         let chunk_ptr = pg_bytes_slot_init(chunk_ref.address())
         let offset_ptr = unsafe { ptr.from_addr[*mut i64](offset_ref.address()) }
         unsafe { *offset_ptr = 0 }
-        return Ok(PgReader { chunk_ptr: chunk_ptr, offset_ptr: offset_ptr })
+        return Ok(PgReader { deadline_ns: 0, chunk_ptr: chunk_ptr, offset_ptr: offset_ptr })
     }
 
     fn drop_storage(self) -> void {
@@ -298,7 +329,7 @@ impl PgReader {
     fn fill(self, wire: PgWire) -> Result[void, PgError] {
         let off = unsafe { *self.offset_ptr }
         if off < pg_bytes_slot_len(self.chunk_ptr) { return Ok(void) }
-        let fresh = wire.recv(8192)?
+        let fresh = wire.recv_until(8192, self.deadline_ns)?
         if !pg_bytes_slot_replace(self.chunk_ptr, fresh.as_slice()) {
             return Err(pg_memory())
         }

@@ -115,6 +115,8 @@ impl PgSlot {
 // Client copies share the same session. Closing any copy invalidates all of
 // them. Serialize all operations on a connection.
 pub struct PgClient {
+    host: String,
+    port: i64,
     observer: Option[SqlObserver],
     observed_wait_ns: Option[i64],
     slot: PgSlot,
@@ -250,7 +252,7 @@ impl PgClient {
     @io
     pub fn connect(host: String, port: i64, config: PgConfig) -> Result[PgClient, PgError] {
         let tcp = pg_dial(host, port)?
-        return PgClient.open(PgWire.Tcp(tcp), config)
+        return PgClient.open(PgWire.Tcp(tcp), config, host, port)
     }
 
     @io
@@ -265,10 +267,10 @@ impl PgClient {
             if error == TlsErr.OutOfMemory { return Err(pg_memory()) }
             return Err(pg_error(PgErrorKind.Tls(error), "PostgreSQL TLS handshake failed"))
         }
-        return PgClient.open(PgWire.Tls(tls), config)
+        return PgClient.open(PgWire.Tls(tls), config, host, port)
     }
 
-    fn open(wire: PgWire, config: PgConfig) -> Result[PgClient, PgError] {
+    fn open(wire: PgWire, config: PgConfig, host: String, port: i64) -> Result[PgClient, PgError] {
         let slot = pg_session(wire) catch error {
             wire.close(false)
             return Err(error)
@@ -278,7 +280,17 @@ impl PgClient {
             conn.disconnect(false)
             return Err(error)
         }
-        return Ok(PgClient { slot: slot, observer: None, observed_wait_ns: None })
+        // Retain the cancel endpoint for the lifetime of this session.
+        let owned = pg_string_owner(host) catch error {
+            conn.disconnect(false)
+            return Err(error)
+        }
+        let endpoint = owned.text
+        conn.retain_setting_bytes(move owned.bytes) catch error {
+            conn.disconnect(false)
+            return Err(error)
+        }
+        return Ok(PgClient { host: endpoint, port: port, slot: slot, observer: None, observed_wait_ns: None })
     }
 
     @io
