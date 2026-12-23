@@ -76,17 +76,24 @@ pub struct KafkaRecord {
     pub topic: String,
     pub partition: i32,
     pub offset: i64,
+    owned_names: Option[Vec[String]] = None,
     pub key: Option[Bytes],
     pub value: Option[Bytes],
     pub headers: Vec[KafkaHeader],
 }
 
-// Only decoded records own native names. Producer headers borrow their keys.
+// Public fields are views and may be replaced by callers. Only the decoder
+// populates the private list of allocations to release.
+fn release_names(move owned: Option[Vec[String]]) -> void {
+    if let Some(names) = move owned {
+        for i in 0..names.len() { free_text(names.index_get(i)) }
+    }
+}
+
 impl KafkaRecord {
     pub fn destroy(move self) -> void {
-        let KafkaRecord { topic: topic, partition: _, offset: _, key: _, value: _, headers: headers } = move self
-        free_text(topic)
-        destroy_headers(move headers)
+        let KafkaRecord { topic: _, partition: _, offset: _, key: _, value: _, headers: _, owned_names: names } = move self
+        release_names(move names)
     }
 }
 
@@ -161,11 +168,34 @@ pub struct KafkaPartition {
 pub struct KafkaMetadata {
     pub brokers: Vec[KafkaBroker],
     pub partitions: Vec[KafkaPartition],
+    owned_names: Option[Vec[String]] = None,
 }
 
 impl KafkaMetadata {
     pub fn destroy(move self) -> void {
-        let KafkaMetadata { brokers: brokers, partitions: partitions } = move self
+        release_names(move self.owned_names)
+    }
+}
+
+// Until decoding succeeds, the builder owns even a partially filled result.
+struct MetadataBuilder {
+    brokers: Vec[KafkaBroker],
+    partitions: Vec[KafkaPartition],
+}
+
+impl MetadataBuilder {
+    fn finish(move self) -> Result[KafkaMetadata, KafkaError] {
+        let mut names = Vec[String].try_with_capacity(self.brokers.len() + self.partitions.len()) catch { return Err(memory()) }
+        for i in 0..self.brokers.len() { names.push(self.brokers.index_get(i).host) }
+        for i in 0..self.partitions.len() { names.push(self.partitions.index_get(i).topic) }
+        let MetadataBuilder { brokers: brokers, partitions: partitions } = move self
+        return Ok(KafkaMetadata { brokers: move brokers, partitions: move partitions, owned_names: Some(move names) })
+    }
+}
+
+impl Drop for MetadataBuilder {
+    fn drop(move self) -> void {
+        let MetadataBuilder { brokers: brokers, partitions: partitions } = move self
         destroy_brokers(move brokers)
         destroy_partitions(move partitions)
     }
