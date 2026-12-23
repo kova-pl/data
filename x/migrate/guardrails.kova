@@ -3,8 +3,10 @@
 package x.migrate
 
 import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import x.pg.{PgClient, PgTxStatus}
 import x.sqlite.{SqliteDb}
-import std.text.{byte_at, byte_len, byte_slice, to_upper, trim_ascii}
+import std.text.{byte_at, byte_len, byte_slice, to_lower, to_upper, trim_ascii}
 
 pub struct DdlSafetyReport {
     pub safe: bool,
@@ -145,4 +147,64 @@ pub fn with_ephemeral_sqlite_db(run: fn(EphemeralMigrationDb) -> Result[void, Mi
     result?
     if let Some(error) = close_error { return Err(error) }
     return Ok(void)
+}
+
+// Keep an ASCII prefix for diagnostics and hash the complete input, including
+// discarded characters. PostgreSQL identifiers are limited to 63 bytes.
+pub fn pg_ephemeral_schema_name(prefix: String, seed: i64) -> String {
+    let mut name = "kova_"
+    let mut i = 0
+    while i < byte_len(prefix) && i < 32 {
+        let c = byte_at(prefix, i)
+        if migrate_ident_start(c) || (c >= 48 && c <= 57) {
+            name = name + byte_slice(prefix, i, i + 1)
+        } else {
+            name = name + "_"
+        }
+        i += 1
+    }
+    let digest = migration_checksum(prefix + ":" + fmt_i64(seed))
+    return to_lower(name) + "_" + byte_slice(digest, 0, 24)
+}
+
+fn cleanup_pg_schema(client: PgClient, quoted: String, previous: String) -> Result[void, MigrateErr] {
+    if client.transaction_status() != PgTxStatus.Idle {
+        client.rollback() catch error { return Err(pg_migrate_error(error)) }
+    }
+    let restore = "SELECT pg_catalog.set_config('search_path', " + MigrateDialect.Postgres.text_literal(previous) + ", false)"
+    let restored = client.exec(restore)
+    let _drop = client.exec("DROP SCHEMA " + quoted + " CASCADE") catch error { return Err(pg_migrate_error(error)) }
+    let _tag = restored catch error { return Err(pg_migrate_error(error)) }
+    return Ok(void)
+}
+
+// Use a dedicated idle connection and a unique seed per concurrent test.
+// Never adopt an existing schema, even on a name collision.
+@io
+pub fn with_ephemeral_pg_schema(client: PgClient, prefix: String, seed: i64,
+        run: fn(String) -> Result[void, MigrateErr]) -> Result[void, MigrateErr] {
+    if !client.is_open() || client.transaction_status() != PgTxStatus.Idle {
+        return Err(MigrateErr.DriverError("ephemeral schema requires an idle PostgreSQL connection"))
+    }
+    let name = pg_ephemeral_schema_name(prefix, seed)
+    let quoted = MigrateDialect.Postgres.quote_table(name)?
+    let rows = client.query("SHOW search_path") catch error { return Err(pg_migrate_error(error)) }
+    defer rows.destroy()
+    let previous = rows.get_str(0, 0) ?? { return Err(MigrateErr.DriverError("missing search_path")) }
+    let _create = client.exec("CREATE SCHEMA " + quoted) catch error { return Err(pg_migrate_error(error)) }
+    let mut cleanup_error: Option[MigrateErr] = None
+    let result = {
+        defer {
+            cleanup_pg_schema(client, quoted, previous) catch error {
+                client.close() catch {}
+                cleanup_error = Some(error)
+            }
+        }
+        match client.exec("SET search_path TO " + quoted) {
+            Ok(_) => run(name),
+            Err(error) => Err(pg_migrate_error(error)),
+        }
+    }
+    if let Some(error) = cleanup_error { return Err(error) }
+    return result
 }
