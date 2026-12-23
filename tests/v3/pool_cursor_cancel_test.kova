@@ -1,14 +1,12 @@
 import std.fmt.{fmt_i64}
 import std.process.{env_get}
-import std.text.{parse_i64}
-import x.pg.{PgClient, PgConfig, PgError, PgBackendKey, cancel_request_packet}
-import std.task.{TaskMgr, TaskScope}
-import std.time.{Deadline, Duration}
 import std.sync.{Completion}
-import x.sql.{RowCursor, sql_canceled}
-import x.sqlite.{SqliteDb, SqliteError}
-import x.pg.{PgCacheLru, PG_CACHE_CAPACITY}
-import x.sql.{CursorConfig, RetryPolicy, wait_reconnect}
+import std.task.{TaskMgr, TaskScope}
+import std.text.{parse_i64}
+import std.time.{Deadline, Duration}
+import x.pg.{PgBackendKey, PgCacheLru, PgClient, PgConfig, PgError, PgPool, PG_CACHE_CAPACITY, cancel_request_packet}
+import x.sql.{CursorConfig, PoolConfig, PoolErr, RetryPolicy, RowCursor, sql_canceled, wait_reconnect}
+import x.sqlite.{SqliteConfig, SqliteDb, SqliteError, SqlitePool}
 
 @test
 fn bounded_fetch() -> void {
@@ -185,16 +183,22 @@ fn pg_cursor_live() -> Result[void, PgError] {
 }
 
 @test
-fn pg_timeout_live() -> Result[void, PgError] {
+fn pg_timeout_live() -> Result[void, PoolErr[PgError]] {
     let port = parse_i64(env_get("KOVA_POOL_PG_PORT") ?? "") ?? { return Ok(void) }
-    let client = PgClient.connect("127.0.0.1", port, PgConfig.create("pooltest", "postgres", ""))?
-    defer { client.close() catch {} }
-    let config = CursorConfig { batch_size: 1, max_buffered_rows: 1, fetch_timeout_ms: 50 }
-    let _ = client.cursor("SELECT pg_sleep(3)", config) catch error {
-        assert_msg(!client.is_open(), "discard interrupted exchange")
-        return Ok(void)
-    }
-    assert_msg(false, "fetch timeout")
+    let pool = PgPool.open("127.0.0.1", port, PgConfig.create("pooltest", "postgres", ""), PoolConfig.create(1))?
+    defer { pool.destroy() catch {} }
+    let lease = pool.acquire()?
+    let interrupted = pool.with_conn[bool](lease, |client: PgClient| {
+        let config = CursorConfig { batch_size: 1, max_buffered_rows: 1, fetch_timeout_ms: 50 }
+        let _ = client.cursor("SELECT pg_sleep(3)", config) catch error { return !client.is_open() }
+        return false
+    })?
+    assert_msg(interrupted, "fetch timeout")
+    pool.release(lease)?
+    assert_eq(pool.stats().idle, 0)
+    let replacement = pool.acquire()?
+    pool.release(replacement)?
+    assert_eq(pool.stats().idle, 1)
     return Ok(void)
 }
 
@@ -224,4 +228,55 @@ fn pg_scope_live() -> void {
     scope.cancel()
     observed.wait_until(Deadline.after(Duration.from_secs(2))) catch { assert_msg(false, "blocked PostgreSQL query not interrupted") }
     scope.join() catch {}
+}
+
+@test
+fn pg_pool_recycle_live() -> Result[void, PoolErr[PgError]] {
+    let port = parse_i64(env_get("KOVA_POOL_PG_PORT") ?? "") ?? { return Ok(void) }
+    let pool = PgPool.open("127.0.0.1", port, PgConfig.create("pooltest", "postgres", ""), PoolConfig.create(1))?
+    defer { pool.destroy() catch {} }
+    let lease = pool.acquire()?
+    let before = pool.with_conn[i64](lease, pg_prepare_probe)?
+    assert_msg(before > 0, "prepared on lease")
+    pool.release(lease)?
+    let next = pool.acquire()?
+    let after = pool.with_conn[i64](next, pg_check_probe)?
+    assert_eq(before, after)
+    pool.release(next)?
+    return Ok(void)
+}
+
+@test
+fn sqlite_pool_recycle() -> Result[void, PoolErr[SqliteError]] {
+    let path = env_get("KOVA_POOL_SQLITE_PATH") ?? { return Ok(void) }
+    let pool = SqlitePool.open(SqliteConfig.create(path), 1)?
+    defer { pool.destroy() catch {} }
+    let lease = pool.acquire_writer()?
+    let ok = pool.with_writer[bool](lease, sqlite_prepare_probe)?
+    assert_msg(ok, "cached statement on writer")
+    pool.release_writer(lease)?
+    assert_eq(pool.stats().writer.idle, 1)
+    let reader = pool.acquire_reader()?
+    pool.release_reader(reader)?
+    return Ok(void)
+}
+
+fn pg_prepare_probe(client: PgClient) -> i64 {
+    client.health_check() catch { return -1 }
+    let _ = client.prepare_cached("SELECT 123") catch { return -1 }
+    let key = client.backend_key() ?? { return -1 }
+    return key.process_id as i64
+}
+
+fn pg_check_probe(client: PgClient) -> i64 {
+    let rows = client.query("SELECT count(*) FROM pg_prepared_statements") catch { return -1 }
+    defer rows.destroy()
+    if rows.get_i64(0, 0) != Some(0) { return -1 }
+    let key = client.backend_key() ?? { return -1 }
+    return key.process_id as i64
+}
+
+fn sqlite_prepare_probe(db: SqliteDb) -> bool {
+    let _ = db.prepare_cached("SELECT 1") catch { return false }
+    return true
 }
