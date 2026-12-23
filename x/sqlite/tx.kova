@@ -8,6 +8,13 @@ pub struct SqliteTx {
     db: SqliteDb,
 }
 
+fn require_transaction(db: SqliteDb) -> Result[void, SqliteError] {
+    if db.autocommit()? {
+        return Err(sqlite_error(SqliteErrorKind.Misuse, 21, "SQLite transaction has ended"))
+    }
+    return Ok(void)
+}
+
 impl SqliteTx {
     @io
     pub fn begin(db: SqliteDb) -> Result[SqliteTx, SqliteError] {
@@ -23,11 +30,13 @@ impl SqliteTx {
 
     @io
     pub fn exec(self, statement: String) -> Result[SqliteExecResult, SqliteError] {
+        require_transaction(self.db)?
         return self.db.exec(statement)
     }
 
     @io
     pub fn savepoint(self, name: String) -> Result[SqliteSavepoint, SqliteError] {
+        require_transaction(self.db)?
         self.db.savepoint(name)?
         return Ok(SqliteSavepoint { db: self.db, name: name })
     }
@@ -35,6 +44,7 @@ impl SqliteTx {
     @io
     pub fn commit(move self) -> Result[void, SqliteError] {
         let SqliteTx { db: db } = move self
+        require_transaction(db)?
         db.commit() catch error {
             rollback_guard(db) catch {}
             return Err(error)
@@ -73,6 +83,7 @@ impl SqliteSavepoint {
     @io
     pub fn release(move self) -> Result[void, SqliteError] {
         let SqliteSavepoint { db: db, name: name } = move self
+        require_transaction(db)?
         db.release_savepoint(name) catch error {
             rollback_guard(db) catch {}
             return Err(error)
@@ -83,6 +94,7 @@ impl SqliteSavepoint {
 
 impl Drop for SqliteSavepoint {
     fn drop(move self) -> void {
+        require_transaction(self.db) catch { return }
         self.db.rollback_to(self.name) catch {
             rollback_guard(self.db) catch {}
             return
