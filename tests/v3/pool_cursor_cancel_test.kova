@@ -4,7 +4,7 @@ import std.sync.{Completion}
 import std.task.{TaskMgr, TaskScope, cancel_current}
 import std.text.{parse_i64}
 import std.time.{Deadline, Duration}
-import x.pg.{PgBackendKey, PgCacheLru, PgClient, PgConfig, PgError, PgPool, PG_CACHE_CAPACITY, cancel_request_packet}
+import x.pg.{PgTx, PgTxStatus, PgBackendKey, PgCacheLru, PgClient, PgConfig, PgError, PgPool, PG_CACHE_CAPACITY, cancel_request_packet}
 import x.sql.{DbDriver, DbErr, DbPool, SqlQuery, CursorConfig, PoolConfig, PoolErr, RetryPolicy, RowCursor, sql_canceled, wait_reconnect}
 import x.sqlite.{SqliteConfig, SqliteDb, SqliteError, SqlitePool}
 
@@ -324,4 +324,31 @@ fn db_scope_guard() -> void {
     }) catch { assert_msg(false, "spawn") }
     scope.join() catch {}
     observed.wait_until(Deadline.after(Duration.from_secs(1))) catch { assert_msg(false, "cancellation guard") }
+}
+
+@test
+fn pg_failed_commit_live() -> Result[void, PgError] {
+    let port = parse_i64(env_get("KOVA_POOL_PG_PORT") ?? "") ?? { return Ok(void) }
+    let client = PgClient.connect("127.0.0.1", port, PgConfig.create("pooltest", "postgres", ""))?
+    defer { client.close() catch {} }
+    let tx = PgTx.begin(client)?
+    match tx.exec("SELECT 1/0") {
+        Err(_) => {},
+        Ok(_) => assert(false),
+    }
+    assert(client.transaction_status() == PgTxStatus.FailedTransaction)
+    match tx.commit() {
+        Err(_) => {},
+        Ok(_) => assert(false),
+    }
+    assert(client.transaction_status() == PgTxStatus.Idle)
+    client.begin()?
+    client.exec("SELECT 1/0") catch {}
+    match client.commit() {
+        Err(_) => {},
+        Ok(_) => assert(false),
+    }
+    assert(client.transaction_status() == PgTxStatus.Idle)
+    let clean = PgTx.begin(client)?
+    return clean.commit()
 }
