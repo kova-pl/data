@@ -74,8 +74,8 @@ fn sqlite_migrations() -> Result[void, MigrateErr] {
         version: 7, name: "compact", up_sql: "VACUUM", down_sql: "VACUUM", transactional: false,
     })
     let config = MigrateConfig { table_name: "select" }
-    let engine = Migrate.create(backend, move migrations.clone(), config)
-    let dry = Migrate.create(backend, move migrations.clone(), MigrateConfig { table_name: "select", dry_run: true })
+    let engine = backend.migrator(move migrations.clone(), config)
+    let dry = backend.migrator(move migrations.clone(), MigrateConfig { table_name: "select", dry_run: true })
 
     let mut initial = engine.status()?
     require(initial.current_version == 0 && initial.applied.len() == 0 &&
@@ -137,8 +137,8 @@ fn sqlite_migrations() -> Result[void, MigrateErr] {
         version: 1, name: "create", up_sql: changed_sql, down_sql: "DROP TABLE items", checksum: Some(digest),
     })
     migrations.push(Migration.create(9, "pending", "CREATE TABLE untouched(id INTEGER)", "DROP TABLE untouched"))
-    let drifted_engine = Migrate.create(backend, move migrations.clone(), config)
-    let drifted_dry = Migrate.create(backend, move migrations.clone(), MigrateConfig { table_name: "select", dry_run: true })
+    let drifted_engine = backend.migrator(move migrations.clone(), config)
+    let drifted_dry = backend.migrator(move migrations.clone(), MigrateConfig { table_name: "select", dry_run: true })
     let expected = migration_checksum(changed_sql)
     require(match report_error(drifted_engine.up()) {
         Some(MigrateErr.ChecksumDrift(version, local, stored)) => version == 1 && local == expected && stored == digest,
@@ -156,7 +156,7 @@ fn sqlite_migrations() -> Result[void, MigrateErr] {
     require(sqlite_scalar(db, "SELECT count(*) FROM sqlite_master WHERE name = 'untouched'")? == 0,
         "drift aborts before executing pending DDL")
     let _without_precomputed = migrations.set(0, Migration.create(1, "create", changed_sql, "DROP TABLE items"))
-    let unverified = Migrate.create(backend, move migrations.clone(), MigrateConfig { table_name: "select", verify_checksums: false })
+    let unverified = backend.migrator(move migrations.clone(), MigrateConfig { table_name: "select", verify_checksums: false })
     let mut ignored = unverified.status()?
     require(ignored.current_version == 7 && at_i64(mut ignored.pending, 0) == Some(9), "checksum verification can be disabled")
     return Ok(void)
@@ -169,7 +169,7 @@ fn sqlite_failures() -> Result[void, MigrateErr] {
     let mut migrations = Vec[Migration].new()
     migrations.push(Migration.create(1, "bad script",
         "CREATE TABLE partial(id INTEGER); INSERT INTO absent VALUES (1)", "DROP TABLE partial"))
-    let engine = Migrate.create(backend, move migrations.clone(), MigrateConfig {})
+    let engine = backend.migrator(move migrations.clone(), MigrateConfig {})
     require(match report_error(engine.up()) {
         Some(MigrateErr.DriverError(message)) => contains(message, "no such table"),
         _ => false,
@@ -181,7 +181,7 @@ fn sqlite_failures() -> Result[void, MigrateErr] {
 
     let _fixed = migrations.set(0, Migration { version: 1, name: "fixed", up_sql: "CREATE TABLE partial(id INTEGER)" })
     migrations.push(Migration.create(2, "second", "CREATE TABLE second(id INTEGER)", "DROP TABLE second"))
-    let retry_engine = Migrate.create(backend, move migrations.clone(), MigrateConfig {})
+    let retry_engine = backend.migrator(move migrations.clone(), MigrateConfig {})
     let restored = retry_engine.up()?
     require(restored.applied.len() == 2, "failure released lock so the same session can retry")
     require(match report_error(retry_engine.down_to(0)) {
@@ -212,11 +212,11 @@ fn sqlite_file_lock() -> Result[void, MigrateErr] {
     let contender = SqliteMigrateBackend.create(right)
     let mut migrations = Vec[Migration].new()
     migrations.push(Migration { version: 1, name: "vacuum", up_sql: "VACUUM", transactional: false })
-    let dry = Migrate.create(contender, move migrations.clone(), MigrateConfig { dry_run: true })
+    let dry = contender.migrator(move migrations.clone(), MigrateConfig { dry_run: true })
     let plan = dry.up()?
     require(!fs.exists(lock_path) && plan.planned.len() == 1, "dry-run creates no SQLite lock database")
 
-    let engine = Migrate.create(contender, move migrations.clone(), MigrateConfig { lock_timeout_ms: 0 })
+    let engine = contender.migrator(move migrations.clone(), MigrateConfig { lock_timeout_ms: 0 })
     {
         holder.acquire_lock("holder", 0)?
         defer { holder.release_lock("holder") catch { require(false, "release SQLite lock") } }
