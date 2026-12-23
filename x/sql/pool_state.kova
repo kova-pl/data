@@ -331,16 +331,16 @@ impl[C, E] SqlPoolState[C, E] {
         self.update(self.recycle_slot(index, keep, self.counters()))
     }
 
-    fn reserve(self, started: i64) -> Result[PoolAdmission, PoolErr[E]] {
+    fn reserve(self, started: i64) -> Result[PoolAdmission, SqlPoolErr[E]] {
         self.lock()
         let mut counters = self.counters()
         if counters.phase != PoolPhase.Open {
             self.unlock()
-            return self.admission_error(PoolErr[E].Closed, started)
+            return self.admission_error(SqlPoolErr[E].Closed, started)
         }
         if is_canceled() {
             self.unlock()
-            return self.admission_error(PoolErr[E].Canceled, started)
+            return self.admission_error(SqlPoolErr[E].Canceled, started)
         }
         if self.has_slot(counters) {
             let reserved = self.reserve_slot(counters)
@@ -350,17 +350,17 @@ impl[C, E] SqlPoolState[C, E] {
         }
         if self.config.acquire_timeout_ms == 0 {
             self.unlock()
-            return self.admission_error(PoolErr[E].PoolExhausted, started)
+            return self.admission_error(SqlPoolErr[E].PoolExhausted, started)
         }
 
         let signal = Completion.try_create() ?? {
             self.unlock()
-            return self.admission_error(PoolErr[E].OutOfMemory, started)
+            return self.admission_error(SqlPoolErr[E].OutOfMemory, started)
         }
         defer signal.destroy()
         if !self.waiter_try_reserve(1) {
             self.unlock()
-            return self.admission_error(PoolErr[E].OutOfMemory, started)
+            return self.admission_error(SqlPoolErr[E].OutOfMemory, started)
         }
         let queued_at = monotonic_now_ns()
         let deadline = queued_at.saturating_add(pool_ns(self.config.acquire_timeout_ms))
@@ -391,7 +391,7 @@ impl[C, E] SqlPoolState[C, E] {
         return Ok(PoolAdmission { index: index, wait_ns: wait, queued: true })
     }
 
-    fn admission_error(self, error: PoolErr[E], started: i64) -> Result[PoolAdmission, PoolErr[E]] {
+    fn admission_error(self, error: SqlPoolErr[E], started: i64) -> Result[PoolAdmission, SqlPoolErr[E]] {
         self.report_error("acquire", error, started, None)
         return Err(error)
     }
@@ -417,18 +417,18 @@ impl[C, E] SqlPoolState[C, E] {
         return if self.config.observed() { monotonic_now_ns() } else { 0 }
     }
 
-    fn report_error(self, operation: String, error: PoolErr[E], started: i64, wait: Option[i64]) -> void {
+    fn report_error(self, operation: String, error: SqlPoolErr[E], started: i64, wait: Option[i64]) -> void {
         if let Some(observer) = self.config.observer {
             let info = match error {
-                PoolErr.InvalidConfig => SqlHookError { kind: "InvalidConfig", message: "invalid pool configuration" },
-                PoolErr.PoolExhausted => SqlHookError { kind: "Exhausted", message: "pool has no available connection" },
-                PoolErr.AcquireTimeout => SqlHookError { kind: "AcquireTimeout", message: "pool wait timed out" },
-                PoolErr.Canceled => SqlHookError { kind: "Canceled", message: "pool operation canceled" },
-                PoolErr.Closed => SqlHookError { kind: "Closed", message: "pool is closed" },
-                PoolErr.Busy => SqlHookError { kind: "Busy", message: "pool is busy" },
-                PoolErr.InvalidLease => SqlHookError { kind: "InvalidLease", message: "pool lease is invalid" },
-                PoolErr.OutOfMemory => SqlHookError { kind: "OutOfMemory", message: "pool allocation failed" },
-                PoolErr.Driver(_) => SqlHookError { kind: "Connect", message: "driver could not open a connection" },
+                SqlPoolErr.InvalidConfig => SqlHookError { kind: "InvalidConfig", message: "invalid pool configuration" },
+                SqlPoolErr.PoolExhausted => SqlHookError { kind: "Exhausted", message: "pool has no available connection" },
+                SqlPoolErr.AcquireTimeout => SqlHookError { kind: "AcquireTimeout", message: "pool wait timed out" },
+                SqlPoolErr.Canceled => SqlHookError { kind: "Canceled", message: "pool operation canceled" },
+                SqlPoolErr.Closed => SqlHookError { kind: "Closed", message: "pool is closed" },
+                SqlPoolErr.Busy => SqlHookError { kind: "Busy", message: "pool is busy" },
+                SqlPoolErr.InvalidLease => SqlHookError { kind: "InvalidLease", message: "pool lease is invalid" },
+                SqlPoolErr.OutOfMemory => SqlHookError { kind: "OutOfMemory", message: "pool allocation failed" },
+                SqlPoolErr.Driver(_) => SqlHookError { kind: "Connect", message: "driver could not open a connection" },
             }
             observer.hook.on_error(SqlErrorEvent {
                 driver: self.config.driver, operation: operation, statement: "", error: info,
@@ -438,23 +438,23 @@ impl[C, E] SqlPoolState[C, E] {
         }
     }
 
-    fn finish_wait(self, id: u64, wait_error: Option[SyncErr]) -> Result[i64, PoolErr[E]] {
+    fn finish_wait(self, id: u64, wait_error: Option[SyncErr]) -> Result[i64, SqlPoolErr[E]] {
         self.lock()
         defer self.unlock()
         let mut at = 0
         while at < self.waiter_len() && self.waiter_get(at).id != id { at += 1 }
-        let waiter = self.waiter_remove(at) ?? { return Err(PoolErr[E].InvalidLease) }
+        let waiter = self.waiter_remove(at) ?? { return Err(SqlPoolErr[E].InvalidLease) }
         let mut counters = self.counters()
         if waiter.grant == WAITING { counters.waiting -= 1 }
 
         let error = if wait_error == Some(SyncErr.Canceled) || is_canceled() {
-            PoolErr[E].Canceled
+            SqlPoolErr[E].Canceled
         } else if wait_error == Some(SyncErr.TimedOut) || waiter.grant == WAIT_EXPIRED || monotonic_now_ns() >= waiter.deadline_ns {
-            PoolErr[E].AcquireTimeout
+            SqlPoolErr[E].AcquireTimeout
         } else if waiter.grant == WAIT_CLOSED {
-            PoolErr[E].Closed
+            SqlPoolErr[E].Closed
         } else if wait_error != None || waiter.grant == WAITING {
-            PoolErr[E].OutOfMemory
+            SqlPoolErr[E].OutOfMemory
         } else {
             return Ok(waiter.grant)
         }

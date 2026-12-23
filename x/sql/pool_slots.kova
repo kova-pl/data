@@ -5,7 +5,7 @@ package x.sql
 import std.task.{is_canceled, monotonic_now_ns}
 
 impl[C, E] SqlPoolState[C, E] {
-    fn acquire(self) -> Result[Pooled[C, E], PoolErr[E]] {
+    fn acquire(self) -> Result[Pooled[C, E], SqlPoolErr[E]] {
         let started = self.observed_time()
         let admission = self.reserve(started)?
         let lease = self.acquire_slot(admission) catch error {
@@ -16,7 +16,7 @@ impl[C, E] SqlPoolState[C, E] {
         return Ok(lease)
     }
 
-    fn acquire_slot(self, admission: PoolAdmission) -> Result[Pooled[C, E], PoolErr[E]] {
+    fn acquire_slot(self, admission: PoolAdmission) -> Result[Pooled[C, E], SqlPoolErr[E]] {
         let index = admission.index
         let slot = self.slot(index)
         let now = monotonic_now_ns()
@@ -29,7 +29,7 @@ impl[C, E] SqlPoolState[C, E] {
             if !lifetime && !idle && !broken && monotonic_now_ns() < slot.expires_at_ns {
                 if is_canceled() {
                     self.return_slot(index, true, 0)
-                    return Err(PoolErr[E].Canceled)
+                    return Err(SqlPoolErr[E].Canceled)
                 }
                 return Ok(self.publish(admission, slot, true))
             }
@@ -43,20 +43,20 @@ impl[C, E] SqlPoolState[C, E] {
         return Ok(self.publish(admission, fresh, false))
     }
 
-    fn connect_slot(self, index: i64, mut slot: PoolSlot[C]) -> Result[PoolSlot[C], PoolErr[E]] {
+    fn connect_slot(self, index: i64, mut slot: PoolSlot[C]) -> Result[PoolSlot[C], SqlPoolErr[E]] {
         let ops = self.manager
         if is_canceled() {
             self.return_slot(index, false, 0)
-            return Err(PoolErr[E].Canceled)
+            return Err(SqlPoolErr[E].Canceled)
         }
         let conn = ops.connect(ops.context) catch error {
             self.return_slot(index, false, 0)
-            return Err(PoolErr[E].Driver(error))
+            return Err(SqlPoolErr[E].Driver(error))
         }
         if is_canceled() {
             self.close_conn(conn)
             self.return_slot(index, false, 0)
-            return Err(PoolErr[E].Canceled)
+            return Err(SqlPoolErr[E].Canceled)
         }
         let now = monotonic_now_ns()
         slot.conn = Some(conn)
@@ -83,32 +83,32 @@ impl[C, E] SqlPoolState[C, E] {
         }
     }
 
-    fn checkout(self, lease: Pooled[C, E]) -> Result[PoolSlot[C], PoolErr[E]] {
+    fn checkout(self, lease: Pooled[C, E]) -> Result[PoolSlot[C], SqlPoolErr[E]] {
         let lease_id = pool_id_unpack(lease.pool_id)
         if lease_id.address() != self.identity.address() || !lease_id.is_valid() {
-            return Err(PoolErr[E].InvalidLease)
+            return Err(SqlPoolErr[E].InvalidLease)
         }
         self.lock()
         defer self.unlock()
-        if self.counters().phase != PoolPhase.Open { return Err(PoolErr[E].Closed) }
+        if self.counters().phase != PoolPhase.Open { return Err(SqlPoolErr[E].Closed) }
         let mut slot = self.slot_get(lease.slot_index)
         if slot.phase != SlotPhase.Leased || slot.generation != lease.generation {
-            return Err(PoolErr[E].InvalidLease)
+            return Err(SqlPoolErr[E].InvalidLease)
         }
         slot.phase = SlotPhase.InUse
         self.slot_set(lease.slot_index, slot)
         return Ok(self.slot_get(lease.slot_index))
     }
 
-    fn checkout_wire(self, lease: Pooled[C, E]) -> Result[C, PoolErr[E]] {
+    fn checkout_wire(self, lease: Pooled[C, E]) -> Result[C, SqlPoolErr[E]] {
         let slot = self.checkout(lease)?
         if slot.in_flight_wire || is_canceled() {
             self.checkin(lease.slot_index)
-            return Err(if slot.in_flight_wire { PoolErr[E].InvalidLease } else { PoolErr[E].Canceled })
+            return Err(if slot.in_flight_wire { SqlPoolErr[E].InvalidLease } else { SqlPoolErr[E].Canceled })
         }
         let conn = slot.conn ?? {
             self.checkin(lease.slot_index)
-            return Err(PoolErr[E].InvalidLease)
+            return Err(SqlPoolErr[E].InvalidLease)
         }
         self.set_wire(lease.slot_index, true)
         return Ok(conn)
@@ -211,7 +211,7 @@ impl[C, E] SqlPoolState[C, E] {
         return index
     }
 
-    fn prewarm(self) -> Result[bool, PoolErr[E]] {
+    fn prewarm(self) -> Result[bool, SqlPoolErr[E]] {
         let index = self.reserve_warm()
         if index == NO_SLOT { return Ok(false) }
         let slot = self.connect_slot(index, self.slot(index))?
@@ -224,12 +224,12 @@ impl[C, E] SqlPoolState[C, E] {
         return Ok(true)
     }
 
-    fn start_close(self) -> Result[bool, PoolErr[E]] {
+    fn start_close(self) -> Result[bool, SqlPoolErr[E]] {
         self.lock()
         defer self.unlock()
         let mut counters = self.counters()
         if counters.phase == PoolPhase.Closed { return Ok(false) }
-        if counters.phase == PoolPhase.Closing || counters.active > 0 { return Err(PoolErr[E].Busy) }
+        if counters.phase == PoolPhase.Closing || counters.active > 0 { return Err(SqlPoolErr[E].Busy) }
         counters.phase = PoolPhase.Closing
         self.update(self.handoff(counters))
         return Ok(true)
