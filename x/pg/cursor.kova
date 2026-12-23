@@ -1,0 +1,201 @@
+//! One unnamed portal per session. Flush preserves the portal between
+//! Execute messages. Close + Sync restores the ReadyForQuery boundary.
+package x.pg
+
+import x.sql.{CursorConfig, RowCursor, sql_canceled}
+import std.task.{deadline, monotonic_now_ns, with_cancel_shield}
+import std.time.{Deadline, Duration}
+import std.net.{NetErr}
+
+struct PgPortal {
+    id: u64,
+    rows: PgRows,
+    index: i64,
+    completed: bool,
+}
+
+pub struct PgCursor {
+    client: PgClient,
+    id: u64,
+    config: CursorConfig,
+}
+
+impl PgClient {
+    // The session owns the batch. Close before returning the lease, even
+    // after early exit. A returned row borrows the batch until next() or close().
+    @io
+    pub fn cursor(self, sql: String, config: CursorConfig) -> Result[PgCursor, PgError] {
+        if config.fetch_limit() == 0 || config.fetch_limit() > 2147483647 {
+            return Err(pg_protocol("invalid PostgreSQL cursor limits"))
+        }
+        let conn = self.slot.acquire()?
+        defer self.slot.release()
+        if conn.state.get().backend_key.is_none() { return Err(pg_protocol("missing backend key")) }
+        let id = conn.statement_sequence()?
+        let cursor = PgCursor { client: self, id: id, config: config }
+        let portal = PgPortal { id: id, rows: PgRows.create()?, index: 0, completed: false }
+        let mut state = conn.state.get()
+        state.portal = Some(portal)
+        conn.state.set(state)
+        let _ = cursor.fetch(conn, portal, Some(sql))?
+        return Ok(cursor)
+    }
+}
+
+impl PgCursor {
+    fn timed(self, mut conn: PgConn) -> PgConn {
+        let inherited = (deadline() ?? Deadline.none()).as_ns()
+        let ms = self.config.fetch_timeout_ms
+        let limit = monotonic_now_ns().saturating_add(ms.saturating_mul(1000000))
+        conn.reader.deadline_ns = if ms == 0 || (inherited > 0 && inherited < limit) { inherited } else { limit }
+        return conn
+    }
+
+    fn interrupted(self, conn: PgConn) -> bool {
+        return sql_canceled() || Deadline.at_ns(conn.reader.deadline_ns).expired()
+    }
+
+    // A canceled task cannot dial the separate CancelRequest socket unless
+    // cleanup is shielded. Never reuse the interrupted protocol exchange.
+    fn abort(self, conn: PgConn, error: PgError) -> PgError {
+        if self.interrupted(conn) {
+            if let Some(key) = conn.state.get().backend_key {
+                let host = self.client.host
+                let port = self.client.port
+                with_cancel_shield[void](Duration.from_secs(2), || {
+                    cancel_query(host, port, key) catch {}
+                })
+            }
+            conn.disconnect(false)
+            if Deadline.at_ns(conn.reader.deadline_ns).expired() {
+                return pg_error(PgErrorKind.Network(NetErr.Timeout), "PostgreSQL cursor timed out")
+            }
+            return pg_error(PgErrorKind.Network(NetErr.Canceled), "PostgreSQL cursor canceled")
+        }
+        conn.disconnect(false)
+        return error
+    }
+
+    fn fetch(self, session: PgConn, mut portal: PgPortal, sql: Option[String]) -> Result[PgPortal, PgError] {
+        let conn = self.timed(session)
+        let completed = self.exchange(conn, portal.rows, sql) catch error {
+            // After ErrorResponse the backend ignores all messages up to Sync.
+            if error.kind == PgErrorKind.Server && !error.is_connection_lost() && !self.interrupted(conn) {
+                self.resync(conn) catch failure { return Err(self.abort(conn, failure)) }
+                self.release_batch(conn, portal)
+                return Err(error)
+            }
+            return Err(self.abort(conn, error))
+        }
+        portal.completed = completed
+        portal.index = 0
+        let mut state = conn.state.get()
+        state.portal = Some(portal)
+        conn.state.set(state)
+        return Ok(portal)
+    }
+
+    fn resync(self, conn: PgConn) -> Result[void, PgError] {
+        let mut out = pg_bytes(5)?
+        pg_empty_message(mut out, 83)?
+        conn.wire.write_until(mut out, conn.reader.deadline_ns)?
+        let mut reader = PgResponse.start(conn)
+        return reader.ready()
+    }
+
+    fn exchange(self, conn: PgConn, rows: PgRows, sql: Option[String]) -> Result[bool, PgError] {
+        if self.interrupted(conn) { return Err(pg_closed()) }
+        let limit = self.config.fetch_limit()
+        let mut out = pg_bytes(128)?
+        if let Some(statement) = sql { pg_bind_portal(mut out, statement, "", [], false)? }
+        pg_execute_portal(mut out, builtin.truncate[u32](limit))?
+        pg_empty_message(mut out, 72)? // Flush, without Sync
+        conn.wire.write_until(mut out, conn.reader.deadline_ns)?
+        let mut reader = PgResponse.start(conn)
+        let mut collector = PgRowCollector {
+            rows: rows, phase: if sql.is_some() { 0 } else { 2 }, described: false, completed: false,
+        }
+        while !collector.completed {
+            if self.interrupted(conn) { return Err(pg_closed()) }
+            let mut message = reader.checked_message()?
+            if message.tag == 115 { // PortalSuspended
+                if !collector.described || !message.body.is_empty() || rows.row_count() != limit {
+                    return Err(pg_protocol("invalid PortalSuspended"))
+                }
+                return Ok(false)
+            }
+            if message.tag == 68 && rows.row_count() >= limit { return Err(pg_limit()) }
+            collector.consume(mut message, PgQueryMode.Extended, conn)?
+        }
+        return Ok(true)
+    }
+
+    fn finish(self, conn: PgConn, portal: PgPortal) -> Result[void, PgError] {
+        let timed = self.timed(conn)
+        self.close_portal(timed) catch error { return Err(self.abort(timed, error)) }
+        self.release_batch(conn, portal)
+        return Ok(void)
+    }
+
+    fn release_batch(self, conn: PgConn, portal: PgPortal) -> void {
+        let mut state = conn.state.get()
+        state.portal = None
+        conn.state.set(state)
+        portal.rows.destroy()
+    }
+
+    fn close_portal(self, conn: PgConn) -> Result[void, PgError] {
+        if self.interrupted(conn) { return Err(pg_closed()) }
+        let mut out = pg_bytes(16)?
+        pg_target(mut out, 67, 80, "")?
+        pg_empty_message(mut out, 83)?
+        conn.wire.write_until(mut out, conn.reader.deadline_ns)?
+        let mut reader = PgResponse.start(conn)
+        reader.expect_empty(51)?
+        return reader.ready()
+    }
+}
+
+impl RowCursor for PgCursor {
+    type Row = PgRow
+    type Error = PgError
+
+    @io
+    pub fn next(mut self) -> Result[Option[PgRow], PgError] {
+        if self.id == 0 { return Ok(None) }
+        let conn = self.client.slot.acquire_raw()?
+        defer self.client.slot.release()
+        let current = conn.state.get().portal ?? { return Err(pg_closed()) }
+        if current.id != self.id { return Err(pg_closed()) }
+        if sql_canceled() { return Err(self.abort(conn, pg_closed())) }
+        let mut portal = current
+        if portal.index == portal.rows.row_count() && !portal.completed {
+            portal = self.fetch(conn, current, None)?
+        }
+        if portal.index == portal.rows.row_count() {
+            self.finish(conn, portal)?
+            self.id = 0
+            return Ok(None)
+        }
+        let row = portal.rows.row(portal.index)
+        portal.index += 1
+        let mut state = conn.state.get()
+        state.portal = Some(portal)
+        conn.state.set(state)
+        return Ok(row)
+    }
+
+    @io
+    pub fn close(mut self) -> Result[void, PgError] {
+        if self.id == 0 { return Ok(void) }
+        let conn = self.client.slot.acquire_raw() catch error {
+            if error.kind == PgErrorKind.Closed { return Ok(void) }
+            return Err(error)
+        }
+        defer self.client.slot.release()
+        let current = conn.state.get().portal ?? { return Ok(void) }
+        if current.id != self.id { return Ok(void) }
+        self.id = 0
+        return self.finish(conn, current)
+    }
+}

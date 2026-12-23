@@ -63,6 +63,7 @@ fn pg_notification(mut body: Bytes) -> Result[PgNotification, PgError] {
 }
 
 struct PgSession {
+    portal: Option[PgPortal],
     backend_key: Option[PgBackendKey],
     status: PgTxStatus,
     statement_seq: u64,
@@ -97,6 +98,15 @@ impl PgSlot {
     // The borrow pins the registered generation for the whole exchange,
     // including while I/O suspends. Never load a slot before acquiring it.
     fn acquire(self) -> Result[PgConn, PgError] {
+        let conn = self.acquire_raw()?
+        if conn.state.get().portal.is_some() {
+            self.release()
+            return Err(pg_protocol("close the active PostgreSQL cursor first"))
+        }
+        return Ok(conn)
+    }
+
+    fn acquire_raw(self) -> Result[PgConn, PgError] {
         if self.reference.try_borrow_write() { return Ok(self.load()) }
         if self.reference.is_valid() {
             return Err(pg_protocol("PostgreSQL connection already has an operation in progress"))
@@ -221,7 +231,7 @@ fn pg_session(wire: PgWire) -> Result[PgSlot, PgError] {
         let prepared_bytes_ptr = pg_vec_slot_init[Bytes](prepared_bytes_ref.address(), move prepared_bytes)
         let notifications_ptr = pg_vec_slot_init[PgNotification](notifications_ref.address(), move notifications)
         let state_cell = UnsafeCell[PgSession].new(PgSession {
-            backend_key: None, status: PgTxStatus.Idle, statement_seq: 0,
+            portal: None, backend_key: None, status: PgTxStatus.Idle, statement_seq: 0,
         })
         let conn = PgConn {
             reader: reader,
@@ -322,7 +332,7 @@ impl PgClient {
 
     @io
     pub fn close(self) -> Result[void, PgError] {
-        let conn = self.slot.acquire() catch error {
+        let conn = self.slot.acquire_raw() catch error {
             if error.kind == PgErrorKind.Closed { return Ok(void) }
             return Err(error)
         }
@@ -344,6 +354,7 @@ impl PgConn {
     fn disconnect(self, graceful: bool) -> void {
         let wire = self.wire
         let arena = unsafe { *self.arena_ptr }
+        if let Some(portal) = self.state.get().portal { portal.rows.destroy() }
         self.clear_prepared()
         self.clear_notifications()
         self.reader.clear()

@@ -158,3 +158,70 @@ fn pg_cancel_packet() -> Result[void, PgError] {
     for i in 0..16 { assert_msg(packet.at(i) == Some(expected[i]), "CancelRequest byte") }
     return Ok(void)
 }
+
+@test
+fn pg_cursor_live() -> Result[void, PgError] {
+    let port = parse_i64(env_get("KOVA_POOL_PG_PORT") ?? "") ?? { return Ok(void) }
+    let client = PgClient.connect("127.0.0.1", port, PgConfig.create("pooltest", "postgres", ""))?
+    defer { client.close() catch {} }
+    let config = CursorConfig { batch_size: 10, max_buffered_rows: 3, fetch_timeout_ms: 1000 }
+    let mut cursor = client.cursor("SELECT generate_series(1, 12)", config)?
+    defer { cursor.close() catch {} }
+    for i in 1..13 {
+        let row = cursor.next()? ?? { assert_msg(false, "missing row") return Ok(void) }
+        assert_eq(row.get_i64(0) ?? -1, i)
+    }
+    let end = cursor.next()?
+    assert_msg(end.is_none(), "portal EOF")
+    client.health_check()?
+    let mut early = client.cursor("SELECT generate_series(1, 100000000)", config)?
+    early.close()?
+    let _ = client.cursor("SELECT 1/0", config) catch error {
+        assert_msg(error.sqlstate == "22012", "server error preserved")
+        return client.health_check()
+    }
+    assert_msg(false, "division by zero")
+    return Ok(void)
+}
+
+@test
+fn pg_timeout_live() -> Result[void, PgError] {
+    let port = parse_i64(env_get("KOVA_POOL_PG_PORT") ?? "") ?? { return Ok(void) }
+    let client = PgClient.connect("127.0.0.1", port, PgConfig.create("pooltest", "postgres", ""))?
+    defer { client.close() catch {} }
+    let config = CursorConfig { batch_size: 1, max_buffered_rows: 1, fetch_timeout_ms: 50 }
+    let _ = client.cursor("SELECT pg_sleep(3)", config) catch error {
+        assert_msg(!client.is_open(), "discard interrupted exchange")
+        return Ok(void)
+    }
+    assert_msg(false, "fetch timeout")
+    return Ok(void)
+}
+
+@test
+fn pg_scope_live() -> void {
+    let port = parse_i64(env_get("KOVA_POOL_PG_PORT") ?? "") ?? { return }
+    let mgr = TaskMgr.new(1)
+    defer mgr.destroy()
+    let scope = TaskScope.new(mgr, Deadline.none())
+    defer scope.destroy()
+    let started = Completion.new()
+    defer started.destroy()
+    let observed = Completion.new()
+    defer observed.destroy()
+    scope.spawn(|| {
+        let client = PgClient.connect("127.0.0.1", port, PgConfig.create("pooltest", "postgres", "")) catch { return }
+        defer { client.close() catch {} }
+        let config = CursorConfig { batch_size: 1, max_buffered_rows: 1, fetch_timeout_ms: 0 }
+        started.complete()
+        let _ = client.cursor("SELECT pg_sleep(4)", config) catch error {
+            if sql_canceled() && !client.is_open() { observed.complete() }
+            return
+        }
+    }) catch { assert_msg(false, "spawn") }
+    started.wait_until(Deadline.after(Duration.from_secs(5))) catch { assert_msg(false, "start") }
+    observed.wait_until(Deadline.after(Duration.from_ms(100))) catch {}
+    scope.cancel()
+    observed.wait_until(Deadline.after(Duration.from_secs(2))) catch { assert_msg(false, "blocked PostgreSQL query not interrupted") }
+    scope.join() catch {}
+}
