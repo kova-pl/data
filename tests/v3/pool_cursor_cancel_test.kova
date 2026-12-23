@@ -1,7 +1,7 @@
 import std.fmt.{fmt_i64}
 import std.process.{env_get}
 import std.sync.{Completion}
-import std.task.{TaskMgr, TaskScope, cancel_current}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns, cancel_current}
 import std.text.{parse_i64}
 import std.time.{Deadline, Duration}
 import x.pg.{PgTx, PgTxStatus, PgBackendKey, PgCacheLru, PgClient, PgConfig, PgError, PgPool, PG_CACHE_CAPACITY, cancel_request_packet}
@@ -351,4 +351,30 @@ fn pg_failed_commit_live() -> Result[void, PgError] {
     assert(client.transaction_status() == PgTxStatus.Idle)
     let clean = PgTx.begin(client)?
     return clean.commit()
+}
+
+@test
+fn sqlite_busy_deadline() -> Result[void, SqliteError] {
+    let path = env_get("KOVA_POOL_SQLITE_PATH") ?? { return Ok(void) }
+    let db = SqliteDb.open(path + ".lock")?
+    defer { db.close() catch {} }
+    let other = SqliteDb.open(path + ".lock")?
+    defer { other.close() catch {} }
+    db.set_busy_timeout(3000)?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS locked(id INTEGER)")?
+    let stmt = db.prepare("SELECT * FROM locked")?
+    let mut cursor = stmt.cursor(CursorConfig { batch_size: 1, max_buffered_rows: 1, fetch_timeout_ms: 40 })?
+    defer { cursor.close() catch {} }
+    let _ = other.exec("BEGIN EXCLUSIVE")?
+    let start = monotonic_now_ns()
+    match cursor.next() {
+        Err(error) => assert_eq(error.code, 9),
+        Ok(_) => assert(false),
+    }
+    assert(monotonic_now_ns() - start < 1000000000)
+    other.rollback()?
+    let rows = db.query("PRAGMA busy_timeout")?
+    defer rows.destroy()
+    assert_eq(rows.get_i64(0, 0) ?? -1, 3000)
+    return Ok(void)
 }

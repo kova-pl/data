@@ -208,6 +208,8 @@ typedef void (*sqlite_destructor_t)(void*);
     X(int, sqlite3_threadsafe, (void)) \
     X(int, sqlite3_open_v2, (const char*, sqlite3**, int, const char*)) \
     X(int, sqlite3_close_v2, (sqlite3*)) \
+    X(int, sqlite3_busy_handler, (sqlite3*, int (*)(void*, int), void*)) \
+    X(int, sqlite3_sleep, (int)) \
     X(int, sqlite3_busy_timeout, (sqlite3*, int)) \
     X(int, sqlite3_extended_result_codes, (sqlite3*, int)) \
     X(int, sqlite3_prepare_v2, (sqlite3*, const char*, int, sqlite3_stmt**, const char**)) \
@@ -1483,6 +1485,9 @@ extern int64_t keel_task_deadline_ns(void);
 typedef struct {
     int64_t db;
     int64_t deadline;
+    int timeout_ms;
+    int waited_ms;
+    bool interrupted;
 } cursor_limit_t;
 
 /* sqlite3_step can run for an arbitrarily long time before the first row.
@@ -1491,17 +1496,49 @@ static int cursor_progress(void* context) {
     cursor_limit_t* limit = context;
     if (!keel_task_is_cancelled() &&
         (!limit->deadline || keel_monotonic_now_ns() < limit->deadline)) return 0;
+    limit->interrupted = true;
     keel_sqlite_interrupt(limit->db);
     return 1;
+}
+
+static int cursor_timeout(void* context, int count, char** values, char** names) {
+    (void)names;
+    if (count != 1 || !values[0]) return 1;
+    ((cursor_limit_t*)context)->timeout_ms = atoi(values[0]);
+    return 0;
+}
+
+/* Progress callbacks do not run while SQLite waits for a file lock.
+ * Recheck the absolute deadline on each retry, even after a partial wait. */
+static int cursor_busy(void* context, int attempts) {
+    cursor_limit_t* limit = context;
+    if (!attempts) limit->waited_ms = 0;
+    if (cursor_progress(limit) || limit->waited_ms >= limit->timeout_ms) return 0;
+    sqlite.sqlite3_sleep(1);
+    limit->waited_ms++;
+    return !cursor_progress(limit);
 }
 
 static int step_until(sqlite_statement_t* stmt, int64_t deadline) {
     int64_t scope = keel_task_deadline_ns();
     if (scope > 0 && (!deadline || scope < deadline)) deadline = scope;
-    cursor_limit_t limit = {stmt->db->handle, deadline};
-    sqlite.sqlite3_progress_handler(stmt->db->native, 512, cursor_progress, &limit);
+    sqlite_db_t* db = stmt->db;
+    cursor_limit_t limit = {.db = db->handle, .deadline = deadline};
+    if (cursor_progress(&limit)) return record(db, KEEL_SQLITE_INTERRUPT, NULL);
+    if (deadline) {
+        /* SQL can change the timeout independently of the bridge setter. */
+        int rc = sqlite.sqlite3_exec(db->native, "PRAGMA busy_timeout", cursor_timeout, &limit, NULL);
+        if (rc != KEEL_SQLITE_OK) return native_status(db, rc);
+        if (limit.timeout_ms > 0) {
+            rc = sqlite.sqlite3_busy_handler(db->native, cursor_busy, &limit);
+            if (rc != KEEL_SQLITE_OK) return native_status(db, rc);
+        }
+    }
+    sqlite.sqlite3_progress_handler(db->native, 512, cursor_progress, &limit);
     int status = step_rows(stmt);
-    sqlite.sqlite3_progress_handler(stmt->db->native, 0, NULL, NULL);
+    sqlite.sqlite3_progress_handler(db->native, 0, NULL, NULL);
+    if (limit.timeout_ms > 0) sqlite.sqlite3_busy_timeout(db->native, limit.timeout_ms);
+    if (limit.interrupted) return record(db, KEEL_SQLITE_INTERRUPT, NULL);
     return status;
 }
 
