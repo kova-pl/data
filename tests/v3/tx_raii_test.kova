@@ -185,3 +185,24 @@ fn sqlite_failed_commit() -> void {
     defer { db.close() catch { assert(false) } }
     deferred_constraint(db) catch { assert(false) }
 }
+
+@test("Stale leases cannot execute after reuse or pool destruction")
+fn stale_lease() -> void {
+    let events = Mutex[i64].create(0)
+    defer events.destroy()
+    let pool = db_pool_open(AuditDriver { events: events }, 1) catch { assert(false); return }
+    let old = pool.acquire() catch { assert(false); return }
+    pool.release(old) catch { assert(false) }
+    let current = pool.acquire() catch { assert(false); return }
+    match pool.exec(old, SqlQuery.raw("SELECT 1")) {
+        Err(DbErr.InvalidLease) => {},
+        _ => assert(false),
+    }
+    pool.release(current) catch { assert(false) }
+    pool.destroy() catch { assert(false) }
+    match pool.exec(old, SqlQuery.raw("SELECT 1")) {
+        Err(DbErr.PoolClosed) => {},
+        _ => assert(false),
+    }
+    pool.destroy() catch { assert(false) }
+}

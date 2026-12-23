@@ -3,8 +3,7 @@
 package x.sql
 
 import std.bytes.{Bytes}
-import std.bytes.bytesize.{ByteSize}
-import std.mem.{ArenaMgr, ArenaRef}
+import std.mem.{ArenaRef}
 import std.task.{is_canceled, deadline, monotonic_now_ns}
 import std.time.{Deadline}
 import std.sync.{Completion}
@@ -74,7 +73,6 @@ impl ConnManager for DbDriverManager {
 }
 
 struct DbPoolExtra {
-    arena: ArenaMgr,
     driver: dyn DbDriver,
     observer: Option[SqlObserver],
     system: String,
@@ -122,12 +120,11 @@ fn open_db_pool[M: ConnManager](driver: dyn DbDriver, manager: M, config: DbPool
     let inner = sql_pool_open[i64, DbErr, M](manager, config) catch error {
         return Err(db_pool_error(error))
     }
-    let extra_arena = ArenaMgr.try_create(ByteSize.b(1024)) ?? {
-        inner.destroy() catch {}
-        return Err(DbErr.OutOfMemory)
-    }
-    let extra_slot = ArenaRef[DbPoolExtra].try_alloc(extra_arena) ?? {
-        extra_arena.destroy()
+    // Metadata shares the pool generation and is freed by inner.destroy().
+    let state = inner.enter() catch error { return Err(db_pool_error(error)) }
+    let allocated = ArenaRef[DbPoolExtra].try_alloc(state.arena)
+    state.leave()
+    let extra_slot = allocated ?? {
         inner.destroy() catch {}
         return Err(DbErr.OutOfMemory)
     }
@@ -135,7 +132,6 @@ fn open_db_pool[M: ConnManager](driver: dyn DbDriver, manager: M, config: DbPool
     let extra_ptr = unsafe { ptr.from_addr[*mut DbPoolExtra](extra_addr) }
     unsafe {
         *extra_ptr = DbPoolExtra {
-            arena: extra_arena,
             driver: driver,
             observer: config.observer,
             system: config.driver,
@@ -240,14 +236,6 @@ impl DbPool {
         let mut pending = Bytes.try_with_capacity(builtin.size_of[SqlQuery]()) catch { return Err(DbErr.OutOfMemory) }
         let storage = unsafe { pending.as_mut_ptr() as *mut SqlQuery }
         unsafe { *storage = query }
-        let observer = self.effective_observer() ?? { return self.run_exec(lease, mut pending, transaction) }
-        let system = self.load_extra().system
-        let event = observer.start(system, "exec", statement, param_count, Some(lease.pool_wait_ns()))
-        return sql_finish_exec[i64, DbErr](
-            observer, event, self.run_exec(lease, mut pending, transaction), |affected| Some(affected), db_hook_error)
-    }
-
-    fn run_exec(self, lease: Pooled[i64, DbErr], mut pending: Bytes, transaction: bool) -> Result[i64, DbErr] {
         let state = self.inner.enter() catch error { return Err(db_lease_error(error, transaction)) }
         defer state.leave()
         let slot = state.checkout(lease) catch error { return Err(db_lease_error(error, transaction)) }
@@ -258,6 +246,16 @@ impl DbPool {
             }
         }
         if slot.in_flight_wire { return Err(DbErr.ConnectionLost) }
+        let observer = self.effective_observer() ?? {
+            return self.run_exec(state, lease, slot, mut pending, mut broken)
+        }
+        let event = observer.start(self.load_extra().system, "exec", statement, param_count, Some(lease.pool_wait_ns()))
+        return sql_finish_exec[i64, DbErr](
+            observer, event, self.run_exec(state, lease, slot, mut pending, mut broken), |affected| Some(affected), db_hook_error)
+    }
+
+    fn run_exec(self, state: SqlPoolState[i64, DbErr], lease: Pooled[i64, DbErr], slot: PoolSlot[i64],
+                mut pending: Bytes, mut broken: bool) -> Result[i64, DbErr] {
         let _count = sql_validate_query(load_pending_query(mut pending))?
         if sql_canceled() { return Err(DbErr.Canceled) }
 
@@ -303,10 +301,7 @@ impl DbPool {
 
     @io
     pub fn destroy(self) -> Result[void, DbErr] {
-        let was_valid = pool_id_unpack(self.inner.identity).is_valid()
-        let extra_arena: Option[ArenaMgr] = if was_valid { Some(self.load_extra().arena) } else { None }
         self.inner.destroy() catch error { return Err(db_pool_error(error)) }
-        if let Some(arena) = extra_arena { arena.destroy() }
         return Ok(void)
     }
 
