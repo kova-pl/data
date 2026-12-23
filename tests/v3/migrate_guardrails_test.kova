@@ -1,0 +1,60 @@
+import x.migrate
+import std.collections.{Vec}
+import x.sqlite.{SqliteDb}
+
+@test
+fn safe_sql() -> void {
+    assert(analyze_ddl_safety("CREATE TABLE t(id INTEGER)").safe)
+}
+
+@test
+fn dangerous_sql() -> void {
+    assert(!analyze_ddl_safety("drop /* comment */ TaBlE IF EXISTS t").safe)
+    assert(!analyze_ddl_safety("ALTER TABLE t DROP\n COLUMN x").safe)
+    assert(!analyze_ddl_safety("SELECT 1; truncate t").safe)
+    assert(!analyze_ddl_safety("ALTER TABLE t ALTER COLUMN n TYPE text").safe)
+    assert(!analyze_ddl_safety("ALTER TABLE t ADD COLUMN a int DEFAULT 1, ADD COLUMN b numeric(9,2) NOT NULL").safe)
+    assert(analyze_ddl_safety("ALTER TABLE t ADD COLUMN n int NOT NULL DEFAULT 0").safe)
+    assert(analyze_ddl_safety("SELECT 'drop table a', $$TRUNCATE t$$; -- DROP TABLE t").safe)
+    assert(!analyze_ddl_safety("SELECT '-- kova-migrate: allow-destructive'; DROP TABLE t").safe)
+    assert(analyze_ddl_safety("-- kova-migrate: allow-destructive\nDROP TABLE t").annotated)
+}
+
+fn catalog(sql: String) -> Vec[Migration] {
+    let mut items = Vec[Migration].new()
+    items.push(Migration.create(1, "first", "CREATE TABLE t(id INTEGER)", ""))
+    items.push(Migration.create(2, "second", sql, ""))
+    return move items
+}
+
+@test
+fn ddl_preflight() -> void {
+    let db = SqliteDb.open(":memory:") catch { assert_msg(false, "open"); return }
+    defer { db.close() catch {} }
+    let backend = SqliteMigrateBackend.create(db)
+    let sql = "DROP TABLE t"
+    let blocked = backend.migrator(move catalog(sql), MigrateConfig {})
+    let expected = MigrateErr.DestructiveDdlBlocked(2, "DROP TABLE")
+    assert(blocked.validate() == Err(expected))
+    match move blocked.up() {
+        Err(error) => assert(error == expected),
+        Ok(move report) => assert_msg(false, "unsafe migration ran"),
+    }
+    let allowed = backend.migrator(move catalog(sql), MigrateConfig { allow_destructive_ddl: true })
+    allowed.validate() catch { assert_msg(false, "override"); return }
+    let result = allowed.up() catch { assert_msg(false, "apply"); return }
+    assert(result.applied.len() == 2)
+}
+
+@test
+fn ddl_overrides() -> void {
+    let db = SqliteDb.open(":memory:") catch { assert_msg(false, "open"); return }
+    defer { db.close() catch {} }
+    let backend = SqliteMigrateBackend.create(db)
+    for sql in ["DROP TABLE t", "ALTER TABLE t DROP COLUMN id", "TRUNCATE t"] {
+        let explicit = backend.migrator(move catalog(sql), MigrateConfig { allow_destructive_ddl: true })
+        explicit.validate() catch { assert_msg(false, "config override") }
+        let annotated = backend.migrator(move catalog("-- kova-migrate: allow-destructive\n" + sql), MigrateConfig {})
+        annotated.validate() catch { assert_msg(false, "annotation override") }
+    }
+}

@@ -1,0 +1,127 @@
+//! Preflight checks for trusted migration SQL. This is a lexical check,
+//! not a parser for procedural bodies or dynamically constructed SQL.
+package x.migrate
+
+import std.collections.{Vec}
+import std.text.{byte_at, byte_len, byte_slice, to_upper, trim_ascii}
+
+pub struct DdlSafetyReport {
+    pub safe: bool,
+    pub reason: String,
+    pub annotated: bool = false,
+}
+
+fn ddl_word(c: i64) -> bool {
+    return migrate_ident_start(c) || (c >= 48 && c <= 57) || c >= 128
+}
+
+// Keep quoted values as opaque tokens. Only a real line comment can opt
+// the migration into destructive DDL.
+fn ddl_tokens(sql: String, mut tokens: Vec[String]) -> bool {
+    let n = byte_len(sql)
+    let mut i = 0
+    while i < n {
+        let start = i
+        let c = byte_at(sql, i)
+        i += 1
+        if c <= 32 { continue }
+        if c == 45 && i < n && byte_at(sql, i) == 45 {
+            i += 1
+            let comment = i
+            while i < n && byte_at(sql, i) != 10 && byte_at(sql, i) != 13 { i += 1 }
+            if trim_ascii(byte_slice(sql, comment, i)) == "kova-migrate: allow-destructive" { return true }
+            continue
+        }
+        if c == 47 && i < n && byte_at(sql, i) == 42 {
+            i += 1
+            let mut depth = 1
+            while i + 1 < n && depth > 0 {
+                let a = byte_at(sql, i)
+                let b = byte_at(sql, i + 1)
+                if a == 42 && b == 47 { depth -= 1; i += 2 }
+                else if a == 47 && b == 42 { depth += 1; i += 2 }
+                else { i += 1 }
+            }
+            continue
+        }
+        if c == 39 || c == 34 || c == 96 || c == 91 {
+            let end = if c == 91 { 93 } else { c }
+            while i < n {
+                let ch = byte_at(sql, i)
+                i += 1
+                if ch == end {
+                    if i >= n || byte_at(sql, i) != end { break }
+                    i += 1
+                }
+            }
+            tokens.push("?")
+            continue
+        }
+        if c == 36 {
+            let mut j = i
+            while j < n && ddl_word(byte_at(sql, j)) { j += 1 }
+            if j < n && byte_at(sql, j) == 36 {
+                let size = j + 1 - start
+                let tag = byte_slice(sql, start, j + 1)
+                i = j + 1
+                while i + size <= n {
+                    if byte_at(sql, i) == 36 && byte_slice(sql, i, i + size) == tag { i += size; break }
+                    i += 1
+                }
+                tokens.push("?")
+                continue
+            }
+        }
+        if ddl_word(c) {
+            while i < n && ddl_word(byte_at(sql, i)) { i += 1 }
+        }
+        tokens.push(to_upper(byte_slice(sql, start, i)))
+    }
+    return false
+}
+
+fn ddl_block(reason: String) -> DdlSafetyReport {
+    return DdlSafetyReport { safe: false, reason: reason }
+}
+
+pub fn analyze_ddl_safety(sql: String) -> DdlSafetyReport {
+    let mut tokens = Vec[String].new()
+    if ddl_tokens(sql, mut tokens) {
+        return DdlSafetyReport { safe: true, annotated: true, reason: "" }
+    }
+    tokens.push(";")
+    let mut altering = false
+    let mut adding = false
+    let mut required = false
+    let mut has_default = false
+    let mut changing = false
+    let mut depth = 0
+    let mut prev = ""
+    for i in 0..tokens.len() {
+        let word = tokens.index_get(i)
+        if word == "(" { depth += 1 }
+        if word == ")" && depth > 0 { depth -= 1 }
+        if word == ";" || (word == "," && depth == 0) {
+            if adding && required && !has_default { return ddl_block("ADD COLUMN NOT NULL without DEFAULT") }
+            if word == ";" { altering = false; depth = 0 }
+            adding = false
+            changing = false
+            required = false
+            has_default = false
+        } else if depth == 0 {
+            if prev == "DROP" && word == "TABLE" { return ddl_block("DROP TABLE") }
+            if word == "TRUNCATE" && (i == 0 || prev == ";") { return ddl_block("TRUNCATE") }
+            if prev == "ALTER" && word == "TABLE" { altering = true }
+            if altering {
+                if prev == "DROP" && word == "COLUMN" { return ddl_block("DROP COLUMN") }
+                if word == "ADD" { adding = true }
+                if prev == "NOT" && word == "NULL" { required = true }
+                if word == "DEFAULT" { has_default = true }
+                if prev == "ALTER" && word == "COLUMN" { changing = true }
+                if changing && word == "TYPE" && prev != "COLUMN" { return ddl_block("ALTER COLUMN TYPE") }
+            }
+        }
+        prev = word
+    }
+    return DdlSafetyReport { safe: true, reason: "" }
+}
