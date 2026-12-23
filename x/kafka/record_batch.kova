@@ -52,7 +52,7 @@ impl KafkaProduceRecord {
 
 fn write_record_slice(mut out: Bytes, records: []KafkaProduceRecord, index: i64, offset: i64) -> Result[void, KafkaError] {
     let base = unsafe { builtin.addr(records.as_ptr()) }
-    let addr = builtin.lossy_to[usize](builtin.lossy_to[i64](base) + index * sizeof[KafkaProduceRecord]())
+    let addr = builtin.lossy_to[usize](builtin.lossy_to[i64](base) + index * builtin.size_of[KafkaProduceRecord]())
     let p = unsafe { ptr.from_addr[*mut KafkaProduceRecord](addr) }
     let rec = unsafe { *p }
     let status = rec.write_to(mut out, offset)
@@ -118,8 +118,8 @@ fn read_headers(r: KafkaWireReader, headers: OwnedVec[KafkaHeader], count: i64) 
     let mut i = 0
     while i < count {
         let key = r.text(r.signed(32)?)?
-        let bytes = record_bytes(r)?
-        headers.push_move(KafkaHeader { key: key, value: move bytes })?
+        let bytes = record_bytes(r) catch error { free_text(key); return Err(error) }
+        headers.push_move(KafkaHeader { key: key, value: move bytes }) catch error { free_text(key); return Err(error) }
         i += 1
     }
     return r.finish()
@@ -130,7 +130,7 @@ fn decode_headers(r: KafkaWireReader) -> Result[Vec[KafkaHeader], KafkaError] {
     if count < 0 || count > r.remaining() / 2 { return Err(protocol("invalid Kafka record header count")) }
     let headers = OwnedVec[KafkaHeader].create(count)?
     read_headers(r, headers, count) catch error {
-        headers.destroy()
+        destroy_headers(headers.into_vec())
         return Err(error)
     }
     return Ok(headers.into_vec())
@@ -146,7 +146,7 @@ fn read_record(r: KafkaWireReader, topic: String, partition: i32, base: i64, las
     let key = record_bytes(r)?
     let value = record_bytes(r)?
     let headers = decode_headers(r)?
-    let name = own_text(topic)?
+    let name = own_text(topic) catch error { destroy_headers(move headers); return Err(error) }
     return Ok(KafkaRecord { topic: name, partition: partition, offset: base + delta, key: move key, value: move value, headers: move headers })
 }
 
@@ -314,7 +314,7 @@ impl KafkaGroupMember {
 
 fn member_sub_addr_at(members: []KafkaGroupMember, index: i64) -> usize {
     let base = unsafe { builtin.addr(members.as_ptr()) }
-    let addr = builtin.lossy_to[usize](builtin.lossy_to[i64](base) + index * sizeof[KafkaGroupMember]())
+    let addr = builtin.lossy_to[usize](builtin.lossy_to[i64](base) + index * builtin.size_of[KafkaGroupMember]())
     let p = unsafe { ptr.from_addr[*mut KafkaGroupMember](addr) }
     let m = unsafe { *p }
     let res = m.sub_addr()
@@ -322,17 +322,17 @@ fn member_sub_addr_at(members: []KafkaGroupMember, index: i64) -> usize {
     return res
 }
 
-fn member_topics(members: []KafkaGroupMember) -> Result[Vec[String], KafkaError] {
+fn member_topics(members: []KafkaGroupMember) -> Result[OwnedVec[String], KafkaError] {
     let names = OwnedVec[String].create(0)?
     for index in 0..members.len() {
         let sub_addr = member_sub_addr_at(members, index)
         let sub_len = members[index].subscription.len()
         merge_member_topics_raw(sub_addr, sub_len, names) catch error {
-            names.destroy()
+            destroy_topic_names(names)
             return Err(error)
         }
     }
-    return Ok(names.into_vec())
+    return Ok(names)
 }
 
 fn merge_member_topics_raw(sub_addr: usize, sub_len: i64, names: OwnedVec[String]) -> Result[void, KafkaError] {
@@ -347,14 +347,17 @@ fn merge_member_topics_raw(sub_addr: usize, sub_len: i64, names: OwnedVec[String
         for prior in 0..names.len() {
             if names.index_get(prior) == name { known = true; break }
         }
-        if !known {
-            names.push(name)?
+        if known { free_text(name) } else {
+            names.push(name) catch error { free_text(name); return Err(error) }
         }
     }
     return Ok(void)
 }
 
-fn destroy_topic_names(move names: Vec[String]) -> void {}
+fn destroy_topic_names(names: OwnedVec[String]) -> void {
+    for i in 0..names.len() { free_text(names.index_get(i)) }
+    names.destroy()
+}
 
 fn subscription_version(r: KafkaWireReader) -> Result[i16, KafkaError] {
     let version = r.i16()?

@@ -53,12 +53,14 @@ impl CachedMetadata {
                 return Err(error)
             }
         }
+        // The cache now owns all names. Drop only the original vector storage.
+        let KafkaMetadata { brokers: _, partitions: _ } = move metadata
         return Ok(CachedMetadata { brokers: brokers, partitions: partitions })
     }
 
     fn destroy(self) -> void {
-        self.brokers.destroy()
-        self.partitions.destroy()
+        destroy_brokers(self.brokers.into_vec())
+        destroy_partitions(self.partitions.into_vec())
     }
 }
 
@@ -599,31 +601,19 @@ fn read_versions(r: KafkaWireReader, entries: OwnedVec[KafkaApiVersion], count: 
 }
 
 fn copy_cached_metadata(source: CachedMetadata) -> Result[KafkaMetadata, KafkaError] {
-    let mut brokers = Vec[KafkaBroker].try_with_capacity(source.brokers.len()) catch { return Err(memory()) }
-    for index in 0..source.brokers.len() {
-        brokers.push(source.brokers.index_get(index).copy()?)
+    let mut copy = KafkaMetadata {
+        brokers: Vec[KafkaBroker].try_with_capacity(source.brokers.len()) catch { return Err(memory()) },
+        partitions: Vec[KafkaPartition].try_with_capacity(source.partitions.len()) catch { return Err(memory()) },
     }
-    let mut partitions = Vec[KafkaPartition].try_with_capacity(source.partitions.len()) catch { return Err(memory()) }
+    for index in 0..source.brokers.len() {
+        copy.brokers.push(source.brokers.index_get(index).copy()?)
+    }
     for index in 0..source.partitions.len() {
         let mut partition = source.partitions.index_get(index)
         partition.topic = own_text(partition.topic)?
-        partitions.push(partition)
+        copy.partitions.push(partition)
     }
-    return Ok(KafkaMetadata { brokers: move brokers, partitions: move partitions })
-}
-
-fn copy_metadata(brokers_in: []KafkaBroker, partitions_in: []KafkaPartition) -> Result[KafkaMetadata, KafkaError] {
-    let mut brokers = Vec[KafkaBroker].try_with_capacity(brokers_in.len()) catch { return Err(memory()) }
-    for index in 0..brokers_in.len() {
-        brokers.push(brokers_in[index].copy()?)
-    }
-    let mut partitions = Vec[KafkaPartition].try_with_capacity(partitions_in.len()) catch { return Err(memory()) }
-    for index in 0..partitions_in.len() {
-        let mut partition = partitions_in[index]
-        partition.topic = own_text(partition.topic)?
-        partitions.push(partition)
-    }
-    return Ok(KafkaMetadata { brokers: move brokers, partitions: move partitions })
+    return Ok(move copy)
 }
 
 fn kafka_request_frame(client_id: String, key: i16, version: i16, flexible: bool,

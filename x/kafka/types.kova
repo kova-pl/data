@@ -81,16 +81,31 @@ pub struct KafkaRecord {
     pub headers: Vec[KafkaHeader],
 }
 
-// Decoded records own their byte buffers and header vector.
+// Only decoded records own native names. Producer headers borrow their keys.
 impl KafkaRecord {
-    pub fn destroy(move self) -> void {}
+    pub fn destroy(move self) -> void {
+        let KafkaRecord { topic: topic, partition: _, offset: _, key: _, value: _, headers: headers } = move self
+        free_text(topic)
+        destroy_headers(move headers)
+    }
 }
 
-pub fn destroy_kafka_records(move records: Vec[KafkaRecord]) -> void {}
+impl Drop for KafkaRecord {
+    fn drop(move self) -> void { self.destroy() }
+}
 
-fn destroy_headers(move headers: Vec[KafkaHeader]) -> void {}
+pub fn destroy_kafka_records(move records: Vec[KafkaRecord]) -> void {
+    let mut remaining = move records
+    while !remaining.is_empty() {
+        if let Some(record) = remaining.pop() { record.destroy() }
+    }
+}
 
-fn destroy_bytes(move value: Option[Bytes]) -> void {}
+fn destroy_headers(move headers: Vec[KafkaHeader]) -> void {
+    for i in 0..headers.len() {
+        if let Some(header) = headers.get(i) { free_text(header[0].key) }
+    }
+}
 
 pub struct KafkaFetchResult {
     pub records: Vec[KafkaRecord],
@@ -98,7 +113,7 @@ pub struct KafkaFetchResult {
 }
 
 impl KafkaFetchResult {
-    pub fn destroy(move self) -> void {}
+    pub fn destroy(move self) -> void { destroy_kafka_records(move self.records) }
 }
 
 pub struct KafkaProduceResult {
@@ -109,7 +124,9 @@ pub struct KafkaProduceResult {
 }
 
 // Releases a Produce result vector and its owned topic names.
-pub fn destroy_kafka_produce_results(move results: Vec[KafkaProduceResult]) -> void {}
+pub fn destroy_kafka_produce_results(move results: Vec[KafkaProduceResult]) -> void {
+    for i in 0..results.len() { free_text(results.index_get(i).topic) }
+}
 
 pub struct KafkaApiVersion {
     pub api_key: i16,
@@ -147,12 +164,24 @@ pub struct KafkaMetadata {
 }
 
 impl KafkaMetadata {
-    pub fn destroy(move self) -> void {}
+    pub fn destroy(move self) -> void {
+        let KafkaMetadata { brokers: brokers, partitions: partitions } = move self
+        destroy_brokers(move brokers)
+        destroy_partitions(move partitions)
+    }
 }
 
-fn destroy_brokers(move brokers: Vec[KafkaBroker]) -> void {}
+impl Drop for KafkaMetadata {
+    fn drop(move self) -> void { self.destroy() }
+}
 
-fn destroy_partitions(move partitions: Vec[KafkaPartition]) -> void {}
+fn destroy_brokers(move brokers: Vec[KafkaBroker]) -> void {
+    for i in 0..brokers.len() { brokers.index_get(i).destroy() }
+}
+
+fn destroy_partitions(move partitions: Vec[KafkaPartition]) -> void {
+    for i in 0..partitions.len() { free_text(partitions.index_get(i).topic) }
+}
 
 pub struct KafkaProducerId {
     pub id: i64,
@@ -199,8 +228,8 @@ struct OwnedVec[T] {
 impl[T] OwnedVec[T] {
     fn create(capacity: i64) -> Result[OwnedVec[T], KafkaError] {
         if !unsafe { keel_rt_audit_allow_alloc() } { return Err(memory()) }
-        let align = alignof[Vec[T]]()
-        let base = unsafe { calloc(1, sizeof[Vec[T]]() + align) }
+        let align = builtin.align_of[Vec[T]]()
+        let base = unsafe { calloc(1, builtin.size_of[Vec[T]]() + align) }
         if base == 0 { return Err(memory()) }
         let address = (base + align - 1) & -align
         let items = Vec[T].try_with_capacity(capacity) catch {
@@ -214,8 +243,8 @@ impl[T] OwnedVec[T] {
 
     fn from_vec(move items: Vec[T]) -> Result[OwnedVec[T], KafkaError] {
         if !unsafe { keel_rt_audit_allow_alloc() } { return Err(memory()) }
-        let align = alignof[Vec[T]]()
-        let base = unsafe { calloc(1, sizeof[Vec[T]]() + align) }
+        let align = builtin.align_of[Vec[T]]()
+        let base = unsafe { calloc(1, builtin.size_of[Vec[T]]() + align) }
         if base == 0 { return Err(memory()) }
         let address = (base + align - 1) & -align
         let pointer = unsafe { ptr.from_addr[*mut Vec[T]](builtin.lossy_to[usize](address)) }

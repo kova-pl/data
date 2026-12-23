@@ -239,7 +239,7 @@ struct KafkaClientLocation {
 }
 
 fn allocate_client() -> Result[KafkaClientLocation, KafkaError] {
-    let size = sizeof[KafkaSession]()
+    let size = builtin.size_of[KafkaSession]()
     let arena = ArenaMgr.try_create(ByteSize.b(builtin.bitcast[u64](size + 1024))) ?? { return Err(memory()) }
     let reference = ArenaRef[KafkaSession].try_alloc(arena) ?? {
         arena.destroy()
@@ -275,8 +275,8 @@ struct OwnedSlot[T] {
 impl[T] OwnedSlot[T] {
     fn create(value: T) -> Result[OwnedSlot[T], KafkaError] {
         if !unsafe { keel_rt_audit_allow_alloc() } { return Err(memory()) }
-        let align = alignof[T]()
-        let base = unsafe { calloc(1, sizeof[T]() + align) }
+        let align = builtin.align_of[T]()
+        let base = unsafe { calloc(1, builtin.size_of[T]() + align) }
         if base == 0 { return Err(memory()) }
         let address = (base + align - 1) & -align
         let pointer = unsafe { ptr.from_addr[*mut T](builtin.lossy_to[usize](address)) }
@@ -286,8 +286,8 @@ impl[T] OwnedSlot[T] {
 
     fn create_move(move value: T) -> Result[OwnedSlot[T], KafkaError] {
         if !unsafe { keel_rt_audit_allow_alloc() } { return Err(memory()) }
-        let align = alignof[T]()
-        let base = unsafe { calloc(1, sizeof[T]() + align) }
+        let align = builtin.align_of[T]()
+        let base = unsafe { calloc(1, builtin.size_of[T]() + align) }
         if base == 0 { return Err(memory()) }
         let address = (base + align - 1) & -align
         let pointer = unsafe { ptr.from_addr[*mut T](builtin.lossy_to[usize](address)) }
@@ -660,20 +660,24 @@ fn read_cluster_metadata(r: KafkaWireReader, version: i16) -> Result[KafkaCluste
     if version >= 3 { r.skip(4)? }
     let count = r.count(compact, false)?
     if count > r.remaining() / 9 { return Err(protocol("truncated Kafka broker array")) }
-    let mut brokers = Vec[KafkaBroker].try_with_capacity(count) catch { return Err(memory()) }
+    let mut metadata = KafkaMetadata {
+        brokers: Vec[KafkaBroker].try_with_capacity(count) catch { return Err(memory()) },
+        partitions: Vec[KafkaPartition].new(),
+    }
     let mut i = 0
     while i < count {
-        brokers.push(read_broker(r, version)?)
+        metadata.brokers.push(read_broker(r, version)?)
         i += 1
     }
     if version >= 2 { r.skip_string(compact, true)? }
     let controller = if version >= 1 { r.i32()? } else { -builtin.truncate[i32](1) }
     let partitions = OwnedVec[KafkaPartition].create(0)?
     read_topics(r, version, partitions) catch error {
-        partitions.destroy()
+        destroy_partitions(partitions.into_vec())
         return Err(error)
     }
-    return Ok(KafkaClusterMetadata { data: KafkaMetadata { brokers: move brokers, partitions: partitions.into_vec() }, controller: controller })
+    metadata.partitions = partitions.into_vec()
+    return Ok(KafkaClusterMetadata { data: move metadata, controller: controller })
 }
 
 fn read_broker(r: KafkaWireReader, version: i16) -> Result[KafkaBroker, KafkaError] {
@@ -690,7 +694,7 @@ fn read_broker(r: KafkaWireReader, version: i16) -> Result[KafkaBroker, KafkaErr
 
 fn push_partition(partitions: OwnedVec[KafkaPartition], mut partition: KafkaPartition) -> Result[void, KafkaError] {
     partition.topic = own_text(partition.topic)?
-    partitions.push(partition)?
+    partitions.push(partition) catch error { free_text(partition.topic); return Err(error) }
     return Ok(void)
 }
 
