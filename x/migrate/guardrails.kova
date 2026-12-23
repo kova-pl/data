@@ -1,0 +1,226 @@
+//! Preflight checks for trusted migration SQL. This is a lexical check,
+//! not a parser for procedural bodies or dynamically constructed SQL.
+package x.migrate
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.text.{byte_at, byte_len, byte_slice, to_lower, to_upper, trim_ascii}
+import x.pg.{PgClient, PgTxStatus}
+import x.sqlite.{SqliteDb}
+
+pub struct DdlSafetyReport {
+    pub safe: bool,
+    pub reason: String,
+    pub annotated: bool = false,
+}
+
+fn ddl_word(c: i64) -> bool {
+    return migrate_ident_start(c) || (c >= 48 && c <= 57) || c >= 128
+}
+
+// Keep quoted values as opaque tokens. Only a real line comment can opt
+// the migration into destructive DDL.
+fn ddl_tokens(sql: String, dialect: MigrateDialect, mut tokens: Vec[String]) -> bool {
+    let n = byte_len(sql)
+    let mut i = 0
+    while i < n {
+        let start = i
+        let c = byte_at(sql, i)
+        i += 1
+        if c <= 32 { continue }
+        let mysql = dialect == MigrateDialect.MySql
+        let dash_comment = c == 45 && i < n && byte_at(sql, i) == 45 &&
+            (!mysql || i + 1 == n || byte_at(sql, i + 1) <= 32)
+        if dash_comment || (mysql && c == 35) {
+            if dash_comment { i += 1 }
+            let comment = i
+            while i < n && byte_at(sql, i) != 10 && byte_at(sql, i) != 13 { i += 1 }
+            if dash_comment && trim_ascii(byte_slice(sql, comment, i)) == "kova-migrate: allow-destructive" { return true }
+            continue
+        }
+        if c == 47 && i < n && byte_at(sql, i) == 42 {
+            i += 1
+            // MySQL can execute version comments. Require explicit review.
+            if mysql && i < n && (byte_at(sql, i) == 33 ||
+                (i + 1 < n && to_upper(byte_slice(sql, i, i + 2)) == "M!")) {
+                tokens.push("/*!")
+            }
+            let mut depth = 1
+            while i + 1 < n && depth > 0 {
+                let a = byte_at(sql, i)
+                let b = byte_at(sql, i + 1)
+                if a == 42 && b == 47 { depth -= 1; i += 2 }
+                else if dialect == MigrateDialect.Postgres && a == 47 && b == 42 { depth += 1; i += 2 }
+                else { i += 1 }
+            }
+            continue
+        }
+        if c == 39 || c == 34 || c == 96 || c == 91 {
+            let escapes = mysql || (dialect == MigrateDialect.Postgres && c == 39 && start > 0 &&
+                (byte_at(sql, start - 1) == 69 || byte_at(sql, start - 1) == 101))
+            let end = if c == 91 { 93 } else { c }
+            while i < n {
+                let ch = byte_at(sql, i)
+                i += 1
+                if escapes && ch == 92 && i < n { i += 1; continue }
+                if ch == end {
+                    if i >= n || byte_at(sql, i) != end { break }
+                    i += 1
+                }
+            }
+            tokens.push("?")
+            continue
+        }
+        if dialect == MigrateDialect.Postgres && c == 36 {
+            let mut j = i
+            while j < n && ddl_word(byte_at(sql, j)) { j += 1 }
+            if j < n && byte_at(sql, j) == 36 {
+                let size = j + 1 - start
+                let tag = byte_slice(sql, start, j + 1)
+                i = j + 1
+                while i + size <= n {
+                    if byte_at(sql, i) == 36 && byte_slice(sql, i, i + size) == tag { i += size; break }
+                    i += 1
+                }
+                tokens.push("?")
+                continue
+            }
+        }
+        if ddl_word(c) {
+            while i < n && (ddl_word(byte_at(sql, i)) || byte_at(sql, i) == 36) { i += 1 }
+        }
+        tokens.push(to_upper(byte_slice(sql, start, i)))
+    }
+    return false
+}
+
+fn ddl_block(reason: String) -> DdlSafetyReport {
+    return DdlSafetyReport { safe: false, reason: reason }
+}
+
+pub fn analyze_ddl_safety(sql: String) -> DdlSafetyReport {
+    return analyze_ddl_for(sql, MigrateDialect.Postgres)
+}
+
+fn analyze_ddl_for(sql: String, dialect: MigrateDialect) -> DdlSafetyReport {
+    let mut tokens = Vec[String].new()
+    if ddl_tokens(sql, dialect, mut tokens) {
+        return DdlSafetyReport { safe: true, annotated: true, reason: "" }
+    }
+    tokens.push(";")
+    let mut altering = false
+    let mut adding = false
+    let mut required = false
+    let mut has_default = false
+    let mut changing = false
+    let mut depth = 0
+    let mut prev = ""
+    for i in 0..tokens.len() {
+        let word = tokens.index_get(i)
+        if word == "/*!" { return ddl_block("executable MySQL comment") }
+        if word == "(" { depth += 1 }
+        if word == ")" && depth > 0 { depth -= 1 }
+        if word == ";" || (word == "," && depth == 0) {
+            if adding && required && !has_default { return ddl_block("ADD COLUMN NOT NULL without DEFAULT") }
+            if word == ";" { altering = false; depth = 0 }
+            adding = false
+            changing = false
+            required = false
+            has_default = false
+        } else if depth == 0 {
+            if prev == "DROP" && word == "TABLE" { return ddl_block("DROP TABLE") }
+            if word == "TRUNCATE" && (i == 0 || prev == ";") { return ddl_block("TRUNCATE") }
+            if prev == "ALTER" && word == "TABLE" { altering = true }
+            if altering {
+                if prev == "DROP" && word == "COLUMN" { return ddl_block("DROP COLUMN") }
+                if word == "ADD" { adding = true }
+                if prev == "NOT" && word == "NULL" { required = true }
+                if word == "DEFAULT" { has_default = true }
+                if prev == "ALTER" && word != "TABLE" { changing = true }
+                if changing && word == "TYPE" && prev != "COLUMN" && prev != "ALTER" { return ddl_block("ALTER COLUMN TYPE") }
+            }
+        }
+        prev = word
+    }
+    return DdlSafetyReport { safe: true, reason: "" }
+}
+
+// The callback borrows the database. All copies of the handle are invalid
+// after the callback returns, including on a migration error.
+pub struct EphemeralMigrationDb {
+    pub db: SqliteDb,
+}
+
+// On Kova 0.5.0 pass a closure, e.g. |temp: EphemeralMigrationDb| run_test(temp).
+@io
+pub fn with_ephemeral_sqlite_db(run: fn(EphemeralMigrationDb) -> Result[void, MigrateErr]) -> Result[void, MigrateErr] {
+    let db = SqliteDb.open(":memory:") catch error { return Err(sqlite_migrate_error(error)) }
+    let mut close_error: Option[MigrateErr] = None
+    let result = {
+        defer { db.close() catch error { close_error = Some(sqlite_migrate_error(error)) } }
+        run(EphemeralMigrationDb { db: db })
+    }
+    result?
+    if let Some(error) = close_error { return Err(error) }
+    return Ok(void)
+}
+
+// Keep an ASCII prefix for diagnostics and hash the complete input, including
+// discarded characters. PostgreSQL identifiers are limited to 63 bytes.
+pub fn pg_ephemeral_schema_name(prefix: String, seed: i64) -> String {
+    let mut name = "kova_"
+    let mut i = 0
+    while i < byte_len(prefix) && i < 32 {
+        let c = byte_at(prefix, i)
+        if migrate_ident_start(c) || (c >= 48 && c <= 57) {
+            name = name + byte_slice(prefix, i, i + 1)
+        } else {
+            name = name + "_"
+        }
+        i += 1
+    }
+    let digest = migration_checksum(prefix + ":" + fmt_i64(seed))
+    return to_lower(name) + "_" + byte_slice(digest, 0, 24)
+}
+
+fn cleanup_pg_schema(client: PgClient, quoted: String, previous: String) -> Result[void, MigrateErr] {
+    if client.transaction_status() != PgTxStatus.Idle {
+        client.rollback() catch error { return Err(pg_migrate_error(error)) }
+    }
+    let restore = "SELECT pg_catalog.set_config('search_path', " + MigrateDialect.Postgres.text_literal(previous) + ", false)"
+    let restored = client.exec(restore)
+    let _drop = client.exec("DROP SCHEMA " + quoted + " CASCADE") catch error { return Err(pg_migrate_error(error)) }
+    let _tag = restored catch error { return Err(pg_migrate_error(error)) }
+    return Ok(void)
+}
+
+// Use a dedicated idle connection and a unique seed per concurrent test.
+// Never adopt an existing schema, even on a name collision.
+@io
+pub fn with_ephemeral_pg_schema(client: PgClient, prefix: String, seed: i64,
+        run: fn(String) -> Result[void, MigrateErr]) -> Result[void, MigrateErr] {
+    if !client.is_open() || client.transaction_status() != PgTxStatus.Idle {
+        return Err(MigrateErr.DriverError("ephemeral schema requires an idle PostgreSQL connection"))
+    }
+    let name = pg_ephemeral_schema_name(prefix, seed)
+    let quoted = MigrateDialect.Postgres.quote_table(name)?
+    let rows = client.query("SHOW search_path") catch error { return Err(pg_migrate_error(error)) }
+    defer rows.destroy()
+    let previous = rows.get_str(0, 0) ?? { return Err(MigrateErr.DriverError("missing search_path")) }
+    let _create = client.exec("CREATE SCHEMA " + quoted) catch error { return Err(pg_migrate_error(error)) }
+    let mut cleanup_error: Option[MigrateErr] = None
+    let result = {
+        defer {
+            cleanup_pg_schema(client, quoted, previous) catch error {
+                client.close() catch {}
+                cleanup_error = Some(error)
+            }
+        }
+        match client.exec("SET search_path TO " + quoted) {
+            Ok(_) => run(name),
+            Err(error) => Err(pg_migrate_error(error)),
+        }
+    }
+    if let Some(error) = cleanup_error { return Err(error) }
+    return result
+}

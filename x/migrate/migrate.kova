@@ -6,6 +6,7 @@ import types
 import checksum
 import dialect
 import drivers
+import guardrails
 import schema_snapshot
 
 import std.collections.{Vec}
@@ -32,7 +33,8 @@ impl MigrateSelection {
         return match self {
             MigrateSelection.AllUp => true,
             MigrateSelection.UpTo(target) => version <= target,
-            MigrateSelection.UpSteps(steps) | MigrateSelection.DownSteps(steps) => planned < steps,
+            MigrateSelection.UpSteps(steps) => planned < steps,
+            MigrateSelection.DownSteps(steps) => planned < steps,
             MigrateSelection.DownTo(target) => version > target,
         }
     }
@@ -85,11 +87,28 @@ impl Migrate {
 
     @io
     pub fn status(self) -> Result[MigrationStatus, MigrateErr] {
-        let _table = self.validate()?
+        let _table = self.validate_catalog()?
         return self.read_status()
     }
 
-    fn validate(self) -> Result[String, MigrateErr] {
+    fn validate_up_sql(self, migration: Migration) -> Result[void, MigrateErr] {
+        if !self.config.allow_destructive_ddl {
+            let safety = analyze_ddl_for(migration.up_sql, self.backend.dialect())
+            if !safety.safe { return Err(MigrateErr.DestructiveDdlBlocked(migration.version, safety.reason)) }
+        }
+        return Ok(void)
+    }
+
+    // Explicit validation checks the entire catalog without requiring a connection.
+    pub fn validate(self) -> Result[void, MigrateErr] {
+        let _table = self.validate_catalog()?
+        for i in 0..self.migrations.len() {
+            self.validate_up_sql(self.migrations.index_get(i))?
+        }
+        return Ok(void)
+    }
+
+    fn validate_catalog(self) -> Result[String, MigrateErr] {
         let dialect = self.backend.dialect()
         let table = dialect.quote_table(self.config.table_name)?
         let key = self.config.lock_key
@@ -123,6 +142,27 @@ impl Migrate {
         return Ok(table)
     }
 
+    // Always audit actual SQL, even when verification is disabled for normal runs.
+    @io
+    pub fn checksum_drift_report(self) -> Result[ChecksumDriftReport, MigrateErr] {
+        let _table = self.validate_catalog()?
+        let history = self.backend.query_applied(self.config.table_name)?
+        let mut drifts = Vec[ChecksumDrift].new()
+        let mut unknown = Vec[i64].new()
+        let mut previous = 0
+        for i in 0..history.len() {
+            let row = history.index_get(i)
+            if row.version <= previous { return Err(MigrateErr.DriverError("invalid migration history order")) }
+            previous = row.version
+            let migration = self.find_migration(row.version) catch {
+                unknown.push(row.version)
+                continue
+            }
+            if let Some(drift) = row.drift(migration) { drifts.push(drift) }
+        }
+        return Ok(ChecksumDriftReport { drifts: move drifts, unknown_versions: move unknown })
+    }
+
     fn read_status(self) -> Result[MigrationStatus, MigrateErr] {
         let history = self.backend.query_applied(self.config.table_name)?
         let mut applied = Vec[i64].with_capacity(history.len())
@@ -142,9 +182,8 @@ impl Migrate {
                 let migration = self.migrations.index_get(index)
                 if migration.version == row.version {
                     if self.config.verify_checksums {
-                        let checksum = migration_checksum(migration.up_sql)
-                        if checksum != row.checksum {
-                            return Err(MigrateErr.ChecksumDrift(row.version, checksum, row.checksum))
+                        if let Some(drift) = row.drift(migration) {
+                            return Err(MigrateErr.ChecksumDrift(row.version, drift.local, drift.stored))
                         }
                     }
                     index += 1
@@ -184,7 +223,7 @@ impl Migrate {
     }
 
     fn run(self, selection: MigrateSelection) -> Result[MigrateReport, MigrateErr] {
-        let table = self.validate()?
+        let table = self.validate_catalog()?
         if self.config.dry_run { return self.run_locked(selection, table) }
 
         let key = self.config.lock_key
@@ -223,6 +262,7 @@ impl Migrate {
                     return Err(MigrateErr.OutOfOrder(version))
                 }
                 let migration = self.find_migration(version)?
+                self.validate_up_sql(migration)?
                 let checksum = migration_checksum(migration.up_sql)
                 planned.push(MigrationStep {
                     version: version, sql: migration.up_sql, transactional: migration.transactional,
@@ -299,7 +339,8 @@ impl Migrate {
 
 fn migration_error_message(error: MigrateErr) -> String {
     return match error {
-        MigrateErr.DriverError(message) | MigrateErr.TransactionFailed(message) => message,
+        MigrateErr.DriverError(message) => message,
+        MigrateErr.TransactionFailed(message) => message,
         _ => "migration error",
     }
 }

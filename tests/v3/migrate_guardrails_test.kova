@@ -1,0 +1,229 @@
+import x.migrate
+import std.fs.{OsFs}
+import std.mem.{UnsafeCell}
+import std.collections.{Vec}
+import x.sqlite.{SqliteDb}
+
+@test
+fn safe_sql() -> void {
+    assert(analyze_ddl_safety("CREATE TABLE t(id INTEGER)").safe)
+}
+
+@test
+fn dangerous_sql() -> void {
+    assert(!analyze_ddl_safety("drop /* comment */ TaBlE IF EXISTS t").safe)
+    assert(!analyze_ddl_safety("ALTER TABLE t DROP\n COLUMN x").safe)
+    assert(!analyze_ddl_safety("SELECT 1; truncate t").safe)
+    assert(!analyze_ddl_safety("ALTER TABLE t ALTER COLUMN n TYPE text").safe)
+    assert(!analyze_ddl_safety("ALTER TABLE t ADD COLUMN a int DEFAULT 1, ADD COLUMN b numeric(9,2) NOT NULL").safe)
+    assert(analyze_ddl_safety("ALTER TABLE t ADD COLUMN n int NOT NULL DEFAULT 0").safe)
+    assert(analyze_ddl_safety("SELECT 'drop table a', $$TRUNCATE t$$; -- DROP TABLE t").safe)
+    assert(!analyze_ddl_safety("SELECT '-- kova-migrate: allow-destructive'; DROP TABLE t").safe)
+    assert(analyze_ddl_safety("-- kova-migrate: allow-destructive\nDROP TABLE t").annotated)
+}
+
+fn catalog(sql: String) -> Vec[Migration] {
+    let mut items = Vec[Migration].new()
+    items.push(Migration.create(1, "first", "CREATE TABLE t(id INTEGER)", ""))
+    items.push(Migration.create(2, "second", sql, ""))
+    return move items
+}
+
+@test
+fn ddl_preflight() -> void {
+    let db = SqliteDb.open(":memory:") catch { assert_msg(false, "open"); return }
+    defer { db.close() catch {} }
+    let backend = SqliteMigrateBackend.create(db)
+    let sql = "DROP TABLE t"
+    let blocked = backend.migrator(move catalog(sql), MigrateConfig {})
+    let expected = MigrateErr.DestructiveDdlBlocked(2, "DROP TABLE")
+    assert(blocked.validate() == Err(expected))
+    match move blocked.up() {
+        Err(error) => assert(error == expected),
+        Ok(move report) => assert_msg(false, "unsafe migration ran"),
+    }
+    let allowed = backend.migrator(move catalog(sql), MigrateConfig { allow_destructive_ddl: true })
+    allowed.validate() catch { assert_msg(false, "override"); return }
+    let result = allowed.up() catch { assert_msg(false, "apply"); return }
+    assert(result.applied.len() == 2)
+}
+
+@test
+fn ddl_overrides() -> void {
+    let db = SqliteDb.open(":memory:") catch { assert_msg(false, "open"); return }
+    defer { db.close() catch {} }
+    let backend = SqliteMigrateBackend.create(db)
+    for sql in ["DROP TABLE t", "ALTER TABLE t DROP COLUMN id", "TRUNCATE t"] {
+        let explicit = backend.migrator(move catalog(sql), MigrateConfig { allow_destructive_ddl: true })
+        explicit.validate() catch { assert_msg(false, "config override") }
+        let annotated = backend.migrator(move catalog("-- kova-migrate: allow-destructive\n" + sql), MigrateConfig {})
+        annotated.validate() catch { assert_msg(false, "annotation override") }
+    }
+}
+
+@test
+fn drift_after_apply() -> void {
+    let db = SqliteDb.open(":memory:") catch { assert_msg(false, "open"); return }
+    defer { db.close() catch {} }
+    let backend = SqliteMigrateBackend.create(db)
+    let original = backend.migrator(move catalog("INSERT INTO t VALUES(1)"), MigrateConfig {})
+    let applied = original.up() catch { assert_msg(false, "apply"); return }
+    assert(applied.applied.len() == 2)
+    let mut changed = catalog("DROP TABLE t")
+    let sql = "CREATE TABLE t(id TEXT)"
+    let _old = changed.set(0, Migration.create(1, "first", sql, ""))
+    let engine = backend.migrator(move changed, MigrateConfig {})
+    let expected = MigrateErr.ChecksumDrift(1, migration_checksum(sql), migration_checksum("CREATE TABLE t(id INTEGER)"))
+    match move engine.status() {
+        Err(error) => assert(error == expected),
+        Ok(move status) => assert_msg(false, "status missed drift"),
+    }
+    match move engine.up() {
+        Err(error) => assert(error == expected),
+        Ok(move report) => assert_msg(false, "up missed drift"),
+    }
+    let audit = engine.checksum_drift_report() catch { assert_msg(false, "audit"); return }
+    assert(audit.drifts.len() == 2 && audit.unknown_versions.len() == 0)
+    assert(audit.drifts.index_get(1).version == 2)
+    assert(audit.drifts.index_get(1).local == migration_checksum("DROP TABLE t"))
+    assert(audit.drifts.index_get(1).stored == migration_checksum("INSERT INTO t VALUES(1)"))
+}
+
+struct LockMock {
+    events: UnsafeCell[String],
+}
+
+impl MigrateBackend for LockMock {
+    pub fn dialect(self) -> MigrateDialect { return MigrateDialect.Postgres }
+    @io
+    pub fn acquire_lock(self, key: String, timeout_ms: i64) -> Result[void, MigrateErr] {
+        assert(key == "test")
+        self.events.set(self.events.get() + "lock ")
+        if timeout_ms == 0 { return Err(MigrateErr.LockTimeout) }
+        assert(timeout_ms == 17)
+        return Ok(void)
+    }
+    @io
+    pub fn query_applied(self, table_name: String) -> Result[Vec[AppliedMigration], MigrateErr] {
+        self.events.set(self.events.get() + "history ")
+        return Err(MigrateErr.DriverError("injected"))
+    }
+    @io
+    pub fn release_lock(self, key: String) -> Result[void, MigrateErr] {
+        assert(key == "test")
+        self.events.set(self.events.get() + "unlock ")
+        return Ok(void)
+    }
+    @io
+    pub fn exec_sql(self, sql: String) -> Result[i64, MigrateErr] { return Ok(1) }
+    @io
+    pub fn begin_tx(self) -> Result[void, MigrateErr] { return Ok(void) }
+    @io
+    pub fn commit_tx(self) -> Result[void, MigrateErr] { return Ok(void) }
+    @io
+    pub fn rollback_tx(self) -> Result[void, MigrateErr] { return Ok(void) }
+}
+
+fn expect_up_error(move result: Result[MigrateReport, MigrateErr], expected: MigrateErr) -> void {
+    match move result {
+        Err(error) => assert(error == expected),
+        Ok(move report) => assert_msg(false, "unexpected success"),
+    }
+}
+
+@test
+fn unlock_only_after_acquisition() -> void {
+    let mock = LockMock { events: UnsafeCell[String].create("") }
+    let busy = Migrate.create(mock, move catalog("SELECT 1"), MigrateConfig { lock_key: "test", lock_timeout_ms: 0 })
+    expect_up_error(move busy.up(), MigrateErr.LockTimeout)
+    assert(mock.events.get() == "lock ")
+    let failed = Migrate.create(mock, move catalog("SELECT 1"), MigrateConfig { lock_key: "test", lock_timeout_ms: 17 })
+    expect_up_error(move failed.up(), MigrateErr.DriverError("injected"))
+    assert(mock.events.get() == "lock lock history unlock ")
+}
+
+@test
+fn sqlite_contention_and_rollback() -> void {
+    let fs = OsFs.open(".") catch { assert_msg(false, "fs"); return }
+    defer fs.destroy()
+    let dir = fs.temp_dir() catch { assert_msg(false, "temp"); return }
+    let path = dir + "/test.sqlite"
+    let lock = path + "-keel-migrate-lock.sqlite3"
+    defer {
+        fs.remove(lock) catch { assert_msg(false, "remove lock file") }
+        fs.remove(path) catch { assert_msg(false, "remove db") }
+        fs.remove(dir) catch { assert_msg(false, "remove directory") }
+    }
+    let left = SqliteDb.open(path) catch { assert_msg(false, "left"); return }
+    defer { left.close() catch {} }
+    let right = SqliteDb.open(path) catch { assert_msg(false, "right"); return }
+    defer { right.close() catch {} }
+    let holder = SqliteMigrateBackend.create(left)
+    let contender = SqliteMigrateBackend.create(right)
+    holder.acquire_lock("first", 0) catch { assert_msg(false, "lock"); return }
+    assert(contender.acquire_lock("second", 5) == Err(MigrateErr.LockTimeout))
+    holder.release_lock("first") catch { assert_msg(false, "unlock"); return }
+    let failing = contender.migrator(move catalog("CREATE TABLE partial(id INTEGER); INSERT INTO absent VALUES(1)"),
+        MigrateConfig { lock_timeout_ms: 0 })
+    match move failing.up() {
+        Err(MigrateErr.DriverError(_)) => {},
+        _ => assert_msg(false, "expected SQL error"),
+    }
+    let _created = holder.exec_sql("CREATE TABLE partial(id INTEGER)") catch { assert_msg(false, "rollback"); return }
+    holder.acquire_lock("again", 0) catch { assert_msg(false, "lock leaked"); return }
+    holder.release_lock("again") catch { assert_msg(false, "unlock"); return }
+}
+
+fn populate_ephemeral(temp: EphemeralMigrationDb) -> Result[void, MigrateErr] {
+    let backend = SqliteMigrateBackend.create(temp.db)
+    let engine = backend.migrator(move catalog("INSERT INTO t VALUES(1)"), MigrateConfig {})
+    let before = engine.status()?
+    assert(before.current_version == 0)
+    let report = engine.up()?
+    assert(report.applied.len() == 2)
+    return Ok(void)
+}
+
+@test
+fn isolated_sqlite_lifetime() -> void {
+    let saved = UnsafeCell[Option[SqliteDb]].create(None)
+    for i in 0..2 {
+        with_ephemeral_sqlite_db(|temp: EphemeralMigrationDb| {
+            saved.set(Some(temp.db))
+            return populate_ephemeral(temp)
+        }) catch { assert_msg(false, "fresh DB") }
+        let handle = saved.get() ?? { assert_msg(false, "missing handle"); return }
+        assert(!handle.is_open())
+        saved.set(None)
+    }
+    let result = with_ephemeral_sqlite_db(|temp: EphemeralMigrationDb| {
+        saved.set(Some(temp.db))
+        return Err(MigrateErr.DriverError("injected"))
+    })
+    assert(result == Err(MigrateErr.DriverError("injected")))
+    let closed = saved.get() ?? { assert_msg(false, "missing handle"); return }
+    assert(!closed.is_open())
+}
+
+@test
+fn pg_schema_identifiers() -> void {
+    let prefix = "a'; DROP SCHEMA public CASCADE; --longer than the prefix limit"
+    let name = pg_ephemeral_schema_name(prefix, 1)
+    assert(name == pg_ephemeral_schema_name(prefix, 1))
+    assert(name != pg_ephemeral_schema_name(prefix, 2))
+    assert(name != pg_ephemeral_schema_name(prefix + "!", 1))
+    let quoted = MigrateDialect.Postgres.quote_table(name) catch { assert_msg(false, "invalid identifier"); return }
+    assert(quoted == "\"" + name + "\"")
+}
+
+@test
+fn dialect_quoting_boundaries() -> void {
+    assert(!analyze_ddl_safety("SELECT E'it\\'s'; DROP TABLE t").safe)
+    assert(!analyze_ddl_safety("SELECT foo$$ FROM t; TRUNCATE t").safe)
+    assert(!analyze_ddl_safety("ALTER TABLE t ALTER n TYPE text").safe)
+    let db = SqliteDb.open(":memory:") catch { assert_msg(false, "open"); return }
+    defer { db.close() catch {} }
+    let backend = SqliteMigrateBackend.create(db)
+    let engine = backend.migrator(move catalog("/* /* */ DROP TABLE t; -- */"), MigrateConfig {})
+    assert(engine.validate() == Err(MigrateErr.DestructiveDdlBlocked(2, "DROP TABLE")))
+}
