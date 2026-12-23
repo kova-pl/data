@@ -1,3 +1,7 @@
+import std.task.{TaskMgr, TaskScope}
+import std.time.{Deadline, Duration}
+import std.sync.{Completion}
+import x.sql.{RowCursor, sql_canceled}
 import x.sqlite.{SqliteDb, SqliteError}
 import x.pg.{PgPool}
 import x.sql.{CursorConfig, RetryPolicy, wait_reconnect}
@@ -46,4 +50,63 @@ fn sqlite_lru() -> Result[void, SqliteError] {
     cache.close()?
     assert_eq(third.parameter_count() catch { -1 }, -1)
     return Ok(void)
+}
+
+@test
+fn sqlite_pull() -> Result[void, SqliteError] {
+    let db = SqliteDb.open_memory()?
+    defer { db.close() catch {} }
+    let stmt = db.prepare("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100000000) SELECT i FROM n")?
+    let mut cursor = stmt.cursor(CursorConfig { batch_size: 8, max_buffered_rows: 1, fetch_timeout_ms: 1000 })?
+    defer { cursor.close() catch {} }
+    for i in 1..101 {
+        let row = cursor.next()? ?? { assert_msg(false, "early EOF") return Ok(void) }
+        assert_eq(row.row_count(), 1)
+        assert_eq(row.get_i64(0, 0) ?? 0, i)
+        row.destroy()
+    }
+    return Ok(void)
+}
+
+@test
+fn sqlite_step_timeout() -> Result[void, SqliteError] {
+    let db = SqliteDb.open_memory()?
+    defer { db.close() catch {} }
+    let stmt = db.prepare("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000000) SELECT sum(i) FROM n")?
+    let mut cursor = stmt.cursor(CursorConfig { batch_size: 1, max_buffered_rows: 1, fetch_timeout_ms: 1 })?
+    defer { cursor.close() catch {} }
+    let _ = cursor.next() catch error {
+        assert_msg(error.code == 9, "sqlite3_interrupt")
+        return db.health_check()
+    }
+    assert_msg(false, "fetch should time out during step")
+    return Ok(void)
+}
+
+@test
+fn scope_cancel() -> void {
+    let mgr = TaskMgr.new(1)
+    defer mgr.destroy()
+    let scope = TaskScope.new(mgr, Deadline.none())
+    defer scope.destroy()
+    let started = Completion.new()
+    defer started.destroy()
+    let observed = Completion.new()
+    defer observed.destroy()
+    scope.spawn(|| {
+        let db = SqliteDb.open_memory() catch { return }
+        defer { db.close() catch {} }
+        let stmt = db.prepare("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000000) SELECT sum(i) FROM n") catch { return }
+        let mut cursor = stmt.cursor(CursorConfig { batch_size: 1, max_buffered_rows: 1, fetch_timeout_ms: 0 }) catch { return }
+        defer { cursor.close() catch {} }
+        started.complete()
+        let _ = cursor.next() catch error {
+            if sql_canceled() && error.code == 9 { observed.complete() }
+            return
+        }
+    }) catch { assert_msg(false, "spawn") }
+    started.wait_until(Deadline.after(Duration.from_secs(5))) catch { assert_msg(false, "start") }
+    scope.cancel()
+    scope.join() catch {}
+    observed.wait_until(Deadline.after(Duration.from_secs(1))) catch { assert_msg(false, "scope cancellation visible") }
 }

@@ -1,0 +1,54 @@
+//! Pull exactly one owned row per request, with no prefetch.
+package x.sqlite
+
+import x.sql.{CursorConfig, RowCursor, sql_canceled}
+import std.task.{monotonic_now_ns}
+
+pub struct SqliteCursor {
+    statement: SqliteStmt,
+    timeout_ms: i64,
+    done: bool,
+}
+
+impl SqliteStmt {
+    // Give the cursor exclusive use of this statement until close.
+    @io
+    pub fn cursor(self, config: CursorConfig) -> Result[SqliteCursor, SqliteError] {
+        if config.fetch_limit() == 0 {
+            return Err(sqlite_error(SqliteErrorKind.Misuse, 21, "invalid cursor limits"))
+        }
+        let _ = self.require_open()?
+        return Ok(SqliteCursor { statement: self, timeout_ms: config.fetch_timeout_ms, done: false })
+    }
+}
+
+impl RowCursor for SqliteCursor {
+    type Row = SqliteRows
+    type Error = SqliteError
+
+    // Destroy each snapshot after use. EOF and errors are terminal.
+    @io
+    pub fn next(mut self) -> Result[Option[SqliteRows], SqliteError] {
+        if self.done { return Ok(None) }
+        self.done = true
+        let stmt = self.statement
+        if sql_canceled() {
+            stmt.db.interrupt()?
+            stmt.reset() catch {}
+            return Err(sqlite_error(SqliteErrorKind.Interrupted, 9, "SQLite cursor canceled"))
+        }
+        let limit = if self.timeout_ms == 0 { 0 } else {
+            monotonic_now_ns().saturating_add(self.timeout_ms.saturating_mul(1000000))
+        }
+        if !stmt.step_until(limit)? { return Ok(None) }
+        let row = stmt.row()?
+        self.done = false
+        return Ok(Some(row))
+    }
+
+    @io
+    pub fn close(mut self) -> Result[void, SqliteError] {
+        self.done = true
+        return self.statement.close()
+    }
+}

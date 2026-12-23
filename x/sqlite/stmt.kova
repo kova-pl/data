@@ -53,7 +53,7 @@ impl SqliteStmt {
     @io
     pub fn bind(self, index: i64, move value: SqliteValue) -> Result[void, SqliteError] {
         let stmt = self.require_open()?
-        return SqliteCursor { db: self.db, stmt: stmt }.bind(index, move value)
+        return SqliteExecution { db: self.db, stmt: stmt }.bind(index, move value)
     }
 
     // Highest one-based parameter index used by the prepared statement.
@@ -69,7 +69,7 @@ impl SqliteStmt {
     @io
     pub fn collect(self, query: bool) -> Result[SqliteRows, SqliteError] {
         let stmt = self.require_open()?
-        return SqliteCursor { db: self.db, stmt: stmt }.run(query)
+        return SqliteExecution { db: self.db, stmt: stmt }.run(query)
     }
 
     // Names include the SQLite prefix (:name, @name or $name).
@@ -112,7 +112,7 @@ impl SqliteStmt {
         let index = unsafe { keel_sqlite_bind_parameter_index(self.handle, name) }
         if index == -2 { return Err(sqlite_closed()) }
         if index == 0 { return Err(sqlite_error(SqliteErrorKind.Misuse, 25, "unknown SQLite parameter name")) }
-        return SqliteCursor { db: self.db, stmt: self.handle }.bind(builtin.to[i64](index), move value)
+        return SqliteExecution { db: self.db, stmt: self.handle }.bind(builtin.to[i64](index), move value)
     }
 
     // True means a row is available. False means execution finished.
@@ -121,19 +121,24 @@ impl SqliteStmt {
     // Call reset before executing the statement again.
     @io
     pub fn step(self) -> Result[bool, SqliteError] {
+        return self.step_until(-1)
+    }
+
+    fn step_until(self, limit: i64) -> Result[bool, SqliteError] {
         if let Some(observer) = self.db.observer {
             let sql = unsafe { keel_sqlite_statement_sql(self.handle) }
             let count = unsafe { keel_sqlite_bind_parameter_count(self.handle) } as i64
             let start = observer.start("sqlite", "step", sql, if count < 0 { 0 } else { count }, self.db.observed_wait_ns)
-            return sql_finish_exec[bool, SqliteError](observer, start, self.step_raw(), |_| None, sqlite_hook_error)
+            return sql_finish_exec[bool, SqliteError](observer, start, self.step_raw(limit), |_| None, sqlite_hook_error)
         }
-        return self.step_raw()
+        return self.step_raw(limit)
     }
 
-    fn step_raw(self) -> Result[bool, SqliteError] {
+    fn step_raw(self, limit: i64) -> Result[bool, SqliteError] {
         let stmt = self.require_open()?
-        let cursor = SqliteCursor { db: self.db, stmt: stmt }
-        let status = unsafe { keel_sqlite_step_rows(stmt) }
+        let cursor = SqliteExecution { db: self.db, stmt: stmt }
+        let status = if limit < 0 { unsafe { keel_sqlite_step_rows(stmt) } }
+            else { unsafe { keel_sqlite_step_until(stmt, limit) } }
         let has_row = cursor.step_result(status) catch error {
             cursor.abort_rows()
             return Err(error)
@@ -157,14 +162,14 @@ impl SqliteStmt {
 
     @io
     pub fn close(self) -> Result[void, SqliteError] {
-        return SqliteCursor { db: self.db, stmt: self.handle }.close()
+        return SqliteExecution { db: self.db, stmt: self.handle }.close()
     }
 
     // Snapshot the current row after a successful step. Destroy it after use.
     @io
     pub fn row(self) -> Result[SqliteRows, SqliteError] {
         let stmt = self.require_open()?
-        let cursor = SqliteCursor { db: self.db, stmt: stmt }
+        let cursor = SqliteExecution { db: self.db, stmt: stmt }
         let rows = cursor.row() catch error {
             cursor.abort_rows()
             return Err(error)
@@ -211,7 +216,7 @@ impl SqliteStmt {
     // Use column_is_null before reading nullable text.
     @io
     pub fn column_str_into(self, col: i64, mut buf: Bytes) -> Result[String, SqliteError] {
-        let cursor = SqliteCursor { db: self.db, stmt: self.handle }
+        let cursor = SqliteExecution { db: self.db, stmt: self.handle }
         cursor.copy_bytes(col, SqliteColumnCopy.Text, mut buf) catch error {
             cursor.abort_rows()
             return Err(error)
@@ -230,7 +235,7 @@ impl SqliteStmt {
         if kind == -2 { return Err(sqlite_closed()) }
         if kind == 0 {
             let error = self.db.failure()
-            SqliteCursor { db: self.db, stmt: self.handle }.abort_rows()
+            SqliteExecution { db: self.db, stmt: self.handle }.abort_rows()
             return Err(error)
         }
         return Ok(kind)
@@ -238,7 +243,7 @@ impl SqliteStmt {
 
     fn column_bytes(self, col: i64, content: SqliteColumnCopy) -> Result[Bytes, SqliteError] {
         let stmt = self.require_open()?
-        let cursor = SqliteCursor { db: self.db, stmt: stmt }
+        let cursor = SqliteExecution { db: self.db, stmt: stmt }
         let bytes = cursor.read_bytes(col, content) catch error {
             cursor.abort_rows()
             return Err(error)
@@ -250,12 +255,12 @@ impl SqliteStmt {
 enum SqliteColumnCopy { Name, Text, Blob }
 
 // A short-lived cursor for internal exchanges. Its owner always finalizes it.
-struct SqliteCursor {
+struct SqliteExecution {
     db: SqliteDb,
     stmt: i64,
 }
 
-impl SqliteCursor {
+impl SqliteExecution {
     fn close(self) -> Result[void, SqliteError] {
         return self.db.check(unsafe { keel_sqlite_finalize(self.stmt) })
     }

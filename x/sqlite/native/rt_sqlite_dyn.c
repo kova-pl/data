@@ -73,6 +73,7 @@ STUB1(int32_t, begin_rows, stmt, KEEL_SQLITE_UNAVAILABLE)
 STUB1(int32_t, finish_rows, stmt, KEEL_SQLITE_UNAVAILABLE)
 STUB1(int32_t, abort_rows, stmt, KEEL_SQLITE_UNAVAILABLE)
 STUB1(int32_t, step, stmt, KEEL_SQLITE_UNAVAILABLE)
+STUB2(int32_t, step_until, stmt, deadline, KEEL_SQLITE_UNAVAILABLE)
 STUB1(int32_t, step_rows, stmt, KEEL_SQLITE_UNAVAILABLE)
 STUB1(int32_t, reset, stmt, KEEL_SQLITE_UNAVAILABLE)
 STUB1(int32_t, clear_bindings, stmt, KEEL_SQLITE_UNAVAILABLE)
@@ -236,6 +237,7 @@ typedef void (*sqlite_destructor_t)(void*);
     X(sqlite3_int64, sqlite3_last_insert_rowid, (sqlite3*)) \
     X(int, sqlite3_errcode, (sqlite3*)) \
     X(int, sqlite3_extended_errcode, (sqlite3*)) \
+    X(void, sqlite3_progress_handler, (sqlite3*, int, int (*)(void*), void*)) \
     X(void, sqlite3_interrupt, (sqlite3*)) \
     X(const char*, sqlite3_errmsg, (sqlite3*)) \
     X(const char*, sqlite3_errstr, (int)) \
@@ -376,6 +378,7 @@ static void mutex_unlock(sqlite_mutex_t* mutex) { pthread_mutex_unlock(mutex); }
 
 typedef struct {
     sqlite3* native;
+    int64_t handle;
     sqlite_statement_t* first;
     sqlite_blob_t* first_blob;
     sqlite_mutex_t mutex;
@@ -625,6 +628,7 @@ int64_t keel_sqlite_open(const char* path, int32_t flags) {
     }
     if (open_status == KEEL_SQLITE_OK) {
         int64_t handle = add_slot(db, DB_SLOT, NULL);
+        db->handle = handle;
         if (handle) return handle;
         open_status = KEEL_SQLITE_NOMEM;
     } else if (db->native) {
@@ -1472,6 +1476,36 @@ DB_CALL(int64_t, prepare_cached, (int64_t handle, const char* sql, int64_t capac
         prepare_cached(db, sql, capacity))
 DB_CALL(int32_t, clear_cache, (int64_t handle), KEEL_SQLITE_CLOSED, trim_cache(db, 0))
 
+extern bool keel_task_is_cancelled(void);
+extern int64_t keel_monotonic_now_ns(void);
+extern int64_t keel_task_deadline_ns(void);
+
+typedef struct {
+    int64_t db;
+    int64_t deadline;
+} cursor_limit_t;
+
+/* sqlite3_step can run for an arbitrarily long time before the first row.
+ * This callback runs on the stepping task, while the connection is pinned. */
+static int cursor_progress(void* context) {
+    cursor_limit_t* limit = context;
+    if (!keel_task_is_cancelled() &&
+        (!limit->deadline || keel_monotonic_now_ns() < limit->deadline)) return 0;
+    keel_sqlite_interrupt(limit->db);
+    return 1;
+}
+
+static int step_until(sqlite_statement_t* stmt, int64_t deadline) {
+    int64_t scope = keel_task_deadline_ns();
+    if (scope > 0 && (!deadline || scope < deadline)) deadline = scope;
+    cursor_limit_t limit = {stmt->db->handle, deadline};
+    sqlite.sqlite3_progress_handler(stmt->db->native, 512, cursor_progress, &limit);
+    int status = step_rows(stmt);
+    sqlite.sqlite3_progress_handler(stmt->db->native, 0, NULL, NULL);
+    return status;
+}
+
+STMT_CALL(int32_t, step_until, (int64_t handle, int64_t deadline), KEEL_SQLITE_CLOSED, step_until(stmt, deadline))
 STMT_CALL(int32_t, step, (int64_t handle), KEEL_SQLITE_CLOSED, step(stmt))
 STMT_CALL(int32_t, step_rows, (int64_t handle), KEEL_SQLITE_CLOSED, step_rows(stmt))
 STMT_CALL(int32_t, reset, (int64_t handle), KEEL_SQLITE_CLOSED, reset(stmt))

@@ -114,6 +114,7 @@ int32_t keel_sqlite_abort_rows(int64_t stmt);
 int32_t keel_sqlite_step(int64_t stmt);
 /* For incremental row consumers. Starts protection on the first step and
  * finishes it on DONE. Capture diagnostics and abort on a step or row error. */
+int32_t keel_sqlite_step_until(int64_t stmt, int64_t deadline_ns);
 int32_t keel_sqlite_step_rows(int64_t stmt);
 int32_t keel_sqlite_reset(int64_t stmt);
 int32_t keel_sqlite_clear_bindings(int64_t stmt);
