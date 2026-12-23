@@ -127,22 +127,22 @@ pub struct SqlConnPool[C, E] {
 
 // The public constructor checks the trait bound. These callbacks type-check
 // the associated connection and error types after the manager is specialized.
-fn manager_connect[C, E, M](address: i64) -> Result[C, E] {
+fn manager_connect[C, E, M: ConnManager](address: i64) -> Result[C, E] {
     let manager = unsafe { *ptr.from_addr[*mut M](builtin.lossy_to[usize](address)) }
     return manager.connect()
 }
 
-fn manager_broken[C, M](address: i64, conn: C) -> bool {
+fn manager_broken[C, M: ConnManager](address: i64, conn: C) -> bool {
     let manager = unsafe { *ptr.from_addr[*mut M](builtin.lossy_to[usize](address)) }
     return manager.is_broken(conn)
 }
 
-fn manager_recycle[C, M](address: i64, conn: C) -> RecycleAction {
+fn manager_recycle[C, M: ConnManager](address: i64, conn: C) -> RecycleAction {
     let manager = unsafe { *ptr.from_addr[*mut M](builtin.lossy_to[usize](address)) }
     return manager.recycle(conn)
 }
 
-fn manager_close[C, M](address: i64, conn: C) -> void {
+fn manager_close[C, M: ConnManager](address: i64, conn: C) -> void {
     let manager = unsafe { *ptr.from_addr[*mut M](builtin.lossy_to[usize](address)) }
     manager.close(conn)
 }
@@ -154,14 +154,14 @@ pub fn sql_pool_open[C, E, M: ConnManager](manager: M, config: PoolConfig) -> Re
     return open_sql_pool[C, E, M](manager, config)
 }
 
-fn open_sql_pool[C, E, M](manager: M, config: PoolConfig) -> Result[SqlConnPool[C, E], SqlPoolErr[E]] {
-    if !config.valid() { return Err(SqlPoolErr[E].InvalidConfig) }
-    if !unsafe { keel_rt_audit_allow_alloc() } { return Err(SqlPoolErr[E].OutOfMemory) }
-    let budget = builtin.size_of[M]().checked_add(4096) ?? { return Err(SqlPoolErr[E].OutOfMemory) }
-    let arena = ArenaMgr.try_create(ByteSize.b(builtin.bitcast[u64](budget))) ?? { return Err(SqlPoolErr[E].OutOfMemory) }
+fn open_sql_pool[C, E, M: ConnManager](manager: M, config: PoolConfig) -> Result[SqlConnPool[C, E], SqlPoolErr[E]] {
+    if !config.valid() { return Err(SqlPoolErr.InvalidConfig) }
+    if !unsafe { keel_rt_audit_allow_alloc() } { return Err(SqlPoolErr.OutOfMemory) }
+    let budget = builtin.size_of[M]().checked_add(4096) ?? { return Err(SqlPoolErr.OutOfMemory) }
+    let arena = ArenaMgr.try_create(ByteSize.b(builtin.bitcast[u64](budget))) ?? { return Err(SqlPoolErr.OutOfMemory) }
     let stored = ArenaRef[M].try_alloc(arena) ?? {
         arena.destroy()
-        return Err(SqlPoolErr[E].OutOfMemory)
+        return Err(SqlPoolErr.OutOfMemory)
     }
     let address = builtin.lossy_to[i64](stored.address())
     let mgr_ptr = unsafe { ptr.from_addr[*mut M](stored.address()) }
@@ -186,39 +186,39 @@ impl[C, E] SqlConnPool[C, E] {
     fn open_owned(arena: ArenaMgr, ops: ManagerOps[C, E], config: PoolConfig) -> Result[SqlConnPool[C, E], SqlPoolErr[E]] {
         let identity = ArenaRef[i64].try_alloc(arena) ?? {
             arena.destroy()
-            return Err(SqlPoolErr[E].OutOfMemory)
+            return Err(SqlPoolErr.OutOfMemory)
         }
         let counters = ArenaRef[PoolCounters].try_alloc(arena) ?? {
             arena.destroy()
-            return Err(SqlPoolErr[E].OutOfMemory)
+            return Err(SqlPoolErr.OutOfMemory)
         }
         let reference = ArenaRef[SqlPoolState[C, E]].try_alloc(arena) ?? {
             arena.destroy()
-            return Err(SqlPoolErr[E].OutOfMemory)
+            return Err(SqlPoolErr.OutOfMemory)
         }
         let slots_ref = ArenaRef[Vec[PoolSlot[C]]].try_alloc(arena) ?? {
             arena.destroy()
-            return Err(SqlPoolErr[E].OutOfMemory)
+            return Err(SqlPoolErr.OutOfMemory)
         }
         let waiters_ref = ArenaRef[Vec[PoolWaiter]].try_alloc(arena) ?? {
             arena.destroy()
-            return Err(SqlPoolErr[E].OutOfMemory)
+            return Err(SqlPoolErr.OutOfMemory)
         }
         if !unsafe { keel_rt_audit_allow_alloc() } {
             arena.destroy()
-            return Err(SqlPoolErr[E].OutOfMemory)
+            return Err(SqlPoolErr.OutOfMemory)
         }
         let mut slots = Vec[PoolSlot[C]].try_with_capacity(config.max_size) catch {
             arena.destroy()
-            return Err(SqlPoolErr[E].OutOfMemory)
+            return Err(SqlPoolErr.OutOfMemory)
         }
         if !unsafe { keel_rt_audit_allow_alloc() } {
             arena.destroy()
-            return Err(SqlPoolErr[E].OutOfMemory)
+            return Err(SqlPoolErr.OutOfMemory)
         }
         let waiters = Vec[PoolWaiter].try_with_capacity(0) catch {
             arena.destroy()
-            return Err(SqlPoolErr[E].OutOfMemory)
+            return Err(SqlPoolErr.OutOfMemory)
         }
         let gate = Semaphore.new(1)
         for i in 0..config.max_size {
@@ -264,8 +264,8 @@ impl[C, E] SqlConnPool[C, E] {
     fn enter(self) -> Result[SqlPoolState[C, E], SqlPoolErr[E]] {
         let id = pool_id_unpack(self.identity)
         if !id.try_borrow_read() {
-            if id.is_valid() { return Err(SqlPoolErr[E].Busy) }
-            return Err(SqlPoolErr[E].Closed)
+            if id.is_valid() { return Err(SqlPoolErr.Busy) }
+            return Err(SqlPoolErr.Closed)
         }
         defer id.end_borrow_read()
         let _ = unsafe { keel_atomic_i64_fetch_add(id.address(), 1, POOL_ACQ_REL_ORDER) }
@@ -398,12 +398,12 @@ impl[C, E] SqlConnPool[C, E] {
         self.close()?
         let id = pool_id_unpack(self.identity)
         if !id.try_borrow_write() {
-            if id.is_valid() { return Err(SqlPoolErr[E].Busy) }
+            if id.is_valid() { return Err(SqlPoolErr.Busy) }
             return Ok(void)
         }
         defer id.end_borrow_write()
         if unsafe { keel_atomic_i64_load(id.address(), POOL_ACQUIRE_ORDER) } != 0 {
-            return Err(SqlPoolErr[E].Busy)
+            return Err(SqlPoolErr.Busy)
         }
         let state_ptr = unsafe { ptr.from_addr[*mut SqlPoolState[C, E]](builtin.lossy_to[usize](self.state)) }
         let state = unsafe { *state_ptr }
