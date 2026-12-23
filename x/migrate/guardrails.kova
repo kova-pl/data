@@ -102,6 +102,18 @@ pub fn analyze_ddl_safety(sql: String) -> DdlSafetyReport {
     return analyze_ddl_for(sql, MigrateDialect.Postgres)
 }
 
+// Skip [IF EXISTS] [ONLY] qualified_name [*] before interpreting ALTER
+// as a subcommand. A component of the relation name can itself be ALTER.
+fn first_alter_action(tokens: Vec[String], start: i64) -> i64 {
+    let mut i = start
+    if i + 1 < tokens.len() && tokens.index_get(i) == "IF" && tokens.index_get(i + 1) == "EXISTS" { i += 2 }
+    if i < tokens.len() && tokens.index_get(i) == "ONLY" { i += 1 }
+    i += 1
+    while i < tokens.len() && tokens.index_get(i) == "." { i += 2 }
+    if i < tokens.len() && tokens.index_get(i) == "*" { i += 1 }
+    return i
+}
+
 fn analyze_ddl_for(sql: String, dialect: MigrateDialect) -> DdlSafetyReport {
     let mut tokens = Vec[String].new()
     if ddl_tokens(sql, dialect, mut tokens) {
@@ -112,6 +124,7 @@ fn analyze_ddl_for(sql: String, dialect: MigrateDialect) -> DdlSafetyReport {
     let mut adding = false
     let mut required = false
     let mut has_default = false
+    let mut action = 0
     let mut changing = false
     let mut depth = 0
     let mut prev = ""
@@ -124,23 +137,27 @@ fn analyze_ddl_for(sql: String, dialect: MigrateDialect) -> DdlSafetyReport {
             if adding && required && !has_default { return ddl_block("ADD COLUMN NOT NULL without DEFAULT") }
             if word == ";" { altering = false; depth = 0 }
             adding = false
+            action = i + 1
             changing = false
             required = false
             has_default = false
         } else if depth == 0 {
             if prev == "DROP" && word == "TABLE" { return ddl_block("DROP TABLE") }
             if word == "TRUNCATE" && (i == 0 || prev == ";") { return ddl_block("TRUNCATE") }
-            if prev == "ALTER" && word == "TABLE" { altering = true }
+            if prev == "ALTER" && word == "TABLE" {
+                altering = true
+                action = first_alter_action(tokens, i + 1)
+            }
             if altering {
                 // COLUMN is optional, including before IF EXISTS. An ALTER
                 // COLUMN subcommand can also DROP DEFAULT or DROP NOT NULL.
-                if prev == "DROP" && !changing && word != "CONSTRAINT" {
+                if prev == "DROP" && (word == "COLUMN" || (!changing && word != "CONSTRAINT")) {
                     return ddl_block("DROP COLUMN")
                 }
                 if word == "ADD" { adding = true }
                 if prev == "NOT" && word == "NULL" { required = true }
                 if word == "DEFAULT" { has_default = true }
-                if prev == "ALTER" && word != "TABLE" { changing = true }
+                if i == action && word == "ALTER" { changing = true }
                 if changing && word == "TYPE" && prev != "COLUMN" && prev != "ALTER" { return ddl_block("ALTER COLUMN TYPE") }
             }
         }
