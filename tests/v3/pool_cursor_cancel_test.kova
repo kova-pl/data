@@ -1,11 +1,11 @@
 import std.fmt.{fmt_i64}
 import std.process.{env_get}
 import std.sync.{Completion}
-import std.task.{TaskMgr, TaskScope}
+import std.task.{TaskMgr, TaskScope, cancel_current}
 import std.text.{parse_i64}
 import std.time.{Deadline, Duration}
 import x.pg.{PgBackendKey, PgCacheLru, PgClient, PgConfig, PgError, PgPool, PG_CACHE_CAPACITY, cancel_request_packet}
-import x.sql.{CursorConfig, PoolConfig, PoolErr, RetryPolicy, RowCursor, sql_canceled, wait_reconnect}
+import x.sql.{DbDriver, DbErr, DbPool, SqlQuery, CursorConfig, PoolConfig, PoolErr, RetryPolicy, RowCursor, sql_canceled, wait_reconnect}
 import x.sqlite.{SqliteConfig, SqliteDb, SqliteError, SqlitePool}
 
 @test
@@ -279,4 +279,43 @@ fn pg_check_probe(client: PgClient) -> i64 {
 fn sqlite_prepare_probe(db: SqliteDb) -> bool {
     let _ = db.prepare_cached("SELECT 1") catch { return false }
     return true
+}
+
+struct ProbeDriver {}
+
+impl DbDriver for ProbeDriver {
+    fn connect(self) -> Result[i64, DbErr] { return Ok(1) }
+    fn disconnect(self, connection: i64) -> void {}
+    fn begin(self, connection: i64) -> Result[void, DbErr] { return Ok(void) }
+    fn exec(self, connection: i64, query: SqlQuery) -> Result[i64, DbErr] {
+        assert_msg(query.sql == "SELECT 1", "canceled SQL reached driver")
+        return Ok(1)
+    }
+    fn commit(self, connection: i64) -> Result[void, DbErr] { return Ok(void) }
+    fn rollback(self, connection: i64) -> Result[void, DbErr] { return Ok(void) }
+}
+
+@test
+fn db_scope_guard() -> void {
+    let mgr = TaskMgr.new(1)
+    defer mgr.destroy()
+    let scope = TaskScope.new(mgr, Deadline.none())
+    defer scope.destroy()
+    let observed = Completion.new()
+    defer observed.destroy()
+    scope.spawn(|| {
+        let driver: dyn DbDriver = ProbeDriver {}
+        let pool = DbPool.open(driver, PoolConfig.create(1)) catch { return }
+        defer { pool.destroy() catch {} }
+        let lease = pool.acquire() catch { return }
+        defer { pool.discard(lease) catch {} }
+        pool.health_check(lease) catch { return }
+        cancel_current()
+        let _ = pool.exec_with_cancel(lease, SqlQuery.raw("DELETE FROM items")) catch error {
+            if error == DbErr.Canceled { observed.complete() }
+            return
+        }
+    }) catch { assert_msg(false, "spawn") }
+    scope.join() catch {}
+    observed.wait_until(Deadline.after(Duration.from_secs(1))) catch { assert_msg(false, "cancellation guard") }
 }
