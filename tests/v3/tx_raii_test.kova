@@ -1,0 +1,92 @@
+import std.sync.{Mutex}
+import x.sql.{DbDriver, DbErr, DbPool, SqlQuery, Tx, db_pool_open}
+
+// Record ordered calls as digits so an extra callback fails the assertion.
+// 1 begin, 2 save, 3 rollback to, 4 release, 5 commit, 6 rollback, 7 disconnect.
+struct AuditDriver {
+    events: Mutex[i64],
+}
+
+impl AuditDriver {
+    fn record(self, digit: i64) -> void {
+        let _events = self.events.update(|events| events * 10 + digit)
+    }
+}
+
+impl DbDriver for AuditDriver {
+    @io
+    fn connect(self) -> Result[i64, DbErr] { return Ok(1) }
+    @io
+    fn disconnect(self, connection: i64) -> void { self.record(7) }
+    @io
+    fn begin(self, connection: i64) -> Result[void, DbErr] {
+        self.record(1)
+        return Ok(void)
+    }
+    @io
+    fn exec(self, connection: i64, query: SqlQuery) -> Result[i64, DbErr] {
+        if query.sql == "SAVEPOINT sp_1" { self.record(2) }
+        else if query.sql == "ROLLBACK TO SAVEPOINT sp_1" { self.record(3) }
+        else if query.sql == "RELEASE SAVEPOINT sp_1" { self.record(4) }
+        else { return Err(DbErr.DriverError) }
+        return Ok(0)
+    }
+    @io
+    fn commit(self, connection: i64) -> Result[void, DbErr] {
+        self.record(5)
+        return Ok(void)
+    }
+    @io
+    fn rollback(self, connection: i64) -> Result[void, DbErr] {
+        self.record(6)
+        return Ok(void)
+    }
+}
+
+fn fail_tx(pool: DbPool) -> Result[void, DbErr] {
+    let tx = Tx.begin(pool)?
+    let _result = tx.exec(SqlQuery.raw("SELECT 1"))?
+    return tx.commit()
+}
+
+fn fail_savepoint(tx: Tx) -> Result[void, DbErr] {
+    let sp = tx.savepoint("sp_1")?
+    let _result = tx.exec(SqlQuery.raw("SELECT 1"))?
+    return sp.release()
+}
+
+fn exercise_pool(pool: DbPool, events: Mutex[i64]) -> Result[void, DbErr] {
+    match fail_tx(pool) {
+        Err(DbErr.DriverError) => {},
+        _ => assert(false),
+    }
+    assert_eq(events.get(), 16)
+    assert_eq(pool.active(), 0)
+    let tx = Tx.begin(pool)?
+    match fail_savepoint(tx) {
+        Err(DbErr.DriverError) => {},
+        _ => assert(false),
+    }
+    assert_eq(events.get(), 161234)
+    assert_eq(pool.active(), 1)
+    let sp = tx.savepoint("sp_1")?
+    sp.release()?
+    tx.commit()?
+    assert_eq(events.get(), 161234245)
+    let explicit = Tx.begin(pool)?
+    explicit.rollback()?
+    assert_eq(events.get(), 16123424516)
+    assert_eq(pool.active(), 0)
+    assert_eq(pool.idle(), 1)
+    return Ok(void)
+}
+
+@test("Tx and Savepoint clean up exactly once on propagation and explicit finish")
+fn pooled_guards() -> void {
+    let events = Mutex[i64].create(0)
+    defer events.destroy()
+    let pool = db_pool_open(AuditDriver { events: events }, 1) catch { assert(false); return }
+    exercise_pool(pool, events) catch { assert(false) }
+    pool.destroy() catch { assert(false) }
+    assert_eq(events.get(), 161234245167)
+}
