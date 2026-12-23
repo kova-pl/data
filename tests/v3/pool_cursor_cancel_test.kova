@@ -2,9 +2,10 @@ import std.fmt.{fmt_i64}
 import std.process.{env_get}
 import std.sync.{Completion}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns, cancel_current}
-import std.text.{parse_i64}
+import std.text.{parse_i64, repeat}
+import std.net.{NetErr}
 import std.time.{Deadline, Duration}
-import x.pg.{PgTx, PgTxStatus, PgBackendKey, PgCacheLru, PgClient, PgConfig, PgError, PgPool, PG_CACHE_CAPACITY, cancel_request_packet}
+import x.pg.{PgTx, PgTxStatus, PgBackendKey, PgCacheLru, PgClient, PgConfig, PgError, PgErrorKind, PgPool, PG_CACHE_CAPACITY, cancel_request_packet}
 import x.sql.{DbDriver, DbErr, DbPool, SqlQuery, CursorConfig, PoolConfig, PoolErr, RetryPolicy, RowCursor, sql_canceled, wait_reconnect}
 import x.sqlite.{SqliteConfig, SqliteDb, SqliteError, SqlitePool}
 
@@ -376,5 +377,23 @@ fn sqlite_busy_deadline() -> Result[void, SqliteError] {
     let rows = db.query("PRAGMA busy_timeout")?
     defer rows.destroy()
     assert_eq(rows.get_i64(0, 0) ?? -1, 3000)
+    return Ok(void)
+}
+
+@test
+fn pg_stalled_write() -> Result[void, PgError] {
+    let port = parse_i64(env_get("KOVA_STALLED_PG_PORT") ?? "") ?? { return Ok(void) }
+    let client = PgClient.connect("127.0.0.1", port, PgConfig.create("test", "test", ""))?
+    defer { client.close() catch {} }
+    let statement = repeat("0123456789abcdef", 786432)
+    let start = monotonic_now_ns()
+    let config = CursorConfig { batch_size: 1, max_buffered_rows: 1, fetch_timeout_ms: 250 }
+    let _ = client.cursor(statement, config) catch error {
+        assert(error.kind == PgErrorKind.Network(NetErr.Timeout))
+        assert(!client.is_open())
+        assert(monotonic_now_ns() - start < 2000000000)
+        return Ok(void)
+    }
+    assert_msg(false, "stalled peer accepted cursor")
     return Ok(void)
 }

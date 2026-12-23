@@ -10,7 +10,7 @@ import std.encoding.{ByteString}
 import std.mem.{ArenaMgr, ArenaRef, UnsafeCell}
 import std.net.{TcpStream, NetErr}
 import std.tls.{TlsErr, TlsStream}
-import std.task.{monotonic_now_ns}
+import std.task.{monotonic_now_ns, is_canceled}
 import std.time.{Deadline}
 
 fn max_frame() -> i64 { return 16777216 }
@@ -126,6 +126,34 @@ extern "C" fn keel_reactor_wait_fd(reactor: usize, fd: i64, events: u32, cancel:
 extern "C" fn keel_tls_recv_buffer(handle: i64, data: i64, deadline_ns: u64) -> i64
 extern "C" fn keel_tls_send_buffer(handle: i64, data: i64, deadline_ns: u64) -> i64
 
+// The runtime's vectored socket primitive issues one nonblocking send.
+// Unlike send_bytes it leaves the reactor wait (and deadline) to the caller.
+extern "C" fn kova_pal_http_sendv(fd: i64, head: usize, head_len: i32, body: usize, body_len: i32) -> i64
+
+fn pg_tcp_write_until(tcp: TcpStream, mut bytes: Bytes, deadline: i64) -> Result[void, PgError] {
+    let fd = tcp.__borrow_fd()
+    let mut written = 0
+    while written < bytes.len() {
+        if monotonic_now_ns() >= deadline { return Err(pg_error(PgErrorKind.Network(NetErr.Timeout), "TCP write timed out")) }
+        if is_canceled() { return Err(pg_error(PgErrorKind.Network(NetErr.Canceled), "TCP write canceled")) }
+        let remaining = bytes.len() - written
+        let size = if remaining > 2147483647 { 2147483647 } else { remaining }
+        let count = unsafe {
+            kova_pal_http_sendv(fd, builtin.addr(bytes.as_slice().as_ptr()) + builtin.lossy_to[usize](written),
+                builtin.truncate[i32](size), 0, 0)
+        }
+        if count > 0 && count <= size { written += count; continue }
+        if count == -3 { continue } // EINTR
+        if count != -2 { return Err(pg_error(PgErrorKind.Network(NetErr.IoFailed), "TCP write failed")) }
+        let status = unsafe { keel_reactor_wait_fd(keel_default_reactor(), fd, 2, keel_cancel_current(), builtin.bitcast[u64](deadline)) }
+        if status != 0 {
+            let reason = if status == 9 { NetErr.Timeout } else if status == 4 { NetErr.Canceled } else { NetErr.IoFailed }
+            return Err(pg_error(PgErrorKind.Network(reason), "PostgreSQL write wait failed"))
+        }
+    }
+    return Ok(void)
+}
+
 enum PgWire {
     Tcp(TcpStream),
     Tls(TlsStream),
@@ -162,6 +190,9 @@ impl PgWire {
     }
 
     fn write_until(self, mut bytes: Bytes, deadline: i64) -> Result[void, PgError] {
+        if deadline > 0 {
+            if let PgWire.Tcp(tcp) = self { return pg_tcp_write_until(tcp, mut bytes, deadline) }
+        }
         let mut written = self.send(mut bytes, deadline)?
         if written <= 0 || written > bytes.len() {
             return Err(pg_error(PgErrorKind.Network(NetErr.IoFailed), "write made no progress"))

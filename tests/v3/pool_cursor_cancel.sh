@@ -35,4 +35,4 @@ for source in x/sql/native/uuid.c x/sqlite/native/rt_sqlite_dyn.c x/pg/native/ba
     "${CC:-cc}" -std=gnu11 -O2 -c "$source" -o "$scratch/$(basename "$source").o"
 done
 "${AR:-ar}" rcs "$scratch/libdrivers.a" "$scratch"/*.o
-"${KOVA_BIN:-kova}" test tests/v3/pool_cursor_cancel_test.kova --link-lib="$scratch/libdrivers.a" "$@"
+python3 tests/v3/stalled_pg.py "${KOVA_BIN:-kova}" test tests/v3/pool_cursor_cancel_test.kova --link-lib="$scratch/libdrivers.a" "$@"
