@@ -99,6 +99,12 @@ fn pg_recv(peer: TcpStream, tag: i64) -> Bytes {
     return read_exact_bytes(peer, size - 4)
 }
 
+fn pg_expect_probe(peer: TcpStream) -> void {
+    let mut data = pg_recv(peer, 81)
+    expect_text(mut data, 0, "SELECT 1")
+    send_hex(peer, "430000000d53454c4543542031005a0000000549")
+}
+
 fn pg_expect_discard(peer: TcpStream) -> void {
     let mut data = pg_recv(peer, 81)
     expect_text(mut data, 0, "DISCARD ALL")
@@ -113,21 +119,31 @@ fn serve_pg(listener: TcpListener) -> void {
         // AuthenticationOk followed by ReadyForQuery (idle).
         send_hex(peer, "5200000008000000005a0000000549")
         if session == 0 {
-            for _ in 0..2049 { pg_expect_discard(peer) }
+            for _ in 0..2049 {
+                pg_expect_probe(peer) // return
+                pg_expect_discard(peer)
+                pg_expect_probe(peer) // next checkout
+            }
             let mut l = pg_recv(peer, 81)
             expect_text(mut l, 0, "LISTEN \"demo\"")
             // Queue one notification on the idle LISTEN session.
             send_hex(peer, "430000000b4c495354454e00410000000e0000000164656d6f00005a0000000549")
+            pg_expect_probe(peer)
             pg_expect_discard(peer)
+            pg_expect_probe(peer)
         }
         let mut b = pg_recv(peer, 81)
         expect_text(mut b, 0, "BEGIN")
         send_hex(peer, "430000000a424547494e005a0000000554")
+        let mut probe = pg_recv(peer, 81)
+        expect_text(mut probe, 0, "SELECT 1")
+        send_hex(peer, "430000000d53454c4543542031005a0000000554")
         let mut r = pg_recv(peer, 81)
         expect_text(mut r, 0, "ROLLBACK")
         if session == 0 {
             send_hex(peer, "430000000d524f4c4c4241434b005a0000000549")
             pg_expect_discard(peer)
+            pg_expect_probe(peer)
             let _ = pg_recv(peer, 88)
         }
         // The second session closes during reset, forcing discard.
