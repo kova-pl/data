@@ -2,7 +2,6 @@
 
 package x.sql
 
-import std.bytes.{Bytes}
 import std.mem.{ArenaRef}
 import std.task.{is_canceled, deadline, monotonic_now_ns}
 import std.time.{Deadline}
@@ -230,12 +229,6 @@ impl DbPool {
     fn exec_lease(self, lease: Pooled[i64, DbErr], query: SqlQuery, transaction: bool) -> Result[i64, DbErr] {
         let statement = query.sql
         let param_count = query.params.len()
-        // The caller retains its parameter storage until exec returns. Keep
-        // the descriptor local and load it only at the synchronous calls that
-        // use it, so no live query view crosses a pool or observer wait.
-        let mut pending = Bytes.try_with_capacity(builtin.size_of[SqlQuery]()) catch { return Err(DbErr.OutOfMemory) }
-        let storage = unsafe { pending.as_mut_ptr() as *mut SqlQuery }
-        unsafe { *storage = query }
         let state = self.inner.enter() catch error { return Err(db_lease_error(error, transaction)) }
         defer state.leave()
         let slot = state.checkout(lease) catch error { return Err(db_lease_error(error, transaction)) }
@@ -247,21 +240,21 @@ impl DbPool {
         }
         if slot.in_flight_wire { return Err(DbErr.ConnectionLost) }
         let observer = self.effective_observer() ?? {
-            return self.run_exec(state, lease, slot, mut pending, mut broken)
+            return self.run_exec(state, lease, slot, query, mut broken)
         }
         let event = observer.start(self.load_extra().system, "exec", statement, param_count, Some(lease.pool_wait_ns()))
         return sql_finish_exec[i64, DbErr](
-            observer, event, self.run_exec(state, lease, slot, mut pending, mut broken), |affected| Some(affected), db_hook_error)
+            observer, event, self.run_exec(state, lease, slot, query, mut broken), |affected| Some(affected), db_hook_error)
     }
 
     fn run_exec(self, state: SqlPoolState[i64, DbErr], lease: Pooled[i64, DbErr], slot: PoolSlot[i64],
-                mut pending: Bytes, mut broken: bool) -> Result[i64, DbErr] {
-        let _count = sql_validate_query(load_pending_query(mut pending))?
+                query: SqlQuery, mut broken: bool) -> Result[i64, DbErr] {
+        let _count = sql_validate_query(query)?
         if sql_canceled() { return Err(DbErr.Canceled) }
 
         state.set_wire(lease.slot_index, true)
         let driver = self.load_extra().driver
-        let affected = driver.exec(db_slot_handle(slot), load_pending_query(mut pending)) catch error {
+        let affected = driver.exec(db_slot_handle(slot), query) catch error {
             broken = error == DbErr.ConnectionLost
             if !broken && error != DbErr.Canceled && !is_canceled() { state.set_wire(lease.slot_index, false) }
             return Err(error)
@@ -307,11 +300,6 @@ impl DbPool {
 
     @io
     pub fn teardown(self) -> Result[void, DbErr] { return self.destroy() }
-}
-
-fn load_pending_query(mut pending: Bytes) -> SqlQuery {
-    let storage = unsafe { pending.as_mut_ptr() as *mut SqlQuery }
-    return unsafe { *storage }
 }
 
 fn db_lease_error(error: SqlPoolErr[DbErr], transaction: bool) -> DbErr {

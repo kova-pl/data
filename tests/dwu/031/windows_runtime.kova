@@ -2,7 +2,7 @@
 
 import std.bytes.{Bytes}
 import std.collections.{Vec}
-import std.os.{env_get}
+import std.process.{env_get}
 import std.text.scan.{byte_at, byte_len}
 import x.kafka
 import x.sqlite
@@ -18,7 +18,7 @@ fn require(label: String, condition: bool) -> void {
 }
 
 fn owned(text: String) -> Bytes {
-    return Bytes.owned_from_str(text) catch {
+    return Bytes.from_str(text) catch {
         require("allocate Kafka payload", false)
         return owned("")
     }
@@ -53,15 +53,15 @@ fn expected_code(codec: KafkaCompression) -> i64 {
 }
 
 fn lowercase(value: String) -> String {
-    let bytes = Bytes.owned_with_capacity(byte_len(value)) catch { return "" }
+    let mut bytes = Bytes.try_with_capacity(byte_len(value)) catch { return "" }
     let mut index = 0
     while index < byte_len(value) {
         let byte = byte_at(value, index)
         let folded = if byte >= 65 && byte <= 90 { byte + 32 } else { byte }
-        bytes.push_byte(folded as u8) catch { bytes.destroy(); return "" }
+        bytes.push_byte(builtin.lossy_to[u8](folded)) catch { return "" }
         index += 1
     }
-    let text = bytes.to_str() catch { bytes.destroy(); return "" }
+    let text = bytes.to_str() catch { return "" }
     return text + ""
 }
 
@@ -82,50 +82,60 @@ fn check_staged_sqlite() -> void {
 }
 
 fn check_kafka_codec(codec: KafkaCompression, runtime: String) -> void {
-    let value = owned(PAYLOAD)
-    defer value.destroy()
-    let headers = Vec[KafkaHeader].create()
-    defer headers.destroy()
-    headers.push(KafkaHeader { key: "dwu-031", value: Some(value) })
-    let records = Vec[KafkaProduceRecord].create()
-    defer records.destroy()
+    let expected = owned(PAYLOAD)
+    let mut headers = Vec[KafkaHeader].new()
+    headers.push(KafkaHeader { key: "dwu-031", value: Some(owned(PAYLOAD)) })
+    let mut records = Vec[KafkaProduceRecord].new()
     records.push(KafkaProduceRecord {
         topic: "dwu-031",
         partition: 0,
-        key: Some(value),
-        value: Some(value),
-        headers: headers,
+        key: Some(owned(PAYLOAD)),
+        value: Some(owned(PAYLOAD)),
+        headers: move headers,
     })
 
-    let batch = encode_kafka_batch(records, codec, KafkaProducerId { id: 31, epoch: 1 }, 0, 0) catch error {
+    let mut batch = encode_kafka_batch(mut records, codec, KafkaProducerId { id: 31, epoch: 1 }, 0, 0) catch error {
         require("encode " + expected_module(codec) + ": " + error.message, false)
         return
     }
-    defer batch.destroy()
     let expected_path = runtime + "\\" + expected_module(codec)
     require("loaded " + expected_module(codec) + " from the staged runtime",
         lowercase(unsafe { dwu031_last_module_path() }) == lowercase(expected_path))
     require("Kafka batch advertises " + expected_module(codec),
-        batch.at(21) == Some(0) && batch.at(22) == Some(expected_code(codec) as u8))
+        batch.at(21) == Some(0) && batch.at(22) == Some(builtin.lossy_to[u8](expected_code(codec))))
 
-    let decoded = decode_kafka_batches(batch, "dwu-031", 0, 0) catch error {
+    let mut decoded = decode_kafka_batches(mut batch, "dwu-031", 0, 0) catch error {
         require("decode " + expected_module(codec) + ": " + error.message, false)
         return
     }
-    defer destroy_kafka_records(decoded)
     require("Kafka roundtrip returned one record", decoded.len() == 1)
-    let record = decoded.iter_get(0)
-    let decoded_value = record.value ?? {
-        require("Kafka roundtrip retained the payload", false)
+    let mut record = decoded.remove(0) ?? {
+        require("Kafka roundtrip returned one record", false)
         return
     }
-    require("Kafka payload roundtrip is byte-identical", decoded_value.eq(value))
+    match record.value {
+        Some(decoded_value) => {
+            require("Kafka payload roundtrip is byte-identical", decoded_value.eq(expected.as_slice()))
+        },
+        None => {
+            require("Kafka roundtrip retained the payload", false)
+            return
+        },
+    }
     require("Kafka record carries one header", record.headers.len() == 1)
-    let header_value = record.headers.iter_get(0).value ?? {
-        require("Kafka header value is present", false)
+    let header = record.headers.remove(0) ?? {
+        require("Kafka record carries one header", false)
         return
     }
-    require("Kafka header roundtrip is byte-identical", header_value.eq(value))
+    match header.value {
+        Some(header_value) => {
+            require("Kafka header roundtrip is byte-identical", header_value.eq(expected.as_slice()))
+        },
+        None => {
+            require("Kafka header value is present", false)
+            return
+        },
+    }
     require("the same staged DLL remained loaded",
         lowercase(unsafe { dwu031_last_module_path() }) == lowercase(expected_path))
 }
