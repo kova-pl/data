@@ -1,48 +1,54 @@
 //! Arena-backed collections and references used by generated message bindings.
 package protobuf
 
-import std.bytes.{Bytes, ByteBuffer}
+import std.collections.{Vec}
 import std.mem.{ArenaMgr, ArenaRef}
 
-// ByteBuffer allocates 16-byte-aligned storage. The first 16 bytes reserve
-// an aligned word for Keel's pointer-to-address representation.
 pub struct ProtoList[T] {
-    storage: ByteBuffer,
+    slot: ArenaRef[Vec[T]],
 }
 
 impl[T] ProtoList[T] {
-    pub fn create() -> Result[ProtoList[T], ProtoError] {
-        if alignof[T]() > 16 || sizeof[T]() <= 0 { return Err(ProtoError.InvalidReference) }
-        let storage = Bytes.with_capacity(16) catch { return Err(ProtoError.OutOfMemory) }
-        storage.set_len(16)
-        return Ok(ProtoList[T] { storage: storage })
+    pub fn create(arena: ArenaMgr) -> Result[ProtoList[T], ProtoError] {
+        if builtin.align_of[T]() > 64 || builtin.size_of[T]() <= 0 { return Err(ProtoError.InvalidReference) }
+        let slot = ArenaRef[Vec[T]].try_alloc(arena) ?? { return Err(ProtoError.OutOfMemory) }
+        let list = Vec[T].new_in(arena)
+        unsafe { ptr_store[Vec[T]](builtin.lossy_to[i64](slot.address()), 0, move list) }
+        return Ok(ProtoList[T] { slot: slot })
     }
 
-    pub fn len(self) -> i64 { return (self.storage.len() - 16) / sizeof[T]() }
-    pub fn destroy(self) -> void { self.storage.destroy() }
+    fn addr(self) -> i64 { return builtin.lossy_to[i64](self.slot.address()) }
+
+    pub fn len(self) -> i64 {
+        let list = unsafe { ptr_load[Vec[T]](self.addr(), 0) }
+        let n = list.len()
+        unsafe { ptr_store[Vec[T]](self.addr(), 0, move list) }
+        return n
+    }
+
+    pub fn destroy(self) -> void { let _ = self }
 
     pub fn push(self, value: T) -> Result[void, ProtoError] {
-        self.storage.reserve(sizeof[T]()) catch { return Err(ProtoError.OutOfMemory) }
-        let base = self.storage.as_mut_ptr()
-        let address = unsafe { base as *mut *mut u8 }
-        unsafe { *address = base }
-        self.set(self.len(), value)
-        self.storage.set_len(self.storage.len() + sizeof[T]())
+        let mut list = unsafe { ptr_load[Vec[T]](self.addr(), 0) }
+        list.try_push(value) catch {
+            unsafe { ptr_store[Vec[T]](self.addr(), 0, move list) }
+            return Err(ProtoError.OutOfMemory)
+        }
+        unsafe { ptr_store[Vec[T]](self.addr(), 0, move list) }
         return Ok(void)
     }
 
     pub fn get(self, index: i64) -> Option[T] {
-        if index < 0 || index >= self.len() { return None }
-        return Some(unsafe { ptr_load[T](self.address(), index) })
+        let list = unsafe { ptr_load[Vec[T]](self.addr(), 0) }
+        let item = list.get_copy(index)
+        unsafe { ptr_store[Vec[T]](self.addr(), 0, move list) }
+        return item
     }
 
     fn set(self, index: i64, value: T) -> void {
-        unsafe { ptr_store[T](self.address(), index, value) }
-    }
-
-    fn address(self) -> i64 {
-        let word = unsafe { self.storage.as_mut_ptr() as *mut usize }
-        return builtin.lossy_to[i64](unsafe { *word }) + 16
+        let mut list = unsafe { ptr_load[Vec[T]](self.addr(), 0) }
+        let _ = list.set(index, value)
+        unsafe { ptr_store[Vec[T]](self.addr(), 0, move list) }
     }
 }
 
@@ -79,8 +85,8 @@ pub struct ProtoMap[K, V] {
 }
 
 impl[K, V] ProtoMap[K, V] {
-    pub fn create(less: fn(K, K) -> bool) -> Result[ProtoMap[K, V], ProtoError] {
-        return Ok(ProtoMap[K, V] { entries: try ProtoList[ProtoMapEntry[K, V]].create(), less: less })
+    pub fn create(arena: ArenaMgr, less: fn(K, K) -> bool) -> Result[ProtoMap[K, V], ProtoError] {
+        return Ok(ProtoMap[K, V] { entries: ProtoList[ProtoMapEntry[K, V]].create(arena)?, less: less })
     }
 
     pub fn len(self) -> i64 { return self.entries.len() }
@@ -105,7 +111,7 @@ impl[K, V] ProtoMap[K, V] {
             if !self.less(entry.key, previous.key) {
                 if let Some(old_unknown) = previous.unknown_fields {
                     if let Some(new_unknown) = entry.unknown_fields {
-                        try old_unknown.append_unknown(new_unknown)
+                        old_unknown.append_unknown(new_unknown)?
                     }
                     entry.unknown_fields = Some(old_unknown)
                 }
@@ -113,7 +119,7 @@ impl[K, V] ProtoMap[K, V] {
                 return Ok(void)
             }
         }
-        try self.entries.push(entry)
+        self.entries.push(entry)?
         let mut cursor = self.len() - 1
         while cursor > index {
             let previous = self.entries.get(cursor - 1) ?? { return Err(ProtoError.InvalidReference) }

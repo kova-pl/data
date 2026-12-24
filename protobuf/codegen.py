@@ -32,7 +32,7 @@ KOVA_BUILTINS = set("""
     u128 usize f32 f64 bool
 """.split())
 RUNTIME_NAMES = set("""
-    ArenaMgr ByteBuffer ByteString ProtoError ProtoList ProtoMap ProtoMapEntry ProtoRef
+    ArenaMgr Bytes ByteString ProtoError ProtoList ProtoMap ProtoMapEntry ProtoRef
     ProtoString UnknownFields WireReader WireWriter double_bits float_bits protobuf_max_depth
 """.split())
 
@@ -143,9 +143,9 @@ class Generator:
     def initialize(self, field: Field) -> str:
         if field.map_key:
             comparator = self.map_comparators[field.map_key]
-            return f"try {self.field_type(field)}.create({comparator})"
+            return f"{self.field_type(field)}.create(arena, {comparator})?"
         if field.label == "repeated":
-            return f"try {self.field_type(field)}.create()"
+            return f"{self.field_type(field)}.create(arena)?"
         return self.default(field)
 
     @staticmethod
@@ -161,12 +161,12 @@ class Generator:
         if kind in INTEGER_CASTS:
             method = {0: "varint", 1: "fixed64", 5: "fixed32"}[field.wire]
             cast = "truncate" if kind == "int32" else "bitcast"
-            return f"builtin.{cast}[{INTEGER_CASTS[kind]}](try {reader}.read_{method}())"
+            return f"builtin.{cast}[{INTEGER_CASTS[kind]}]({reader}.read_{method}()?)"
         if kind == "bool":
-            return f"(try {reader}.read_varint()) != 0"
+            return f"({reader}.read_varint()?) != 0"
         if kind == "uint64":
             kind = "varint"
-        return f"try {reader}.read_{kind}()"
+        return f"{reader}.read_{kind}()?"
 
     def write_payload(self, field: Field, value: str, writer: str):
         kind = "int32" if isinstance(field.type, Enum) else field.type
@@ -184,18 +184,17 @@ class Generator:
             kind, value = kind[1:], f"builtin.bitcast[u{kind[-2:]}]({value})"
         elif kind == "string":
             kind, value = "bytes", f"{value}.bytes()"
-        self.source.line(f"try {writer}.write_{kind}({value})")
+        self.source.line(f"{writer}.write_{kind}({value})?")
 
     def write_tagged(self, field: Field, value: str, writer: str):
         out = self.source
         if isinstance(field.type, Message):
-            out.line("let child = try WireWriter.create()")
-            out.line("defer child.destroy()")
-            out.line(f"let message = try {value}.load()")
-            out.line("try message.write_message(child, depth + 1)")
-            out.line(f"try {writer}.write_delimited({field.number}, child)")
+            out.line("let mut child = WireWriter.create()?")
+            out.line(f"let message = {value}.load()?")
+            out.line("message.write_message(child, depth + 1)?")
+            out.line(f"{writer}.write_delimited({field.number}, child)?")
         else:
-            out.line(f"try {writer}.write_tag({field.number}, {field.wire})")
+            out.line(f"{writer}.write_tag({field.number}, {field.wire})?")
             self.write_payload(field, value, writer)
 
     def write_field(self, field: Field, expr: str, oneof_type: str, variant: str):
@@ -203,12 +202,11 @@ class Generator:
         if field.label == "repeated":
             if field.packed:
                 with out.block(f"if {expr}.len() > 0"):
-                    out.line("let packed = try WireWriter.create()")
-                    out.line("defer packed.destroy()")
+                    out.line("let mut packed = WireWriter.create()?")
                     with out.block(f"for index in 0..{expr}.len()"):
                         out.line(f"let value = {expr}.get(index) ?? {{ return Err(ProtoError.InvalidReference) }}")
                         self.write_payload(field, "value", "packed")
-                    out.line(f"try out.write_delimited({field.number}, packed)")
+                    out.line(f"out.write_delimited({field.number}, packed)?")
             else:
                 with out.block(f"for index in 0..{expr}.len()"):
                     out.line(f"let value = {expr}.get(index) ?? {{ return Err(ProtoError.InvalidReference) }}")
@@ -226,7 +224,7 @@ class Generator:
             elif field.type == "bool":
                 condition = expr
             elif isinstance(field.type, str) and field.type in {"float", "double"}:
-                condition = f"(try {field.type}_bits({expr})) != 0"
+                condition = f"({field.type}_bits({expr})?) != 0"
             else:
                 condition = f"{expr} != 0"
             with out.block(f"if {condition}"):
@@ -237,31 +235,29 @@ class Generator:
         with out.block(f"for index in 0..{expr}.len()"):
             out.line(f"let entry = {expr}.at(index) ?? {{ return Err(ProtoError.InvalidReference) }}")
             out.line("if depth >= protobuf_max_depth() { return Err(ProtoError.DepthLimit) }")
-            out.line("let encoded = try WireWriter.create()")
-            out.line("defer encoded.destroy()")
+            out.line("let mut encoded = WireWriter.create()?")
             key, value = self.map_entry(field)
             self.write_tagged(key, "entry.key", "encoded")
             if isinstance(value.type, Message):
                 with out.block("if let Some(value) = entry.value"):
-                    out.line("let child = try WireWriter.create()")
-                    out.line("defer child.destroy()")
-                    out.line("let message = try value.load()")
-                    out.line("try message.write_message(child, depth + 2)")
-                    out.line("try encoded.write_delimited(2, child)")
+                    out.line("let mut child = WireWriter.create()?")
+                    out.line("let message = value.load()?")
+                    out.line("message.write_message(child, depth + 2)?")
+                    out.line("encoded.write_delimited(2, child)?")
             else:
                 self.write_tagged(value, "entry.value", "encoded")
             with out.block("if let Some(unknown) = entry.unknown_fields"):
-                out.line("try encoded.write_unknown(unknown)")
-            out.line(f"try out.write_delimited({field.number}, encoded)")
+                out.line("encoded.write_unknown(unknown)?")
+            out.line(f"out.write_delimited({field.number}, encoded)?")
 
     def read_tagged(self, field: Field, target: str, oneof_type: str, variant: str):
         out = self.source
         out.line(f"if tag.wire_type != {field.wire} {{ return Err(ProtoError.WrongWireType) }}")
         if isinstance(field.type, Message):
             name = self.types[field.type.path]
-            out.line("let child = try reader.read_delimited()")
+            out.line("let child = reader.read_delimited()?")
             if field.label == "repeated":
-                out.line(f"let nested = try {name}.read_message(child, arena, depth + 1)")
+                out.line(f"let nested = {name}.read_message(child, arena, depth + 1)?")
             else:
                 if oneof_type:
                     with out.block(f"let previous: Option[ProtoRef[{name}]] = match {target}"):
@@ -270,14 +266,14 @@ class Generator:
                 else:
                     out.line(f"let previous = {target}")
                 with out.block("let mut nested = match previous"):
-                    out.line("Some(reference) => try reference.load(),")
-                    out.line(f"_ => try {name}.initialize(),")
-                out.line("try nested.merge_message(child, arena, depth + 1)")
-            out.line(f"let value = try ProtoRef[{name}].store(arena, nested)")
+                    out.line("Some(reference) => reference.load()?,")
+                    out.line(f"_ => {name}.initialize(arena)?,")
+                out.line("nested.merge_message(child, arena, depth + 1)?")
+            out.line(f"let value = ProtoRef[{name}].store(arena, nested)?")
         else:
             out.line(f"let value = {self.read_value(field, 'reader')}")
         if field.label == "repeated":
-            out.line(f"try {target}.push(value)")
+            out.line(f"{target}.push(value)?")
         elif oneof_type:
             out.line(f"{target} = Some({oneof_type}.{variant}(value))")
         elif field.label == "optional" or isinstance(field.type, Message):
@@ -294,10 +290,10 @@ class Generator:
             out.line(f"{flags} |= mask")
         if field.packable:
             with out.block("if tag.wire_type == 2"):
-                out.line("let mut packed = try reader.read_delimited()")
+                out.line("let mut packed = reader.read_delimited()?")
                 with out.block("while packed.remaining() > 0"):
                     out.line(f"let value = {self.read_value(field, 'packed')}")
-                    out.line(f"try {target}.push(value)")
+                    out.line(f"{target}.push(value)?")
             with out.block("else"):
                 self.read_tagged(field, target, oneof_type, variant)
         else:
@@ -306,11 +302,12 @@ class Generator:
     def read_map(self, field: Field, target: str, entry: str):
         out = self.source
         out.line("if tag.wire_type != 2 { return Err(ProtoError.WrongWireType) }")
-        out.line("let payload = try reader.read_delimited()")
-        out.line(f"let entry = try {entry}.read_message(payload, arena, depth + 1)")
+        out.line("let payload = reader.read_delimited()?")
+        out.line(f"let entry = {entry}.read_message(payload, arena, depth + 1)?")
         out.line(f"let mut unknown: Option[UnknownFields] = None")
         out.line("if entry.unknown_fields.wire().len() != 0 { unknown = Some(entry.unknown_fields) }")
-        out.line(f"try {target}.put_entry(ProtoMapEntry {{ key: entry.key, value: entry.value, unknown_fields: unknown }})")
+        entry_type = f"ProtoMapEntry[{SCALAR_TYPES[field.map_key]}, {self.map_value_type(field)}]"
+        out.line(f"{target}.put_entry({entry_type} {{ key: entry.key, value: entry.value, unknown_fields: unknown }})?")
 
     def message(self, name: str, fields: list[Field], path: tuple[str, ...] | None = None):
         out = self.source
@@ -340,34 +337,32 @@ class Generator:
         with out.block(f"impl {name}"):
             if path is not None:
                 with out.block(f"pub fn create(arena: ArenaMgr) -> Result[{name}, ProtoError]"):
-                    out.line(f"return with (mem: arena) {{ {name}.initialize() }}")
+                    out.line(f"return with (mem: arena) {{ {name}.initialize(arena) }}")
                 out.line()
                 out.line("@io")
-                with out.block(f"pub fn unmarshal(input: ByteBuffer, arena: ArenaMgr) -> Result[{name}, ProtoError]"):
+                with out.block(f"pub fn unmarshal(input: Bytes, arena: ArenaMgr) -> Result[{name}, ProtoError]"):
                     with out.block("return with (mem: arena)"):
                         out.line(f"{name}.read_message(WireReader.create(input), arena, 0)")
                 out.line()
                 out.line("@io")
-                with out.block("pub fn marshal(self) -> Result[ByteBuffer, ProtoError]"):
-                    out.line("let out = try WireWriter.create()")
-                    with out.block("self.write_message(out, 0) catch error"):
-                        out.line("out.destroy()")
-                        out.line("return Err(error)")
-                    out.line("return Ok(out.buffer())")
+                with out.block("pub fn marshal(self) -> Result[Bytes, ProtoError]"):
+                    out.line("let mut out = WireWriter.create()?")
+                    out.line("self.write_message(out, 0)?")
+                    out.line("return Ok(out.into_bytes())")
                 out.line()
-            with out.block(f"fn initialize() -> Result[{name}, ProtoError]"):
+            with out.block(f"fn initialize(arena: ArenaMgr) -> Result[{name}, ProtoError]"):
                 with out.block(f"return Ok({name}", ")"):
                     for field in fields:
                         if not field.oneof:
                             out.line(f"{member(field.name)}: {self.initialize(field)},")
                     for oneof in sorted(oneofs):
                         out.line(f"{member(oneof)}: None,")
-                    out.line("unknown_fields: try UnknownFields.create(),")
+                    out.line("unknown_fields: UnknownFields.create(arena)?,")
                     for index in range(flag_count):
                         out.line(f"seen_{index}: 0,")
             out.line()
             if path is not None:
-                with out.block("fn write_message(self, out: WireWriter, depth: i64) -> Result[void, ProtoError]"):
+                with out.block("fn write_message(self, mut out: WireWriter, depth: i64) -> Result[void, ProtoError]"):
                     out.line("if depth > protobuf_max_depth() { return Err(ProtoError.DepthLimit) }")
                     for field in fields:
                         expr = f"self.{member(field.oneof or field.name)}"
@@ -381,14 +376,14 @@ class Generator:
                     out.line("return out.write_unknown(self.unknown_fields)")
                 out.line()
             with out.block(f"fn read_message(reader: WireReader, arena: ArenaMgr, depth: i64) -> Result[{name}, ProtoError]"):
-                out.line(f"let mut message = try {name}.initialize()")
-                out.line("try message.merge_message(reader, arena, depth)")
+                out.line(f"let mut message = {name}.initialize(arena)?")
+                out.line("message.merge_message(reader, arena, depth)?")
                 out.line("return Ok(message)")
             out.line()
             with out.block("fn merge_message(mut self, mut reader: WireReader, arena: ArenaMgr, depth: i64) -> Result[void, ProtoError]"):
                 out.line("if depth > protobuf_max_depth() { return Err(ProtoError.DepthLimit) }")
                 with out.block("while reader.remaining() > 0"):
-                    out.line("let tag = try reader.read_tag()")
+                    out.line("let tag = reader.read_tag()?")
                     out.line("if tag.wire_type == 4 { return Err(ProtoError.UnexpectedEndGroup) }")
                     if fields:
                         with out.block("match tag.number"):
@@ -403,9 +398,9 @@ class Generator:
                                             self.oneofs.get((path, field.oneof), ""),
                                             self.variants.get((path, field.number), ""),
                                         )
-                            out.line("_ => { try reader.retain_field(tag, depth, self.unknown_fields) },")
+                            out.line("_ => { reader.retain_field(tag, depth, self.unknown_fields)? },")
                     else:
-                        out.line("try reader.retain_field(tag, depth, self.unknown_fields)")
+                        out.line("reader.retain_field(tag, depth, self.unknown_fields)?")
                 out.line("return Ok(void)")
         out.line()
 
@@ -414,7 +409,7 @@ class Generator:
         out.line("// Generated by protobuf/codegen.py. Do not edit.")
         out.line(f"package {package}")
         out.line()
-        out.line("import std.bytes.{ByteBuffer}")
+        out.line("import std.bytes.{Bytes}")
         out.line("import std.encoding.{ByteString}")
         out.line("import std.mem.{ArenaMgr}")
         out.line("import protobuf.{ProtoError, ProtoList, ProtoMap, ProtoMapEntry, ProtoRef, ProtoString, UnknownFields,")
@@ -434,7 +429,7 @@ class Generator:
                 for item, number in sorted(declaration.values.items()):
                     fn = self.enum_values[path, item]
                     # The positive magnitude of INT32_MIN is outside i32.
-                    literal = "-2147483647 - 1" if number == -2147483648 else str(number)
+                    literal = "(-2147483647 as i32) - 1" if number == -2147483648 else str(number)
                     out.line(f"pub fn {fn}() -> {name} {{ return {literal} }}")
                 out.line()
                 continue

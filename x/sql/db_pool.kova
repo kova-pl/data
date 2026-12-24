@@ -2,15 +2,17 @@
 
 package x.sql
 
-import std.bytes.{Bytes}
-import std.task.{is_canceled}
+import std.mem.{ArenaRef}
+import std.task.{is_canceled, deadline, monotonic_now_ns}
+import std.time.{Deadline}
+import std.sync.{Completion}
 
 // Drivers bind query.params through the protocol and discard outstanding
 // work on disconnect. Return ConnectionLost when execution leaves protocol
 // state unknown. Return Canceled if cancellation interrupted the exchange.
 // Success and ordinary driver errors require a synchronized session. Callbacks
 // can run concurrently on different connections.
-pub trait DbDriver {
+pub trait DbDriver: NoDrop {
     @io
     fn connect(self) -> Result[i64, DbErr]
     @io
@@ -45,7 +47,22 @@ impl ConnManager for DbDriverManager {
     type Error = DbErr
 
     @io
-    fn connect(self) -> Result[i64, DbErr] { return self.driver.connect() }
+    fn connect(self) -> Result[i64, DbErr] {
+        let mut attempt = 1
+        while true {
+            if sql_canceled() { return Err(DbErr.Canceled) }
+            let handle = self.driver.connect() catch error {
+                if error != DbErr.ConnectionLost { return Err(error) }
+                if !wait_reconnect(reconnect_policy(), attempt) {
+                    if sql_canceled() { return Err(DbErr.Canceled) }
+                    return Err(error)
+                }
+                attempt += 1
+                continue
+            }
+            return Ok(handle)
+        }
+    }
     @io
     fn is_broken(self, conn: i64) -> bool { return false }
     @io
@@ -54,28 +71,41 @@ impl ConnManager for DbDriverManager {
     fn close(self, conn: i64) -> void { self.driver.disconnect(conn) }
 }
 
-pub struct DbPool {
-    inner: SqlConnPool[i64, DbErr],
+struct DbPoolExtra {
     driver: dyn DbDriver,
     observer: Option[SqlObserver],
     system: String,
+}
+
+pub struct DbPool {
+    inner: SqlConnPool[i64, DbErr],
+    extra_addr: usize,
+    parent_trace: Option[SqlTraceContext],
 }
 
 pub struct DbConn {
     lease: Pooled[i64, DbErr],
 }
 
-fn db_pool_error(error: PoolErr[DbErr]) -> DbErr {
+// Keep the driver payload generic until specialization so stage1 preserves its type.
+fn pool_driver_cause[E](error: SqlPoolErr[E], fallback: E) -> E {
     return match error {
-        PoolErr.InvalidConfig => DbErr.InvalidPoolSize,
-        PoolErr.PoolExhausted => DbErr.PoolExhausted,
-        PoolErr.AcquireTimeout => DbErr.AcquireTimeout,
-        PoolErr.Canceled => DbErr.Canceled,
-        PoolErr.Closed => DbErr.PoolClosed,
-        PoolErr.Busy => DbErr.PoolBusy,
-        PoolErr.InvalidLease => DbErr.InvalidLease,
-        PoolErr.OutOfMemory => DbErr.OutOfMemory,
-        PoolErr.Driver(cause) => cause,
+        SqlPoolErr.Driver(cause) => cause,
+        _ => fallback,
+    }
+}
+
+fn db_pool_error(error: SqlPoolErr[DbErr]) -> DbErr {
+    return match error {
+        SqlPoolErr.InvalidConfig => DbErr.InvalidPoolSize,
+        SqlPoolErr.PoolExhausted => DbErr.PoolExhausted,
+        SqlPoolErr.AcquireTimeout => DbErr.AcquireTimeout,
+        SqlPoolErr.Canceled => DbErr.Canceled,
+        SqlPoolErr.Closed => DbErr.PoolClosed,
+        SqlPoolErr.Busy => DbErr.PoolBusy,
+        SqlPoolErr.InvalidLease => DbErr.InvalidLease,
+        SqlPoolErr.OutOfMemory => DbErr.OutOfMemory,
+        SqlPoolErr.Driver(_) => pool_driver_cause[DbErr](error, DbErr.DriverError),
     }
 }
 
@@ -89,10 +119,41 @@ fn open_db_pool[M: ConnManager](driver: dyn DbDriver, manager: M, config: DbPool
     let inner = sql_pool_open[i64, DbErr, M](manager, config) catch error {
         return Err(db_pool_error(error))
     }
-    return Ok(DbPool { inner: inner, driver: driver, observer: config.observer, system: config.driver })
+    // Metadata shares the pool generation and is freed by inner.destroy().
+    let state = inner.enter() catch error { return Err(db_pool_error(error)) }
+    let allocated = ArenaRef[DbPoolExtra].try_alloc(state.arena)
+    state.leave()
+    let extra_slot = allocated ?? {
+        inner.destroy() catch {}
+        return Err(DbErr.OutOfMemory)
+    }
+    let extra_addr = extra_slot.address()
+    let extra_ptr = unsafe { ptr.from_addr[*mut DbPoolExtra](extra_addr) }
+    unsafe {
+        *extra_ptr = DbPoolExtra {
+            driver: driver,
+            observer: config.observer,
+            system: config.driver,
+        }
+    }
+    return Ok(DbPool { inner: inner, extra_addr: extra_addr, parent_trace: None })
 }
 
 impl DbPool {
+    fn load_extra(self) -> DbPoolExtra {
+        let extra_ptr = unsafe { ptr.from_addr[*mut DbPoolExtra](self.extra_addr) }
+        return unsafe { *extra_ptr }
+    }
+
+    fn effective_observer(self) -> Option[SqlObserver] {
+        let extra = self.load_extra()
+        let observer = extra.observer ?? { return None }
+        if let Some(parent) = self.parent_trace {
+            return Some(observer.with_parent(parent))
+        }
+        return Some(observer)
+    }
+
     // The driver and its backing resources must outlive the pool.
     @io
     pub fn open(driver: dyn DbDriver, config: DbPoolConfig) -> Result[DbPool, DbErr] {
@@ -109,9 +170,7 @@ impl DbPool {
     // Use a request-local pool handle with the same physical pool. Only
     // execution and transaction events from this copy inherit the parent.
     pub fn with_trace_parent(self, parent: SqlTraceContext) -> DbPool {
-        let mut pool = self
-        if let Some(observer) = self.observer { pool.observer = Some(observer.with_parent(parent)) }
-        return pool
+        return DbPool { inner: self.inner, extra_addr: self.extra_addr, parent_trace: Some(parent) }
     }
 
     @io
@@ -154,23 +213,22 @@ impl DbPool {
         return self.exec_lease(conn.lease, query, false)
     }
 
-    fn exec_lease(self, lease: Pooled[i64, DbErr], query: SqlQuery, transaction: bool) -> Result[i64, DbErr] {
-        let statement = query.sql
-        let param_count = query.params.len
-        // The caller retains its parameter storage until exec returns. Keep
-        // the descriptor local and load it only at the synchronous calls that
-        // use it, so no live query view crosses a pool or observer wait.
-        let pending = Bytes.owned_with_capacity(sizeof[SqlQuery]()) catch { return Err(DbErr.OutOfMemory) }
-        defer pending.destroy()
-        let storage = unsafe { pending.as_mut_ptr() as *mut SqlQuery }
-        unsafe { *storage = query }
-        let observer = self.observer ?? { return self.run_exec(lease, pending, transaction) }
-        let event = observer.start(self.system, "exec", statement, param_count, Some(lease.pool_wait_ns()))
-        return sql_finish_exec[i64, DbErr](
-            observer, event, self.run_exec(lease, pending, transaction), |affected| Some(affected), db_hook_error)
+    // Uses the current TaskScope. Never retry a possibly committed write.
+    @io
+    pub fn exec_with_cancel(self, conn: DbConn, query: SqlQuery) -> Result[i64, DbErr] {
+        if sql_canceled() { return Err(DbErr.Canceled) }
+        return self.exec(conn, query)
     }
 
-    fn run_exec(self, lease: Pooled[i64, DbErr], pending: Bytes, transaction: bool) -> Result[i64, DbErr] {
+    @io
+    pub fn health_check(self, conn: DbConn) -> Result[void, DbErr] {
+        let _ = self.exec_with_cancel(conn, SqlQuery.raw("SELECT 1"))?
+        return Ok(void)
+    }
+
+    fn exec_lease(self, lease: Pooled[i64, DbErr], query: SqlQuery, transaction: bool) -> Result[i64, DbErr] {
+        let statement = query.sql
+        let param_count = query.params.len()
         let state = self.inner.enter() catch error { return Err(db_lease_error(error, transaction)) }
         defer state.leave()
         let slot = state.checkout(lease) catch error { return Err(db_lease_error(error, transaction)) }
@@ -181,11 +239,22 @@ impl DbPool {
             }
         }
         if slot.in_flight_wire { return Err(DbErr.ConnectionLost) }
-        let _count = try sql_validate_query(load_pending_query(pending))
-        if is_canceled() { return Err(DbErr.Canceled) }
+        let observer = self.effective_observer() ?? {
+            return self.run_exec(state, lease, slot, query, mut broken)
+        }
+        let event = observer.start(self.load_extra().system, "exec", statement, param_count, Some(lease.pool_wait_ns()))
+        return sql_finish_exec[i64, DbErr](
+            observer, event, self.run_exec(state, lease, slot, query, mut broken), |affected| Some(affected), db_hook_error)
+    }
+
+    fn run_exec(self, state: SqlPoolState[i64, DbErr], lease: Pooled[i64, DbErr], slot: PoolSlot[i64],
+                query: SqlQuery, mut broken: bool) -> Result[i64, DbErr] {
+        let _count = sql_validate_query(query)?
+        if sql_canceled() { return Err(DbErr.Canceled) }
 
         state.set_wire(lease.slot_index, true)
-        let affected = self.driver.exec(db_slot_handle(slot), load_pending_query(pending)) catch error {
+        let driver = self.load_extra().driver
+        let affected = driver.exec(db_slot_handle(slot), query) catch error {
             broken = error == DbErr.ConnectionLost
             if !broken && error != DbErr.Canceled && !is_canceled() { state.set_wire(lease.slot_index, false) }
             return Err(error)
@@ -195,20 +264,21 @@ impl DbPool {
     }
 
     fn control(self, lease: Pooled[i64, DbErr], connection: i64, action: DbTxAction) -> Result[void, DbErr] {
-        if let Some(observer) = self.observer {
+        if let Some(observer) = self.effective_observer() {
             let sql = match action {
                 DbTxAction.Begin => "BEGIN",
                 DbTxAction.Commit => "COMMIT",
                 DbTxAction.Rollback => "ROLLBACK",
             }
-            let start = observer.start(self.system, "exec", sql, 0, Some(lease.pool_wait_ns()))
+            let system = self.load_extra().system
+            let start = observer.start(system, "exec", sql, 0, Some(lease.pool_wait_ns()))
             return sql_finish_exec_status[DbErr](observer, start, self.control_raw(connection, action), db_hook_error)
         }
         return self.control_raw(connection, action)
     }
 
     fn control_raw(self, connection: i64, action: DbTxAction) -> Result[void, DbErr] {
-        let driver = self.driver
+        let driver = self.load_extra().driver
         return match action {
             DbTxAction.Begin => driver.begin(connection),
             DbTxAction.Commit => driver.commit(connection),
@@ -232,12 +302,7 @@ impl DbPool {
     pub fn teardown(self) -> Result[void, DbErr] { return self.destroy() }
 }
 
-fn load_pending_query(pending: Bytes) -> SqlQuery {
-    let storage = unsafe { pending.as_mut_ptr() as *mut SqlQuery }
-    return unsafe { *storage }
-}
-
-fn db_lease_error(error: PoolErr[DbErr], transaction: bool) -> DbErr {
+fn db_lease_error(error: SqlPoolErr[DbErr], transaction: bool) -> DbErr {
     let mapped = db_pool_error(error)
     if transaction && (mapped == DbErr.InvalidLease || mapped == DbErr.PoolClosed) {
         return DbErr.TransactionClosed
@@ -325,8 +390,9 @@ impl DbTx {
     fn finish_control(self, handle: i64, action: DbTxAction) -> Result[void, DbErr] {
         if action == DbTxAction.Rollback {
             let previous = sql_begin_cleanup()
-            defer sql_end_cleanup(previous)
-            return self.pool.control(self.lease, handle, action)
+            let result = self.pool.control(self.lease, handle, action)
+            sql_end_cleanup(previous)
+            return result
         }
         return self.pool.control(self.lease, handle, action)
     }
@@ -343,7 +409,7 @@ pub struct TxGuard {
 impl TxGuard {
     @io
     pub fn begin(pool: DbPool) -> Result[TxGuard, DbErr] {
-        return Ok(TxGuard { tx: try DbTx.begin(pool) })
+        return Ok(TxGuard { tx: DbTx.begin(pool)? })
     }
 
     @io
@@ -388,4 +454,52 @@ fn db_hook_error(error: DbErr) -> SqlHookError {
     return SqlHookError { kind: kind, message: "database execution failed" }
 }
 
-fn _sql_query_cgu_anchor() -> SqlQuery { return sql"SELECT 1" }
+fn _sql_query_cgu_anchor() -> SqlQuery { return SqlQuery.raw("SELECT 1") }
+
+pub type ReconnectPolicy = RetryPolicy
+
+pub struct CursorConfig {
+    pub batch_size: i64,
+    pub max_buffered_rows: i64,
+    pub fetch_timeout_ms: i64,
+}
+
+impl CursorConfig {
+    pub fn fetch_limit(self) -> i64 {
+        if self.batch_size <= 0 || self.max_buffered_rows <= 0 || self.fetch_timeout_ms < 0 { return 0 }
+        if self.batch_size < self.max_buffered_rows { return self.batch_size }
+        return self.max_buffered_rows
+    }
+}
+
+// Pull one row at a time. Close before returning the connection to its pool.
+pub trait RowCursor {
+    type Row
+    type Error
+    @io
+    fn next(mut self) -> Result[Option[Self.Row], Self.Error]
+    @io
+    fn close(mut self) -> Result[void, Self.Error]
+}
+
+// TaskScope cancellation and its inherited monotonic deadline.
+pub fn sql_canceled() -> bool {
+    return is_canceled() || (deadline() ?? Deadline.none()).expired()
+}
+
+pub fn reconnect_policy() -> ReconnectPolicy {
+    return RetryPolicy { max_attempts: 4, base_delay_ms: 25, max_delay_ms: 100, jitter: true }
+}
+
+// A timed completion wait is a cancellation point even on a single worker.
+@io
+pub fn wait_reconnect(policy: ReconnectPolicy, attempt: i64) -> bool {
+    if sql_canceled() { return false }
+    let delay = policy.next_delay_ms(attempt) ?? { return false }
+    if delay == 0 { return true }
+    let timer = Completion.try_create() ?? { return false }
+    defer timer.destroy()
+    let end = monotonic_now_ns().saturating_add(pool_ns(delay))
+    timer.wait_until(Deadline.at_ns(end)) catch {}
+    return !sql_canceled() && monotonic_now_ns() >= end
+}

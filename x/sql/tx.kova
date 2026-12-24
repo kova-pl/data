@@ -1,0 +1,100 @@
+package x.sql
+
+import std.task.{is_canceled}
+
+@unique
+pub struct Tx {
+    inner: DbTx,
+}
+
+impl Tx {
+    @io
+    pub fn begin(pool: DbPool) -> Result[Tx, DbErr] {
+        return Ok(Tx { inner: DbTx.begin(pool)? })
+    }
+
+    @io
+    pub fn exec(self, query: SqlQuery) -> Result[i64, DbErr] { return self.inner.exec(query) }
+
+    @io
+    pub fn savepoint(self, name: String) -> Result[Savepoint, DbErr] {
+        if name.len() == 0 || !query_ident_start(query_byte(name, 0)) { return Err(DbErr.InvalidQuery) }
+        let mut i = 1
+        while i < name.len() {
+            if !query_ident_char(query_byte(name, i)) { return Err(DbErr.InvalidQuery) }
+            i += 1
+        }
+        savepoint_command(self.inner, "SAVEPOINT " + name)?
+        return Ok(Savepoint { inner: self.inner, name: name })
+    }
+
+    @io
+    pub fn rollback(move self) -> Result[void, DbErr] {
+        let Tx { inner: inner } = move self
+        return inner.rollback()
+    }
+
+    @io
+    pub fn commit(move self) -> Result[void, DbErr] {
+        let Tx { inner: inner } = move self
+        return inner.commit()
+    }
+}
+
+impl Drop for Tx {
+    fn drop(move self) -> void { self.inner.close() }
+}
+
+// Only generated control statements may bypass ordinary query validation.
+// Keep the lease checked out through the exchange, just like DbPool.run_exec.
+fn savepoint_command(tx: DbTx, statement: String) -> Result[void, DbErr] {
+    let state = tx.pool.inner.enter() catch error { return Err(db_lease_error(error, true)) }
+    defer state.leave()
+    let lease = tx.lease
+    let slot = state.checkout(lease) catch error { return Err(db_lease_error(error, true)) }
+    defer state.checkin(lease.slot_index)
+    if slot.in_flight_wire { return Err(DbErr.ConnectionLost) }
+    if is_canceled() { return Err(DbErr.Canceled) }
+    state.set_wire(lease.slot_index, true)
+    let driver = tx.pool.load_extra().driver
+    let _affected = driver.exec(db_slot_handle(slot), SqlQuery.raw(statement)) catch error {
+        if error != DbErr.ConnectionLost && error != DbErr.Canceled && !is_canceled() {
+            state.set_wire(lease.slot_index, false)
+        }
+        return Err(error)
+    }
+    state.set_wire(lease.slot_index, false)
+    return Ok(void)
+}
+
+// Finish nested guards in reverse creation order before finishing the Tx.
+@unique
+pub struct Savepoint {
+    inner: DbTx,
+    name: String,
+}
+
+impl Savepoint {
+    @io
+    pub fn release(move self) -> Result[void, DbErr] {
+        let Savepoint { inner: inner, name: name } = move self
+        savepoint_command(inner, "RELEASE SAVEPOINT " + name) catch error {
+            inner.close()
+            return Err(error)
+        }
+        return Ok(void)
+    }
+}
+
+impl Drop for Savepoint {
+    fn drop(move self) -> void {
+        let previous = sql_begin_cleanup()
+        defer sql_end_cleanup(previous)
+        savepoint_command(self.inner, "ROLLBACK TO SAVEPOINT " + self.name) catch {
+            self.inner.close()
+            return
+        }
+        // ROLLBACK TO leaves the target on the stack.
+        savepoint_command(self.inner, "RELEASE SAVEPOINT " + self.name) catch { self.inner.close() }
+    }
+}

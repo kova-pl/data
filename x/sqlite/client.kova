@@ -48,7 +48,7 @@ impl SqliteDb {
         if backend != 0 {
             return Err(sqlite_error(SqliteErrorKind.BackendUnavailable, backend, "SQLite backend unavailable"))
         }
-        try config.validate()
+        config.validate()?
         // SQLite OPEN_URI and exactly one access mode.
         let flags: i32 = if config.read_only { 65 } else if config.create { 70 } else { 66 }
         let handle = unsafe { keel_sqlite_open(config.path, flags) }
@@ -62,15 +62,15 @@ impl SqliteDb {
     }
 
     fn configure(self, config: SqliteConfig) -> Result[void, SqliteError] {
-        try self.set_busy_timeout(config.busy_timeout_ms)
+        self.set_busy_timeout(config.busy_timeout_ms)?
         if config.wal {
-            let rows = try self.pragma(if config.read_only { "PRAGMA journal_mode" } else { "PRAGMA journal_mode=WAL" })
+            let rows = self.pragma(if config.read_only { "PRAGMA journal_mode" } else { "PRAGMA journal_mode=WAL" })?
             defer rows.destroy()
             if rows.get_str(0, 0) != Some("wal") {
                 return Err(sqlite_error(SqliteErrorKind.Io, 1, "SQLite did not enable WAL mode"))
             }
         }
-        try self.command(if config.foreign_keys { "PRAGMA foreign_keys=ON" } else { "PRAGMA foreign_keys=OFF" })
+        self.command(if config.foreign_keys { "PRAGMA foreign_keys=ON" } else { "PRAGMA foreign_keys=OFF" })?
         return self.configure_pragmas(config)
     }
 
@@ -112,24 +112,24 @@ impl SqliteDb {
 
     @io
     pub fn set_busy_timeout(self, ms: i64) -> Result[void, SqliteError] {
-        let db = try self.require_open()
+        let db = self.require_open()?
         return self.check(unsafe { keel_sqlite_busy_timeout(db, ms) })
     }
 
     @io
     pub fn autocommit(self) -> Result[bool, SqliteError] {
-        let db = try self.require_open()
+        let db = self.require_open()?
         return Ok(unsafe { keel_sqlite_get_autocommit(db) } != 0)
     }
 
     @io
     pub fn prepare(self, sql: String) -> Result[SqliteStmt, SqliteError] {
-        let stmt = try self.prepare_handle(sql)
+        let stmt = self.prepare_handle(sql)?
         return Ok(SqliteStmt { db: self, handle: stmt })
     }
 
     fn prepare_handle(self, sql: String) -> Result[i64, SqliteError] {
-        let db = try self.require_open()
+        let db = self.require_open()?
         let stmt = unsafe { keel_sqlite_prepare(db, sql) }
         if stmt == 0 { return Err(self.failure()) }
         return Ok(stmt)
@@ -139,24 +139,24 @@ impl SqliteDb {
     // Wrap scripts in an explicit transaction to group their writes.
     @io
     pub fn exec(self, sql: String) -> Result[SqliteExecResult, SqliteError] {
-        let rows = try self.run_sql("exec", sql, None, false)
+        let rows = self.run_sql("exec", sql, false)?
         return Ok(rows.result)
     }
 
     @io
     pub fn query(self, sql: String) -> Result[SqliteRows, SqliteError] {
-        return self.run_sql("query", sql, None, true)
+        return self.run_sql("query", sql, true)
     }
 
     @io
-    pub fn exec_params(self, sql: String, params: Vec[SqliteValue]) -> Result[SqliteExecResult, SqliteError] {
-        let rows = try self.run_sql("exec", sql, Some(params), false)
+    pub fn exec_params(self, sql: String, mut params: Vec[SqliteValue]) -> Result[SqliteExecResult, SqliteError] {
+        let rows = self.run_sql_params("exec", sql, mut params, false)?
         return Ok(rows.result)
     }
 
     @io
-    pub fn query_params(self, sql: String, params: Vec[SqliteValue]) -> Result[SqliteRows, SqliteError] {
-        return self.run_sql("query", sql, Some(params), true)
+    pub fn query_params(self, sql: String, mut params: Vec[SqliteValue]) -> Result[SqliteRows, SqliteError] {
+        return self.run_sql_params("query", sql, mut params, true)
     }
 
     // Change counters are scoped to this connection.
@@ -170,28 +170,35 @@ impl SqliteDb {
     @io
     pub fn pragma(self, sql: String) -> Result[SqliteRows, SqliteError] { return self.query(sql) }
 
-    fn run_sql(self, operation: String, sql: String, params: Option[Vec[SqliteValue]],
-               want_rows: bool) -> Result[SqliteRows, SqliteError] {
+    fn run_sql(self, operation: String, sql: String, want_rows: bool) -> Result[SqliteRows, SqliteError] {
         if let Some(observer) = self.observer {
-            let count = match params { Some(values) => values.len(), None => 0 }
-            let start = observer.start("sqlite", operation, sql, count, self.observed_wait_ns)
-            return sql_finish_exec[SqliteRows, SqliteError](observer, start, self.run_sql_raw(sql, params, want_rows),
+            let start = observer.start("sqlite", operation, sql, 0, self.observed_wait_ns)
+            return sql_finish_exec[SqliteRows, SqliteError](observer, start, self.script(sql, want_rows),
                 |rows| Some(rows.affected_rows()), sqlite_hook_error)
         }
-        return self.run_sql_raw(sql, params, want_rows)
+        return self.script(sql, want_rows)
     }
 
-    fn run_sql_raw(self, sql: String, params: Option[Vec[SqliteValue]], want_rows: bool) -> Result[SqliteRows, SqliteError] {
-        let values = params ?? { return self.script(sql, want_rows) }
-        let handle = try self.prepare_handle(sql)
-        let cursor = SqliteCursor { db: self, stmt: handle }
+    fn run_sql_params(self, operation: String, sql: String, mut params: Vec[SqliteValue],
+                      want_rows: bool) -> Result[SqliteRows, SqliteError] {
+        if let Some(observer) = self.observer {
+            let start = observer.start("sqlite", operation, sql, params.len(), self.observed_wait_ns)
+            return sql_finish_exec[SqliteRows, SqliteError](observer, start, self.run_sql_params_raw(sql, mut params, want_rows),
+                |rows| Some(rows.affected_rows()), sqlite_hook_error)
+        }
+        return self.run_sql_params_raw(sql, mut params, want_rows)
+    }
+
+    fn run_sql_params_raw(self, sql: String, mut params: Vec[SqliteValue], want_rows: bool) -> Result[SqliteRows, SqliteError] {
+        let handle = self.prepare_handle(sql)?
+        let cursor = SqliteExecution { db: self, stmt: handle }
         defer { cursor.close() catch {} }
-        try cursor.bind_all(values)
+        cursor.bind_all(mut params)?
         return cursor.run(want_rows)
     }
 
     fn script(self, sql: String, want_rows: bool) -> Result[SqliteRows, SqliteError] {
-        let db = try self.require_open()
+        let db = self.require_open()?
         let mut rows = SqliteRows.empty()
         let mut offset: i64 = 0
         while true {
@@ -203,9 +210,9 @@ impl SqliteDb {
             }
             offset = unsafe { keel_sqlite_next_offset(handle) }
             rows.destroy()
-            let cursor = SqliteCursor { db: self, stmt: handle }
+            let cursor = SqliteExecution { db: self, stmt: handle }
             defer { cursor.close() catch {} }
-            rows = try cursor.run(want_rows)
+            rows = cursor.run(want_rows)?
         }
         return Ok(rows)
     }
@@ -230,7 +237,7 @@ impl SqliteDb {
     pub fn rollback(self) -> Result[void, SqliteError] { return self.command("ROLLBACK") }
 
     fn command(self, sql: String) -> Result[void, SqliteError] {
-        let _result = try self.exec(sql)
+        let _result = self.exec(sql)?
         return Ok(void)
     }
 
@@ -250,9 +257,8 @@ impl SqliteDb {
     }
 
     fn named_command(self, prefix: String, name: String) -> Result[void, SqliteError] {
-        let _db = try self.require_open()
-        let sql = Bytes.owned_from_str(prefix) catch { return Err(self.memory()) }
-        defer sql.destroy()
+        let _db = self.require_open()?
+        let mut sql = Bytes.from_str(prefix) catch { return Err(self.memory()) }
         let bytes = ByteString.from_str(name)
         let mut i = 0
         while i < bytes.len() {

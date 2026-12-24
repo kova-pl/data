@@ -1,38 +1,39 @@
-//! Snapshot CA sources before starting the TLS worker.
+//! Snapshot CA sources before starting the TLS handshake.
 
 package x.amqp.binding
 
 import wire
 
-import std.bytes.{ByteBuffer}
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
-import std.os.{OsErr, env_get, run_process}
+import std.process.{Cmd, ProcessErr, env_get}
 import std.task.{monotonic_now_ns, worker_index}
 import std.text.scan.{byte_at, byte_len, byte_slice, ends_with, starts_with}
+import std.time.{Duration}
 import std.tls.{TlsErr}
 import x.amqp.tls.{AmqpTlsError}
 
-extern "c" fn fdopen(fd: i32, mode: String) -> usize
-extern "c" fn close(fd: i32) -> i32
-extern "c" fn fwrite(data: *mut u8, size: usize, count: usize, file: usize) -> usize
-extern "c" fn fseek(file: usize, offset: i64, whence: i32) -> i32
-extern "c" fn fclose(file: usize) -> i32
+extern "C" fn fdopen(fd: i32, mode: String) -> usize
+extern "C" fn close(fd: i32) -> i32
+extern "C" fn fwrite(data: *mut u8, size: usize, count: usize, file: usize) -> usize
+extern "C" fn fseek(file: usize, offset: i64, whence: i32) -> i32
+extern "C" fn fclose(file: usize) -> i32
 
 const BINDING_CA_MAX_BYTES: i64 = 16 * 1024 * 1024
 const BINDING_CA_PATH_LIST_MAX_BYTES: i64 = 64 * 1024
 const BINDING_SEEK_SET: i32 = 0
 
 @cfg(target_os: "linux")
-extern "c" fn memfd_create(name: String, flags: u32) -> i32
+extern "C" fn memfd_create(name: String, flags: u32) -> i32
 @cfg(target_os: "linux")
-extern "c" fn getauxval(kind: usize) -> usize
+extern "C" fn getauxval(kind: usize) -> usize
 @cfg(target_os: "macos")
-extern "c" fn mkostemp(pattern: *mut u8, flags: i32) -> i32
+extern "C" fn mkostemp(pattern: *mut u8, flags: i32) -> i32
 @cfg(target_os: "macos")
-extern "c" fn remove(path: *mut u8) -> i32
+extern "C" fn remove(path: *mut u8) -> i32
 @cfg(target_os: "macos")
-extern "c" fn issetugid() -> i32
+extern "C" fn issetugid() -> i32
 
 @cfg(target_os: "macos")
 const BINDING_O_CLOEXEC: i32 = 0x01000000
@@ -43,12 +44,11 @@ const BINDING_SYSTEM_CA_FILE: String = ""
 @cfg(target_os: "macos")
 const BINDING_SYSTEM_CA_FILE: String = "/etc/ssl/cert.pem"
 
-fn binding_c_string(value: String) -> Result[ByteBuffer, AmqpTlsError] {
-    let data = try binding_buffer(value.len + 1)
-    errdefer data.destroy()
+fn binding_c_string(value: String) -> Result[Bytes, AmqpTlsError] {
+    let mut data = binding_buffer(value.len() + 1)?
     data.append_str(value) catch e { return Err(binding_bytes_error(e)) }
-    try binding_write(data, 0, 1)
-    return Ok(data)
+    binding_write(mut data, 0, 1)?
+    return Ok(move data)
 }
 
 @cfg(target_os: "linux")
@@ -60,8 +60,7 @@ fn binding_snapshot_fd() -> Result[i32, AmqpTlsError] {
 
 @cfg(target_os: "macos")
 fn binding_snapshot_fd() -> Result[i32, AmqpTlsError] {
-    let pattern = try binding_c_string("/tmp/keel-amqp-ca.XXXXXX")
-    defer pattern.destroy()
+    let mut pattern = binding_c_string("/tmp/keel-amqp-ca.XXXXXX")?
     let fd = unsafe { mkostemp(pattern.as_mut_ptr(), BINDING_O_CLOEXEC) }
     if fd < 0 { return Err(AmqpTlsError.Tls(TlsErr.IoFailed)) }
     if unsafe { remove(pattern.as_mut_ptr()) } != 0 {
@@ -73,69 +72,63 @@ fn binding_snapshot_fd() -> Result[i32, AmqpTlsError] {
 
 struct BindingTlsTrust {
     file: usize,
-    path: ByteBuffer,
+    path: String,
 }
 
 impl BindingTlsTrust {
     fn destroy(self) -> void {
         let _ = unsafe { fclose(self.file) }
-        self.path.destroy()
     }
 }
 
-fn binding_ca_capture_outcome(program: String, args: Vec[String], limit: i64, deadline_ns: i64, skip_rejected_cert: bool) -> Result[Option[ByteBuffer], AmqpTlsError] {
+fn binding_ca_capture_outcome(program: String, mut args: Vec[String], limit: i64, deadline_ns: i64, skip_rejected_cert: bool) -> Result[Option[Bytes], AmqpTlsError] {
     let remaining = deadline_ns - monotonic_now_ns()
     if remaining <= 0 { return Err(AmqpTlsError.Tls(TlsErr.TimedOut)) }
-    let output = run_process(program, args, limit + 1, remaining) catch e {
-        // Native task cancellation is masked by the connect shield until its
-        // deadline. Process capture reports expiration of that shield as cancellation.
-        if monotonic_now_ns() >= deadline_ns || (e == OsErr.Canceled && worker_index() >= 0) {
+    let mut cmd = Cmd.new(program) catch { return Err(AmqpTlsError.Tls(TlsErr.BadConfig)) }
+    for i in 0..args.len() {
+        cmd = cmd.arg(args.index_get(i))
+    }
+    cmd = cmd.max_output_bytes(limit + 1).timeout(Duration.from_ns(remaining))
+    let output = cmd.output() catch e {
+        if monotonic_now_ns() >= deadline_ns || (e == ProcessErr.Canceled && worker_index() >= 0) {
             return Err(AmqpTlsError.Tls(TlsErr.TimedOut))
         }
-        if e == OsErr.Canceled { return Err(AmqpTlsError.Tls(TlsErr.Canceled)) }
+        if e == ProcessErr.TimedOut { return Err(AmqpTlsError.Tls(TlsErr.TimedOut)) }
+        if e == ProcessErr.Canceled { return Err(AmqpTlsError.Tls(TlsErr.Canceled)) }
         return Err(AmqpTlsError.Tls(TlsErr.BadConfig))
     }
-    let stderr = output.stderr
-    defer stderr.destroy()
-    let stdout = output.stdout
     if output.timed_out || monotonic_now_ns() >= deadline_ns {
-        stdout.destroy()
         return Err(AmqpTlsError.Tls(TlsErr.TimedOut))
     }
     if output.signaled {
-        stdout.destroy()
         return Err(AmqpTlsError.Tls(TlsErr.BadConfig))
     }
     // openssl x509 exits with status 1 when it cannot load a certificate.
     if skip_rejected_cert && output.exit_code == 1 {
-        stdout.clear()
-        return Ok(Some(stdout))
+        return Ok(Some(Bytes.new()))
     }
-    if stdout.len() > limit {
-        stdout.destroy()
+    if output.stdout_len() > limit {
         return Err(AmqpTlsError.Tls(TlsErr.BadConfig))
     }
     if output.exit_code != 0 {
-        stdout.destroy()
         return Ok(None)
     }
     // Stderr shares the capture budget and can consume the overflow byte.
-    if !stderr.is_empty() {
-        stdout.destroy()
+    if output.stderr_len() > 0 {
         return Err(AmqpTlsError.Tls(TlsErr.BadConfig))
     }
-    return Ok(Some(stdout))
+    let stdout = output.stdout_bytes()
+    return Ok(Some(move stdout))
 }
 
-fn binding_ca_capture(program: String, args: Vec[String], limit: i64, deadline_ns: i64, skip_rejected_cert: bool) -> Result[ByteBuffer, AmqpTlsError] {
-    let outcome = try binding_ca_capture_outcome(program, args, limit, deadline_ns, skip_rejected_cert)
-    if let Some(data) = outcome { return Ok(data) }
+fn binding_ca_capture(program: String, mut args: Vec[String], limit: i64, deadline_ns: i64, skip_rejected_cert: bool) -> Result[Bytes, AmqpTlsError] {
+    let outcome = binding_ca_capture_outcome(program, mut args, limit, deadline_ns, skip_rejected_cert)?
+    if let Some(move data) = outcome { return Ok(move data) }
     return Err(AmqpTlsError.Tls(TlsErr.BadConfig))
 }
 
-fn binding_ca_file(path: String, optional: bool, limit: i64, deadline_ns: i64) -> Result[ByteBuffer, AmqpTlsError] {
-    let args = Vec[String].create()
-    defer args.destroy()
+fn binding_ca_file(path: String, optional: bool, limit: i64, deadline_ns: i64) -> Result[Bytes, AmqpTlsError] {
+    let mut args = Vec[String].new()
     if optional {
         args.push("-c")
         args.push("if [ -e \"$2\" ]; then exec /usr/bin/head -c \"$1\" \"$2\"; fi")
@@ -146,18 +139,17 @@ fn binding_ca_file(path: String, optional: bool, limit: i64, deadline_ns: i64) -
     args.push(fmt_i64(limit + 1))
     // Prefix relative paths so head treats even a path named '-' as a file.
     args.push(if byte_at(path, 0) == 47 { path } else { "./" + path })
-    return binding_ca_capture(if optional { "/bin/sh" } else { "/usr/bin/head" }, args, limit, deadline_ns, false)
+    return binding_ca_capture(if optional { "/bin/sh" } else { "/usr/bin/head" }, mut args, limit, deadline_ns, false)
 }
 
-fn binding_ca_file_candidate(path: String, limit: i64, deadline_ns: i64) -> Result[Option[ByteBuffer], AmqpTlsError] {
-    let args = Vec[String].create()
-    defer args.destroy()
+fn binding_ca_file_candidate(path: String, limit: i64, deadline_ns: i64) -> Result[Option[Bytes], AmqpTlsError] {
+    let mut args = Vec[String].new()
     args.push("-c")
     args.push("if [ -f \"$2\" ] && [ -s \"$2\" ]; then exec /usr/bin/head -c \"$1\" \"$2\"; fi")
     args.push("amqp-ca-file")
     args.push(fmt_i64(limit + 1))
     args.push(if byte_at(path, 0) == 47 { path } else { "./" + path })
-    return binding_ca_capture_outcome("/bin/sh", args, limit, deadline_ns, false)
+    return binding_ca_capture_outcome("/bin/sh", mut args, limit, deadline_ns, false)
 }
 
 @cfg(target_os: "linux")
@@ -175,37 +167,32 @@ fn binding_ca_env(name: String) -> Option[String] {
 
 @cfg(target_os: "linux")
 fn binding_openssl(deadline_ns: i64) -> Result[String, AmqpTlsError] {
-    let args = Vec[String].create()
-    defer args.destroy()
+    let mut args = Vec[String].new()
     args.push("-c")
     args.push("if [ -x /usr/bin/openssl ]; then printf '%s' /usr/bin/openssl; fi")
-    let path = try binding_ca_capture("/bin/sh", args, 4096, deadline_ns, false)
-    defer path.destroy()
+    let path = binding_ca_capture("/bin/sh", mut args, 4096, deadline_ns, false)?
     return Ok(path.to_str() catch e { return Err(binding_bytes_error(e)) })
 }
 
 @cfg(target_os: "macos")
 fn binding_openssl(deadline_ns: i64) -> Result[String, AmqpTlsError] {
     // Prefer the same OpenSSL installations as the native TLS runtime.
-    let args = Vec[String].create()
-    defer args.destroy()
+    let mut args = Vec[String].new()
     args.push("-c")
     args.push("for prefix in /opt/homebrew/opt/openssl@3 /usr/local/opt/openssl@3 /opt/local/libexec/openssl3; do\n" +
         "    if [ -x \"$prefix/bin/openssl\" ]; then printf '%s' \"$prefix/bin/openssl\"; exit; fi\n" +
         "done\n" +
         "printf '%s' /usr/bin/openssl")
-    let path = try binding_ca_capture("/bin/sh", args, 4096, deadline_ns, false)
-    defer path.destroy()
+    let path = binding_ca_capture("/bin/sh", mut args, 4096, deadline_ns, false)?
     return Ok(path.to_str() catch e { return Err(binding_bytes_error(e)) })
 }
 
-fn binding_linux_ca_bundle(file: Option[String], deadline_ns: i64) -> Result[ByteBuffer, AmqpTlsError] {
+fn binding_linux_ca_bundle(file: Option[String], deadline_ns: i64) -> Result[Bytes, AmqpTlsError] {
     if let Some(path) = file {
         if path == "" { return binding_buffer(0) }
         return binding_ca_file(path, true, BINDING_CA_MAX_BYTES, deadline_ns)
     }
-    let candidates = Vec[String].create()
-    defer candidates.destroy()
+    let mut candidates = Vec[String].new()
     candidates.push("/etc/ssl/certs/ca-certificates.crt")
     candidates.push("/etc/pki/tls/certs/ca-bundle.crt")
     candidates.push("/etc/ssl/ca-bundle.pem")
@@ -213,10 +200,9 @@ fn binding_linux_ca_bundle(file: Option[String], deadline_ns: i64) -> Result[Byt
     candidates.push("/etc/ssl/cert.pem")
     candidates.push("/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem")
     for i in 0..candidates.len() {
-        match binding_ca_file_candidate(candidates.iter_get(i), BINDING_CA_MAX_BYTES, deadline_ns) {
-            Ok(Some(data)) => {
-                if !data.is_empty() { return Ok(data) }
-                data.destroy()
+        match binding_ca_file_candidate(candidates.index_get(i), BINDING_CA_MAX_BYTES, deadline_ns) {
+            Ok(Some(move data)) => {
+                if !data.is_empty() { return Ok(move data) }
             },
             Ok(None) => {},
             Err(error) => { return Err(error) },
@@ -226,44 +212,40 @@ fn binding_linux_ca_bundle(file: Option[String], deadline_ns: i64) -> Result[Byt
 }
 
 fn binding_openssl_dir(openssl: String, deadline_ns: i64) -> Result[String, AmqpTlsError] {
-    let args = Vec[String].create()
-    defer args.destroy()
+    let mut args = Vec[String].new()
     args.push("version")
     args.push("-d")
-    let data = try binding_ca_capture(openssl, args, 4096, deadline_ns, false)
-    defer data.destroy()
+    let data = binding_ca_capture(openssl, mut args, 4096, deadline_ns, false)?
     let line = data.to_str() catch e { return Err(binding_bytes_error(e)) }
     let prefix = "OPENSSLDIR: \""
     if !starts_with(line, prefix + "/") || !ends_with(line, "\"\n") {
         return Err(AmqpTlsError.Tls(TlsErr.BadConfig))
     }
-    return Ok(byte_slice(line, prefix.len, data.len() - 2))
+    return Ok(byte_slice(line, prefix.len(), data.len() - 2))
 }
 
-fn binding_ca_append(bundle: ByteBuffer, data: ByteBuffer) -> Result[void, AmqpTlsError] {
+fn binding_ca_append(mut bundle: Bytes, mut data: Bytes) -> Result[void, AmqpTlsError] {
     if data.is_empty() { return Ok(void) }
     // A PEM file can end without a newline. Keep the next source on its own line.
-    if !bundle.is_empty() && bundle.at(bundle.len() - 1) != Some(10 as u8) {
-        try binding_write(bundle, 10, 1)
+    if !bundle.is_empty() && bundle.at(bundle.len() - 1) != Some(builtin.truncate[u8](10)) {
+        binding_write(mut bundle, 10, 1)?
     }
     if data.len() > BINDING_CA_MAX_BYTES - bundle.len() {
         return Err(AmqpTlsError.Tls(TlsErr.BadConfig))
     }
-    bundle.append_bytes(data) catch e { return Err(binding_bytes_error(e)) }
+    bundle.append_bytes(data.as_slice()) catch e { return Err(binding_bytes_error(e)) }
     return Ok(void)
 }
 
-fn binding_default_ca_file(bundle: ByteBuffer, path: String, deadline_ns: i64) -> Result[void, AmqpTlsError] {
+fn binding_default_ca_file(mut bundle: Bytes, path: String, deadline_ns: i64) -> Result[void, AmqpTlsError] {
     if path == "" { return Ok(void) }
-    let data = try binding_ca_file(path, true, BINDING_CA_MAX_BYTES - bundle.len(), deadline_ns)
-    defer data.destroy()
-    return binding_ca_append(bundle, data)
+    let mut data = binding_ca_file(path, true, BINDING_CA_MAX_BYTES - bundle.len(), deadline_ns)?
+    return binding_ca_append(mut bundle, mut data)
 }
 
-fn binding_default_ca_dir(bundle: ByteBuffer, openssl: String, dirs: String, deadline_ns: i64) -> Result[void, AmqpTlsError] {
+fn binding_default_ca_dir(mut bundle: Bytes, openssl: String, dirs: String, deadline_ns: i64) -> Result[void, AmqpTlsError] {
     if dirs == "" { return Ok(void) }
-    let args = Vec[String].create()
-    defer args.destroy()
+    let mut args = Vec[String].new()
     args.push("-c")
     // List contiguous hash.N entries using shell builtins only. Both directory
     // lookups and the subsequent file reads run in individually reaped children.
@@ -282,23 +264,20 @@ fn binding_default_ca_dir(bundle: ByteBuffer, openssl: String, dirs: String, dea
         "done")
     args.push("amqp-ca-dir")
     args.push(dirs)
-    let paths = try binding_ca_capture("/bin/sh", args, BINDING_CA_PATH_LIST_MAX_BYTES, deadline_ns, false)
-    defer paths.destroy()
+    let paths = binding_ca_capture("/bin/sh", mut args, BINDING_CA_PATH_LIST_MAX_BYTES, deadline_ns, false)?
     let mut start = 0
     while start < paths.len() {
         let end = paths.index_of_byte(0, start) ?? { return Err(AmqpTlsError.Tls(TlsErr.BadConfig)) }
-        let bytes = paths.slice_owned(start, end) catch e { return Err(binding_bytes_error(e)) }
-        defer bytes.destroy()
+        let bytes = paths.slice_copy(start, end) catch e { return Err(binding_bytes_error(e)) }
         let path = bytes.to_str() catch e { return Err(binding_bytes_error(e)) }
-        try binding_default_ca_cert(bundle, openssl, path, deadline_ns)
+        binding_default_ca_cert(mut bundle, openssl, path, deadline_ns)?
         start = end + 1
     }
     return Ok(void)
 }
 
-fn binding_default_ca_cert(bundle: ByteBuffer, openssl: String, path: String, deadline_ns: i64) -> Result[void, AmqpTlsError] {
-    let args = Vec[String].create()
-    defer args.destroy()
+fn binding_default_ca_cert(mut bundle: Bytes, openssl: String, path: String, deadline_ns: i64) -> Result[void, AmqpTlsError] {
+    let mut args = Vec[String].new()
     args.push("x509")
     args.push("-inform")
     args.push("PEM")
@@ -308,24 +287,21 @@ fn binding_default_ca_cert(bundle: ByteBuffer, openssl: String, path: String, de
     args.push("-trustout")
     let hash_line_size = 9
     // An entry OpenSSL rejects might never be queried during verification.
-    let data = try binding_ca_capture(openssl, args, BINDING_CA_MAX_BYTES - bundle.len() + hash_line_size, deadline_ns, true)
-    defer data.destroy()
+    let data = binding_ca_capture(openssl, mut args, BINDING_CA_MAX_BYTES - bundle.len() + hash_line_size, deadline_ns, true)?
     if data.is_empty() { return Ok(void) }
-    let hash_line = data.slice_owned(0, hash_line_size) catch e { return Err(binding_bytes_error(e)) }
-    defer hash_line.destroy()
+    let hash_line = data.slice_copy(0, hash_line_size) catch e { return Err(binding_bytes_error(e)) }
     let prefix = hash_line.to_str() catch e { return Err(binding_bytes_error(e)) }
     // Preloading a mismatched entry would make it trusted for a subject that
     // would never find that entry through OpenSSL's hash-directory lookup.
     let mut basename_start = byte_len(path) - 1
     while basename_start > 0 && byte_at(path, basename_start - 1) != 47 { basename_start -= 1 }
     if prefix != byte_slice(path, basename_start, basename_start + 8) + "\n" { return Ok(void) }
-    let pem = data.slice_owned(hash_line_size, data.len()) catch e { return Err(binding_bytes_error(e)) }
-    defer pem.destroy()
-    return binding_ca_append(bundle, pem)
+    let mut pem = data.slice_copy(hash_line_size, data.len()) catch e { return Err(binding_bytes_error(e)) }
+    return binding_ca_append(mut bundle, mut pem)
 }
 
-fn binding_default_ca(deadline_ns: i64) -> Result[ByteBuffer, AmqpTlsError] {
-    let openssl = try binding_openssl(deadline_ns)
+fn binding_default_ca(deadline_ns: i64) -> Result[Bytes, AmqpTlsError] {
+    let openssl = binding_openssl(deadline_ns)?
     let file = binding_ca_env("SSL_CERT_FILE")
     if openssl == "" {
         // Linux containers can have libssl and system roots without the CLI
@@ -333,38 +309,36 @@ fn binding_default_ca(deadline_ns: i64) -> Result[ByteBuffer, AmqpTlsError] {
         return binding_linux_ca_bundle(file, deadline_ns)
     }
     let dirs = binding_ca_env("SSL_CERT_DIR")
-    let base = if file == None || dirs == None { try binding_openssl_dir(openssl, deadline_ns) } else { "" }
-    let bundle = try binding_buffer(0)
-    errdefer bundle.destroy()
-    try binding_default_ca_file(bundle, file ?? { base + "/cert.pem" }, deadline_ns)
-    try binding_default_ca_file(bundle, BINDING_SYSTEM_CA_FILE, deadline_ns)
-    try binding_default_ca_dir(bundle, openssl, dirs ?? { base + "/certs" }, deadline_ns)
-    return Ok(bundle)
+    let base = if file == None || dirs == None { binding_openssl_dir(openssl, deadline_ns)? } else { "" }
+    let mut bundle = binding_buffer(0)?
+    binding_default_ca_file(mut bundle, file ?? { base + "/cert.pem" }, deadline_ns)?
+    binding_default_ca_file(mut bundle, BINDING_SYSTEM_CA_FILE, deadline_ns)?
+    binding_default_ca_dir(mut bundle, openssl, dirs ?? { base + "/certs" }, deadline_ns)?
+    return Ok(move bundle)
 }
 
 fn binding_tls_trust(ca_file: String, deadline_ns: i64) -> Result[BindingTlsTrust, AmqpTlsError] {
     // Passing an empty path would let the worker open live default CA sources.
-    let data = if ca_file == "" {
-        try binding_default_ca(deadline_ns)
+    let mut data = if ca_file == "" {
+        binding_default_ca(deadline_ns)?
     } else {
-        try binding_ca_file(ca_file, false, BINDING_CA_MAX_BYTES, deadline_ns)
+        binding_ca_file(ca_file, false, BINDING_CA_MAX_BYTES, deadline_ns)?
     }
-    defer data.destroy()
     let size = data.len()
     if size == 0 { return Err(AmqpTlsError.Tls(TlsErr.BadConfig)) }
 
     // std.tls takes a path. OpenSSL reads the anonymous snapshot through a
     // descriptor path, so it never reopens the original CA source.
-    let fd = try binding_snapshot_fd()
+    let fd = binding_snapshot_fd()?
     let file = unsafe { fdopen(fd, "w+") }
     if file == 0 {
         let _ = unsafe { close(fd) }
         return Err(AmqpTlsError.Tls(TlsErr.IoFailed))
     }
     errdefer { let _ = unsafe { fclose(file) } }
-    if unsafe { fwrite(data.as_mut_ptr(), 1, size as usize, file) } != size as usize ||
+    if unsafe { fwrite(data.as_mut_ptr(), 1, builtin.lossy_to[usize](size), file) } != builtin.lossy_to[usize](size) ||
         unsafe { fseek(file, 0, BINDING_SEEK_SET) } != 0 {
         return Err(AmqpTlsError.Tls(TlsErr.IoFailed))
     }
-    return Ok(BindingTlsTrust { file: file, path: try binding_c_string("/dev/fd/" + fmt_i64(fd as i64)) })
+    return Ok(BindingTlsTrust { file: file, path: "/dev/fd/" + fmt_i64(builtin.to[i64](fd)) })
 }

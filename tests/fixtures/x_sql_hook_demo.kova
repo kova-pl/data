@@ -5,16 +5,18 @@ import x.pg
 import x.mysql
 import x.sqlite
 import x.redis
-import std.bytes.{Bytes, ByteBuffer}
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
 import std.collections.{Vec}
 import std.encoding.{ByteString, hex_decode}
 import std.net.{TcpListener, TcpStream}
 import std.sync.{Mutex}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.time.{Deadline}
 
-extern "c" fn mkdtemp(template: *mut u8) -> i64
-extern "c" fn unlink(path: String) -> i32
-extern "c" fn rmdir(path: String) -> i32
+extern "C" fn mkdtemp(template: *mut u8) -> i64
+extern "C" fn unlink(path: String) -> i32
+extern "C" fn rmdir(path: String) -> i32
 
 fn fail_fixture[T](label: String) -> T {
     assert_msg(false, label)
@@ -25,59 +27,60 @@ fn checked[T, E](value: Result[T, E], label: String) -> T {
     return value catch { fail_fixture[T](label) }
 }
 
-fn read_into(peer: TcpStream, out: ByteBuffer, size: i64) -> void {
-    out.clear()
-    while out.len() < size {
-        let chunk = checked(peer.recv_owned_bytes(size - out.len()), "read peer bytes")
-        defer chunk.destroy()
-        assert_msg(chunk.len() > 0, "peer closed before a complete request")
-        checked(out.append_bytes(chunk), "buffer peer bytes")
-    }
+fn checked_bytes[E](move value: Result[Bytes, E], label: String) -> Bytes {
+    return (move value) catch { fail_fixture[Bytes](label) }
 }
 
-fn packet_byte(bytes: ByteBuffer, index: i64) -> i64 {
+fn read_exact_bytes(peer: TcpStream, size: i64) -> Bytes {
+    let mut out = checked_bytes(Bytes.try_with_capacity(size), "allocate peer buffer")
+    while out.len() < size {
+        let chunk = checked_bytes(peer.recv_bytes(ByteSize.b(builtin.lossy_to[u64](size - out.len()))), "read peer bytes")
+        assert_msg(chunk.len() > 0, "peer closed before a complete request")
+        checked(out.append_bytes(chunk.as_slice()), "buffer peer bytes")
+    }
+    return move out
+}
+
+fn packet_byte(mut bytes: Bytes, index: i64) -> i64 {
     return (bytes.at(index) ?? 0) as i64
 }
 
-fn expect_text(bytes: ByteBuffer, offset: i64, expected: String) -> void {
+fn expect_text(mut bytes: Bytes, offset: i64, expected: String) -> void {
     let text = ByteString.from_str(expected)
     for i in 0..text.len() { assert_eq(bytes.at(offset + i), text.at(i)) }
 }
 
 fn send_hex(peer: TcpStream, raw: String) -> void {
     let input = checked(hex_decode(raw), "decode peer packet")
-    let out = checked(Bytes.owned_with_capacity(input.len()), "peer packet buffer")
-    defer out.destroy()
+    let mut out = checked_bytes(Bytes.try_with_capacity(input.len()), "peer packet buffer")
     for i in 0..input.len() { checked(out.push_byte(input.at(i) ?? 0), "peer packet byte") }
-    assert_eq(checked(peer.send_bytes(out), "send peer packet"), out.len())
+    assert_eq(checked(peer.send_bytes(mut out), "send peer packet"), out.len())
 }
 
-fn pg_recv(peer: TcpStream, data: ByteBuffer, tag: i64) -> void {
+fn pg_recv(peer: TcpStream, tag: i64) -> Bytes {
     if tag != 0 {
-        read_into(peer, data, 1)
-        assert_eq(packet_byte(data, 0), tag)
+        let mut t = read_exact_bytes(peer, 1)
+        assert_eq(packet_byte(mut t, 0), tag)
     }
-    read_into(peer, data, 4)
-    let size = packet_byte(data, 0) * 16777216 + packet_byte(data, 1) * 65536 +
-        packet_byte(data, 2) * 256 + packet_byte(data, 3)
+    let mut hdr = read_exact_bytes(peer, 4)
+    let size = packet_byte(mut hdr, 0) * 16777216 + packet_byte(mut hdr, 1) * 65536 +
+        packet_byte(mut hdr, 2) * 256 + packet_byte(mut hdr, 3)
     assert_msg(size >= 4 && size <= 1024, "PostgreSQL request bounds")
-    read_into(peer, data, size - 4)
+    return read_exact_bytes(peer, size - 4)
 }
 
-fn mysql_recv(peer: TcpStream, data: ByteBuffer, sequence: i64) -> void {
-    read_into(peer, data, 4)
-    assert_eq(packet_byte(data, 3), sequence)
-    let size = packet_byte(data, 0) + packet_byte(data, 1) * 256 + packet_byte(data, 2) * 65536
+fn mysql_recv(peer: TcpStream, sequence: i64) -> Bytes {
+    let mut hdr = read_exact_bytes(peer, 4)
+    assert_eq(packet_byte(mut hdr, 3), sequence)
+    let size = packet_byte(mut hdr, 0) + packet_byte(mut hdr, 1) * 256 + packet_byte(mut hdr, 2) * 65536
     assert_msg(size > 0 && size <= 1024, "MySQL packet bounds")
-    read_into(peer, data, size)
+    return read_exact_bytes(peer, size)
 }
 
 fn resp_exchange(peer: TcpStream, request: String, response: String) -> void {
-    let bytes = checked(Bytes.owned_with_capacity(request.len), "Redis receive buffer")
-    defer bytes.destroy()
-    read_into(peer, bytes, request.len)
-    expect_text(bytes, 0, request)
-    assert_eq(checked(peer.send(response), "send Redis reply"), response.len)
+    let mut bytes = read_exact_bytes(peer, request.len())
+    expect_text(mut bytes, 0, request)
+    assert_eq(checked(peer.send(response), "send Redis reply"), response.len())
 }
 
 struct HookCounts {
@@ -209,7 +212,7 @@ impl DbDriver for HookDemoDriver {
     fn begin(self, connection: i64) -> Result[void, DbErr] { return Ok(void) }
     fn exec(self, connection: i64, query: SqlQuery) -> Result[i64, DbErr] {
         if query.sql == "SELECT 0" { return Err(DbErr.DriverError) }
-        assert_eq(query.params.len, 1)
+        assert_eq(query.params.len(), 1)
         return Ok(2)
     }
     fn commit(self, connection: i64) -> Result[void, DbErr] { return Ok(void) }
@@ -229,43 +232,60 @@ fn exercise_db(observer: SqlObserver) -> void {
     let lease = checked(pool.acquire(), "acquire DB lease")
     assert_msg(match pool.acquire() { Err(DbErr.AcquireTimeout) => true, _ => false }, "DB queue timeout")
     let secret = "private-data"
-    assert_eq(checked(pool.exec(lease, sql"SELECT {secret}"), "execute bound SQL"), 2)
-    assert_msg(match pool.exec(lease, sql"SELECT 0") { Err(DbErr.DriverError) => true, _ => false }, "DB driver error")
+    let mut secret_params = Vec[SqlParam].new()
+    secret_params.push(SqlParam.Text(secret))
+    assert_eq(checked(pool.exec(lease, SqlQuery.new("SELECT $1", secret_params.as_slice())), "execute bound SQL"), 2)
+    assert_msg(match pool.exec(lease, SqlQuery.raw("SELECT 0")) { Err(DbErr.DriverError) => true, _ => false }, "DB driver error")
     checked(pool.discard(lease), "discard DB lease")
 }
 
 fn serve_hook_pg(listener: TcpListener) -> void {
     let mut peer = checked(listener.accept(), "accept hook PostgreSQL client")
     defer peer.close()
-    let data = checked(Bytes.owned_with_capacity(128), "PostgreSQL receive buffer")
-    defer data.destroy()
-    pg_recv(peer, data, 0)
+    let _ = pg_recv(peer, 0)
     send_hex(peer, "5200000008000000005a0000000549")
-    pg_recv(peer, data, 81)
-    expect_text(data, 0, "INSERT INTO t VALUES ('private-data')")
+    let mut d1 = pg_recv(peer, 81)
+    expect_text(mut d1, 0, "INSERT INTO t VALUES ('private-data')")
     send_hex(peer, "430000000f494e5345525420302032005a0000000549")
-    pg_recv(peer, data, 81)
-    expect_text(data, 0, "SELECT ARRAY['secret]leak', 'more_secret']")
+    let mut d2 = pg_recv(peer, 81)
+    expect_text(mut d2, 0, "SELECT ARRAY['secret]leak', 'more_secret']")
     send_hex(peer, "450000001b534552524f5200433432363031004d73656372657400005a0000000549")
-    pg_recv(peer, data, 80)
-    expect_text(data, 1, "SELECT 'private-data' AS direct_binary")
-    pg_recv(peer, data, 66)
-    pg_recv(peer, data, 68)
-    pg_recv(peer, data, 69)
-    pg_recv(peer, data, 83)
+    let mut d3 = pg_recv(peer, 80)
+    expect_text(mut d3, 1, "SELECT 'private-data' AS direct_binary")
+    let _ = pg_recv(peer, 66)
+    let _ = pg_recv(peer, 68)
+    let _ = pg_recv(peer, 69)
+    let _ = pg_recv(peer, 83)
     send_hex(peer, "310000000432000000046e00000004430000000d53454c4543542031005a0000000549")
-    pg_recv(peer, data, 80)
-    expect_text(data, 0, "binary")
-    expect_text(data, 7, "SELECT 'private-data' AS prepared_binary")
-    pg_recv(peer, data, 68)
-    pg_recv(peer, data, 83)
+    let mut d4 = pg_recv(peer, 80)
+    expect_text(mut d4, 0, "binary")
+    expect_text(mut d4, 7, "SELECT 'private-data' AS prepared_binary")
+    let _ = pg_recv(peer, 68)
+    let _ = pg_recv(peer, 83)
     send_hex(peer, "3100000004740000000600006e000000045a0000000549")
-    pg_recv(peer, data, 66)
-    pg_recv(peer, data, 68)
-    pg_recv(peer, data, 69)
-    pg_recv(peer, data, 83)
+    let _ = pg_recv(peer, 66)
+    let _ = pg_recv(peer, 68)
+    let _ = pg_recv(peer, 69)
+    let _ = pg_recv(peer, 83)
     send_hex(peer, "32000000046e00000004430000000d53454c4543542032005a0000000549")
-    pg_recv(peer, data, 88)
+    let _ = pg_recv(peer, 88)
+}
+
+fn hook_pg_queries(client: PgClient) -> void {
+    let tag = checked(client.exec("INSERT INTO t VALUES ('private-data')"), "PostgreSQL exec")
+    assert_eq(tag, "INSERT 0 2")
+    assert_msg(match client.query("SELECT ARRAY['secret]leak', 'more_secret']") {
+        Err(error) => error.kind == PgErrorKind.Server,
+        Ok(rows) => { rows.destroy(); false },
+    }, "PostgreSQL server error")
+    let mut params = Vec[PgParam].new()
+    let direct = checked(client.query_binary("SELECT 'private-data' AS direct_binary", mut params), "direct binary query")
+    assert_eq(direct.command_tag(), "SELECT 1")
+    direct.destroy()
+    let stmt = checked(client.prepare("binary", "SELECT 'private-data' AS prepared_binary"), "prepare binary query")
+    let prepared = checked(stmt.query_binary(mut params), "prepared binary query")
+    assert_eq(prepared.command_tag(), "SELECT 2")
+    prepared.destroy()
 }
 
 fn exercise_hook_pg(port: i64, observer: SqlObserver) -> void {
@@ -274,43 +294,34 @@ fn exercise_hook_pg(port: i64, observer: SqlObserver) -> void {
     defer checked(pool.destroy(), "destroy PostgreSQL pool")
     let lease = checked(pool.acquire(), "acquire PostgreSQL lease")
     assert_msg(match pool.acquire() { Err(PoolErr[PgError].AcquireTimeout) => true, _ => false }, "PostgreSQL queue timeout")
-    checked(pool.with_conn[void](lease, |client| {
-        assert_eq(checked(client.exec("INSERT INTO t VALUES ('private-data')"), "PostgreSQL exec"), "INSERT 0 2")
-        assert_msg(match client.query("SELECT ARRAY['secret]leak', 'more_secret']") {
-            Err(error) => error.kind == PgErrorKind.Server,
-            Ok(rows) => { rows.destroy(); false },
-        }, "PostgreSQL server error")
-        let params = Vec[PgParam].create()
-        defer params.destroy()
-        let direct = checked(client.query_binary("SELECT 'private-data' AS direct_binary", params), "direct binary query")
-        assert_eq(direct.command_tag(), "SELECT 1")
-        direct.destroy()
-        let stmt = checked(client.prepare("binary", "SELECT 'private-data' AS prepared_binary"), "prepare binary query")
-        let prepared = checked(stmt.query_binary(params), "prepared binary query")
-        assert_eq(prepared.command_tag(), "SELECT 2")
-        prepared.destroy()
-    }), "use PostgreSQL lease")
+    checked(pool.with_conn_sync[void](lease, hook_pg_queries), "use PostgreSQL lease")
     checked(pool.discard(lease), "discard PostgreSQL lease")
 }
 
 fn serve_hook_mysql(listener: TcpListener) -> void {
     let mut peer = checked(listener.accept(), "accept hook MySQL client")
     defer peer.close()
-    let data = checked(Bytes.owned_with_capacity(128), "MySQL receive buffer")
-    defer data.destroy()
     send_hex(peer, "490000000a382e342e300001000000313233343536373800098a2d02002f0015000000000000000000006162636465666768696a6b6c006d7973716c5f6e61746976655f70617373776f726400")
-    mysql_recv(peer, data, 1)
+    let _ = mysql_recv(peer, 1)
     send_hex(peer, "0700000200000002000000")
-    mysql_recv(peer, data, 0)
-    assert_eq(packet_byte(data, 0), 3)
-    expect_text(data, 1, "INSERT INTO t VALUES ('private-data')")
+    let mut m1 = mysql_recv(peer, 0)
+    assert_eq(packet_byte(mut m1, 0), 3)
+    expect_text(mut m1, 1, "INSERT INTO t VALUES ('private-data')")
     send_hex(peer, "0700000100020002000000")
-    mysql_recv(peer, data, 0)
-    expect_text(data, 1, "SELECT missing")
+    let mut m2 = mysql_recv(peer, 0)
+    expect_text(mut m2, 1, "SELECT missing")
     send_hex(peer, "0f000001ff1704234859303030736563726574")
-    let eof = checked(peer.recv_owned_bytes(1), "wait for MySQL close")
-    defer eof.destroy()
+    let eof = checked_bytes(peer.recv_bytes(ByteSize.b(1)), "wait for MySQL close")
     assert_eq(eof.len(), 0)
+}
+
+fn hook_mysql_queries(client: MysqlClient) -> void {
+    let result = checked(client.exec("INSERT INTO t VALUES ('private-data')"), "MySQL exec")
+    assert_eq(result.affected_rows, 2)
+    assert_msg(match client.query("SELECT missing") {
+        Err(error) => { let server = error.kind == MysqlErrorKind.Server; error.destroy(); server },
+        Ok(rows) => { rows.destroy(); false },
+    }, "MySQL server error")
 }
 
 fn exercise_hook_mysql(port: i64, observer: SqlObserver) -> void {
@@ -319,14 +330,7 @@ fn exercise_hook_mysql(port: i64, observer: SqlObserver) -> void {
     defer checked(pool.destroy(), "destroy MySQL pool")
     let lease = checked(pool.acquire(), "acquire MySQL lease")
     assert_msg(match pool.acquire() { Err(PoolErr[MysqlError].AcquireTimeout) => true, _ => false }, "MySQL queue timeout")
-    checked(pool.with_conn[void](lease, |client| {
-        let result = checked(client.exec("INSERT INTO t VALUES ('private-data')"), "MySQL exec")
-        assert_eq(result.affected_rows, 2)
-        assert_msg(match client.query("SELECT missing") {
-            Err(error) => { let server = error.kind == MysqlErrorKind.Server; error.destroy(); server },
-            Ok(rows) => { rows.destroy(); false },
-        }, "MySQL server error")
-    }), "use MySQL lease")
+    checked(pool.with_conn_sync[void](lease, hook_mysql_queries), "use MySQL lease")
     checked(pool.discard(lease), "discard MySQL lease")
 }
 
@@ -337,28 +341,44 @@ fn serve_hook_redis(listener: TcpListener) -> void {
     resp_exchange(peer, "*1\r\n$4\r\nPING\r\n", "-ERR private-data\r\n")
 }
 
+fn hook_redis_commands(client: RedisClient) -> void {
+    let mut args = Vec[RedisArg].new()
+    args.push(RedisArg.Text("aUtH"))
+    args.push(RedisArg.Text("alice"))
+    args.push(RedisArg.Text("private-data"))
+    let reply = client.command(mut args) catch { fail_fixture[RedisValue]("Redis AUTH") }
+    let data = (move reply).data()
+    assert_msg(match move data {
+        RedisValue.Simple(text) => text == "OK",
+        _ => false,
+    }, "Redis AUTH reply")
+    assert_msg(match client.ping() { Err(RedisErr.Server(_)) => true, _ => false }, "Redis server error")
+}
+
 fn exercise_hook_redis(port: i64, observer: SqlObserver) -> void {
     let pool = checked(RedisPool.open("127.0.0.1", port, pool_options("redis", observer)), "open Redis pool")
     defer checked(pool.destroy(), "destroy Redis pool")
     let lease = checked(pool.acquire(), "acquire Redis lease")
     assert_msg(match pool.acquire() { Err(PoolErr[RedisErr].AcquireTimeout) => true, _ => false }, "Redis queue timeout")
-    checked(pool.with_conn[void](lease, |client| {
-        let args = Vec[RedisArg].create()
-        defer args.destroy()
-        args.push(RedisArg.Text("aUtH"))
-        args.push(RedisArg.Text("alice"))
-        args.push(RedisArg.Text("private-data"))
-        let reply = checked(client.command(args), "Redis AUTH")
-        defer reply.destroy()
-        assert_eq(reply.data(), RedisValue.Simple("OK"))
-        assert_msg(match client.ping() { Err(RedisErr.Server(_)) => true, _ => false }, "Redis server error")
-    }), "use Redis lease")
+    checked(pool.with_conn_sync[void](lease, hook_redis_commands), "use Redis lease")
     checked(pool.release(lease), "discard Redis session after AUTH")
 }
 
+fn hook_sqlite_queries(db: SqliteDb) -> void {
+    let _ = checked(db.exec("CREATE TABLE t(value TEXT)"), "SQLite exec")
+    let stmt = checked(db.prepare("SELECT ?1, 'private-data'"), "prepare SQLite statement")
+    defer checked(stmt.close(), "close SQLite statement")
+    checked(stmt.bind_text(1, "bound-secret"), "bind SQLite statement")
+    assert_eq(checked(stmt.step(), "SQLite row step"), true)
+    assert_eq(checked(stmt.step(), "SQLite final step"), false)
+    assert_msg(match db.query("SELECT * FROM missing") {
+        Err(error) => error.kind == SqliteErrorKind.Syntax,
+        Ok(rows) => { rows.destroy(); false },
+    }, "SQLite query error")
+}
+
 fn exercise_hook_sqlite(observer: SqlObserver) -> void {
-    let template = checked(Bytes.owned_from_str("./.keel-driver-pools-hook-XXXXXX"), "SQLite directory template")
-    defer template.destroy()
+    let mut template = checked_bytes(Bytes.from_str("./.keel-driver-pools-hook-XXXXXX"), "SQLite directory template")
     checked(template.push_byte(0), "terminate SQLite directory template")
     assert_msg(unsafe { mkdtemp(template.as_mut_ptr()) } != 0, "create SQLite temp directory")
     template.set_len(template.len() - 1)
@@ -376,27 +396,21 @@ fn exercise_hook_sqlite(observer: SqlObserver) -> void {
     assert_msg(match pool.acquire_writer() {
         Err(PoolErr[SqliteError].AcquireTimeout) => true, _ => false,
     }, "SQLite queue timeout")
-    checked(pool.with_writer[void](lease, |db| {
-        let _ = checked(db.exec("CREATE TABLE t(value TEXT)"), "SQLite exec")
-        let stmt = checked(db.prepare("SELECT ?1, 'private-data'"), "prepare SQLite statement")
-        defer checked(stmt.close(), "close SQLite statement")
-        checked(stmt.bind_text(1, "bound-secret"), "bind SQLite statement")
-        assert_eq(checked(stmt.step(), "SQLite row step"), true)
-        assert_eq(checked(stmt.step(), "SQLite final step"), false)
-        assert_msg(match db.query("SELECT * FROM missing") {
-            Err(error) => error.kind == SqliteErrorKind.Syntax,
-            Ok(rows) => { rows.destroy(); false },
-        }, "SQLite query error")
-    }), "use SQLite lease")
+    checked(pool.with_writer_sync[void](lease, hook_sqlite_queries), "use SQLite lease")
     checked(pool.discard_writer(lease), "discard SQLite lease")
 }
 
-fn verify_hook(system: String, test: fn(SqlObserver) -> void) -> void {
+fn verify_hook_case(system: String, mode: i64, pg_port: i64, mysql_port: i64, redis_port: i64) -> void {
     let first = CountingHook.create(system)
     defer first.counts.destroy()
     let second = CountingHook.create(system)
     defer second.counts.destroy()
-    test(SqlObserver.create(SqlHookChain.create(first, second)))
+    let observer = SqlObserver.create(SqlHookChain.create(first, second).as_hook())
+    if mode == 0 { exercise_db(observer) }
+    else if mode == 1 { exercise_hook_sqlite(observer) }
+    else if mode == 2 { exercise_hook_pg(pg_port, observer) }
+    else if mode == 3 { exercise_hook_mysql(mysql_port, observer) }
+    else { exercise_hook_redis(redis_port, observer) }
     first.verify(2)
     second.verify(2)
 }
@@ -404,7 +418,7 @@ fn verify_hook(system: String, test: fn(SqlObserver) -> void) -> void {
 fn main() -> i64 {
     let tasks = TaskMgr.isolated(4, 16)
     defer tasks.destroy()
-    let scope = TaskScope.create(tasks, monotonic_now_ns() + 10000000000)
+    let scope = TaskScope.new(tasks, Deadline.at_ns(monotonic_now_ns() + 10000000000))
     defer scope.destroy()
     let mut pg = checked(TcpListener.bind("127.0.0.1", 0), "listen for PostgreSQL")
     defer pg.close()
@@ -415,12 +429,15 @@ fn main() -> i64 {
     checked(scope.spawn(move || serve_hook_pg(pg)), "spawn PostgreSQL mock")
     checked(scope.spawn(move || serve_hook_mysql(mysql)), "spawn MySQL mock")
     checked(scope.spawn(move || serve_hook_redis(redis)), "spawn Redis mock")
-    verify_hook("sql", exercise_db)
-    verify_hook("sqlite", exercise_hook_sqlite)
-    verify_hook("postgresql", |observer| exercise_hook_pg(pg.port, observer))
-    verify_hook("mysql", |observer| exercise_hook_mysql(mysql.port, observer))
-    verify_hook("redis", |observer| exercise_hook_redis(redis.port, observer))
-    assert_eq(scope.join(), 0)
+    let pg_port = builtin.to[i64](pg.port)
+    let mysql_port = builtin.to[i64](mysql.port)
+    let redis_port = builtin.to[i64](redis.port)
+    verify_hook_case("sql", 0, pg_port, mysql_port, redis_port)
+    verify_hook_case("sqlite", 1, pg_port, mysql_port, redis_port)
+    verify_hook_case("postgresql", 2, pg_port, mysql_port, redis_port)
+    verify_hook_case("mysql", 3, pg_port, mysql_port, redis_port)
+    verify_hook_case("redis", 4, pg_port, mysql_port, redis_port)
+    checked(scope.join(), "join hook mocks")
     println("x.sql hooks PASS")
     return 0
 }

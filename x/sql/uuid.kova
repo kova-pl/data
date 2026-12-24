@@ -2,7 +2,7 @@
 
 package x.sql
 
-import std.bytes.{ByteBuffer, Bytes}
+import std.bytes.{Bytes}
 import std.rand.{Csprng}
 import std.text.{byte_at}
 import std.time.{unix_now_ms}
@@ -22,7 +22,7 @@ pub struct Uuid {
 }
 
 // Reserves a process-wide timestamp and sequence for live v7 generation.
-extern "c" fn keel_data_uuid_v7_next(unix_ms: i64, seed: u64) -> i64
+extern "C" fn keel_data_uuid_v7_next(unix_ms: i64, seed: u64) -> i64
 
 const UUID_MAX_MILLIS: i64 = 281474976710655
 const UUID_RFC_VARIANT: u64 = 0x8000000000000000
@@ -42,7 +42,7 @@ fn uuid_hex(byte: i64) -> i64 {
 
 fn uuid_hyphen(index: i64) -> bool { return index == 8 || index == 13 || index == 18 || index == 23 }
 
-fn uuid_put(out: ByteBuffer, byte: u8) -> Result[void, UuidErr] {
+fn uuid_put(mut out: Bytes, byte: u8) -> Result[void, UuidErr] {
     out.push_byte(byte) catch { return Err(UuidErr.OutOfMemory) }
     return Ok(void)
 }
@@ -56,8 +56,8 @@ impl Uuid {
 
     @io
     pub fn v4() -> Result[Uuid, UuidErr] {
-        let high = try uuid_random()
-        let low = try uuid_random()
+        let high = uuid_random()?
+        let low = uuid_random()?
         return Ok(Uuid { high: (high & 0xffffffffffff0fff) | 0x4000, low: (low & UUID_RANDOM_LOW) | UUID_RFC_VARIANT })
     }
 
@@ -67,8 +67,8 @@ impl Uuid {
     pub fn v7() -> Result[Uuid, UuidErr] {
         let millis = unix_now_ms()
         if millis < 0 || millis > UUID_MAX_MILLIS { return Err(UuidErr.InvalidTimestamp) }
-        let seed = try uuid_random()
-        let random = try uuid_random()
+        let seed = uuid_random()?
+        let random = uuid_random()?
         let reservation = unsafe { keel_data_uuid_v7_next(millis, seed) }
         if reservation < 0 { return Err(UuidErr.InvalidTimestamp) }
         return Ok(Uuid {
@@ -82,19 +82,19 @@ impl Uuid {
     @io
     pub fn v7_at(unix_ms: i64) -> Result[Uuid, UuidErr] {
         if unix_ms < 0 || unix_ms > UUID_MAX_MILLIS { return Err(UuidErr.InvalidTimestamp) }
-        let high = uuid_v7_high(unix_ms, try uuid_random())
-        let low = (try uuid_random() & UUID_RANDOM_LOW) | UUID_RFC_VARIANT
+        let high = uuid_v7_high(unix_ms, uuid_random()?)
+        let low = (uuid_random()? & UUID_RANDOM_LOW) | UUID_RFC_VARIANT
         return Ok(Uuid { high: high, low: low })
     }
 
     pub fn parse(text: String) -> Result[Uuid, UuidErr] {
-        let hyphenated = text.len == 36
-        if !hyphenated && text.len != 32 { return Err(UuidErr.InvalidLength) }
+        let hyphenated = text.len() == 36
+        if !hyphenated && text.len() != 32 { return Err(UuidErr.InvalidLength) }
         let mut high: u64 = 0
         let mut low: u64 = 0
         let mut digits = 0
         let mut i = 0
-        while i < text.len {
+        while i < text.len() {
             let byte = byte_at(text, i)
             if hyphenated && uuid_hyphen(i) {
                 if byte != 45 { return Err(UuidErr.InvalidFormat) }
@@ -110,43 +110,39 @@ impl Uuid {
         return Ok(Uuid { high: high, low: low })
     }
 
-    pub fn from_bytes(bytes: ByteBuffer) -> Result[Uuid, UuidErr] {
+    pub fn from_bytes(bytes: []u8) -> Result[Uuid, UuidErr] {
         if bytes.len() != 16 { return Err(UuidErr.InvalidLength) }
         let mut high: u64 = 0
         let mut low: u64 = 0
         let mut i = 0
         while i < 8 {
-            high = (high << 8) | (bytes.at(i) ?? 0) as u64
-            low = (low << 8) | (bytes.at(i + 8) ?? 0) as u64
+            high = (high << 8) | builtin.to[u64](bytes[i])
+            low = (low << 8) | builtin.to[u64](bytes[i + 8])
             i += 1
         }
         return Ok(Uuid { high: high, low: low })
     }
 
     // The caller owns the returned 16-byte buffer.
-    pub fn to_bytes(self) -> Result[ByteBuffer, UuidErr] {
-        let bytes = Bytes.owned_with_capacity(16) catch { return Err(UuidErr.OutOfMemory) }
-        self.write_bytes(bytes) catch error {
-            bytes.destroy()
-            return Err(error)
-        }
-        return Ok(bytes)
+    pub fn to_bytes(self) -> Result[Bytes, UuidErr] {
+        let mut bytes = Bytes.try_with_capacity(16) catch { return Err(UuidErr.OutOfMemory) }
+        self.write_bytes(mut bytes)?
+        return Ok(move bytes)
     }
 
-    fn write_bytes(self, bytes: ByteBuffer) -> Result[void, UuidErr] {
+    fn write_bytes(self, mut bytes: Bytes) -> Result[void, UuidErr] {
         let mut i = 0
         while i < 16 {
             let shift = builtin.bitcast[u64]((7 - i % 8) * 8)
             let word = if i < 8 { self.high } else { self.low }
-            try uuid_put(bytes, builtin.truncate[u8](word >> shift))
+            uuid_put(mut bytes, builtin.truncate[u8](word >> shift))?
             i += 1
         }
         return Ok(void)
     }
 
     pub fn to_string(self) -> String {
-        let out = Bytes.owned_with_capacity(36) catch { return "" }
-        defer out.destroy()
+        let mut out = Bytes.try_with_capacity(36) catch { return "" }
         let hex = "0123456789abcdef"
         let mut i = 0
         let mut digit = 0

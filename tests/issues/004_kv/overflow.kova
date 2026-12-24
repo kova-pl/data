@@ -1,11 +1,11 @@
-import std.bytes.{Bytes, ByteBuffer}
+import std.bytes.{Bytes}
 import std.fs.{OsFs}
 import x.kv.{Database, KvErr, RangeScan}
 
 const KEY_SIZE: i64 = 9000
 const VALUE_SIZE: i64 = 12500
 
-fn filled(size: i64, pattern: bool) -> Result[ByteBuffer, KvErr] {
+fn filled(size: i64, pattern: bool) -> Result[Bytes, KvErr] {
     let out = Bytes.owned_with_capacity(size) catch { return Err(KvErr.OutOfMemory) }
     out.set_len(size)
     for index in 0..size {
@@ -18,74 +18,74 @@ fn filled(size: i64, pattern: bool) -> Result[ByteBuffer, KvErr] {
     return Ok(out)
 }
 
-fn tag(bytes: ByteBuffer, number: i64) -> Result[void, KvErr] {
+fn tag(bytes: Bytes, number: i64) -> Result[void, KvErr] {
     bytes.set(bytes.len() - 1, number as u8) catch { return Err(KvErr.Corrupt) }
     return Ok(void)
 }
 
-fn assert_rows(move rows: RangeScan, start: i64, end: i64, key: ByteBuffer, value: ByteBuffer) -> Result[void, KvErr] {
+fn assert_rows(move rows: RangeScan, start: i64, end: i64, key: Bytes, value: Bytes) -> Result[void, KvErr] {
     defer rows.destroy()
     assert_eq(rows.len(), end - start)
     for index in start..end {
         let row = rows.get(index - start) ?? { return Err(KvErr.Corrupt) }
-        try tag(key, index)
+        tag(key, index)?
         assert(row.key.eq(key))
-        try tag(value, index)
+        tag(value, index)?
         assert(row.value.eq(value))
     }
     return Ok(void)
 }
 
-fn exercise_tree(path: String, key: ByteBuffer, value: ByteBuffer) -> Result[void, KvErr] {
-    let db = try Database.open(path)
+fn exercise_tree(path: String, key: Bytes, value: Bytes) -> Result[void, KvErr] {
+    let db = Database.open(path)?
     defer db.destroy()
-    let lower = try filled(KEY_SIZE, false)
+    let lower = filled(KEY_SIZE, false)?
     defer lower.destroy()
-    let upper = try filled(KEY_SIZE, false)
+    let upper = filled(KEY_SIZE, false)?
     defer upper.destroy()
-    try tag(lower, 10)
-    try tag(upper, 65)
+    tag(lower, 10)?
+    tag(upper, 65)?
     {
-        using let mut writer = try db.begin_write()
+        using let mut writer = db.begin_write()?
         for index in 0..80 {
             let number = 79 - index
-            try tag(key, number)
-            try tag(value, number)
-            try writer.put(key, value)
+            tag(key, number)?
+            tag(value, number)?
+            writer.put(key, value)?
         }
-        using let rows = try writer.scan_range(Some(lower), Some(upper))
-        try assert_rows(move rows, 10, 65, key, value)
-        assert_eq(try writer.commit(), 1)
+        using let rows = writer.scan_range(Some(lower), Some(upper))?
+        assert_rows(move rows, 10, 65, key, value)?
+        assert_eq(writer.commit()?, 1)
     }
 
-    using let before = try db.begin_read()
+    using let before = db.begin_read()?
     {
-        using let empty = try before.scan_range(Some(upper), Some(lower))
+        using let empty = before.scan_range(Some(upper), Some(lower))?
         assert_eq(empty.len(), 0)
-        using let same = try before.scan_range(Some(lower), Some(lower))
+        using let same = before.scan_range(Some(lower), Some(lower))?
         assert_eq(same.len(), 0)
-        try tag(upper, 255)
-        using let beyond = try before.scan_range(Some(upper), None)
+        tag(upper, 255)?
+        using let beyond = before.scan_range(Some(upper), None)?
         assert_eq(beyond.len(), 0)
-        try tag(upper, 65)
+        tag(upper, 65)?
     }
     {
-        using let mut writer = try db.begin_write()
+        using let mut writer = db.begin_write()?
         for number in 0..70 {
-            try tag(key, number)
-            assert(try writer.delete(key))
+            tag(key, number)?
+            assert(writer.delete(key)?)
         }
-        try tag(key, 0)
-        assert(!(try writer.delete(key)))
-        assert_eq(try writer.commit(), 2)
+        tag(key, 0)?
+        assert(!(writer.delete(key)?))
+        assert_eq(writer.commit()?, 2)
     }
     assert_eq(before.root_tx_id(), 1)
-    using let previous = try before.scan_range(Some(lower), Some(upper))
-    try assert_rows(move previous, 10, 65, key, value)
-    using let after = try db.begin_read()
+    using let previous = before.scan_range(Some(lower), Some(upper))?
+    assert_rows(move previous, 10, 65, key, value)?
+    using let after = db.begin_read()?
     assert_eq(after.root_tx_id(), 2)
-    using let remaining = try after.scan_range(None, None)
-    try assert_rows(move remaining, 70, 80, key, value)
+    using let remaining = after.scan_range(None, None)?
+    assert_rows(move remaining, 70, 80, key, value)?
     return Ok(void)
 }
 
@@ -96,23 +96,23 @@ fn oversized_records() -> Result[void, KvErr] {
     defer { fs.remove(dir) catch {} }
     let path = dir + "/store"
     defer { fs.remove(path) catch {} }
-    let key = try filled(KEY_SIZE, false)
+    let key = filled(KEY_SIZE, false)?
     defer key.destroy()
-    let value = try filled(VALUE_SIZE, true)
+    let value = filled(VALUE_SIZE, true)?
     defer value.destroy()
-    try exercise_tree(path, key, value)
-    let db = try Database.open(path)
+    exercise_tree(path, key, value)?
+    let db = Database.open(path)?
     defer db.destroy()
-    using let current = try db.begin_read()
+    using let current = db.begin_read()?
     assert_eq(current.root_tx_id(), 2)
-    using let rows = try current.scan_range(None, None)
-    try assert_rows(move rows, 70, 80, key, value)
-    try tag(key, 9)
-    assert((try current.get(key)) == None)
-    try tag(key, 79)
-    let record = (try current.get(key)) ?? { return Err(KvErr.Corrupt) }
+    using let rows = current.scan_range(None, None)?
+    assert_rows(move rows, 70, 80, key, value)?
+    tag(key, 9)?
+    assert((current.get(key)?) == None)
+    tag(key, 79)?
+    let record = (current.get(key)?) ?? { return Err(KvErr.Corrupt) }
     defer record.destroy()
-    try tag(value, 79)
+    tag(value, 79)?
     assert(record.eq(value))
     return Ok(void)
 }

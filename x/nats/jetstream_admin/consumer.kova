@@ -8,13 +8,13 @@ import stream
 import std.collections.{Vec}
 import std.json.{JsonBuilder, JsonCursor}
 import std.text.scan.{byte_len}
-import std.time.{DateTime}
+import std.time.civil.{Timestamp}
 
 pub enum DeliverPolicy { All, Last, New, ByStartSeq, ByStartTime, LastPerSubject }
 pub enum AckPolicy { None, All, Explicit }
 pub enum ReplayPolicy { Instant, Original }
 
-// When present, filter_subjects is owned by the config. Copies share it.
+// When present, filter_subjects is owned by the config.
 pub struct ConsumerConfig {
     pub durable_name: Option[String],
     pub deliver_policy: DeliverPolicy,
@@ -40,8 +40,8 @@ impl ConsumerConfig {
         }
     }
 
-    pub fn destroy(self) -> void {
-        if let Some(filters) = self.filter_subjects { filters.destroy() }
+    pub fn destroy(move self) -> void {
+        let _ = move self
     }
 
     pub fn validate(self) -> Result[void, JsError] {
@@ -51,13 +51,17 @@ impl ConsumerConfig {
         if let Some(filter) = self.filter_subject {
             if !js_subject_valid(filter) { return Err(JsError.Invalid("invalid consumer filter subject")) }
         }
+        let has_filters = match self.filter_subjects {
+            Some(_) => true,
+            None => false,
+        }
         if let Some(filters) = self.filter_subjects {
-            if filters.is_empty() || self.filter_subject != None || !js_subjects_valid(filters) {
+            if filters.is_empty() || self.filter_subject != None || !js_subjects_valid(filters.as_slice()) {
                 return Err(JsError.Invalid("invalid consumer filter subjects"))
             }
         }
         if self.deliver_policy == DeliverPolicy.LastPerSubject &&
-            self.filter_subject == None && self.filter_subjects == None {
+            self.filter_subject == None && !has_filters {
             return Err(JsError.Invalid("last per subject requires a filter"))
         }
         if (self.deliver_policy == DeliverPolicy.ByStartSeq) != (self.opt_start_seq != None) ||
@@ -67,7 +71,7 @@ impl ConsumerConfig {
         }
         if let Some(time) = self.opt_start_time {
             if byte_len(time) > 35 { return Err(JsError.Invalid("invalid consumer start time")) }
-            DateTime.parse_rfc3339(time) catch { return Err(JsError.Invalid("invalid consumer start time")) }
+            let _ = Timestamp.parse_rfc3339(time) catch { return Err(JsError.Invalid("invalid consumer start time")) }
         }
         if self.ack_wait_ns < 0 || self.max_deliver < -1 || self.max_ack_pending < -1 ||
             self.max_waiting < 0 || self.max_deliver > JS_I32_MAX ||
@@ -78,7 +82,7 @@ impl ConsumerConfig {
     }
 
     pub fn to_json(self) -> Result[String, JsError] {
-        try self.validate()
+        self.validate()?
         let mut out = JsonBuilder.create()
         defer out.close()
         out.begin_object()
@@ -101,7 +105,7 @@ impl ConsumerConfig {
         if self.ack_wait_ns != 0 { out.field_i64("ack_wait", self.ack_wait_ns) }
         if self.max_deliver != 0 { out.field_i64("max_deliver", self.max_deliver) }
         if let Some(filter) = self.filter_subject { out.field_str("filter_subject", filter) }
-        if let Some(filters) = self.filter_subjects { js_write_strings(out, "filter_subjects", filters) }
+        if let Some(filters) = self.filter_subjects { js_write_strings(mut out, "filter_subjects", filters.as_slice()) }
         out.field_str("replay_policy", if self.replay_policy == ReplayPolicy.Instant { "instant" } else { "original" })
         if self.max_ack_pending != 0 { out.field_i64("max_ack_pending", self.max_ack_pending) }
         if self.max_waiting != 0 { out.field_i64("max_waiting", self.max_waiting) }
@@ -110,11 +114,10 @@ impl ConsumerConfig {
     }
 
     pub fn from_json(source: String) -> Result[ConsumerConfig, JsError] {
-        let cursor = try js_json(source)
-        let config = try js_read_consumer_config(cursor)
-        errdefer config.destroy()
-        try js_end(cursor)
-        return Ok(config)
+        let cursor = js_json(source)?
+        let config = js_read_consumer_config(cursor)?
+        js_end(cursor)?
+        return Ok(move config)
     }
 }
 
@@ -142,41 +145,39 @@ fn js_replay_policy(value: String) -> Result[ReplayPolicy, JsError] {
 }
 
 fn js_read_consumer_config(cursor: JsonCursor) -> Result[ConsumerConfig, JsError] {
-    let object = try JsObject.read(cursor)
-    defer object.destroy()
+    let mut object = JsObject.read(cursor)?
     let mut config = ConsumerConfig.create()
     // The server uses ack_none if the wire field is omitted.
     config.ack_policy = AckPolicy.None
-    errdefer config.destroy()
-    while let Some(key) = try object.next(cursor) {
+    while let Some(key) = object.next(cursor)? {
         if key == "durable_name" {
-            config.durable_name = Some(try js_string(cursor, key, 255))
+            config.durable_name = Some(js_string(cursor, key, 255)?)
         } else if key == "deliver_policy" {
-            config.deliver_policy = try js_deliver_policy(try js_string(cursor, key, 24))
+            config.deliver_policy = js_deliver_policy(js_string(cursor, key, 24)?)?
         } else if key == "opt_start_seq" {
-            config.opt_start_seq = Some(try js_int(cursor, key, 1, JS_I64_MAX))
+            config.opt_start_seq = Some(js_int(cursor, key, 1, JS_I64_MAX)?)
         } else if key == "opt_start_time" {
-            config.opt_start_time = Some(try js_timestamp(cursor, key))
+            config.opt_start_time = Some(js_timestamp(cursor, key)?)
         } else if key == "ack_policy" {
-            config.ack_policy = try js_ack_policy(try js_string(cursor, key, 16))
+            config.ack_policy = js_ack_policy(js_string(cursor, key, 16)?)?
         } else if key == "ack_wait" {
-            config.ack_wait_ns = try js_int(cursor, key, 0, JS_I64_MAX)
+            config.ack_wait_ns = js_int(cursor, key, 0, JS_I64_MAX)?
         } else if key == "max_deliver" {
-            config.max_deliver = try js_int(cursor, key, -1, JS_I32_MAX)
+            config.max_deliver = js_int(cursor, key, -1, JS_I32_MAX)?
         } else if key == "filter_subject" {
-            config.filter_subject = Some(try js_string(cursor, key, 4096))
+            config.filter_subject = Some(js_string(cursor, key, 4096)?)
         } else if key == "filter_subjects" {
-            config.filter_subjects = Some(try js_strings(cursor, 4096))
+            config.filter_subjects = Some(js_strings(cursor, 4096)?)
         } else if key == "replay_policy" {
-            config.replay_policy = try js_replay_policy(try js_string(cursor, key, 16))
+            config.replay_policy = js_replay_policy(js_string(cursor, key, 16)?)?
         } else if key == "max_ack_pending" {
-            config.max_ack_pending = try js_int(cursor, key, -1, JS_I32_MAX)
+            config.max_ack_pending = js_int(cursor, key, -1, JS_I32_MAX)?
         } else if key == "max_waiting" {
-            config.max_waiting = try js_int(cursor, key, 0, JS_I32_MAX)
-        } else { try js_skip(cursor) }
+            config.max_waiting = js_int(cursor, key, 0, JS_I32_MAX)?
+        } else { js_skip(cursor)? }
     }
     config.validate() catch error { return Err(js_config_response_error(error)) }
-    return Ok(config)
+    return Ok(move config)
 }
 
 pub struct SequenceInfo {
@@ -186,17 +187,16 @@ pub struct SequenceInfo {
 }
 
 fn js_read_sequence(cursor: JsonCursor) -> Result[SequenceInfo, JsError] {
-    let object = try JsObject.read(cursor)
-    defer object.destroy()
+    let mut object = JsObject.read(cursor)?
     let mut state = SequenceInfo { consumer_seq: -1, stream_seq: -1, last_active: None }
-    while let Some(key) = try object.next(cursor) {
+    while let Some(key) = object.next(cursor)? {
         if key == "consumer_seq" {
-            state.consumer_seq = try js_int(cursor, key, 0, JS_I64_MAX)
+            state.consumer_seq = js_int(cursor, key, 0, JS_I64_MAX)?
         } else if key == "stream_seq" {
-            state.stream_seq = try js_int(cursor, key, 0, JS_I64_MAX)
+            state.stream_seq = js_int(cursor, key, 0, JS_I64_MAX)?
         } else if key == "last_active" {
-            state.last_active = Some(try js_timestamp(cursor, key))
-        } else { try js_skip(cursor) }
+            state.last_active = Some(js_timestamp(cursor, key)?)
+        } else { js_skip(cursor)? }
     }
     if state.consumer_seq < 0 || state.stream_seq < 0 {
         return Err(JsError.InvalidResponse("incomplete consumer sequence"))
@@ -218,60 +218,63 @@ pub struct ConsumerInfo {
 }
 
 impl ConsumerInfo {
-    pub fn destroy(self) -> void { self.config.destroy() }
+    pub fn destroy(move self) -> void {
+        let _ = move self
+    }
 
     pub fn from_json(source: String) -> Result[ConsumerInfo, JsError] {
-        let cursor = try js_response(source)
-        let info = try js_read_consumer_info(cursor)
-        errdefer info.destroy()
-        try js_end(cursor)
-        return Ok(info)
+        let cursor = js_response(source)?
+        let info = js_read_consumer_info(cursor)?
+        js_end(cursor)?
+        return Ok(move info)
     }
 }
 
 fn js_read_consumer_info(cursor: JsonCursor) -> Result[ConsumerInfo, JsError] {
-    let object = try JsObject.read(cursor)
-    defer object.destroy()
+    let mut object = JsObject.read(cursor)?
     let mut stream_name = ""
     let mut name = ""
     let mut created: Option[String] = None
     let mut config: Option[ConsumerConfig] = None
-    errdefer { if let Some(value) = config { value.destroy() } }
     let mut delivered: Option[SequenceInfo] = None
     let mut ack_floor: Option[SequenceInfo] = None
     let mut num_ack_pending = 0
     let mut num_redelivered = 0
     let mut num_waiting = 0
     let mut num_pending = 0
-    while let Some(key) = try object.next(cursor) {
+    while let Some(key) = object.next(cursor)? {
         if key == "stream_name" {
-            stream_name = try js_string(cursor, key, 255)
+            stream_name = js_string(cursor, key, 255)?
         } else if key == "name" {
-            name = try js_string(cursor, key, 255)
+            name = js_string(cursor, key, 255)?
         } else if key == "created" {
-            created = Some(try js_timestamp(cursor, key))
+            created = Some(js_timestamp(cursor, key)?)
         } else if key == "config" {
-            config = Some(try js_read_consumer_config(cursor))
+            config = Some(js_read_consumer_config(cursor)?)
         } else if key == "delivered" {
-            delivered = Some(try js_read_sequence(cursor))
+            delivered = Some(js_read_sequence(cursor)?)
         } else if key == "ack_floor" {
-            ack_floor = Some(try js_read_sequence(cursor))
+            ack_floor = Some(js_read_sequence(cursor)?)
         } else if key == "num_ack_pending" {
-            num_ack_pending = try js_int(cursor, key, 0, JS_I64_MAX)
+            num_ack_pending = js_int(cursor, key, 0, JS_I64_MAX)?
         } else if key == "num_redelivered" {
-            num_redelivered = try js_int(cursor, key, 0, JS_I64_MAX)
+            num_redelivered = js_int(cursor, key, 0, JS_I64_MAX)?
         } else if key == "num_waiting" {
-            num_waiting = try js_int(cursor, key, 0, JS_I64_MAX)
+            num_waiting = js_int(cursor, key, 0, JS_I64_MAX)?
         } else if key == "num_pending" {
-            num_pending = try js_int(cursor, key, 0, JS_I64_MAX)
-        } else { try js_skip(cursor) }
+            num_pending = js_int(cursor, key, 0, JS_I64_MAX)?
+        } else { js_skip(cursor)? }
     }
     if !js_name_valid(stream_name) || !js_name_valid(name) {
         return Err(JsError.InvalidResponse("invalid consumer or stream name in response"))
     }
+    let resolved_config = match move config {
+        Some(move c) => move c,
+        None => { return Err(JsError.InvalidResponse("missing consumer config")) },
+    }
     return Ok(ConsumerInfo {
         stream_name: stream_name, name: name, created: created,
-        config: config ?? { return Err(JsError.InvalidResponse("missing consumer config")) },
+        config: move resolved_config,
         delivered: delivered ?? { return Err(JsError.InvalidResponse("missing delivered sequence")) },
         ack_floor: ack_floor ?? { return Err(JsError.InvalidResponse("missing ack floor")) },
         num_ack_pending: num_ack_pending, num_redelivered: num_redelivered,

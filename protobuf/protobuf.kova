@@ -3,8 +3,9 @@ package protobuf
 
 import message
 
-import std.bytes.{Bytes, ByteBuffer}
+import std.bytes.{Bytes}
 import std.encoding.{ByteString, zigzag_encode, zigzag_decode}
+import std.mem.{ArenaMgr, ArenaRef}
 
 pub enum ProtoError {
     Truncated,
@@ -34,17 +35,28 @@ pub struct WireTag {
 }
 
 pub struct WireReader {
-    input: ByteBuffer,
+    base: i64,
     position: i64,
     end: i64,
 }
 
 impl WireReader {
-    pub fn create(input: ByteBuffer) -> WireReader {
-        return WireReader { input: input, position: 0, end: input.len() }
+    pub fn create(input: Bytes) -> WireReader {
+        let slice = input.as_slice()
+        let base = if slice.len() > 0 {
+            unsafe { builtin.lossy_to[i64](builtin.addr(slice.as_ptr())) }
+        } else {
+            0
+        }
+        return WireReader { base: base, position: 0, end: slice.len() }
     }
 
     pub fn remaining(self) -> i64 { return self.end - self.position }
+
+    fn byte_at(self, offset: i64) -> Option[u8] {
+        if offset < 0 || offset >= self.end { return None }
+        return Some(unsafe { ptr_load[u8](self.base, offset) })
+    }
 
     fn take(mut self, size: i64) -> Result[i64, ProtoError] {
         if size < 0 || size > self.remaining() { return Err(ProtoError.Truncated) }
@@ -56,8 +68,8 @@ impl WireReader {
     pub fn read_varint(mut self) -> Result[u64, ProtoError] {
         let mut value: u64 = 0
         for index in 0..10 {
-            let offset = try self.take(1)
-            let byte = self.input.at(offset) ?? { return Err(ProtoError.Truncated) }
+            let offset = self.take(1)?
+            let byte = self.byte_at(offset) ?? { return Err(ProtoError.Truncated) }
             if index == 9 && byte > 1 { return Err(ProtoError.VarintOverflow) }
             value |= ((byte & 127) as u64) << (builtin.bitcast[u64](index * 7))
             if byte < 128 { return Ok(value) }
@@ -67,7 +79,7 @@ impl WireReader {
 
     pub fn read_tag(mut self) -> Result[WireTag, ProtoError] {
         let start = self.position
-        let key = try self.read_varint()
+        let key = self.read_varint()?
         let number = key >> 3
         if number == 0 || number > max_field_number() { return Err(ProtoError.InvalidFieldNumber) }
         let wire_type = builtin.truncate[u8](key & 7)
@@ -76,83 +88,90 @@ impl WireReader {
     }
 
     fn read_fixed(mut self, size: i64) -> Result[u64, ProtoError] {
-        let start = try self.take(size)
+        let start = self.take(size)?
         let mut value: u64 = 0
         for index in 0..size {
-            let byte = self.input.at(start + index) ?? { return Err(ProtoError.Truncated) }
+            let byte = self.byte_at(start + index) ?? { return Err(ProtoError.Truncated) }
             value |= (byte as u64) << (builtin.bitcast[u64](index * 8))
         }
         return Ok(value)
     }
 
     pub fn read_fixed32(mut self) -> Result[u32, ProtoError] {
-        return Ok(builtin.truncate[u32](try self.read_fixed(4)))
+        return Ok(builtin.truncate[u32](self.read_fixed(4)?))
     }
 
     pub fn read_fixed64(mut self) -> Result[u64, ProtoError] { return self.read_fixed(8) }
 
     pub fn read_float(mut self) -> Result[f32, ProtoError] {
-        return reinterpret[u32, f32](try self.read_fixed32())
+        return reinterpret[u32, f32](self.read_fixed32()?)
     }
 
     pub fn read_double(mut self) -> Result[f64, ProtoError] {
-        return reinterpret[u64, f64](try self.read_fixed64())
+        return reinterpret[u64, f64](self.read_fixed64()?)
     }
 
     pub fn read_uint32(mut self) -> Result[u32, ProtoError] {
-        let value = try self.read_varint()
+        let value = self.read_varint()?
         if value > 4294967295 { return Err(ProtoError.NumericOverflow) }
         return Ok(builtin.truncate[u32](value))
     }
 
     pub fn read_sint32(mut self) -> Result[i32, ProtoError] {
-        return Ok(builtin.truncate[i32](zigzag_decode((try self.read_uint32()) as u64)))
+        return Ok(builtin.truncate[i32](zigzag_decode((self.read_uint32()?) as u64)))
     }
 
     pub fn read_sint64(mut self) -> Result[i64, ProtoError] {
-        return Ok(zigzag_decode(try self.read_varint()))
+        return Ok(zigzag_decode(self.read_varint()?))
     }
 
     fn read_length(mut self) -> Result[i64, ProtoError] {
-        let size = try self.read_varint()
+        let size = self.read_varint()?
         if size > max_length() { return Err(ProtoError.InvalidLength) }
         return Ok(builtin.bitcast[i64](size))
     }
 
     pub fn read_delimited(mut self) -> Result[WireReader, ProtoError] {
-        let size = try self.read_length()
-        let start = try self.take(size)
-        return Ok(WireReader { input: self.input, position: start, end: start + size })
+        let size = self.read_length()?
+        let start = self.take(size)?
+        return Ok(WireReader { base: self.base, position: start, end: start + size })
     }
 
     pub fn read_bytes(mut self) -> Result[ByteString, ProtoError] {
-        let section = try self.read_delimited()
+        let section = self.read_delimited()?
         if section.remaining() == 0 { return Ok(ByteString.from_str("")) }
-        return Ok(ByteString.from_bytes(try section.copy()))
+        let copied = section.copy()?
+        return Ok(ByteString.from_owned_bytes(move copied))
     }
 
     pub fn read_string(mut self) -> Result[ProtoString, ProtoError] {
-        let section = try self.read_delimited()
+        let section = self.read_delimited()?
         if section.remaining() == 0 { return Ok(ProtoString.empty()) }
-        return ProtoString.from_utf8(ByteString.from_bytes(try section.copy()))
+        let copied = section.copy()?
+        return ProtoString.from_utf8(ByteString.from_owned_bytes(move copied))
     }
 
-    fn copy(self) -> Result[ByteBuffer, ProtoError] {
-        let data = self.input.slice(self.position, self.end) catch { return Err(ProtoError.OutOfMemory) }
-        return Ok(data)
+    fn copy(self) -> Result[Bytes, ProtoError] {
+        let count = self.end - self.position
+        let mut data = Bytes.try_with_capacity(count) catch { return Err(ProtoError.OutOfMemory) }
+        for offset in self.position..self.end {
+            let byte = self.byte_at(offset) ?? { return Err(ProtoError.Truncated) }
+            data.push_byte(byte) catch { return Err(ProtoError.OutOfMemory) }
+        }
+        return Ok(move data)
     }
 
     pub fn skip_field(mut self, tag: WireTag, depth: i64) -> Result[void, ProtoError] {
         match tag.wire_type {
-            0 => { let _value = try self.read_varint() },
-            1 => { let _start = try self.take(8) },
+            0 => { let _value = self.read_varint()? },
+            1 => { let _start = self.take(8)? },
             2 => {
-                let size = try self.read_length()
-                let _start = try self.take(size)
+                let size = self.read_length()?
+                let _start = self.take(size)?
             },
-            3 => { try self.skip_group(tag.number, depth) },
+            3 => { self.skip_group(tag.number, depth)? },
             4 => { return Err(ProtoError.UnexpectedEndGroup) },
-            5 => { let _start = try self.take(4) },
+            5 => { let _start = self.take(4)? },
             _ => { return Err(ProtoError.InvalidWireType) },
         }
         return Ok(void)
@@ -161,50 +180,94 @@ impl WireReader {
     fn skip_group(mut self, number: i32, depth: i64) -> Result[void, ProtoError] {
         if depth >= protobuf_max_depth() { return Err(ProtoError.DepthLimit) }
         while self.remaining() > 0 {
-            let child = try self.read_tag()
+            let child = self.read_tag()?
             if child.wire_type == 4 {
                 if child.number != number { return Err(ProtoError.UnexpectedEndGroup) }
                 return Ok(void)
             }
-            try self.skip_field(child, depth + 1)
+            self.skip_field(child, depth + 1)?
         }
         return Err(ProtoError.UnterminatedGroup)
     }
 
     pub fn retain_field(mut self, tag: WireTag, depth: i64, unknown: UnknownFields) -> Result[void, ProtoError] {
-        try self.skip_field(tag, depth)
-        unknown.data.reserve(self.position - tag.start) catch { return Err(ProtoError.OutOfMemory) }
+        self.skip_field(tag, depth)?
+        unknown.reserve(self.position - tag.start)?
         for offset in tag.start..self.position {
-            let byte = self.input.at(offset) ?? { return Err(ProtoError.Truncated) }
-            unknown.data.push_byte(byte) catch { return Err(ProtoError.OutOfMemory) }
+            let byte = self.byte_at(offset) ?? { return Err(ProtoError.Truncated) }
+            unknown.push_byte(byte)?
         }
         return Ok(void)
     }
 }
 
 pub struct UnknownFields {
-    data: ByteBuffer,
+    slot: ArenaRef[Bytes],
 }
 
 impl UnknownFields {
     // Allocate inside the message's memory scope.
-    pub fn create() -> Result[UnknownFields, ProtoError] {
-        let data = Bytes.create() catch { return Err(ProtoError.OutOfMemory) }
-        return Ok(UnknownFields { data: data })
+    pub fn create(arena: ArenaMgr) -> Result[UnknownFields, ProtoError] {
+        let slot = ArenaRef[Bytes].try_alloc(arena) ?? { return Err(ProtoError.OutOfMemory) }
+        let data = Bytes.new_in(arena)
+        unsafe { ptr_store[Bytes](builtin.lossy_to[i64](slot.address()), 0, move data) }
+        return Ok(UnknownFields { slot: slot })
     }
 
-    pub fn wire(self) -> ByteString { return ByteString.from_bytes(self.data) }
-    pub fn clear(self) -> void { self.data.clear() }
-    pub fn destroy(self) -> void { self.data.destroy() }
+    fn addr(self) -> i64 { return builtin.lossy_to[i64](self.slot.address()) }
 
-    fn append(self, raw: ByteBuffer) -> Result[void, ProtoError] {
-        self.data.append_bytes(raw) catch { return Err(ProtoError.OutOfMemory) }
+    pub fn wire(self) -> ByteString {
+        let data = unsafe { ptr_load[Bytes](self.addr(), 0) }
+        let out = ByteString.from_bytes(data)
+        unsafe { ptr_store[Bytes](self.addr(), 0, move data) }
+        return out
+    }
+
+    pub fn clear(self) -> void {
+        let mut data = unsafe { ptr_load[Bytes](self.addr(), 0) }
+        data.clear()
+        unsafe { ptr_store[Bytes](self.addr(), 0, move data) }
+    }
+
+    pub fn destroy(self) -> void { let _ = self }
+
+    fn reserve(self, additional: i64) -> Result[void, ProtoError] {
+        if additional <= 0 { return Ok(void) }
+        let mut data = unsafe { ptr_load[Bytes](self.addr(), 0) }
+        data.try_reserve(builtin.lossy_to[usize](additional)) catch {
+            unsafe { ptr_store[Bytes](self.addr(), 0, move data) }
+            return Err(ProtoError.OutOfMemory)
+        }
+        unsafe { ptr_store[Bytes](self.addr(), 0, move data) }
+        return Ok(void)
+    }
+
+    fn push_byte(self, byte: u8) -> Result[void, ProtoError] {
+        let mut data = unsafe { ptr_load[Bytes](self.addr(), 0) }
+        data.push_byte(byte) catch {
+            unsafe { ptr_store[Bytes](self.addr(), 0, move data) }
+            return Err(ProtoError.OutOfMemory)
+        }
+        unsafe { ptr_store[Bytes](self.addr(), 0, move data) }
+        return Ok(void)
+    }
+
+    fn append_slice(self, raw: []u8) -> Result[void, ProtoError] {
+        let mut data = unsafe { ptr_load[Bytes](self.addr(), 0) }
+        data.append_bytes(raw) catch {
+            unsafe { ptr_store[Bytes](self.addr(), 0, move data) }
+            return Err(ProtoError.OutOfMemory)
+        }
+        unsafe { ptr_store[Bytes](self.addr(), 0, move data) }
         return Ok(void)
     }
 
     // Used when a later map entry replaces an earlier value for the same key.
     fn append_unknown(self, other: UnknownFields) -> Result[void, ProtoError] {
-        return self.append(other.data)
+        let src = unsafe { ptr_load[Bytes](other.addr(), 0) }
+        let res = self.append_slice(src.as_slice())
+        unsafe { ptr_store[Bytes](other.addr(), 0, move src) }
+        return res
     }
 }
 
@@ -266,95 +329,96 @@ impl ProtoString {
     }
 }
 
-// Each writer owns its buffer. Destroy it when the buffer stays private,
-// or transfer the buffer to a caller that will destroy it.
+// Each writer owns its buffer via RAII Bytes.
 pub struct WireWriter {
-    out: ByteBuffer,
+    out: Bytes,
 }
 
 impl WireWriter {
     pub fn create() -> Result[WireWriter, ProtoError] {
-        let out = Bytes.owned_with_capacity(0) catch { return Err(ProtoError.OutOfMemory) }
-        return Ok(WireWriter { out: out })
+        return Ok(WireWriter { out: Bytes.new() })
     }
 
-    pub fn buffer(self) -> ByteBuffer { return self.out }
-    pub fn destroy(self) -> void { self.out.destroy() }
+    pub fn into_bytes(move self) -> Bytes { return move self.out }
+    pub fn as_slice(self) -> []u8 { return self.out.as_slice() }
 
-    fn byte(self, value: u8) -> Result[void, ProtoError] {
+    fn byte(mut self, value: u8) -> Result[void, ProtoError] {
         self.out.push_byte(value) catch { return Err(ProtoError.OutOfMemory) }
         return Ok(void)
     }
 
-    pub fn write_varint(self, mut value: u64) -> Result[void, ProtoError] {
+    pub fn write_varint(mut self, mut value: u64) -> Result[void, ProtoError] {
         while value >= 128 {
-            try self.byte(builtin.truncate[u8]((value & 127) | 128))
+            self.byte(builtin.truncate[u8]((value & 127) | 128))?
             value >>= 7
         }
         return self.byte(builtin.truncate[u8](value))
     }
 
-    pub fn write_tag(self, number: i32, wire_type: u8) -> Result[void, ProtoError] {
+    pub fn write_tag(mut self, number: i32, wire_type: u8) -> Result[void, ProtoError] {
         if number < 1 || builtin.lossy_to[u64](number) > max_field_number() { return Err(ProtoError.InvalidFieldNumber) }
         if wire_type > 5 { return Err(ProtoError.InvalidWireType) }
         return self.write_varint(((builtin.lossy_to[u64](number)) << 3) | (wire_type as u64))
     }
 
-    fn write_fixed(self, mut value: u64, size: i64) -> Result[void, ProtoError] {
+    fn write_fixed(mut self, mut value: u64, size: i64) -> Result[void, ProtoError] {
         for _index in 0..size {
-            try self.byte(builtin.truncate[u8](value))
+            self.byte(builtin.truncate[u8](value))?
             value >>= 8
         }
         return Ok(void)
     }
 
-    pub fn write_fixed32(self, value: u32) -> Result[void, ProtoError] {
+    pub fn write_fixed32(mut self, value: u32) -> Result[void, ProtoError] {
         return self.write_fixed(value as u64, 4)
     }
 
-    pub fn write_fixed64(self, value: u64) -> Result[void, ProtoError] { return self.write_fixed(value, 8) }
+    pub fn write_fixed64(mut self, value: u64) -> Result[void, ProtoError] { return self.write_fixed(value, 8) }
 
-    pub fn write_float(self, value: f32) -> Result[void, ProtoError] {
-        return self.write_fixed32(try float_bits(value))
+    pub fn write_float(mut self, value: f32) -> Result[void, ProtoError] {
+        return self.write_fixed32(float_bits(value)?)
     }
 
-    pub fn write_double(self, value: f64) -> Result[void, ProtoError] {
-        return self.write_fixed64(try double_bits(value))
+    pub fn write_double(mut self, value: f64) -> Result[void, ProtoError] {
+        return self.write_fixed64(double_bits(value)?)
     }
 
-    pub fn write_sint32(self, value: i32) -> Result[void, ProtoError] {
+    pub fn write_sint32(mut self, value: i32) -> Result[void, ProtoError] {
         return self.write_varint(zigzag_encode(value as i64))
     }
 
-    pub fn write_sint64(self, value: i64) -> Result[void, ProtoError] {
+    pub fn write_sint64(mut self, value: i64) -> Result[void, ProtoError] {
         return self.write_varint(zigzag_encode(value))
     }
 
-    fn write_length(self, length: i64) -> Result[void, ProtoError] {
+    fn write_length(mut self, length: i64) -> Result[void, ProtoError] {
         if length < 0 || builtin.bitcast[u64](length) > max_length() { return Err(ProtoError.InvalidLength) }
         return self.write_varint(builtin.bitcast[u64](length))
     }
 
-    pub fn write_bytes(self, value: ByteString) -> Result[void, ProtoError] {
-        try self.write_length(value.len())
-        self.out.reserve(value.len()) catch { return Err(ProtoError.OutOfMemory) }
+    pub fn write_bytes(mut self, value: ByteString) -> Result[void, ProtoError] {
+        self.write_length(value.len())?
+        self.out.try_reserve(builtin.lossy_to[usize](value.len())) catch { return Err(ProtoError.OutOfMemory) }
         for index in 0..value.len() {
-            try self.byte(value.at(index) ?? { return Err(ProtoError.Truncated) })
+            self.byte(value.at(index) ?? { return Err(ProtoError.Truncated) })?
         }
         return Ok(void)
     }
 
-    pub fn write_delimited(self, number: i32, child: WireWriter) -> Result[void, ProtoError] {
-        try self.write_tag(number, 2)
-        try self.write_length(child.out.len())
-        return self.append(child.out)
+    pub fn write_delimited(mut self, number: i32, child: WireWriter) -> Result[void, ProtoError] {
+        self.write_tag(number, 2)?
+        self.write_length(child.out.len())?
+        return self.append_slice(child.out.as_slice())
     }
 
-    pub fn write_unknown(self, fields: UnknownFields) -> Result[void, ProtoError] {
-        return self.append(fields.data)
+    pub fn write_unknown(mut self, fields: UnknownFields) -> Result[void, ProtoError] {
+        let src = unsafe { ptr_load[Bytes](fields.addr(), 0) }
+        let res = self.append_slice(src.as_slice())
+        unsafe { ptr_store[Bytes](fields.addr(), 0, move src) }
+        return res
     }
 
-    fn append(self, data: ByteBuffer) -> Result[void, ProtoError] {
+    fn append_slice(mut self, data: []u8) -> Result[void, ProtoError] {
         self.out.append_bytes(data) catch { return Err(ProtoError.OutOfMemory) }
         return Ok(void)
     }
@@ -366,10 +430,9 @@ pub fn double_bits(value: f64) -> Result[u64, ProtoError] { return reinterpret[f
 // The callers pair equal-width scalars. The buffer gives the raw store and
 // load aligned temporary storage without converting the numeric value.
 fn reinterpret[From, To](value: From) -> Result[To, ProtoError] {
-    let storage = Bytes.owned_with_capacity(sizeof[From]()) catch { return Err(ProtoError.OutOfMemory) }
-    defer storage.destroy()
-    let source = unsafe { storage.as_mut_ptr() as *mut From }
-    let target = unsafe { storage.as_mut_ptr() as *mut To }
+    let mut storage = Bytes.try_with_capacity(builtin.size_of[From]()) catch { return Err(ProtoError.OutOfMemory) }
+    let source = unsafe { builtin.ptr_cast[*mut From](storage.as_mut_ptr()) }
+    let target = unsafe { builtin.ptr_cast[*mut To](storage.as_mut_ptr()) }
     unsafe { *source = value }
     return Ok(unsafe { *target })
 }

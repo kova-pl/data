@@ -6,37 +6,35 @@ import std.task.{monotonic_now_ns}
 import x.blob.{BlobErr, BlobOperator, BlobPolicy, BlobPolicyConfig, ChaosBlob, ChaosConfig, MemBlob, PutOpts}
 
 fn test_read_buffer(values: []u8) -> Bytes {
-    let out = Bytes.owned_with_capacity(values.len) catch {
+    let mut out = Bytes.try_with_capacity(values.len()) catch {
         assert_msg(false, "blob test allocation failed")
         return test_read_buffer([])
     }
     for byte in values {
         out.push_byte(byte) catch { assert(false) }
     }
-    return out
+    return move out
 }
 
 fn hedge_policy() -> void {
     let mem = MemBlob.create()
     defer mem.destroy()
-    let data = Bytes.owned_from_str("abcdef") catch { assert_msg(false, "input"); return }
-    defer data.destroy()
+    let data = Bytes.from_str("abcdef") catch { assert_msg(false, "input"); return }
     let _ = mem.put("object", data) catch { assert_msg(false, "put object"); return }
 
     let mut faults = ChaosConfig.create(2)
     faults.latency_per_million = 500000
     faults.latency_ns = 500000000
-    let chaos = ChaosBlob.create(mem, faults)
+    let chaos = ChaosBlob.create(mem.as_operator(), faults)
     defer chaos.destroy()
     let mut config = BlobPolicyConfig.create()
     config.max_concurrent = 2
     config.hedge_after_ns = 10000000
-    let policy = BlobPolicy.create(chaos, config)
+    let policy = BlobPolicy.create(chaos.as_operator(), config)
     defer policy.destroy()
 
     let start = monotonic_now_ns()
     let output = policy.read_range("object", 1, 3) catch { assert_msg(false, "hedged range"); return }
-    defer output.destroy()
     assert_eq(output.to_str() catch { "" }, "bcd")
     let stats = policy.stats()
     assert_eq(stats.hedges_started, 1)
@@ -49,21 +47,20 @@ fn hedge_policy() -> void {
 fn retry_and_rate_policy() -> void {
     let mem = MemBlob.create()
     defer mem.destroy()
-    let data = Bytes.owned_from_str("abc") catch { assert_msg(false, "input"); return }
-    defer data.destroy()
+    let data = Bytes.from_str("abc") catch { assert_msg(false, "input"); return }
     let _ = mem.put("object", data) catch { assert_msg(false, "put object"); return }
 
     let mut faults = ChaosConfig.create(2)
     faults.rate_limit_per_million = 500000
-    let chaos = ChaosBlob.create(mem, faults)
+    let chaos = ChaosBlob.create(mem.as_operator(), faults)
     defer chaos.destroy()
     let mut config = BlobPolicyConfig.create()
     config.retry = RetryPolicy.create(2, 1, 1)
-    let retrying = BlobPolicy.create(chaos, config)
+    let retrying = BlobPolicy.create(chaos.as_operator(), config)
     defer retrying.destroy()
-    let dst = test_read_buffer([0, 0, 0])
-    defer dst.destroy()
-    let got = retrying.read_range_into("object", 0, dst, dst.len()) catch { assert_msg(false, "retry"); return }
+    let mut dst = test_read_buffer([0, 0, 0])
+    let dst_len = dst.len()
+    let got = retrying.read_range_into("object", 0, dst.as_mut_slice(), dst_len) catch { assert_msg(false, "retry"); return }
     assert_eq(builtin.lossy_to[i64](got), 3)
     assert(dst.at(0) == Some(97))
     assert_eq(retrying.stats().admitted, 2)
@@ -71,7 +68,7 @@ fn retry_and_rate_policy() -> void {
 
     config.burst = 1
     config.rate_per_sec = 0
-    let limited = BlobPolicy.create(mem, config)
+    let limited = BlobPolicy.create(mem.as_operator(), config)
     defer limited.destroy()
     let _ = limited.stat("object") catch { assert_msg(false, "initial token"); return }
     match limited.stat("object") {
@@ -88,22 +85,20 @@ fn retry_and_rate_policy() -> void {
 fn bandwidth_policy() -> void {
     let mem = MemBlob.create()
     defer mem.destroy()
-    let data = Bytes.owned_from_str("abc") catch { assert_msg(false, "input"); return }
-    defer data.destroy()
+    let data = Bytes.from_str("abc") catch { assert_msg(false, "input"); return }
     let mut config = BlobPolicyConfig.create()
     config.byte_burst = 5
-    let policy = BlobPolicy.create(mem, config)
+    let policy = BlobPolicy.create(mem.as_operator(), config)
     defer policy.destroy()
 
     let _ = policy.put("object", data) catch { assert_msg(false, "three-byte write"); return }
-    let dst = test_read_buffer([0, 0, 0])
-    defer dst.destroy()
-    match policy.read_range_into("object", 0, dst, dst.len()) {
+    let mut dst = test_read_buffer([0, 0, 0])
+    let dst_len = dst.len()
+    match policy.read_range_into("object", 0, dst.as_mut_slice(), dst_len) {
         Err(BlobErr.RateLimited) => assert(dst.at(0) == Some(0)),
         _ => assert_msg(false, "read exceeded remaining bandwidth"),
     }
     let bytes = policy.read_range("object", 1, 2) catch { assert_msg(false, "two-byte read"); return }
-    defer bytes.destroy()
     assert_eq(bytes.to_str() catch { "" }, "bc")
     let _ = policy.stat("object") catch { assert_msg(false, "metadata transfer"); return }
     assert_eq(policy.stats().throttled, 1)
@@ -112,34 +107,31 @@ fn bandwidth_policy() -> void {
 fn snapshot_retry(owned: bool, always_short: bool) -> Result[void, BlobErr] {
     let mem = MemBlob.create()
     defer mem.destroy()
-    let data = Bytes.owned_from_str("abcdef") catch { return Err(BlobErr.Corrupt) }
-    defer data.destroy()
-    let _ = try mem.put("object", data)
+    let data = Bytes.from_str("abcdef") catch { return Err(BlobErr.Corrupt) }
+    let _ = mem.put("object", data)?
 
     // With seed 4, the first snapshot transfer is short and the retry is full.
     let mut faults = ChaosConfig.create(4)
     faults.partial_read_per_million = if always_short { 1000000 } else { 500000 }
     faults.partial_max_bytes = 2
-    let chaos = ChaosBlob.create(mem, faults)
+    let chaos = ChaosBlob.create(mem.as_operator(), faults)
     defer chaos.destroy()
     let mut config = BlobPolicyConfig.create()
     config.retry = RetryPolicy.create(2, 1, 1)
-    let policy = BlobPolicy.create(chaos, config)
+    let policy = BlobPolicy.create(chaos.as_operator(), config)
     defer policy.destroy()
 
-    using let mut reader = try policy.get_reader_bounded("object", 6)
+    let mut reader = policy.get_reader_bounded("object", 6)?
     if owned {
         match reader.read_all(6) {
             Ok(output) => {
-                defer output.destroy()
-                assert_msg(!always_short && output.eq(data), "owned retry must read the full snapshot")
+                assert_msg(!always_short && output.eq(data.as_slice()), "owned retry must read the full snapshot")
             },
             Err(error) => assert_msg(always_short && error == BlobErr.Corrupt, "owned retry result"),
         }
     } else {
-        let dst = test_read_buffer([0, 0, 0, 0, 0, 0, 255])
-        defer dst.destroy()
-        match reader.read(dst) {
+        let mut dst = test_read_buffer([0, 0, 0, 0, 0, 0, 255])
+        match reader.read(mut dst) {
             Ok(count) => {
                 assert_msg(!always_short, "short reads must exhaust the retry budget")
                 assert_eq(builtin.lossy_to[i64](count), 6)
@@ -166,33 +158,31 @@ fn snapshot_retries() -> void {
 fn open_retry(writer: bool) -> Result[void, BlobErr] {
     let mem = MemBlob.create()
     defer mem.destroy()
-    let data = Bytes.owned_from_str("abc") catch { return Err(BlobErr.Corrupt) }
-    defer data.destroy()
-    let _ = try mem.put("object", data)
+    let data = Bytes.from_str("abc") catch { return Err(BlobErr.Corrupt) }
+    let _ = mem.put("object", data)?
     let mut faults = ChaosConfig.create(2)
     faults.rate_limit_per_million = 500000
-    let chaos = ChaosBlob.create(mem, faults)
+    let chaos = ChaosBlob.create(mem.as_operator(), faults)
     defer chaos.destroy()
     let mut config = BlobPolicyConfig.create()
     config.burst = 2
     config.retry = RetryPolicy.create(2, 1, 1)
-    let policy = BlobPolicy.create(chaos, config)
+    let policy = BlobPolicy.create(chaos.as_operator(), config)
     defer policy.destroy()
 
     // The first backend open is rate limited. The second succeeds, using
     // the last token. Both returned handles still enforce policy admission.
     if writer {
-        using let mut upload = try policy.open_multipart_writer_with("new", "", PutOpts.create_only(""))
+        let mut upload = policy.open_multipart_writer_with("new", "", PutOpts.create_only(""))?
         match upload.write_part(data) {
             Err(BlobErr.RateLimited) => {},
             _ => assert_msg(false, "opened writer must enforce admission"),
         }
     } else {
-        using let mut reader = try policy.get_reader_bounded("object", 3)
+        let mut reader = policy.get_reader_bounded("object", 3)?
         assert_eq(reader.size(), 3)
-        let dst = test_read_buffer([0])
-        defer dst.destroy()
-        match reader.read(dst) {
+        let mut dst = test_read_buffer([0])
+        match reader.read(mut dst) {
             Err(BlobErr.RateLimited) => {},
             _ => assert_msg(false, "opened reader must enforce admission"),
         }

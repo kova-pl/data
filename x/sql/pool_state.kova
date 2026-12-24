@@ -4,13 +4,16 @@ package x.sql
 
 import std.collections.{Vec}
 import std.mem.{ArenaMgr, ArenaRef}
-import std.sync.{CoMutex, Completion, SyncErr}
+import std.sync.{Completion, Semaphore, SyncErr}
 import std.task.{is_canceled, monotonic_now_ns}
+import std.time.{Deadline}
 
-extern "c" fn keel_cancel_shield_enter(timeout_ns: u64) -> u64
-extern "c" fn keel_cancel_shield_leave(previous_deadline_ns: u64) -> void
-extern "c" fn keel_atomic_i64_load(address: usize, order: i32) -> i64
-extern "c" fn keel_atomic_i64_fetch_add(address: usize, delta: i64, order: i32) -> i64
+@no_suspend
+extern "C" fn keel_rt_audit_allow_alloc() -> bool
+extern "C" fn keel_cancel_shield_enter(timeout_ns: u64) -> u64
+extern "C" fn keel_cancel_shield_leave(previous_deadline_ns: u64) -> void
+extern "C" fn keel_atomic_i64_load(address: usize, order: i32) -> i64
+extern "C" fn keel_atomic_i64_fetch_add(address: usize, delta: i64, order: i32) -> i64
 
 // Memory ordering constants from rt_coro.h.
 const POOL_ACQUIRE_ORDER: i32 = 1
@@ -74,16 +77,44 @@ struct PoolAdmission {
     queued: bool,
 }
 
+@no_suspend
+@no_alloc
+extern "C" fn keel_data_sql_id_scratch() -> i64
+
+struct PoolIdentity {
+    w0: u64,
+    w1: u64,
+}
+
+@no_suspend
+@no_alloc
+fn pool_id_pack(reference: ArenaRef[i64]) -> PoolIdentity {
+    let addr = unsafe { keel_data_sql_id_scratch() }
+    unsafe { ptr_store[ArenaRef[i64]](addr, 0, reference) }
+    return PoolIdentity { w0: unsafe { ptr_load[u64](addr, 0) }, w1: unsafe { ptr_load[u64](addr, 1) } }
+}
+
+@no_suspend
+@no_alloc
+fn pool_id_unpack(id: PoolIdentity) -> ArenaRef[i64] {
+    let addr = unsafe { keel_data_sql_id_scratch() }
+    unsafe {
+        ptr_store[u64](addr, 0, id.w0)
+        ptr_store[u64](addr, 1, id.w1)
+    }
+    return unsafe { ptr_load[ArenaRef[i64]](addr, 0) }
+}
+
 struct SqlPoolState[C, E] {
     identity: ArenaRef[i64],
     arena: ArenaMgr,
-    gate: CoMutex,
+    gate: Semaphore,
     counters_address: i64,
     config: PoolConfig,
     opened_at_ns: i64,
     manager: ManagerOps[C, E],
-    slots: Vec[PoolSlot[C]],
-    waiters: Vec[PoolWaiter],
+    slots_ptr: *mut Vec[PoolSlot[C]],
+    waiters_ptr: *mut Vec[PoolWaiter],
 }
 
 fn sql_begin_cleanup() -> Option[u64] {
@@ -104,16 +135,30 @@ fn pool_jitter(seed: u64) -> u64 {
     return sample ^ (sample >> 31)
 }
 
+@no_suspend
+fn pool_vec_init[T](addr: usize, move v: Vec[T]) -> *mut Vec[T] {
+    let raw = builtin.lossy_to[i64](addr)
+    for b in 0..builtin.size_of[Vec[T]]() { unsafe { ptr_store[u8](raw, b, 0) } }
+    let p = unsafe { ptr.from_addr[*mut Vec[T]](addr) }
+    unsafe { *p = move v }
+    return p
+}
+
+@no_suspend
+fn pool_vec_drop[T](p: *mut Vec[T]) -> void {
+    unsafe { builtin.drop_in_place[Vec[T]](*p) }
+}
+
 impl[C, E] SqlPoolState[C, E] {
     fn lock(self) -> void {
         // Pool bookkeeping must finish even when the task itself was canceled.
         let previous = unsafe { keel_cancel_shield_enter(18446744073709551615) }
-        defer { unsafe { keel_cancel_shield_leave(previous) } }
-        self.gate.lock()
+        self.gate.acquire()
+        unsafe { keel_cancel_shield_leave(previous) }
     }
 
     fn unlock(self) -> void {
-        self.gate.unlock()
+        self.gate.release()
     }
 
     // After publication, access these counters only while holding the gate.
@@ -131,34 +176,77 @@ impl[C, E] SqlPoolState[C, E] {
         let _ = unsafe { keel_atomic_i64_fetch_add(self.identity.address(), -1, POOL_ACQ_REL_ORDER) }
     }
 
+    @no_suspend
+    fn slot_get(self, index: i64) -> PoolSlot[C] {
+        return unsafe { (*self.slots_ptr).index_get(index) }
+    }
+
+    @no_suspend
+    fn slot_set(self, index: i64, value: PoolSlot[C]) -> void {
+        let _ = unsafe { (*self.slots_ptr).set(index, value) }
+    }
+
+    @no_suspend
+    fn waiter_len(self) -> i64 {
+        return unsafe { (*self.waiters_ptr).len() }
+    }
+
+    @no_suspend
+    fn waiter_get(self, index: i64) -> PoolWaiter {
+        return unsafe { (*self.waiters_ptr).index_get(index) }
+    }
+
+    @no_suspend
+    fn waiter_set(self, index: i64, value: PoolWaiter) -> void {
+        let _ = unsafe { (*self.waiters_ptr).set(index, value) }
+    }
+
+    @no_suspend
+    fn waiter_try_reserve(self, additional: usize) -> bool {
+        if !unsafe { keel_rt_audit_allow_alloc() } { return false }
+        return match unsafe { (*self.waiters_ptr).try_reserve(additional) } {
+            Ok(_) => true,
+            Err(_) => false,
+        }
+    }
+
+    @no_suspend
+    fn waiter_push(self, value: PoolWaiter) -> void {
+        unsafe { (*self.waiters_ptr).push(value) }
+    }
+
+    fn waiter_remove(self, index: i64) -> Option[PoolWaiter] {
+        return unsafe { (*self.waiters_ptr).remove(index) }
+    }
+
     fn slot(self, index: i64) -> PoolSlot[C] {
         self.lock()
         defer self.unlock()
-        return self.slots.index_get(index)
+        return self.slot_get(index)
     }
 
     fn unlink_idle(self, index: i64, slot: PoolSlot[C], mut counters: PoolCounters) -> PoolCounters {
         if slot.previous == NO_SLOT {
             counters.idle_head = slot.next
         } else {
-            let mut previous = self.slots.index_get(slot.previous)
+            let mut previous = self.slot_get(slot.previous)
             previous.next = slot.next
-            let _ = self.slots.set(slot.previous, previous)
+            self.slot_set(slot.previous, previous)
         }
         if slot.next != NO_SLOT {
-            let mut next = self.slots.index_get(slot.next)
+            let mut next = self.slot_get(slot.next)
             next.previous = slot.previous
-            let _ = self.slots.set(slot.next, next)
+            self.slot_set(slot.next, next)
         }
         counters.idle -= 1
         return counters
     }
 
     fn reserve_idle(self, index: i64, mut counters: PoolCounters) -> PoolCounters {
-        let mut slot = self.slots.index_get(index)
+        let mut slot = self.slot_get(index)
         counters = self.unlink_idle(index, slot, counters)
         slot.phase = SlotPhase.Reserved
-        let _ = self.slots.set(index, slot)
+        self.slot_set(index, slot)
         counters.active += 1
         return counters
     }
@@ -169,11 +257,11 @@ impl[C, E] SqlPoolState[C, E] {
             return PoolReservation { index: index, counters: self.reserve_idle(index, counters) }
         }
         let index = counters.free_head
-        let mut slot = self.slots.index_get(index)
+        let mut slot = self.slot_get(index)
         counters.free_head = slot.next
         counters.active += 1
         slot.phase = SlotPhase.Reserved
-        let _ = self.slots.set(index, slot)
+        self.slot_set(index, slot)
         return PoolReservation { index: index, counters: counters }
     }
 
@@ -186,8 +274,8 @@ impl[C, E] SqlPoolState[C, E] {
     fn handoff(self, mut counters: PoolCounters) -> PoolCounters {
         if counters.waiting == 0 { return counters }
         let now = monotonic_now_ns()
-        for i in 0..self.waiters.len() {
-            let mut waiter = self.waiters.index_get(i)
+        for i in 0..self.waiter_len() {
+            let mut waiter = self.waiter_get(i)
             if waiter.grant != WAITING { continue }
             if counters.phase != PoolPhase.Open {
                 waiter.grant = WAIT_CLOSED
@@ -200,23 +288,24 @@ impl[C, E] SqlPoolState[C, E] {
                 counters = reserved.counters
             }
             counters.waiting -= 1
-            let _ = self.waiters.set(i, waiter)
-            waiter.signal.complete()
+            let signal = waiter.signal
+            self.waiter_set(i, waiter)
+            signal.complete()
         }
         return counters
     }
 
     fn recycle_slot(self, index: i64, keep: bool, mut counters: PoolCounters) -> PoolCounters {
-        let mut slot = self.slots.index_get(index)
+        let mut slot = self.slot_get(index)
         counters.active -= 1
         if keep {
             slot.phase = SlotPhase.Idle
             slot.next = counters.idle_head
             slot.previous = NO_SLOT
             if counters.idle_head != NO_SLOT {
-                let mut head = self.slots.index_get(counters.idle_head)
+                let mut head = self.slot_get(counters.idle_head)
                 head.previous = index
-                let _ = self.slots.set(counters.idle_head, head)
+                self.slot_set(counters.idle_head, head)
             }
             counters.idle_head = index
             counters.idle += 1
@@ -227,7 +316,7 @@ impl[C, E] SqlPoolState[C, E] {
             slot.next = counters.free_head
             counters.free_head = index
         }
-        let _ = self.slots.set(index, slot)
+        self.slot_set(index, slot)
         return self.handoff(counters)
     }
 
@@ -235,23 +324,23 @@ impl[C, E] SqlPoolState[C, E] {
         self.lock()
         defer self.unlock()
         if keep && returned_at_ns != 0 {
-            let mut slot = self.slots.index_get(index)
+            let mut slot = self.slot_get(index)
             slot.last_used_at_ns = returned_at_ns
-            let _ = self.slots.set(index, slot)
+            self.slot_set(index, slot)
         }
         self.update(self.recycle_slot(index, keep, self.counters()))
     }
 
-    fn reserve(self, started: i64) -> Result[PoolAdmission, PoolErr[E]] {
+    fn reserve(self, started: i64) -> Result[PoolAdmission, SqlPoolErr[E]] {
         self.lock()
         let mut counters = self.counters()
         if counters.phase != PoolPhase.Open {
             self.unlock()
-            return self.admission_error(PoolErr[E].Closed, started)
+            return self.admission_error(SqlPoolErr.Closed, started)
         }
         if is_canceled() {
             self.unlock()
-            return self.admission_error(PoolErr[E].Canceled, started)
+            return self.admission_error(SqlPoolErr.Canceled, started)
         }
         if self.has_slot(counters) {
             let reserved = self.reserve_slot(counters)
@@ -261,23 +350,23 @@ impl[C, E] SqlPoolState[C, E] {
         }
         if self.config.acquire_timeout_ms == 0 {
             self.unlock()
-            return self.admission_error(PoolErr[E].PoolExhausted, started)
+            return self.admission_error(SqlPoolErr.PoolExhausted, started)
         }
 
         let signal = Completion.try_create() ?? {
             self.unlock()
-            return self.admission_error(PoolErr[E].OutOfMemory, started)
+            return self.admission_error(SqlPoolErr.OutOfMemory, started)
         }
         defer signal.destroy()
-        if !self.waiters.try_reserve(self.waiters.len() + 1) {
+        if !self.waiter_try_reserve(1) {
             self.unlock()
-            return self.admission_error(PoolErr[E].OutOfMemory, started)
+            return self.admission_error(SqlPoolErr.OutOfMemory, started)
         }
         let queued_at = monotonic_now_ns()
         let deadline = queued_at.saturating_add(pool_ns(self.config.acquire_timeout_ms))
         let id = counters.next_waiter_id
         counters.next_waiter_id = id.wrapping_add(1)
-        self.waiters.push(PoolWaiter { id: id, signal: signal, deadline_ns: deadline, grant: WAITING })
+        self.waiter_push(PoolWaiter { id: id, signal: signal, deadline_ns: deadline, grant: WAITING })
         counters.waiting += 1
         self.update(counters)
         self.unlock()
@@ -289,7 +378,7 @@ impl[C, E] SqlPoolState[C, E] {
             })
         }
 
-        let wait_error: Option[SyncErr] = match signal.wait_until(deadline) {
+        let wait_error: Option[SyncErr] = match signal.wait_until(Deadline.at_ns(deadline)) {
             Ok(_) => None,
             Err(error) => Some(error),
         }
@@ -302,7 +391,7 @@ impl[C, E] SqlPoolState[C, E] {
         return Ok(PoolAdmission { index: index, wait_ns: wait, queued: true })
     }
 
-    fn admission_error(self, error: PoolErr[E], started: i64) -> Result[PoolAdmission, PoolErr[E]] {
+    fn admission_error(self, error: SqlPoolErr[E], started: i64) -> Result[PoolAdmission, SqlPoolErr[E]] {
         self.report_error("acquire", error, started, None)
         return Err(error)
     }
@@ -328,18 +417,18 @@ impl[C, E] SqlPoolState[C, E] {
         return if self.config.observed() { monotonic_now_ns() } else { 0 }
     }
 
-    fn report_error(self, operation: String, error: PoolErr[E], started: i64, wait: Option[i64]) -> void {
+    fn report_error(self, operation: String, error: SqlPoolErr[E], started: i64, wait: Option[i64]) -> void {
         if let Some(observer) = self.config.observer {
             let info = match error {
-                PoolErr.InvalidConfig => SqlHookError { kind: "InvalidConfig", message: "invalid pool configuration" },
-                PoolErr.PoolExhausted => SqlHookError { kind: "Exhausted", message: "pool has no available connection" },
-                PoolErr.AcquireTimeout => SqlHookError { kind: "AcquireTimeout", message: "pool wait timed out" },
-                PoolErr.Canceled => SqlHookError { kind: "Canceled", message: "pool operation canceled" },
-                PoolErr.Closed => SqlHookError { kind: "Closed", message: "pool is closed" },
-                PoolErr.Busy => SqlHookError { kind: "Busy", message: "pool is busy" },
-                PoolErr.InvalidLease => SqlHookError { kind: "InvalidLease", message: "pool lease is invalid" },
-                PoolErr.OutOfMemory => SqlHookError { kind: "OutOfMemory", message: "pool allocation failed" },
-                PoolErr.Driver(_) => SqlHookError { kind: "Connect", message: "driver could not open a connection" },
+                SqlPoolErr.InvalidConfig => SqlHookError { kind: "InvalidConfig", message: "invalid pool configuration" },
+                SqlPoolErr.PoolExhausted => SqlHookError { kind: "Exhausted", message: "pool has no available connection" },
+                SqlPoolErr.AcquireTimeout => SqlHookError { kind: "AcquireTimeout", message: "pool wait timed out" },
+                SqlPoolErr.Canceled => SqlHookError { kind: "Canceled", message: "pool operation canceled" },
+                SqlPoolErr.Closed => SqlHookError { kind: "Closed", message: "pool is closed" },
+                SqlPoolErr.Busy => SqlHookError { kind: "Busy", message: "pool is busy" },
+                SqlPoolErr.InvalidLease => SqlHookError { kind: "InvalidLease", message: "pool lease is invalid" },
+                SqlPoolErr.OutOfMemory => SqlHookError { kind: "OutOfMemory", message: "pool allocation failed" },
+                SqlPoolErr.Driver(_) => SqlHookError { kind: "Connect", message: "driver could not open a connection" },
             }
             observer.hook.on_error(SqlErrorEvent {
                 driver: self.config.driver, operation: operation, statement: "", error: info,
@@ -349,28 +438,28 @@ impl[C, E] SqlPoolState[C, E] {
         }
     }
 
-    fn finish_wait(self, id: u64, wait_error: Option[SyncErr]) -> Result[i64, PoolErr[E]] {
+    fn finish_wait(self, id: u64, wait_error: Option[SyncErr]) -> Result[i64, SqlPoolErr[E]] {
         self.lock()
         defer self.unlock()
         let mut at = 0
-        while at < self.waiters.len() && self.waiters.index_get(at).id != id { at += 1 }
-        let waiter = self.waiters.remove(at) ?? { return Err(PoolErr[E].InvalidLease) }
+        while at < self.waiter_len() && self.waiter_get(at).id != id { at += 1 }
+        let waiter = self.waiter_remove(at) ?? { return Err(SqlPoolErr.InvalidLease) }
         let mut counters = self.counters()
         if waiter.grant == WAITING { counters.waiting -= 1 }
 
         let error = if wait_error == Some(SyncErr.Canceled) || is_canceled() {
-            PoolErr[E].Canceled
+            SqlPoolErr.Canceled
         } else if wait_error == Some(SyncErr.TimedOut) || waiter.grant == WAIT_EXPIRED || monotonic_now_ns() >= waiter.deadline_ns {
-            PoolErr[E].AcquireTimeout
+            SqlPoolErr.AcquireTimeout
         } else if waiter.grant == WAIT_CLOSED {
-            PoolErr[E].Closed
+            SqlPoolErr.Closed
         } else if wait_error != None || waiter.grant == WAITING {
-            PoolErr[E].OutOfMemory
+            SqlPoolErr.OutOfMemory
         } else {
             return Ok(waiter.grant)
         }
         if waiter.grant >= 0 {
-            let slot = self.slots.index_get(waiter.grant)
+            let slot = self.slot_get(waiter.grant)
             let keep = match slot.conn { Some(_) => true, None => false }
             counters = self.recycle_slot(waiter.grant, keep, counters)
         } else {

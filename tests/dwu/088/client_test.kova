@@ -2,7 +2,7 @@
 
 import x.amqp.binding.{BindingClient, FieldTable, FieldValue}
 import x.amqp.tls.{AmqpTlsConfig, AmqpTlsError, AmqpTlsSession}
-import std.bytes.{ByteBuffer}
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.encoding.{hex_decode}
 import std.fmt.{fmt_i64}
@@ -13,17 +13,17 @@ import std.sync.{Channel}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns, with_cancel_shield}
 import std.tls.{TlsErr, TlsServerConfig, TlsStream, backend_available}
 
-extern "c" fn keel_net_egress_push_allowlist(policy: *mut EgressPolicy, entries: usize, count: usize) -> bool
-extern "c" fn keel_net_egress_pop(policy: *mut EgressPolicy) -> void
-extern "c" fn mkfifo(path: String, mode: u32) -> i32
-extern "c" fn open(path: String, flags: i32) -> i32
-extern "c" fn close(fd: i32) -> i32
-extern "c" fn truncate(path: String, length: i64) -> i32
-extern "c" fn setenv(name: String, value: String, overwrite: i32) -> i32
-extern "c" fn unsetenv(name: String) -> i32
-extern "c" fn unlink(path: String) -> i32
-extern "c" fn accept(fd: i32, address: usize, length: usize) -> i32
-extern "c" fn waitpid(pid: i32, status: usize, options: i32) -> i32
+extern "C" fn keel_net_egress_push_allowlist(policy: *mut EgressPolicy, entries: usize, count: usize) -> bool
+extern "C" fn keel_net_egress_pop(policy: *mut EgressPolicy) -> void
+extern "C" fn mkfifo(path: String, mode: u32) -> i32
+extern "C" fn open(path: String, flags: i32) -> i32
+extern "C" fn close(fd: i32) -> i32
+extern "C" fn truncate(path: String, length: i64) -> i32
+extern "C" fn setenv(name: String, value: String, overwrite: i32) -> i32
+extern "C" fn unsetenv(name: String) -> i32
+extern "C" fn unlink(path: String) -> i32
+extern "C" fn accept(fd: i32, address: usize, length: usize) -> i32
+extern "C" fn waitpid(pid: i32, status: usize, options: i32) -> i32
 
 // Runtime storage for keel_net_egress_policy_t from rt_net_public.h.
 @repr(.c)
@@ -69,12 +69,12 @@ fn fail[T](message: String) -> T {
 
 fn deadline() -> i64 { return monotonic_now_ns() + 10000000000 }
 
-fn from_hex(text: String) -> ByteBuffer {
-    let decoded = hex_decode(text) catch { return fail[ByteBuffer]("decode fixture hex") }
-    return decoded.to_bytes() catch { return fail[ByteBuffer]("allocate fixture bytes") }
+fn from_hex(text: String) -> Bytes {
+    let decoded = hex_decode(text) catch { return fail[Bytes]("decode fixture hex") }
+    return decoded.to_bytes() catch { return fail[Bytes]("allocate fixture bytes") }
 }
 
-fn read_exact(stream: TlsStream, size: i64) -> Result[ByteBuffer, TlsErr] {
+fn read_exact(stream: TlsStream, size: i64) -> Result[Bytes, TlsErr] {
     let data = Bytes.owned_with_capacity(size) catch { return Err(TlsErr.OutOfMemory) }
     while data.len() < size {
         let chunk = stream.recv_owned_bytes(size - data.len()) catch e { data.destroy(); return Err(e) }
@@ -93,7 +93,7 @@ fn expect_bytes(stream: TlsStream, hex: String, label: String) -> void {
     assert_msg(actual.eq(expected), label)
 }
 
-fn send_bytes(stream: TlsStream, data: ByteBuffer) -> void {
+fn send_bytes(stream: TlsStream, data: Bytes) -> void {
     let mut offset = 0
     while offset < data.len() {
         let chunk = data.slice_owned(offset, data.len()) catch { return fail[void]("slice fixture TLS write") }
@@ -264,10 +264,10 @@ fn broker_url(ready: Channel) -> String {
 }
 
 fn headers_arguments() -> Result[FieldTable, AmqpTlsError] {
-    let args = try FieldTable.create()
+    let args = FieldTable.create()?
     errdefer args.destroy()
-    try args.set("x-match", FieldValue.Text("all"))
-    try args.set("region", FieldValue.Text("eu"))
+    args.set("x-match", FieldValue.Text("all"))?
+    args.set("region", FieldValue.Text("eu"))?
     return Ok(args)
 }
 
@@ -291,10 +291,10 @@ fn verify_local_errors(mut client: BindingClient, empty: FieldTable) -> Result[v
         _ => { fail[void]("empty unbind queue reached the broker") },
     }
 
-    let args = try FieldTable.create()
+    let args = FieldTable.create()?
     defer args.destroy()
     for _ in 0..8 { long_key = long_key + long_key }
-    try args.set("large", FieldValue.Text(long_key))
+    args.set("large", FieldValue.Text(long_key))?
     match client.queue_unbind("queue", "events", "", args) {
         Err(AmqpTlsError.FrameTooLarge) => {},
         _ => { fail[void]("oversized method reached the broker") },
@@ -305,14 +305,14 @@ fn verify_local_errors(mut client: BindingClient, empty: FieldTable) -> Result[v
 
 fn exercise_success(mut client: BindingClient, headers: FieldTable, empty: FieldTable) -> Result[void, AmqpTlsError] {
     assert_msg(client.heartbeat_secs() == 11, "binding session retains the negotiated heartbeat")
-    try client.heartbeat()
-    try verify_local_errors(mut client, empty)
-    try client.queue_bind("queue", "headers", "", false, headers)
-    try client.queue_bind("queue", "events", "jobs.*", true, empty)
-    try client.queue_unbind("queue", "headers", "", headers)
-    try client.close()
+    client.heartbeat()?
+    verify_local_errors(mut client, empty)?
+    client.queue_bind("queue", "headers", "", false, headers)?
+    client.queue_bind("queue", "events", "jobs.*", true, empty)?
+    client.queue_unbind("queue", "headers", "", headers)?
+    client.close()?
     assert_msg(!client.is_open() && !client.is_channel_open(), "graceful shutdown closed the binding session")
-    try client.close()
+    client.close()?
     return Ok(void)
 }
 
@@ -327,21 +327,21 @@ fn expect_binding_rejection(result: Result[void, AmqpTlsError]) -> void {
 }
 
 fn exercise_channel_reject(mut client: BindingClient, headers: FieldTable, empty: FieldTable) -> Result[void, AmqpTlsError] {
-    try client.queue_bind("queue", "events", "jobs.*", true, empty)
+    client.queue_bind("queue", "events", "jobs.*", true, empty)?
     expect_binding_rejection(client.queue_unbind("queue", "events", "jobs.*", empty))
     assert_msg(client.is_open() && !client.is_channel_open(), "broker closed only the channel")
     match client.queue_bind("queue", "events", "jobs.*", true, empty) {
         Err(AmqpTlsError.ChannelClosed(channel)) => { assert_msg(channel == 7, "closed channel id") },
         _ => { fail[void]("request used a closed channel") },
     }
-    try client.channel_open()
-    try client.queue_bind("queue", "headers", "", false, headers)
-    try client.queue_bind("queue", "events", "jobs.*", true, empty)
+    client.channel_open()?
+    client.queue_bind("queue", "headers", "", false, headers)?
+    client.queue_bind("queue", "events", "jobs.*", true, empty)?
     expect_binding_rejection(client.channel_close())
     assert_msg(client.is_open() && !client.is_channel_open(), "crossed close drained its own Close-Ok")
-    try client.channel_open()
+    client.channel_open()?
     assert_msg(client.is_channel_open(), "binding channel reopened after a crossed close")
-    try client.close()
+    client.close()?
     assert_msg(!client.is_open() && !client.is_channel_open(), "shutdown surfaced the pending broker error")
     return Ok(void)
 }
@@ -388,7 +388,7 @@ fn exercise(mgr: TaskMgr, ready: Channel, mode: i64, config: AmqpTlsConfig) -> R
         return Ok(void)
     }
     if mode == INVALID_OPEN_TIMEOUT {
-        let session = try AmqpTlsSession.connect(url, Some(config.with_deadline_ns(deadline() as u64)))
+        let session = AmqpTlsSession.connect(url, Some(config.with_deadline_ns(deadline() as u64)))?
         match BindingClient.open_with_timeout(move session, 7, 0) {
             Err(AmqpTlsError.Invalid(_)) => {},
             _ => { fail[void]("binding client did not reject a zero operation timeout") },
@@ -407,11 +407,11 @@ fn exercise(mgr: TaskMgr, ready: Channel, mode: i64, config: AmqpTlsConfig) -> R
         client_deadline as u64
     }
     let connect_config = if mode == SUCCESS { config } else { config.with_deadline_ns(deadline() as u64) }
-    let mut client = try BindingClient.connect(url, Some(connect_config), 7, binding_deadline)
+    let mut client = BindingClient.connect(url, Some(connect_config), 7, binding_deadline)?
     defer client.destroy()
-    let headers = try headers_arguments()
+    let headers = headers_arguments()?
     defer headers.destroy()
-    let empty = try FieldTable.create()
+    let empty = FieldTable.create()?
     defer empty.destroy()
     if mode == STALLED_BIND {
         let started = monotonic_now_ns()
@@ -425,9 +425,9 @@ fn exercise(mgr: TaskMgr, ready: Channel, mode: i64, config: AmqpTlsConfig) -> R
             "binding timeout bounded the stalled reply")
         assert_msg(!client.is_open() && !client.is_channel_open(), "binding timeout released the session")
     } else if mode == SUCCESS || mode == OVERFLOW_DEADLINE {
-        try exercise_success(mut client, headers, empty)
+        exercise_success(mut client, headers, empty)?
     } else if mode == CHANNEL_REJECT {
-        try exercise_channel_reject(mut client, headers, empty)
+        exercise_channel_reject(mut client, headers, empty)?
     } else if mode == CONNECTION_REJECT {
         exercise_connection_reject(mut client, empty)
     } else {

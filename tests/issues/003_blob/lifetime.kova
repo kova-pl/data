@@ -3,25 +3,24 @@ package main
 import std.bytes.{Bytes}
 import std.crypto.{sha256_hex}
 import std.fs.{OsFs}
-import x.blob.{BlobOperator, FsBlob, MemBlob}
+import x.blob.{FsBlob, MemBlob, Operator}
 
 fn test_read_buffer(values: []u8) -> Bytes {
-    let out = Bytes.owned_with_capacity(values.len) catch {
+    let mut out = Bytes.try_with_capacity(values.len()) catch {
         assert_msg(false, "blob test allocation failed")
         return test_read_buffer([])
     }
     for byte in values {
         out.push_byte(byte) catch { assert(false) }
     }
-    return out
+    return move out
 }
 
-fn exercise(op: dyn BlobOperator) -> void {
-    let input = Bytes.owned_from_str("hello") catch { assert_msg(false, "input"); return }
-    defer input.destroy()
+fn exercise(op: Operator) -> void {
+    let input = Bytes.from_str("hello") catch { assert_msg(false, "input"); return }
 
     {
-        using let mut abandoned = op.open_multipart_writer("abandoned", "") catch {
+        let mut abandoned = op.open_multipart_writer("abandoned", "") catch {
             assert_msg(false, "open abandoned")
             return
         }
@@ -32,7 +31,7 @@ fn exercise(op: dyn BlobOperator) -> void {
         Err(_) => {},
     }
 
-    using let mut writer = op.open_multipart_writer("key", "text/plain") catch {
+    let mut writer = op.open_multipart_writer("key", "text/plain") catch {
         assert_msg(false, "open writer")
         return
     }
@@ -41,18 +40,16 @@ fn exercise(op: dyn BlobOperator) -> void {
     assert_eq(writer.bytes_written(), 10)
     let etag = writer.complete() catch { assert_msg(false, "complete"); return }
 
-    using let mut reader = op.get_reader_bounded("key", 10) catch {
+    let mut reader = op.get_reader_bounded("key", 10) catch {
         assert_msg(false, "open reader")
         return
     }
     assert_eq(reader.etag(), etag)
     let _ = op.put("key", input) catch { assert_msg(false, "replace key"); return }
-    let dst = test_read_buffer([0, 0, 0])
-    defer dst.destroy()
-    assert_eq(builtin.lossy_to[i64](reader.read(dst) catch { 0 }), 3)
+    let mut dst = test_read_buffer([0, 0, 0])
+    assert_eq(builtin.lossy_to[i64](reader.read(mut dst) catch { 0 }), 3)
     assert(dst.at(0) == Some(104))
     let remaining = reader.read_all(7) catch { assert_msg(false, "read remainder"); return }
-    defer remaining.destroy()
     assert_eq(remaining.len(), 7)
     assert_eq(remaining.at(2) ?? 0, 104)
 }
@@ -60,7 +57,7 @@ fn exercise(op: dyn BlobOperator) -> void {
 fn snapshots_and_stages() -> void {
     let mem = MemBlob.create()
     defer mem.destroy()
-    exercise(mem)
+    exercise(mem.operator())
 
     let cwd = OsFs.open(".") catch { assert_msg(false, "open cwd"); return }
     defer cwd.destroy()
@@ -70,7 +67,7 @@ fn snapshots_and_stages() -> void {
     }
     let fs = FsBlob.open(root) catch { assert_msg(false, "open FsBlob"); return }
     defer fs.destroy()
-    exercise(fs)
+    exercise(fs.operator())
     fs.delete("key") catch { assert_msg(false, "delete key") }
     assert_msg(!cwd.exists(root + "/.keel-blob-object-" + sha256_hex("key")),
                "delete must unlink the root record")

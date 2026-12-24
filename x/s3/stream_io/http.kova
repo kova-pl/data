@@ -5,7 +5,8 @@ package x.s3.stream_io
 import cancel
 import types
 
-import std.bytes.{Bytes, ByteBuffer}
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
 import std.fmt.{fmt_i64}
 import std.net.{TcpStream, NetErr}
 import std.text.scan.{byte_at, byte_len, byte_slice, find_byte_offset, starts_with}
@@ -26,25 +27,25 @@ impl StreamSocket {
         }
     }
 
-    fn recv(self, max_bytes: i64) -> Result[ByteBuffer, StreamError] {
+    fn recv(self, max_bytes: i64) -> Result[Bytes, StreamError] {
+        let size = ByteSize.b(builtin.lossy_to[u64](max_bytes))
         if let Some(tls) = self.tls {
-            return Ok(tls.recv_owned_bytes(max_bytes) catch e { return Err(StreamError.Tls(e)) })
+            return Ok(tls.recv_bytes(size) catch e { return Err(StreamError.Tls(e)) })
         }
-        return Ok(self.tcp.recv_owned_bytes(max_bytes) catch e { return Err(StreamError.Network(e)) })
+        return Ok(self.tcp.recv_bytes(size) catch e { return Err(StreamError.Network(e)) })
     }
 
-    fn send(self, data: ByteBuffer) -> Result[void, StreamError] {
+    fn send(self, mut data: Bytes) -> Result[void, StreamError] {
         let mut offset = 0
         while offset < data.len() {
             let end = if data.len() - offset > 65536 { offset + 65536 } else { data.len() }
-            let chunk = data.slice_owned(offset, end) catch e { return Err(StreamError.Bytes(e)) }
-            defer chunk.destroy()
+            let mut chunk = data.slice_copy(offset, end) catch e { return Err(StreamError.Bytes(e)) }
             let count = match self.tls {
                 Some(tls) => {
-                    tls.send_bytes(chunk) catch e { return Err(StreamError.Tls(e)) }
+                    tls.send_bytes(mut chunk) catch e { return Err(StreamError.Tls(e)) }
                 },
                 None => {
-                    self.tcp.send_bytes(chunk) catch e { return Err(StreamError.Network(e)) }
+                    self.tcp.send_bytes(mut chunk) catch e { return Err(StreamError.Network(e)) }
                 },
             }
             if count <= 0 { return Err(StreamError.Protocol("HTTP write made no progress")) }
@@ -56,7 +57,7 @@ impl StreamSocket {
 
 struct StreamHttpReader {
     socket: StreamSocket,
-    chunk: Option[ByteBuffer],
+    chunk: Bytes,
     offset: i64,
     cancel: Option[CancelToken],
 }
@@ -64,13 +65,12 @@ struct StreamHttpReader {
 struct StreamHttpReply {
     status: i64,
     content_range: Option[String],
-    body: ByteBuffer,
+    body: Bytes,
 }
 
 impl StreamHttpReader {
     fn clear(mut self) -> void {
-        if let Some(chunk) = self.chunk { chunk.destroy() }
-        self.chunk = None
+        self.chunk = Bytes.new()
         self.offset = 0
     }
 
@@ -86,40 +86,37 @@ impl StreamHttpReader {
         return Ok(void)
     }
 
-    fn available(mut self) -> Result[ByteBuffer, StreamError] {
-        if let Some(chunk) = self.chunk {
-            if self.offset < chunk.len() { return Ok(chunk) }
-        }
-        try self.check_cancel()
+    fn ensure_chunk(mut self) -> Result[void, StreamError] {
+        if self.offset < self.chunk.len() { return Ok(void) }
+        self.check_cancel()?
         self.clear()
-        let chunk = try self.socket.recv(65536)
+        let chunk = self.socket.recv(65536)?
         if stream_cancel_requested(self.cancel) {
-            chunk.destroy()
             return Err(StreamError.Canceled)
         }
-        self.chunk = Some(chunk)
+        self.chunk = move chunk
         self.offset = 0
-        return Ok(chunk)
+        return Ok(void)
     }
 
     fn line(mut self) -> Result[String, StreamError] {
-        let out = try stream_bytes(0)
-        defer out.destroy()
+        let mut out = stream_bytes(0)?
         while true {
-            let chunk = try self.available()
+            self.ensure_chunk()?
             let start = self.offset
-            if start == chunk.len() {
+            let chunk_len = self.chunk.len()
+            if start == chunk_len {
                 return Err(StreamError.Protocol("truncated HTTP line"))
             }
-            let newline = chunk.index_of_byte(10, start)
-            let end = newline ?? chunk.len()
+            let newline = self.chunk.index_of_byte(10, start)
+            let end = newline ?? chunk_len
             if end - start > 65536 - out.len() {
                 return Err(StreamError.Protocol("HTTP line exceeds limit"))
             }
-            try stream_append_range(out, chunk, start, end)
+            stream_append_range(mut out, mut self.chunk, start, end)?
             self.offset = if newline == None { end } else { end + 1 }
             if newline != None {
-                if out.at(out.len() - 1) != Some(13 as u8) {
+                if out.at(out.len() - 1) != Some(builtin.truncate[u8](13)) {
                     return Err(StreamError.Protocol("expected HTTP CRLF"))
                 }
                 out.set_len(out.len() - 1)
@@ -131,7 +128,7 @@ impl StreamHttpReader {
 
     fn read_body(
         mut self,
-        out: ByteBuffer,
+        mut out: Bytes,
         mut remaining: i64,
         limit: i64,
     ) -> Result[void, StreamError] {
@@ -139,9 +136,9 @@ impl StreamHttpReader {
             return Err(StreamError.Protocol("HTTP response exceeds configured limit"))
         }
         while remaining != 0 {
-            let chunk = try self.available()
+            self.ensure_chunk()?
             let start = self.offset
-            let available = chunk.len() - start
+            let available = self.chunk.len() - start
             if available == 0 {
                 if remaining < 0 { return Ok(void) }
                 return Err(StreamError.Protocol("truncated HTTP body"))
@@ -150,23 +147,23 @@ impl StreamHttpReader {
             if take > limit - out.len() {
                 return Err(StreamError.Protocol("HTTP response exceeds configured limit"))
             }
-            try stream_append_range(out, chunk, start, start + take)
+            stream_append_range(mut out, mut self.chunk, start, start + take)?
             self.offset = start + take
             if remaining > 0 { remaining -= take }
         }
         return Ok(void)
     }
 
-    fn read_to_eof(mut self, out: ByteBuffer, limit: i64) -> Result[void, StreamError] {
+    fn read_to_eof(mut self, mut out: Bytes, limit: i64) -> Result[void, StreamError] {
         while true {
-            let chunk = try self.available()
+            self.ensure_chunk()?
             let start = self.offset
-            let available = chunk.len() - start
+            let available = self.chunk.len() - start
             if available == 0 { return Ok(void) }
             if available > limit - out.len() {
                 return Err(StreamError.Protocol("HTTP response exceeds configured limit"))
             }
-            try stream_append_range(out, chunk, start, start + available)
+            stream_append_range(mut out, mut self.chunk, start, start + available)?
             self.offset = start + available
         }
         return Err(StreamError.Protocol("truncated HTTP body"))
@@ -175,7 +172,7 @@ impl StreamHttpReader {
     fn headers(mut self, max_bytes: i64) -> Result[String, StreamError] {
         let mut headers = ""
         while true {
-            let line = try self.line()
+            let line = self.line()?
             if line == "" { return Ok(headers) }
             let colon = find_byte_offset(line, ":", 0) ?? {
                 return Err(StreamError.Protocol("invalid HTTP field"))
@@ -197,17 +194,17 @@ impl StreamHttpReader {
         return Err(StreamError.Protocol("missing HTTP fields"))
     }
 
-    fn chunked(mut self, out: ByteBuffer, limit: i64) -> Result[void, StreamError] {
+    fn chunked(mut self, mut out: Bytes, limit: i64) -> Result[void, StreamError] {
         while true {
-            let line = try self.line()
+            let line = self.line()?
             let semicolon = find_byte_offset(line, ";", 0) ?? byte_len(line)
-            let size = try stream_unsigned_number(byte_slice(line, 0, semicolon), 16)
+            let size = stream_unsigned_number(byte_slice(line, 0, semicolon), 16)?
             if size == 0 {
-                let _trailers = try self.headers(65536)
+                let _trailers = self.headers(65536)?
                 return Ok(void)
             }
-            try self.read_body(out, size, limit)
-            if (try self.line()) != "" {
+            self.read_body(mut out, size, limit)?
+            if (self.line()?) != "" {
                 return Err(StreamError.Protocol("invalid HTTP chunk delimiter"))
             }
         }
@@ -220,33 +217,30 @@ impl StreamHttpReader {
         error_limit: i64,
     ) -> Result[StreamHttpReply, StreamError] {
         while true {
-            let line = try self.line()
+            let line = self.line()?
             if ! (starts_with(line, "HTTP/1.1 ") || starts_with(line, "HTTP/1.0 ")) ||
             byte_len(line) < 12 || (byte_len(line) > 12 && byte_at(line, 12) != 32) {
                 return Err(StreamError.Protocol("invalid HTTP status line"))
             }
-            let status = try stream_unsigned_number(byte_slice(line, 9, 12), 10)
-            let headers = try self.headers(65536)
+            let status = stream_unsigned_number(byte_slice(line, 9, 12), 10)?
+            let headers = self.headers(65536)?
             if status < 100 || status > 599 || status == 101 {
                 return Err(StreamError.Protocol("unsupported HTTP status"))
             }
             if status < 200 { continue }
-            let out = try stream_bytes(0)
+            let mut out = stream_bytes(0)?
             let limit = if status >= 200 && status < 300 { success_limit } else { error_limit }
-            self.response_body(out, headers, status, limit) catch e {
-                out.destroy()
-                return Err(e)
-            }
+            self.response_body(mut out, headers, status, limit)?
             return Ok(StreamHttpReply {
                 status: status,
                 content_range: stream_header_value(headers, "content-range"),
-                body: out,
+                body: move out,
             })
         }
         return Err(StreamError.Protocol("missing HTTP response"))
     }
 
-    fn response_body(mut self, out: ByteBuffer, headers: String, status: i64,
+    fn response_body(mut self, mut out: Bytes, headers: String, status: i64,
         limit: i64,
     ) -> Result[void, StreamError] {
         if status == 204 || status == 304 { return Ok(void) }
@@ -257,13 +251,13 @@ impl StreamHttpReader {
             if stream_header_value(headers, "content-length") != None {
                 return Err(StreamError.Protocol("conflicting HTTP framing fields"))
             }
-            return self.chunked(out, limit)
+            return self.chunked(mut out, limit)
         }
         if let Some(value) = stream_header_value(headers, "content-length") {
-            let length = try stream_unsigned_number(trim_ascii(value), 10)
-            return self.read_body(out, length, limit)
+            let length = stream_unsigned_number(trim_ascii(value), 10)?
+            return self.read_body(mut out, length, limit)
         }
-        return self.read_to_eof(out, limit)
+        return self.read_to_eof(mut out, limit)
     }
 }
 
@@ -286,10 +280,13 @@ fn stream_http_get_range(raw_url: String, start: i64, end: i64, etag: String,
     let port = url.effective_port() ?? {
         return Err(StreamError.Invalid("invalid S3 URL port"))
     }
+    if port <= 0 || port > 65535 {
+        return Err(StreamError.Invalid("invalid S3 URL port"))
+    }
     if stream_cancel_requested(cancel) { return Err(StreamError.Canceled) }
     let mut tcp = TcpStream.connect(
         url.host,
-        port,
+        builtin.truncate[u16](port),
     ) catch e { return Err(StreamError.Network(e)) }
     let tls: Option[TlsStream] = if url.scheme == "https" {
         let mut config = tls_config ?? TlsClientConfig.create(url.host)
@@ -305,16 +302,15 @@ fn stream_http_get_range(raw_url: String, start: i64, end: i64, etag: String,
         None
     }
     let socket = StreamSocket { tcp: tcp, tls: tls }
-    let mut reader = StreamHttpReader { socket: socket, chunk: None, offset: 0, cancel: cancel }
+    let mut reader = StreamHttpReader { socket: socket, chunk: Bytes.new(), offset: 0, cancel: cancel }
     defer reader.close()
     if stream_cancel_requested(cancel) { return Err(StreamError.Canceled) }
     let request = "GET " + url.request_target() + " HTTP/1.1\r\nHost: " + url.authority() +
     "\r\nAccept-Encoding: identity\r\nRange: bytes=" + fmt_i64(start) + "-" + fmt_i64(end) +
     (if etag == "" { "" } else { "\r\nIf-Match: " + etag }) +
     "\r\nConnection: close\r\n\r\n"
-    let wire = Bytes.owned_from_str(request) catch e { return Err(StreamError.Bytes(e)) }
-    defer wire.destroy()
-    try reader.socket.send(wire)
+    let mut wire = Bytes.from_str(request) catch e { return Err(StreamError.Bytes(e)) }
+    reader.socket.send(mut wire)?
     let count = end - start + 1
     return reader.response(count, 65536)
 }
@@ -328,29 +324,27 @@ fn stream_validate_content_range(value: Option[String], start: i64, end: i64,
     if to_lower(unit) != "bytes" { return Err(invalid) }
     let (bounds, size) = split_once(range, "/") ?? { return Err(invalid) }
     let (first, last) = split_once(bounds, "-") ?? { return Err(invalid) }
-    let actual_start = try stream_unsigned_number(first, 10)
-    let actual_end = try stream_unsigned_number(last, 10)
-    let actual_total = try stream_unsigned_number(size, 10)
+    let actual_start = stream_unsigned_number(first, 10)?
+    let actual_end = stream_unsigned_number(last, 10)?
+    let actual_total = stream_unsigned_number(size, 10)?
     if actual_start != start || actual_end != end || actual_total != total {
         return Err(StreamError.Protocol("S3 Content-Range does not match requested range or object size"))
     }
     return Ok(void)
 }
 
-fn stream_bytes(capacity: i64) -> Result[ByteBuffer, StreamError] {
-    return Ok(Bytes.owned_with_capacity(capacity) catch e { return Err(StreamError.Bytes(e)) })
+fn stream_bytes(capacity: i64) -> Result[Bytes, StreamError] {
+    return Ok(Bytes.try_with_capacity(capacity) catch e { return Err(StreamError.Bytes(e)) })
 }
 
 fn stream_append_range(
-    out: ByteBuffer,
-    data: ByteBuffer,
+    mut out: Bytes,
+    mut data: Bytes,
     start: i64,
     end: i64,
 ) -> Result[void, StreamError] {
     if start == end { return Ok(void) }
-    let part = data.slice_owned(start, end) catch e { return Err(StreamError.Bytes(e)) }
-    defer part.destroy()
-    out.append_bytes(part) catch e { return Err(StreamError.Bytes(e)) }
+    out.append_bytes(data.as_slice()[start..end]) catch e { return Err(StreamError.Bytes(e)) }
     return Ok(void)
 }
 

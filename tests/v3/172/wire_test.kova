@@ -1,6 +1,6 @@
 //! gRPC wire contract coverage for every interop fixture and status code.
 
-import std.bytes.{ByteBuffer, Bytes}
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.encoding.{ByteString, base64_encode, hex_decode, hex_encode_bytes}
 import std.fmt.{fmt_i64}
@@ -18,39 +18,38 @@ fn require(condition: bool, message: String) -> void {
     assert_msg(condition, message)
 }
 
-fn buffer(hex: String) -> ByteBuffer {
+fn buffer(hex: String) -> Bytes {
     let encoded = hex_decode(hex) catch {
         assert_msg(false, "invalid test hex: " + hex)
-        return Bytes.create() catch { assert(false); return buffer("") }
+        return Bytes.new()
     }
     return encoded.to_bytes() catch {
         assert_msg(false, "cannot materialize test hex")
-        return Bytes.create() catch { assert(false); return buffer("") }
+        return Bytes.new()
     }
 }
 
-fn buffer_text(text: String) -> ByteBuffer {
-    return Bytes.owned_from_str(text) catch {
+fn buffer_text(text: String) -> Bytes {
+    return Bytes.from_str(text) catch {
         assert_msg(false, "cannot allocate test buffer")
-        return buffer("")
+        return Bytes.new()
     }
 }
 
-fn text(buffer: ByteBuffer) -> String {
+fn text(buffer: Bytes) -> String {
     return buffer.to_str() catch { "" }
 }
 
-fn hex(buffer: ByteBuffer) -> String {
+fn hex(buffer: Bytes) -> String {
     return hex_encode_bytes(ByteString.from_bytes(buffer))
 }
 
-fn append(target: ByteBuffer, source: ByteBuffer) -> void {
-    target.append_bytes(source) catch { assert_msg(false, "append test buffer") }
+fn append(mut target: Bytes, source: Bytes) -> void {
+    target.append_bytes(source.as_slice()) catch { assert_msg(false, "append test buffer") }
 }
 
 fn validate_encoded_frame(encoded: String, label: String) -> void {
     let raw = buffer(encoded)
-    defer raw.destroy()
     require(raw.len() >= 5, label + ": frame prefix")
     let flag = raw.at(0) ?? 255
     require(flag == 0, label + ": fixture frames are identity")
@@ -60,16 +59,14 @@ fn validate_encoded_frame(encoded: String, label: String) -> void {
     require(declared == raw.len() - 5, label + ": declared frame length")
     require(declared <= 4194304, label + ": default frame limit")
 
-    let payload = raw.slice(5, raw.len()) catch {
+    let payload = raw.slice_copy(5, raw.len()) catch {
         assert_msg(false, label + ": payload slice")
         return
     }
-    defer payload.destroy()
     let encoded_again = encode_frame(payload, false, 4194304) catch {
         assert_msg(false, label + ": encode fixture frame")
         return
     }
-    defer encoded_again.destroy()
     require(hex(encoded_again) == encoded, label + ": byte-identical re-encoding")
 
     // Publish one byte at a time. The decoder must not report a frame until
@@ -80,12 +77,11 @@ fn validate_encoded_frame(encoded: String, label: String) -> void {
     }
     let mut offset = 0
     while offset < raw.len() {
-        let chunk = raw.slice(offset, offset + 1) catch {
+        let chunk = raw.slice_copy(offset, offset + 1) catch {
             assert_msg(false, label + ": fragment slice")
             return
         }
         decoder.push(chunk) catch { assert_msg(false, label + ": push fragment") }
-        chunk.destroy()
         let maybe = decoder.next() catch {
             assert_msg(false, label + ": decode fragment")
             return
@@ -93,38 +89,40 @@ fn validate_encoded_frame(encoded: String, label: String) -> void {
         if offset + 1 < raw.len() {
             require(maybe == None, label + ": frame reported before completion")
         } else {
-            let frame = maybe ?? {
-                assert_msg(false, label + ": completed frame missing")
-                return
+            match move maybe {
+                Some(move frame) => {
+                    require(!frame.compressed, label + ": compressed flag")
+                    require(frame.payload.eq(payload.as_slice()), label + ": decoded payload")
+                },
+                None => {
+                    assert_msg(false, label + ": completed frame missing")
+                    return
+                },
             }
-            require(!frame.compressed, label + ": compressed flag")
-            require(frame.payload.eq(payload), label + ": decoded payload")
-            frame.destroy()
         }
         offset += 1
     }
     decoder.finish() catch { assert_msg(false, label + ": clean frame end") }
-    decoder.destroy()
 }
 
 fn check_frame_set(id: String, client_frames: []String, server_frames: []String,
     expected_responses: i64,
 ) -> void {
     let mut frame_index = 0
-    while frame_index < client_frames.len {
+    while frame_index < client_frames.len() {
         validate_encoded_frame(client_frames[frame_index],
             id + " request " + fmt_i64(frame_index),
         )
         frame_index += 1
     }
     frame_index = 0
-    while frame_index < server_frames.len {
+    while frame_index < server_frames.len() {
         validate_encoded_frame(server_frames[frame_index],
             id + " response " + fmt_i64(frame_index),
         )
         frame_index += 1
     }
-    require(expected_responses == server_frames.len, id + ": fixture response count")
+    require(expected_responses == server_frames.len(), id + ": fixture response count")
 }
 
 fn check_frame_fixtures() -> void {
@@ -165,27 +163,27 @@ fn check_frame_fixtures() -> void {
         return
     }
     let empty_bytes = buffer("0000000000")
-    defer empty_bytes.destroy()
     empty.push(empty_bytes) catch { assert_msg(false, "empty frame push") }
-    let empty_frame = (empty.next() catch { None }) ?? {
-        assert_msg(false, "empty frame decode")
-        return
+    let empty_maybe = empty.next() catch { None }
+    match move empty_maybe {
+        Some(move empty_frame) => {
+            require(empty_frame.payload.is_empty(), "empty message payload")
+        },
+        None => {
+            assert_msg(false, "empty frame decode")
+            return
+        },
     }
-    require(empty_frame.payload.is_empty(), "empty message payload")
-    empty_frame.destroy()
     empty.finish() catch { assert_msg(false, "empty frame finish") }
-    empty.destroy()
 
     // Partial prefix/payload at END_STREAM is malformed.
     let mut truncated = FrameDecoder.create(32) catch {
         assert_msg(false, "truncated decoder")
         return
     }
-    let partial_prefix = buffer("000000")
-    partial_prefix.destroy()
+    let _partial_prefix = buffer("000000")
     let prefix_bytes = buffer("000000")
     truncated.push(prefix_bytes) catch { assert_msg(false, "partial prefix") }
-    prefix_bytes.destroy()
     require(match truncated.finish() {
         Err(FrameError.Truncated) => true,
         _ => false,
@@ -193,13 +191,11 @@ fn check_frame_fixtures() -> void {
     )
     let partial_payload = buffer("0000000003aa")
     truncated.push(partial_payload) catch { assert_msg(false, "partial payload") }
-    partial_payload.destroy()
     require(match truncated.finish() {
         Err(FrameError.Truncated) => true,
         _ => false,
     }, "partial payload at stream end",
     )
-    truncated.destroy()
 
     let mut invalid = FrameDecoder.create(32) catch {
         assert_msg(false, "invalid flag decoder")
@@ -207,13 +203,11 @@ fn check_frame_fixtures() -> void {
     }
     let invalid_flag = buffer("0200000000")
     invalid.push(invalid_flag) catch { assert_msg(false, "invalid flag push") }
-    invalid_flag.destroy()
     require(match invalid.next() {
         Err(FrameError.InvalidFlag) => true,
         _ => false,
     }, "invalid compression flag",
     )
-    invalid.destroy()
 
     let mut bounded = FrameDecoder.create(2) catch {
         assert_msg(false, "bounded decoder")
@@ -221,58 +215,53 @@ fn check_frame_fixtures() -> void {
     }
     let oversized = buffer("0000000003010203")
     bounded.push(oversized) catch { assert_msg(false, "oversized push") }
-    oversized.destroy()
     require(match bounded.next() {
         Err(FrameError.MessageTooLarge) => true,
         _ => false,
     }, "length checked before payload delivery",
     )
-    bounded.destroy()
 
     let compressed_payload = buffer_text("compress-me")
-    defer compressed_payload.destroy()
     let compressed = encode_frame(compressed_payload, true, 64) catch {
         assert_msg(false, "encode compressed frame")
         return
     }
-    defer compressed.destroy()
     require((compressed.at(0) ?? 0) == 1, "compressed flag encoding")
     let mut decoder = FrameDecoder.create(64) catch {
         assert_msg(false, "compressed decoder")
         return
     }
     decoder.push(compressed) catch { assert_msg(false, "compressed push") }
-    let frame = (decoder.next() catch { None }) ?? {
-        assert_msg(false, "compressed decode")
-        return
+    let compressed_maybe = decoder.next() catch { None }
+    match move compressed_maybe {
+        Some(move frame) => {
+            require(frame.compressed, "compressed flag decoding")
+            require(match require_identity(move frame) {
+                Err(FrameError.UnsupportedCompression) => true,
+                _ => false,
+            }, "identity codec rejects compressed messages",
+            )
+        },
+        None => {
+            assert_msg(false, "compressed decode")
+            return
+        },
     }
-    require(frame.compressed, "compressed flag decoding")
-    require(match require_identity(frame) {
-        Err(FrameError.UnsupportedCompression) => true,
-        _ => false,
-    }, "identity codec rejects compressed messages",
-    )
-    decoder.destroy()
 
     // Coalesced DATA boundaries preserve frame order.
     let mut coalesced = FrameDecoder.create(4194304) catch {
         assert_msg(false, "coalesced decoder")
         return
     }
-    let stream = Bytes.owned_with_capacity(0) catch {
-        assert_msg(false, "coalesced buffer")
-        return
-    }
-    defer stream.destroy()
+    let mut stream = Bytes.new()
     let streaming = [
         "000000000c0a06706172742d3010011801",
         "000000000c0a06706172742d3110021802",
         "000000000c0a06706172742d3210031803",
     ]
-    for index in 0..streaming.len {
+    for index in 0..streaming.len() {
         let part = buffer(streaming[index])
         append(stream, part)
-        part.destroy()
     }
     coalesced.push(stream) catch { assert_msg(false, "coalesced push") }
     let mut count = 0
@@ -281,16 +270,16 @@ fn check_frame_fixtures() -> void {
             assert_msg(false, "coalesced decode")
             return
         }
-        let frame = maybe ?? { break }
-        frame.destroy()
-        count += 1
+        match move maybe {
+            Some(_frame) => { count += 1 },
+            None => { break },
+        }
     }
     require(count == 3, "coalesced frames")
-    coalesced.destroy()
 }
 
 fn fixture_headers(path: String, wire: String) -> Vec[Metadata] {
-    let headers = Vec[Metadata].create()
+    let mut headers = Vec[Metadata].new()
     headers.push(Metadata { name: ":method", value: "POST" })
     headers.push(Metadata { name: ":scheme", value: "https" })
     headers.push(Metadata { name: ":path", value: path })
@@ -298,7 +287,7 @@ fn fixture_headers(path: String, wire: String) -> Vec[Metadata] {
     headers.push(Metadata { name: "content-type", value: "application/grpc+proto" })
     headers.push(Metadata { name: "te", value: "trailers" })
     headers.push(Metadata { name: "grpc-timeout", value: wire })
-    return headers
+    return move headers
 }
 
 fn check_metadata_case(id: String, path: String, wire: String, expected_ms: i64) -> void {
@@ -315,7 +304,6 @@ fn check_metadata_case(id: String, path: String, wire: String, expected_ms: i64)
     require(parsed.timeout_ms == Some(expected_ms), id + ": deadline ms")
     require(parsed.grpc_encoding == "", id + ": identity encoding")
     require(parsed.extra.len() == 0, id + ": protocol metadata kept out of extras")
-    parsed.destroy()
 }
 
 fn check_metadata_fixtures() -> void {
@@ -354,19 +342,18 @@ fn check_metadata_fixtures() -> void {
         "/keel.contracts.data.v1.InteropService/ServerStream", "5S", 5000,
     )
 
+    let empty_extra = Vec[Metadata].new()
     let generated = encode_request_headers("https",
         "/keel.contracts.data.v1.InteropService/Unary", "grpc.keel.test",
-        Some(5000000000), Vec[Metadata].create(),
+        Some(5000000000), empty_extra,
     ) catch {
         assert_msg(false, "request metadata encoding")
         return
     }
-    defer generated.destroy()
     require(generated.len() == 7, "generated request header count")
     require(generated.index_get(6).value == "5S", "generated canonical timeout")
 
-    let response = Vec[Metadata].create()
-    defer response.destroy()
+    let mut response = Vec[Metadata].new()
     response.push(Metadata { name: ":status", value: "200" })
     response.push(Metadata { name: "content-type", value: "application/grpc+proto" })
     let headers = parse_response_headers(response) catch {
@@ -375,10 +362,8 @@ fn check_metadata_fixtures() -> void {
     }
     require(headers.http_status == 200, "response :status")
     require(headers.content_type == "application/grpc+proto", "response content type")
-    headers.destroy()
 
-    let trailers = Vec[Metadata].create()
-    defer trailers.destroy()
+    let mut trailers = Vec[Metadata].new()
     trailers.push(Metadata { name: "grpc-status", value: "0" })
     let parsed_trailers = parse_trailers(trailers) catch {
         assert_msg(false, "OK trailers")
@@ -386,10 +371,8 @@ fn check_metadata_fixtures() -> void {
     }
     require(parsed_trailers.status == StatusCode.Ok, "trailer OK")
     require(parsed_trailers.message == "", "empty trailer message")
-    parsed_trailers.destroy()
 
-    let trailers_only = Vec[Metadata].create()
-    defer trailers_only.destroy()
+    let mut trailers_only = Vec[Metadata].new()
     trailers_only.push(Metadata { name: ":status", value: "200" })
     trailers_only.push(Metadata { name: "content-type", value: "application/grpc+proto" })
     trailers_only.push(Metadata { name: "grpc-status", value: "5" })
@@ -400,20 +383,16 @@ fn check_metadata_fixtures() -> void {
     }
     require(not_found.status == StatusCode.NotFound, "trailers-only status")
     require(not_found.message == "record not found", "percent-decoded grpc-message")
-    not_found.destroy()
 
-    let unknown = Vec[Metadata].create()
-    defer unknown.destroy()
+    let mut unknown = Vec[Metadata].new()
     unknown.push(Metadata { name: "grpc-status", value: "99" })
     let unknown_trailers = parse_trailers(unknown) catch {
         assert_msg(false, "unknown status")
         return
     }
     require(unknown_trailers.status == StatusCode.Unknown, "unknown numeric status")
-    unknown_trailers.destroy()
 
-    let missing = Vec[Metadata].create()
-    defer missing.destroy()
+    let mut missing = Vec[Metadata].new()
     missing.push(Metadata { name: "grpc-message", value: "lost" })
     require(match parse_trailers(missing) {
         Err(MetadataError.MissingStatus) => true,
@@ -422,12 +401,11 @@ fn check_metadata_fixtures() -> void {
     )
 
     let encoded_message = encode_trailers(StatusCode.InvalidArgument, "bad value %\n",
-        Vec[Metadata].create(),
+        empty_extra,
     ) catch {
         assert_msg(false, "trailer encoding")
         return
     }
-    defer encoded_message.destroy()
     require(encoded_message.len() == 2, "encoded status and message")
     require(encoded_message.index_get(1).value == "bad%20value%20%25%0A", "percent encoding")
 
@@ -437,8 +415,7 @@ fn check_metadata_fixtures() -> void {
     }
     require(decoded_slash == "a/b", "percent slash decode")
 
-    let duplicate = Vec[Metadata].create()
-    defer duplicate.destroy()
+    let mut duplicate = Vec[Metadata].new()
     duplicate.push(Metadata { name: ":method", value: "POST" })
     duplicate.push(Metadata { name: ":scheme", value: "https" })
     duplicate.push(Metadata { name: ":path", value: "/svc/method" })
@@ -462,7 +439,6 @@ fn check_metadata_fixtures() -> void {
         repeated.extra.index_get(4).value == "BAUG",
         "comma-joined unpadded binary metadata split",
     )
-    repeated.destroy()
 
     require(match metadata("x-good", "value") { Ok(_) => true, _ => false }, "ASCII metadata")
     require(match metadata("x-good-bin", "AQID") { Ok(_) => true, _ => false }, "binary metadata")
@@ -490,15 +466,13 @@ fn check_metadata_fixtures() -> void {
         "reserved metadata rejected",
     )
     let raw_binary = buffer_text("abc")
-    defer raw_binary.destroy()
     let binary = binary_metadata("x-payload-bin", raw_binary) catch {
         assert_msg(false, "binary metadata encoding")
         return
     }
     require(binary.value == base64_encode("abc"), "binary metadata base64")
 
-    let response_binary = Vec[Metadata].create()
-    defer response_binary.destroy()
+    let mut response_binary = Vec[Metadata].new()
     response_binary.push(Metadata { name: ":status", value: "200" })
     response_binary.push(Metadata { name: "content-type", value: "application/grpc" })
     response_binary.push(Metadata { name: "x-response-bin", value: "AQI,BAUG" })
@@ -510,10 +484,8 @@ fn check_metadata_fixtures() -> void {
         parsed_response.extra.index_get(1).value == "BAUG",
         "response binary metadata split",
     )
-    parsed_response.destroy()
 
-    let trailer_binary = Vec[Metadata].create()
-    defer trailer_binary.destroy()
+    let mut trailer_binary = Vec[Metadata].new()
     trailer_binary.push(Metadata { name: "grpc-status", value: "0" })
     trailer_binary.push(Metadata { name: "x-trailer-bin", value: "AQI, ,BAUG,AQ==" })
     let parsed_trailer_binary = parse_trailers(trailer_binary) catch {
@@ -527,14 +499,13 @@ fn check_metadata_fixtures() -> void {
         parsed_trailer_binary.extra.index_get(3).value == "AQ==",
         "trailer binary metadata preserves the order of unpadded, empty and padded values",
     )
-    parsed_trailer_binary.destroy()
 }
 
 fn check_timeouts() -> void {
     let wires = ["1H", "2M", "3S", "4m", "5u", "6n"]
     let millis = [3600000, 120000, 3000, 4, 1, 1]
     let nanos = [3600000000000, 120000000000, 3000000000, 4000000, 5000, 6]
-    for index in 0..wires.len {
+    for index in 0..wires.len() {
         require(parse_timeout(wires[index]) == Ok(millis[index]),
             "timeout " + wires[index] + " milliseconds",
         )
@@ -693,7 +664,7 @@ fn status_fixtures() -> []StatusFixture {
 fn check_statuses() -> void {
     let all = status_fixtures()
     require(all.len() == 17, "seventeen canonical statuses")
-    for index in 0..all.len {
+    for index in 0..all.len() {
         let fixture = all[index]
         require(status_from_wire(fixture.code) == fixture.status, fixture.name + ": wire decode")
         require(wire_code(fixture.status) == fixture.code, fixture.name + ": wire encode")
@@ -728,12 +699,10 @@ fn check_flow_control() -> void {
         "000000000d0a076c656173652d3110021802",
         "000000000d0a076c656173652d3210031803",
     ]
-    let lengths = Vec[i64].create()
-    defer lengths.destroy()
-    for index in 0..frames.len {
+    let mut lengths = Vec[i64].new()
+    for index in 0..frames.len() {
         let raw = buffer(frames[index])
         lengths.push(raw.len())
-        raw.destroy()
     }
     require(lengths.len() == 3 && lengths.index_get(0) == 18 &&
         lengths.index_get(1) == 18 && lengths.index_get(2) == 18,
@@ -741,14 +710,14 @@ fn check_flow_control() -> void {
     )
     let mut window = 40
     for index in 0..2 {
-        require(window >= lengths[index], "fixture initial window")
-        window -= lengths[index]
+        require(window >= lengths.index_get(index), "fixture initial window")
+        window -= lengths.index_get(index)
     }
     require(window == 4, "fixture pause window")
-    require(window < lengths[2], "fixture pauses before third response")
+    require(window < lengths.index_get(2), "fixture pauses before third response")
     window += 32
     require(window == 36, "WINDOW_UPDATE arithmetic")
-    window -= lengths[2]
+    window -= lengths.index_get(2)
     require(window == 18, "resumed delivery window")
 }
 
@@ -762,7 +731,6 @@ fn check_hpack_decoding() -> void {
     let block = buffer(
         "885f901d75d0620d263d4c4d6564ff75d8749f7c0178",
     )
-    defer block.destroy()
     let headers = state.decode(block, 65536) catch error {
         let detail = match error {
             HpackError.InvalidIndex => "InvalidIndex",
@@ -773,7 +741,6 @@ fn check_hpack_decoding() -> void {
             HpackError.OutOfMemory => "OutOfMemory",
         }
         assert_msg(false, "HPACK Huffman and 32-63 literal decode: " + detail)
-        state.destroy()
         return
     }
     require(headers.len() == 3, "HPACK decoded header count")
@@ -787,24 +754,19 @@ fn check_hpack_decoding() -> void {
     require(headers.index_get(2).name == "via" && headers.index_get(2).value == "x",
         "HPACK literal name index 32-63",
     )
-    headers.destroy()
 
     // A dynamic-table size update starts with the complete 001 prefix.
     let resize = buffer("2088")
-    defer resize.destroy()
     let resized = state.decode(resize, 65536) catch {
         assert_msg(false, "HPACK dynamic table resize")
-        state.destroy()
         return
     }
     require(resized.len() == 1 && resized.index_get(0).value == "200",
         "HPACK resize followed by indexed header",
     )
-    resized.destroy()
 
     for wire in ["5f8100", "5f84ffffffff"] {
         let malformed = buffer(wire)
-        defer malformed.destroy()
         require(match state.decode(malformed, 65536) {
             Err(HpackError.InvalidString) => true,
             _ => false,
@@ -812,18 +774,15 @@ fn check_hpack_decoding() -> void {
         )
     }
     let oversized = buffer("5fffffffffffffffffff7f")
-    defer oversized.destroy()
     require(match state.decode(oversized, 65536) {
         Err(HpackError.InvalidInteger) => true,
         _ => false,
     }, "HPACK string length overflow",
     )
-    state.destroy()
 }
 
 fn check_trailers_only_validation() -> void {
-    let mut valid = Vec[Metadata].create()
-    defer valid.destroy()
+    let mut valid = Vec[Metadata].new()
     valid.push(Metadata { name: ":status", value: "200" })
     valid.push(Metadata { name: "content-type", value: "application/grpc+json" })
     valid.push(Metadata { name: "grpc-status", value: "0" })
@@ -832,15 +791,14 @@ fn check_trailers_only_validation() -> void {
         _ => false,
     }, "valid trailers-only headers",
     )
-    valid.index_set(1, Metadata { name: "content-type", value: "application/grpc-web" })
+    let _ = valid.set(1, Metadata { name: "content-type", value: "application/grpc-web" })
     require(match validate_trailers_only(valid) {
         Err(MetadataError.InvalidContentType) => true,
         _ => false,
     }, "trailers-only content-type requires the gRPC media type",
     )
 
-    let missing_type = Vec[Metadata].create()
-    defer missing_type.destroy()
+    let mut missing_type = Vec[Metadata].new()
     missing_type.push(Metadata { name: ":status", value: "200" })
     missing_type.push(Metadata { name: "grpc-status", value: "0" })
     require(match validate_trailers_only(missing_type) {
@@ -849,8 +807,7 @@ fn check_trailers_only_validation() -> void {
     }, "trailers-only requires content-type",
     )
 
-    let bad_status = Vec[Metadata].create()
-    defer bad_status.destroy()
+    let mut bad_status = Vec[Metadata].new()
     bad_status.push(Metadata { name: ":status", value: "404" })
     bad_status.push(Metadata { name: "content-type", value: "application/grpc" })
     bad_status.push(Metadata { name: "grpc-status", value: "0" })
@@ -860,8 +817,7 @@ fn check_trailers_only_validation() -> void {
     }, "trailers-only requires HTTP 200",
     )
 
-    let late_status = Vec[Metadata].create()
-    defer late_status.destroy()
+    let mut late_status = Vec[Metadata].new()
     late_status.push(Metadata { name: "grpc-status", value: "0" })
     late_status.push(Metadata { name: ":status", value: "200" })
     late_status.push(Metadata { name: "content-type", value: "application/grpc" })

@@ -8,7 +8,7 @@ import headers
 import meta
 import transport
 
-import std.bytes.{Bytes, ByteBuffer}
+import std.bytes.{Bytes}
 import std.sync.{Mutex}
 import std.task.{is_canceled, monotonic_now_ns}
 import std.text.scan.{byte_at, byte_len, starts_with}
@@ -221,20 +221,21 @@ fn push_idle_deadline(subscription: PushSubscription) -> i64 {
     return subscription.control.get().last_activity_ns.saturating_add(window)
 }
 
+@io
 pub fn subscribe_push(mut client: DeliveryClient, subject: String,
     options: PushOptions,
 ) -> Result[PushSubscription, DeliveryError] {
     if !push_subject(subject) {
         return Err(DeliveryError.Invalid("invalid push deliver subject"))
     }
-    try options.validate()
-    let sid = try client.subscribe(subject, options.queue_group)
+    options.validate()?
+    let sid = client.subscribe(subject, options.queue_group)?
     return Ok(PushSubscription {
         client: client,
         subject: subject,
         sid: sid,
         options: options,
-        control: Mutex[PushControl].create(PushControl {
+        control: Mutex[PushControl].new(PushControl {
             closed: false,
             failure: None,
             expected_consumer_seq: options.start_consumer_seq,
@@ -245,6 +246,7 @@ pub fn subscribe_push(mut client: DeliveryClient, subject: String,
 }
 
 impl PushSubscription {
+    @io
     pub fn next(mut self) -> Result[Delivery, DeliveryError] {
         while true {
             let control = push_control(self)
@@ -279,91 +281,116 @@ impl PushSubscription {
             state.last_activity_ns = monotonic_now_ns()
             push_set_control(self, state)
 
-            if let Some(block) = message.headers {
-                let status = delivery_status(block) catch error {
-                    message.destroy()
+            let mut handled_heartbeat = false
+            let mut flow_target: Option[String] = None
+            let mut last_consumer: Option[i64] = None
+            let mut conflict_desc: Option[String] = None
+            let mut status_code = 0
+            let mut status_desc = ""
+            let header_text_res: Result[Option[String], DeliveryError] = match message.headers {
+                Some(block) => match block.to_str() {
+                    Ok(t) => Ok(Some(t)),
+                    Err(e) => Err(delivery_bytes(e)),
+                },
+                None => Ok(None),
+            }
+            let header_text_opt = header_text_res catch error {
+                self.fail(error)
+                return Err(error)
+            }
+            if let Some(htext) = header_text_opt {
+                let status = delivery_status(htext) catch error {
                     self.fail(error)
                     return Err(error)
                 }
                 if let Some(http) = status {
+                    status_code = http.code
+                    status_desc = http.description
                     if http.code == 100 {
-                        self.reply_flow_control(message.reply_to, block) catch error {
-                            message.destroy()
-                            self.fail(error)
-                            return Err(error)
-                        }
-                        if self.options.mode == PushMode.Ordered {
-                            let last_consumer = delivery_last_consumer(block) catch error {
-                                message.destroy()
+                        handled_heartbeat = true
+                        flow_target = if message.reply_to == None {
+                            delivery_stalled_subject(htext) catch error {
                                 self.fail(error)
                                 return Err(error)
                             }
-                            let gap = self.heartbeat_gap(last_consumer)
-                            if let Some(sequence_error) = gap {
-                                message.destroy()
-                                self.fail(sequence_error)
-                                return Err(sequence_error)
+                        } else {
+                            message.reply_to
+                        }
+                        if self.options.mode == PushMode.Ordered {
+                            last_consumer = delivery_last_consumer(htext) catch error {
+                                self.fail(error)
+                                return Err(error)
                             }
                         }
-                        message.destroy()
-                        continue
+                    } else if http.code == 409 {
+                        let body = message.payload.to_str() catch { "" }
+                        conflict_desc = Some(delivery_conflict_description(htext, body))
                     }
-                    if http.code == 409 {
-                        let description = delivery_conflict_description(block, message.payload)
-                        message.destroy()
-                        let conflict = if delivery_conflict_deleted(description) {
-                            DeliveryError.ConsumerDeleted
-                        } else if delivery_conflict_leadership(description) {
-                            DeliveryError.LeadershipChange
-                        } else {
-                            DeliveryError.Server(description)
-                        }
-                        self.fail(conflict)
-                        return Err(conflict)
-                    }
-                    if http.code == 503 {
-                        message.destroy()
-                        self.fail(DeliveryError.NoResponders)
-                        return Err(DeliveryError.NoResponders)
-                    }
-                    let description = http.description
-                    message.destroy()
-                    let failure = DeliveryError.Server(description)
-                    self.fail(failure)
-                    return Err(failure)
                 }
+            }
+            if handled_heartbeat {
+                self.reply_flow_control_target(flow_target) catch error {
+                    self.fail(error)
+                    return Err(error)
+                }
+                if self.options.mode == PushMode.Ordered {
+                    let gap = self.heartbeat_gap(last_consumer)
+                    if let Some(sequence_error) = gap {
+                        self.fail(sequence_error)
+                        return Err(sequence_error)
+                    }
+                }
+                continue
+            }
+            if status_code != 0 {
+                if status_code == 409 {
+                    let description = conflict_desc ?? ""
+                    let conflict = if delivery_conflict_deleted(description) {
+                        DeliveryError.ConsumerDeleted
+                    } else if delivery_conflict_leadership(description) {
+                        DeliveryError.LeadershipChange
+                    } else {
+                        DeliveryError.Server(description)
+                    }
+                    self.fail(conflict)
+                    return Err(conflict)
+                }
+                if status_code == 503 {
+                    self.fail(DeliveryError.NoResponders)
+                    return Err(DeliveryError.NoResponders)
+                }
+                let failure = DeliveryError.Server(status_desc)
+                self.fail(failure)
+                return Err(failure)
             }
 
             if self.options.max_deliveries > 0 {
                 if let Some(reply) = message.reply_to {
                     if starts_with(reply, "$JS.ACK.") {
                         let metadata = parse_delivery_meta(reply) catch error {
-                            message.destroy()
                             self.fail(error)
                             return Err(error)
                         }
                         if metadata.num_delivered > self.options.max_deliveries {
-                            let limit = metadata.num_delivered
-                            message.destroy()
-                            return Err(DeliveryError.DeliveryLimit(limit))
+                            return Err(DeliveryError.DeliveryLimit(metadata.num_delivered))
                         }
                     }
                 }
             }
 
             if self.options.mode == PushMode.Ordered {
-                let gap = self.delivery_gap(message)
+                let gap = self.delivery_gap(message.reply_to)
                 if let Some(sequence_error) = gap {
-                    message.destroy()
                     self.fail(sequence_error)
                     return Err(sequence_error)
                 }
             }
-            return Delivery.from_message(self.client, message)
+            return Delivery.from_message(self.client, move message)
         }
         return Err(DeliveryError.Closed)
     }
 
+    @io
     pub fn close(mut self) -> void {
         let mut control = push_control(self)
         control.closed = true
@@ -371,30 +398,27 @@ impl PushSubscription {
         self.client.retire(self.sid)
     }
 
+    @io
     pub fn destroy(mut self) -> void {
         self.close()
         let control = self.control
         control.destroy()
     }
 
-    fn reply_flow_control(mut self, reply: Option[String],
-        headers: ByteBuffer,
-    ) -> Result[void, DeliveryError] {
-        let target = if reply == None { try delivery_stalled_subject(headers) } else { reply }
+    @io
+    fn reply_flow_control_target(mut self, target: Option[String]) -> Result[void, DeliveryError] {
         let subject = target ?? {
             return Ok(void)
         }
         if !self.options.flow_control || !push_subject(subject) {
             return Err(DeliveryError.FlowControlInvalid)
         }
-        let empty = Bytes.owned_with_capacity(0) catch error {
-            return Err(delivery_bytes(error))
-        }
-        defer empty.destroy()
+        let mut empty = Bytes.new()
         let deadline = monotonic_now_ns().saturating_add(self.client.ack_timeout_ns())
-        return self.client.publish(subject, None, empty, deadline)
+        return self.client.publish(subject, None, mut empty, deadline)
     }
 
+    @io
     fn fail(mut self, error: DeliveryError) -> void {
         let mut control = push_control(self)
         control.failure = Some(error)
@@ -415,9 +439,9 @@ impl PushSubscription {
         return None
     }
 
-    fn delivery_gap(mut self, message: DeliveryMessage) -> Option[DeliveryError] {
+    fn delivery_gap(mut self, reply_to: Option[String]) -> Option[DeliveryError] {
         let mut control = push_control(self)
-        let metadata: Option[DeliveryMeta] = match message.reply_to {
+        let metadata: Option[DeliveryMeta] = match reply_to {
             Some(reply) => {
                 if starts_with(reply, "$JS.ACK.") {
                     match parse_delivery_meta(reply) {

@@ -3,7 +3,7 @@
 package x.kv
 
 import pages
-import std.bytes.{ByteBuffer}
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 
 // A sparse set sized by the graph, independent of untrusted file or root
@@ -15,13 +15,13 @@ struct RecoveryPageSet {
 
 impl RecoveryPageSet {
     fn create() -> Result[RecoveryPageSet, KvErr] {
-        let slots = Vec[i64].try_owned_with_capacity(0) ?? { return Err(KvErr.OutOfMemory) }
-        return Ok(RecoveryPageSet { slots: slots, length: 0 })
+        let slots = Vec[i64].try_with_capacity(0) catch { return Err(KvErr.OutOfMemory) }
+        return Ok(RecoveryPageSet { slots: move slots, length: 0 })
     }
 
-    fn destroy(self) -> void { self.slots.destroy() }
+    fn destroy(move self) -> void { let _ = self }
 
-    fn bucket(slots: Vec[i64], id: i64) -> i64 {
+    fn bucket(slots: []i64, id: i64) -> i64 {
         let mask = slots.len() - 1
         let mixed = (builtin.bitcast[u64](id)).wrapping_mul(0x9e3779b97f4a7c15)
         let mut index = (builtin.bitcast[i64](mixed ^ (mixed >> 32))) & mask
@@ -33,46 +33,60 @@ impl RecoveryPageSet {
 
     fn contains(self, id: i64) -> bool {
         if self.length == 0 { return false }
-        return self.slots[RecoveryPageSet.bucket(self.slots, id)] == id
+        let idx = RecoveryPageSet.bucket(self.slots.as_slice(), id)
+        return self.slots[idx] == id
     }
 
     fn add(mut self, id: i64) -> Result[void, KvErr] {
         if self.contains(id) { return Err(KvErr.Corrupt) }
         if self.length * 2 == self.slots.len() {
             let size = if self.length == 0 { 16 } else { self.slots.len() * 2 }
-            let slots = Vec[i64].try_owned_with_capacity(size) ?? { return Err(KvErr.OutOfMemory) }
+            let mut slots = Vec[i64].try_with_capacity(size) catch { return Err(KvErr.OutOfMemory) }
             for _ in 0..size { slots.push(0) }
-            for existing in self.slots {
-                if existing != 0 { let _ = slots.set(RecoveryPageSet.bucket(slots, existing), existing) }
+            for existing in self.slots.as_slice() {
+                if existing != 0 {
+                    let b = RecoveryPageSet.bucket(slots.as_slice(), existing)
+                    let _ = slots.set(b, existing)
+                }
             }
-            let previous = self.slots
-            self.slots = slots
-            previous.destroy()
+            self.slots = move slots
         }
-        let _ = self.slots.set(RecoveryPageSet.bucket(self.slots, id), id)
+        let b = RecoveryPageSet.bucket(self.slots.as_slice(), id)
+        let _ = self.slots.set(b, id)
         self.length += 1
         return Ok(void)
     }
 }
 
 struct RecoveryKey {
-    image: ByteBuffer,
+    inline_bytes: [64]u8,
+    inline_len: i64,
     cell: i64,
     length: i64,
     first_overflow: i64,
 }
 
-fn recovery_key(image: ByteBuffer, index: i64) -> RecoveryKey {
+fn recovery_key(image: []u8, index: i64) -> RecoveryKey {
     let cell = leaf_cell_offset(index)
+    let length = builtin.bitcast[i64](page_word(image, cell, 4))
+    let inline_len = if length < RECORD_INLINE_BYTES { length } else { RECORD_INLINE_BYTES }
+    let mut inline_bytes: [64]u8 = [0; 64]
+    for i in 0..inline_len {
+        inline_bytes[i] = page_byte(image, cell + PAGE_HEADER_BYTES + i)
+    }
     return RecoveryKey {
-        image: image, cell: cell, length: builtin.bitcast[i64](page_word(image, cell, 4)),
+        inline_bytes: inline_bytes,
+        inline_len: inline_len,
+        cell: cell,
+        length: length,
         first_overflow: builtin.bitcast[i64](page_word(image, cell + 8, 8)),
     }
 }
 
 struct RecoveryKeyCursor {
-    image: ByteBuffer,
-    overflow: Option[ByteBuffer],
+    inline_bytes: [64]u8,
+    overflow: Bytes,
+    has_overflow: bool,
     offset: i64,
     end: i64,
     next: i64,
@@ -80,28 +94,37 @@ struct RecoveryKeyCursor {
 
 impl RecoveryKeyCursor {
     fn start(key: RecoveryKey) -> RecoveryKeyCursor {
-        let offset = key.cell + PAGE_HEADER_BYTES
-        let inline = if key.length < RECORD_INLINE_BYTES { key.length } else { RECORD_INLINE_BYTES }
         return RecoveryKeyCursor {
-            image: key.image, overflow: None, offset: offset, end: offset + inline,
+            inline_bytes: key.inline_bytes,
+            overflow: Bytes.new(),
+            has_overflow: false,
+            offset: 0,
+            end: key.inline_len,
             next: key.first_overflow,
         }
     }
 
+    fn byte_at(self, offset: i64) -> u8 {
+        if self.has_overflow {
+            return page_byte(self.overflow.as_slice(), offset)
+        }
+        return self.inline_bytes[offset]
+    }
+
     fn release(mut self) -> void {
-        if let Some(image) = self.overflow { image.destroy() }
-        self.overflow = None
+        self.overflow = Bytes.new()
+        self.has_overflow = false
     }
 
     // Both chains have already been checked in this stable view.
     fn advance(mut self, pages: dyn RecoveryPageView) -> Result[void, KvErr] {
         self.release()
-        let image = try pages.read_page(PageId.create(self.next))
-        self.image = image
-        self.overflow = Some(image)
-        self.next = builtin.bitcast[i64](page_word(image, 8, 8))
+        let image = pages.read_page(KvPageId.create(self.next))?
+        self.next = builtin.bitcast[i64](page_word(image.as_slice(), 8, 8))
         self.offset = PAGE_HEADER_BYTES
-        self.end = PAGE_HEADER_BYTES + (builtin.bitcast[i64](page_word(image, 4, 4)))
+        self.end = PAGE_HEADER_BYTES + (builtin.bitcast[i64](page_word(image.as_slice(), 4, 4)))
+        self.overflow = move image
+        self.has_overflow = true
         return Ok(void)
     }
 }
@@ -109,19 +132,17 @@ impl RecoveryKeyCursor {
 fn keys_in_order(pages: dyn RecoveryPageView, left: RecoveryKey, right: RecoveryKey) -> Result[bool, KvErr] {
     let mut first = RecoveryKeyCursor.start(left)
     let mut second = RecoveryKeyCursor.start(right)
-    defer { first.release() }
-    defer { second.release() }
     let mut remaining = if left.length < right.length { left.length } else { right.length }
     while remaining > 0 {
-        if first.offset == first.end { try first.advance(pages) }
-        if second.offset == second.end { try second.advance(pages) }
+        if first.offset == first.end { first.advance(pages)? }
+        if second.offset == second.end { second.advance(pages)? }
         let a_count = first.end - first.offset
         let b_count = second.end - second.offset
         let count = if a_count < b_count { a_count } else { b_count }
         let take = if count < remaining { count } else { remaining }
         for offset in 0..take {
-            let a = page_byte(first.image, first.offset + offset)
-            let b = page_byte(second.image, second.offset + offset)
+            let a = first.byte_at(first.offset + offset)
+            let b = second.byte_at(second.offset + offset)
             if a != b { return Ok(a < b) }
         }
         first.offset += take
@@ -142,49 +163,49 @@ struct RecoveryWalk {
 impl RecoveryWalk {
     fn visit_node(mut self, id: i64, expected_level: i64, is_root: bool) -> Result[i64, KvErr] {
         if !tree_page_id(id, self.bound) { return Err(KvErr.Corrupt) }
-        try self.seen.add(id)
-        let image = try self.pages.read_page(PageId.create(id))
-        defer image.destroy()
-        let frame = try read_tree_frame(image, self.bound)
+        self.seen.add(id)?
+        let image = self.pages.read_page(KvPageId.create(id))?
+        let frame = read_tree_frame(image.as_slice(), self.bound)?
         if frame.kind == PageKind.Overflow || (!is_root && frame.level != expected_level) {
             return Err(KvErr.Corrupt)
         }
         let minimum = if is_root { if frame.level == 0 { 1 } else { 2 } } else { PAGE_MIN_CELLS }
         if frame.count < minimum { return Err(KvErr.Corrupt) }
         if frame.kind == PageKind.Leaf {
-            try self.visit_leaf(id, image, frame.count)
+            self.visit_leaf(id, move image, frame.count)?
             return Ok(id)
         }
 
         let mut fence = 0
         for index in 0..frame.count {
             let cell = branch_cell_offset(index)
-            let child = builtin.bitcast[i64](page_word(image, cell, 8))
-            fence = try self.visit_node(child, frame.level - 1, false)
-            if fence != builtin.bitcast[i64](page_word(image, cell + 8, 8)) { return Err(KvErr.Corrupt) }
+            let child = builtin.bitcast[i64](page_word(image.as_slice(), cell, 8))
+            fence = self.visit_node(child, frame.level - 1, false)?
+            if fence != builtin.bitcast[i64](page_word(image.as_slice(), cell + 8, 8)) { return Err(KvErr.Corrupt) }
         }
         return Ok(fence)
     }
 
-    fn visit_leaf(mut self, id: i64, image: ByteBuffer, count: i64) -> Result[void, KvErr] {
-        let before: Option[ByteBuffer] = if self.previous_leaf == 0 {
-            None
+    fn visit_leaf(mut self, id: i64, move image: Bytes, count: i64) -> Result[void, KvErr] {
+        let has_before = self.previous_leaf != 0
+        let prev_leaf_key: Option[RecoveryKey] = if has_before {
+            let before = self.pages.read_page(KvPageId.create(self.previous_leaf))?
+            Some(recovery_key(before.as_slice(), self.previous_count - 1))
         } else {
-            Some(try self.pages.read_page(PageId.create(self.previous_leaf)))
-        }
-        defer { if let Some(previous) = before { previous.destroy() } }
-        let mut previous_key: Option[RecoveryKey] = match before {
-            Some(previous) => Some(recovery_key(previous, self.previous_count - 1)),
-            None => None,
+            None
         }
         for index in 0..count {
-            let key = recovery_key(image, index)
-            let size = key.length + (builtin.bitcast[i64](page_word(image, key.cell + 4, 4)))
-            try self.visit_overflow(key.first_overflow, size - RECORD_INLINE_BYTES)
-            if let Some(previous) = previous_key {
-                if !(try keys_in_order(self.pages, previous, key)) { return Err(KvErr.Corrupt) }
+            let key = recovery_key(image.as_slice(), index)
+            let size = key.length + (builtin.bitcast[i64](page_word(image.as_slice(), key.cell + 4, 4)))
+            self.visit_overflow(key.first_overflow, size - RECORD_INLINE_BYTES)?
+            if index == 0 {
+                if let Some(prev) = prev_leaf_key {
+                    if !(keys_in_order(self.pages, prev, key)?) { return Err(KvErr.Corrupt) }
+                }
+            } else {
+                let prev = recovery_key(image.as_slice(), index - 1)
+                if !(keys_in_order(self.pages, prev, key)?) { return Err(KvErr.Corrupt) }
             }
-            previous_key = Some(key)
         }
         self.previous_leaf = id
         self.previous_count = count
@@ -194,13 +215,12 @@ impl RecoveryWalk {
     fn visit_overflow(mut self, mut id: i64, mut remaining: i64) -> Result[void, KvErr] {
         while remaining > 0 {
             if !tree_page_id(id, self.bound) { return Err(KvErr.Corrupt) }
-            try self.seen.add(id)
-            let image = try self.pages.read_page(PageId.create(id))
-            defer image.destroy()
-            let frame = try read_tree_frame(image, self.bound)
+            self.seen.add(id)?
+            let image = self.pages.read_page(KvPageId.create(id))?
+            let frame = read_tree_frame(image.as_slice(), self.bound)?
             let count = if remaining < OVERFLOW_PAYLOAD_BYTES { remaining } else { OVERFLOW_PAYLOAD_BYTES }
             if frame.kind != PageKind.Overflow || frame.count != count { return Err(KvErr.Corrupt) }
-            id = builtin.bitcast[i64](page_word(image, 8, 8))
+            id = builtin.bitcast[i64](page_word(image.as_slice(), 8, 8))
             remaining -= count
         }
         if id != 0 { return Err(KvErr.Corrupt) }
@@ -209,11 +229,10 @@ impl RecoveryWalk {
 
     fn inspect(mut self, slot: i64, file_pages: i64) -> Result[VerifiedRoot, KvErr] {
         if slot < 0 || slot >= ROOT_SLOT_COUNT || slot >= file_pages { return Err(KvErr.Corrupt) }
-        let image = try self.pages.read_page(PageId.create(slot))
-        defer image.destroy()
-        let root = try read_superblock(image, slot, recovery_bound(file_pages))
+        let image = self.pages.read_page(KvPageId.create(slot))?
+        let root = read_superblock(image.as_slice(), slot, recovery_bound(file_pages))?
         self.bound = root.page_count
-        if root.root_page.value != 0 { let _ = try self.visit_node(root.root_page.value, 0, true) }
+        if root.root_page.value != 0 { let _ = self.visit_node(root.root_page.value, 0, true)? }
         return Ok(VerifiedRoot { slot: slot, root: root })
     }
 }
@@ -237,22 +256,20 @@ fn check_file_page_count(count: i64) -> Result[i64, KvErr] {
 
 fn scan_root_slot(pages: dyn RecoveryPageView, slot: i64, count: i64) -> Result[RecoverySlot, KvErr] {
     let mut walk = RecoveryWalk {
-        pages: pages, bound: 0, seen: try RecoveryPageSet.create(), previous_leaf: 0, previous_count: 0,
+        pages: pages, bound: 0, seen: RecoveryPageSet.create()?, previous_leaf: 0, previous_count: 0,
     }
     match walk.inspect(slot, count) {
-        Ok(root) => { return Ok(RecoverySlot { root: Some(root), pages: walk.seen }) },
-        Err(KvErr.Corrupt) => { return Ok(RecoverySlot { root: None, pages: walk.seen }) },
+        Ok(root) => { return Ok(RecoverySlot { root: Some(root), pages: move walk.seen }) },
+        Err(KvErr.Corrupt) => { return Ok(RecoverySlot { root: None, pages: move walk.seen }) },
         Err(err) => {
-            walk.seen.destroy()
             return Err(err)
         },
     }
 }
 
 fn validate_root_in_view(pages: dyn RecoveryPageView, slot: i64) -> Result[Option[VerifiedRoot], KvErr] {
-    let count = try check_file_page_count(try pages.page_count())
-    let observed = try scan_root_slot(pages, slot, count)
-    defer observed.pages.destroy()
+    let count = check_file_page_count(pages.page_count()?)?
+    let observed = scan_root_slot(pages, slot, count)?
     return Ok(observed.root)
 }
 
@@ -275,40 +292,32 @@ struct RecoveryPair {
 }
 
 impl RecoveryPair {
-    fn destroy(self) -> void {
-        let live = self.live
-        let prior = self.prior.pages
-        live.destroy()
-        prior.destroy()
-    }
+    fn destroy(move self) -> void { let _ = self }
 }
 
 fn scan_root_pair(pages: dyn RecoveryPageView) -> Result[RecoveryPair, KvErr] {
-    let count = try check_file_page_count(try pages.page_count())
-    let first = try scan_root_slot(pages, 0, count)
-    errdefer first.pages.destroy()
-    let second = try scan_root_slot(pages, 1, count)
-    errdefer second.pages.destroy()
-    let winner = try newer_recovery_root(first.root, second.root)
-    let live = if winner.slot() == 0 { first.pages } else { second.pages }
-    let prior = if winner.slot() == 0 { second } else { first }
-    return Ok(RecoveryPair { winner: winner, live: live, prior: prior, page_count: recovery_bound(count) })
+    let count = check_file_page_count(pages.page_count()?)?
+    let first = scan_root_slot(pages, 0, count)?
+    let second = scan_root_slot(pages, 1, count)?
+    let winner = newer_recovery_root(first.root, second.root)?
+    if winner.slot() == 0 {
+        return Ok(RecoveryPair { winner: winner, live: move first.pages, prior: move second, page_count: recovery_bound(count) })
+    }
+    return Ok(RecoveryPair { winner: winner, live: move second.pages, prior: move first, page_count: recovery_bound(count) })
 }
 
 fn validate_root_pair_in_view(pages: dyn RecoveryPageView) -> Result[Option[VerifiedRoot], KvErr] {
-    let pair = try scan_root_pair(pages)
-    defer pair.destroy()
+    let pair = scan_root_pair(pages)?
     return Ok(Some(pair.winner))
 }
 
 // The caller holds the exclusive writer claim and has staged all tree pages.
 fn publish_page_root(store: dyn PageStore, root: CommitRoot) -> Result[void, KvErr] {
     if store.page_size() != PAGE_SIZE { return Err(KvErr.Corrupt) }
-    let count = try check_file_page_count(try store.page_count())
-    let image = try write_superblock(root, recovery_bound(count))
-    defer image.destroy()
-    try store.sync()
-    store.write_page(PageId.create(root.tx_id % ROOT_SLOT_COUNT), image) catch {
+    let count = check_file_page_count(store.page_count()?)?
+    let image = write_superblock(root, recovery_bound(count))?
+    store.sync()?
+    store.write_page(KvPageId.create(root.tx_id % ROOT_SLOT_COUNT), image.as_slice()) catch {
         return Err(KvErr.CommitUncertain)
     }
     store.sync() catch { return Err(KvErr.CommitUncertain) }
@@ -319,7 +328,7 @@ struct PageStoreRecoveryView { store: dyn PageStore }
 
 impl RecoveryPageView for PageStoreRecoveryView {
     fn page_count(self) -> Result[i64, KvErr] { return self.store.page_count() }
-    fn read_page(self, page: PageId) -> Result[ByteBuffer, KvErr] { return self.store.read_page(page) }
+    fn read_page(self, page: KvPageId) -> Result[Bytes, KvErr] { return self.store.read_page(page) }
 }
 
 struct RecoveredRetiredPage {
@@ -332,9 +341,9 @@ struct RecoveredPageRange {
     end: i64, // Exclusive.
 }
 
-fn append_recovered_free_range(free: Vec[RecoveredPageRange], start: i64, end: i64) -> Result[void, KvErr] {
+fn append_recovered_free_range(mut free: Vec[RecoveredPageRange], start: i64, end: i64) -> Result[void, KvErr] {
     if start < end {
-        if !free.try_reserve(free.len() + 1) { return Err(KvErr.OutOfMemory) }
+        free.try_reserve(1) catch { return Err(KvErr.OutOfMemory) }
         free.push(RecoveredPageRange { start: start, end: end })
     }
     return Ok(void)
@@ -349,38 +358,28 @@ struct RecoveredPages {
 }
 
 impl RecoveredPages {
-    fn destroy(self) -> void {
-        let free = self.free
-        let retired = self.retired
-        free.destroy()
-        retired.destroy()
-    }
+    fn destroy(move self) -> void { let _ = self }
 }
 
 // Use the same exclusively held file for validation, invalidation and adoption.
 // A fallback-only page was retired by the selected generation.
 fn recover_page_sets(store: dyn PageStore) -> Result[RecoveredPages, KvErr] {
     if store.page_size() != PAGE_SIZE { return Err(KvErr.Corrupt) }
-    let pair = try scan_root_pair(PageStoreRecoveryView { store: store })
-    defer pair.destroy()
+    let pair = scan_root_pair(PageStoreRecoveryView { store: store })?
     let root = pair.winner
-    let prior = pair.prior
-    let free = Vec[RecoveredPageRange].try_owned_with_capacity(0) ?? { return Err(KvErr.OutOfMemory) }
-    errdefer free.destroy()
-    let retired = Vec[RecoveredRetiredPage].try_owned_with_capacity(0) ?? { return Err(KvErr.OutOfMemory) }
-    errdefer retired.destroy()
+    let mut free = Vec[RecoveredPageRange].try_with_capacity(0) catch { return Err(KvErr.OutOfMemory) }
+    let mut retired = Vec[RecoveredRetiredPage].try_with_capacity(0) catch { return Err(KvErr.OutOfMemory) }
 
-    let has_fallback = match prior.root { Some(_) => true, None => false }
-    let fallback_count = if has_fallback { prior.pages.length } else { 0 }
-    let occupied = Vec[i64].try_owned_with_capacity(pair.live.length + fallback_count) ?? {
+    let has_fallback = match pair.prior.root { Some(_) => true, None => false }
+    let fallback_count = if has_fallback { pair.prior.pages.length } else { 0 }
+    let mut occupied = Vec[i64].try_with_capacity(pair.live.length + fallback_count) catch {
         return Err(KvErr.OutOfMemory)
     }
-    defer occupied.destroy()
-    for id in pair.live.slots {
+    for id in pair.live.slots.as_slice() {
         if id != 0 { occupied.push(id) }
     }
     if has_fallback {
-        for id in prior.pages.slots {
+        for id in pair.prior.pages.slots.as_slice() {
             if id != 0 && !pair.live.contains(id) { occupied.push(id) }
         }
     }
@@ -389,25 +388,24 @@ fn recover_page_sets(store: dyn PageStore) -> Result[RecoveredPages, KvErr] {
     // Walk only the reachable IDs. Each gap is free, including any abandoned
     // tail past both valid roots, regardless of the size of those gaps.
     let mut start = ROOT_SLOT_COUNT
-    for id in occupied {
-        try append_recovered_free_range(free, start, id)
+    for id in occupied.as_slice() {
+        append_recovered_free_range(mut free, start, id)?
         if !pair.live.contains(id) {
-            if !retired.try_reserve(retired.len() + 1) { return Err(KvErr.OutOfMemory) }
+            retired.try_reserve(1) catch { return Err(KvErr.OutOfMemory) }
             retired.push(RecoveredRetiredPage { id: id, retired_tx: root.descriptor().tx_id })
         }
         start = id + 1
     }
-    try append_recovered_free_range(free, start, pair.page_count)
+    append_recovered_free_range(mut free, start, pair.page_count)?
 
     if has_fallback {
-        try store.sync()
+        store.sync()?
     } else {
-        let invalid = try new_page_image()
-        defer invalid.destroy()
-        try store.write_page(PageId.create(1 - root.slot()), invalid)
-        try store.sync()
+        let invalid = new_page_image()?
+        store.write_page(KvPageId.create(1 - root.slot()), invalid.as_slice())?
+        store.sync()?
     }
     return Ok(RecoveredPages {
-        current: root, fallback: prior.root, page_count: pair.page_count, free: free, retired: retired,
+        current: root, fallback: pair.prior.root, page_count: pair.page_count, free: move free, retired: move retired,
     })
 }

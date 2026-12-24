@@ -6,10 +6,9 @@ import errors
 import meta
 import transport
 
-import std.bytes.{Bytes, ByteBuffer}
-import std.collections.{Vec}
+import std.bytes.{Bytes}
 import std.fmt.{fmt_i64}
-import std.sync.{CoMutex}
+import std.sync.{Mutex}
 import std.task.{is_canceled, monotonic_now_ns}
 import std.text.scan.{starts_with}
 
@@ -23,37 +22,32 @@ const TERM_DONE: i64 = 6
 const ACK_INDETERMINATE: i64 = 7
 
 struct DeliveryAckGuard {
-    gate: CoMutex,
-    state: Vec[i64],
+    state: Mutex[i64],
 }
 
 impl DeliveryAckGuard {
     fn create() -> DeliveryAckGuard {
-        let state = Vec[i64].with_capacity(1)
-        state.push(ACK_PENDING)
-        return DeliveryAckGuard { gate: CoMutex.create(), state: state }
+        return DeliveryAckGuard { state: Mutex[i64].new(ACK_PENDING) }
     }
 
     fn pending(self) -> bool {
-        self.gate.lock()
-        defer self.gate.unlock()
-        return self.state.index_get(0) == ACK_PENDING
+        return self.state.get() == ACK_PENDING
     }
 
     fn reserve(self, reserved: i64) -> bool {
-        self.gate.lock()
-        defer self.gate.unlock()
-        if self.state.index_get(0) != ACK_PENDING { return false }
-        let _ = self.state.set(0, reserved)
-        return true
+        return self.state.with_lock(|mut current| {
+            if current != ACK_PENDING { return false }
+            current = reserved
+            return true
+        })
     }
 
     fn complete(self, reserved: i64, final_state: i64) -> bool {
-        self.gate.lock()
-        defer self.gate.unlock()
-        if self.state.index_get(0) != reserved { return false }
-        let _ = self.state.set(0, final_state)
-        return true
+        return self.state.with_lock(|mut current| {
+            if current != reserved { return false }
+            current = final_state
+            return true
+        })
     }
 
     fn release(self, reserved: i64) -> bool {
@@ -61,64 +55,67 @@ impl DeliveryAckGuard {
     }
 
     fn destroy(self) -> void {
-        let gate = self.gate
-        let state = self.state
-        gate.destroy()
-        state.destroy()
+        self.state.destroy()
     }
 }
 
 pub struct Delivery {
     pub meta: Option[DeliveryMeta],
-    pub payload: ByteBuffer,
+    pub payload: Bytes,
     pub reply_subject: Option[String],
     client: Option[DeliveryClient],
     guard: DeliveryAckGuard,
 }
 
 impl Delivery {
+    @io
     pub fn from_parts(client: Option[DeliveryClient],
         meta: Option[DeliveryMeta],
-        payload: ByteBuffer,
+        move payload: Bytes,
         reply_subject: Option[String],
     ) -> Delivery {
         return Delivery {
             meta: meta,
-            payload: payload,
+            payload: move payload,
             reply_subject: reply_subject,
             client: client,
             guard: DeliveryAckGuard.create(),
         }
     }
 
+    @io
     pub fn from_message(client: DeliveryClient,
-        message: DeliveryMessage,
+        move message: DeliveryMessage,
     ) -> Result[Delivery, DeliveryError] {
+        let DeliveryMessage {
+            subject: _,
+            sid: _,
+            reply_to: reply_to,
+            headers: move _headers,
+            payload: move payload,
+        } = move message
         let mut meta: Option[DeliveryMeta] = None
         let mut reply: Option[String] = None
-        if let Some(subject) = message.reply_to {
+        if let Some(subject) = reply_to {
             if starts_with(subject, "$JS.ACK.") {
-                meta = Some(parse_delivery_meta(subject) catch error {
-                    message.destroy()
-                    return Err(error)
-                })
+                meta = Some(parse_delivery_meta(subject)?)
                 reply = Some(subject)
             }
         }
-        if let Some(headers) = message.headers { headers.destroy() }
-        return Ok(Delivery.from_parts(Some(client), meta, message.payload, reply))
+        return Ok(Delivery.from_parts(Some(client), meta, move payload, reply))
     }
 
     pub fn metadata(self) -> Option[DeliveryMeta] {
         return self.meta
     }
 
+    @io
     pub fn ack(mut self, confirm: bool) -> Result[void, DeliveryError] {
-        let block = delivery_control_bytes("+ACK") catch error { return Err(error) }
-        defer block.destroy()
-        return self.terminal(block, ACK_RESERVED, ACK_ACKED, confirm)
+        let mut block = delivery_control_bytes("+ACK") catch error { return Err(error) }
+        return self.terminal(mut block, ACK_RESERVED, ACK_ACKED, confirm)
     }
 
+    @io
     pub fn nak(mut self, delay_ns: Option[i64]) -> Result[void, DeliveryError] {
         if delay_ns != None && (delay_ns ?? 0) < 0 {
             return Err(DeliveryError.Invalid("NAK delay must not be negative"))
@@ -128,17 +125,17 @@ impl Delivery {
         } else {
             "-NAK {\"delay\":" + fmt_i64(delay_ns ?? 0) + "}"
         }
-        let block = delivery_control_bytes(text) catch error { return Err(error) }
-        defer block.destroy()
-        return self.terminal(block, NAK_RESERVED, NAK_DONE, false)
+        let mut block = delivery_control_bytes(text) catch error { return Err(error) }
+        return self.terminal(mut block, NAK_RESERVED, NAK_DONE, false)
     }
 
+    @io
     pub fn term(mut self) -> Result[void, DeliveryError] {
-        let block = delivery_control_bytes("+TERM") catch error { return Err(error) }
-        defer block.destroy()
-        return self.terminal(block, TERM_RESERVED, TERM_DONE, false)
+        let mut block = delivery_control_bytes("+TERM") catch error { return Err(error) }
+        return self.terminal(mut block, TERM_RESERVED, TERM_DONE, false)
     }
 
+    @io
     pub fn in_progress(mut self) -> Result[void, DeliveryError] {
         if is_canceled() { return Err(DeliveryError.Canceled) }
         let reply = self.reply_subject ?? { return Err(DeliveryError.NoReplySubject) }
@@ -146,24 +143,29 @@ impl Delivery {
             return Err(DeliveryError.Unsupported("delivery has no connection"))
         }
         if !self.guard.pending() { return Err(DeliveryError.AlreadySettled) }
-        let block = delivery_control_bytes("+WPI") catch error { return Err(error) }
-        defer block.destroy()
+        let mut block = delivery_control_bytes("+WPI") catch error { return Err(error) }
         let deadline = monotonic_now_ns().saturating_add(client.ack_timeout_ns())
-        return match client.send_control(reply, block, false, deadline) {
+        return match client.send_control(reply, mut block, false, deadline) {
             ControlStatus.Sent => Ok(void),
             ControlStatus.NotSent(error) => Err(error),
             ControlStatus.Indeterminate(_) => Err(DeliveryError.AckIndeterminate),
         }
     }
 
-    pub fn destroy(self) -> void {
-        let payload = self.payload
-        let guard = self.guard
-        payload.destroy()
+    @io
+    pub fn destroy(move self) -> void {
+        let Delivery {
+            meta: _,
+            payload: move _payload,
+            reply_subject: _,
+            client: _,
+            guard: guard,
+        } = move self
         guard.destroy()
     }
 
-    fn terminal(mut self, block: ByteBuffer, reserved: i64, final_state: i64,
+    @io
+    fn terminal(mut self, mut block: Bytes, reserved: i64, final_state: i64,
         confirm: bool,
     ) -> Result[void, DeliveryError] {
         if is_canceled() { return Err(DeliveryError.Canceled) }
@@ -173,7 +175,7 @@ impl Delivery {
         }
         if !self.guard.reserve(reserved) { return Err(DeliveryError.AlreadySettled) }
         let deadline = monotonic_now_ns().saturating_add(client.ack_timeout_ns())
-        return match client.send_control(reply, block, confirm, deadline) {
+        return match client.send_control(reply, mut block, confirm, deadline) {
             ControlStatus.Sent => {
                 let _ = self.guard.complete(reserved, final_state)
                 Ok(void)
@@ -190,6 +192,6 @@ impl Delivery {
     }
 }
 
-fn delivery_control_bytes(text: String) -> Result[ByteBuffer, DeliveryError] {
-    return Ok(Bytes.owned_from_str(text) catch error { return Err(delivery_bytes(error)) })
+fn delivery_control_bytes(text: String) -> Result[Bytes, DeliveryError] {
+    return Ok(Bytes.from_str(text) catch error { return Err(delivery_bytes(error)) })
 }

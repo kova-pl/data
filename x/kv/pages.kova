@@ -3,7 +3,7 @@
 package x.kv
 
 import storage
-import std.bytes.{Bytes, ByteBuffer}
+import std.bytes.{Bytes}
 
 const PAGE_TRAILER: i64 = PAGE_SIZE - 4
 const ROOT_MAGIC: u64 = 0x0031564b4c45454b // "KEELKV1\0"
@@ -23,12 +23,13 @@ struct PageFrame {
     count: i64,
 }
 
-fn page_byte(data: ByteBuffer, offset: i64) -> u8 {
-    return data.at(offset) ?? 0
+fn page_byte(data: []u8, offset: i64) -> u8 {
+    if offset < 0 || offset >= data.len() { return 0 }
+    return data[offset]
 }
 
 // The caller has checked that the entire field is within the page image.
-fn page_word(data: ByteBuffer, offset: i64, width: i64) -> u64 {
+fn page_word(data: []u8, offset: i64, width: i64) -> u64 {
     let mut word: u64 = 0
     for index in 0..width {
         word |= (page_byte(data, offset + index) as u64) << (builtin.bitcast[u64](8 * index))
@@ -36,21 +37,24 @@ fn page_word(data: ByteBuffer, offset: i64, width: i64) -> u64 {
     return word
 }
 
-fn set_page_word(data: ByteBuffer, offset: i64, width: i64, mut word: u64) -> Result[void, KvErr] {
+fn set_page_word(data: []mut u8, offset: i64, width: i64, mut word: u64) -> Result[void, KvErr] {
+    if offset < 0 || offset + width > data.len() { return Err(KvErr.Corrupt) }
     for index in 0..width {
-        data.set(offset + index, builtin.truncate[u8](word)) catch { return Err(KvErr.Corrupt) }
+        data[offset + index] = builtin.truncate[u8](word)
         word >>= 8
     }
     return Ok(void)
 }
 
-fn new_page_image() -> Result[ByteBuffer, KvErr] {
-    let data = Bytes.owned_with_capacity(PAGE_SIZE) catch { return Err(KvErr.OutOfMemory) }
-    data.set_len(PAGE_SIZE)
-    return Ok(data)
+fn new_page_image() -> Result[Bytes, KvErr] {
+    let mut data = Bytes.try_with_capacity(PAGE_SIZE) catch { return Err(KvErr.OutOfMemory) }
+    for _ in 0..PAGE_SIZE {
+        data.push_byte(0) catch { return Err(KvErr.OutOfMemory) }
+    }
+    return Ok(move data)
 }
 
-fn page_image_checksum(data: ByteBuffer) -> Result[u32, KvErr] {
+fn page_image_checksum(data: []u8) -> Result[u32, KvErr] {
     if data.len() != PAGE_SIZE { return Err(KvErr.Corrupt) }
     // Reflected Castagnoli (0x82f63b78), advancing four bits per lookup.
     let table: [16]u32 = [
@@ -68,13 +72,13 @@ fn page_image_checksum(data: ByteBuffer) -> Result[u32, KvErr] {
     return Ok(~crc)
 }
 
-fn seal_page_image(data: ByteBuffer) -> Result[void, KvErr] {
-    let crc = try page_image_checksum(data)
-    return set_page_word(data, PAGE_TRAILER, 4, crc as u64)
+fn seal_page_image(mut data: Bytes) -> Result[void, KvErr] {
+    let crc = page_image_checksum(data.as_slice())?
+    return set_page_word(data.as_mut_slice(), PAGE_TRAILER, 4, crc as u64)
 }
 
-fn check_page_trailer(data: ByteBuffer) -> Result[void, KvErr] {
-    let crc = try page_image_checksum(data)
+fn check_page_trailer(data: []u8) -> Result[void, KvErr] {
+    let crc = page_image_checksum(data)?
     if page_word(data, PAGE_TRAILER, 4) != crc as u64 { return Err(KvErr.Corrupt) }
     return Ok(void)
 }
@@ -94,44 +98,43 @@ fn check_root_descriptor(root: CommitRoot, slot: i64, limit: i64) -> Result[void
     return Ok(void)
 }
 
-fn parse_superblock(data: ByteBuffer, slot: i64, limit: i64) -> Result[CommitRoot, KvErr] {
+fn parse_superblock(data: []u8, slot: i64, limit: i64) -> Result[CommitRoot, KvErr] {
     if page_word(data, 0, 8) != ROOT_MAGIC { return Err(KvErr.Corrupt) }
     if page_word(data, 8, 4) != builtin.bitcast[u64](FORMAT_VERSION) { return Err(KvErr.UnsupportedVersion) }
     if page_word(data, 12, 4) != builtin.bitcast[u64](slot) { return Err(KvErr.Corrupt) }
     let root = CommitRoot.create(
         builtin.bitcast[i64](page_word(data, 16, 8)),
-        PageId.create(builtin.bitcast[i64](page_word(data, 24, 8))),
+        KvPageId.create(builtin.bitcast[i64](page_word(data, 24, 8))),
         builtin.bitcast[i64](page_word(data, 32, 8)),
     )
-    try check_root_descriptor(root, slot, limit)
+    check_root_descriptor(root, slot, limit)?
     return Ok(root)
 }
 
-fn read_superblock(data: ByteBuffer, slot: i64, limit: i64) -> Result[CommitRoot, KvErr] {
-    try check_page_trailer(data)
+fn read_superblock(data: []u8, slot: i64, limit: i64) -> Result[CommitRoot, KvErr] {
+    check_page_trailer(data)?
     return parse_superblock(data, slot, limit)
 }
 
-fn write_superblock(root: CommitRoot, limit: i64) -> Result[ByteBuffer, KvErr] {
+fn write_superblock(root: CommitRoot, limit: i64) -> Result[Bytes, KvErr] {
     if root.page_count > MAX_PAGE_COUNT { return Err(KvErr.Limit) }
     let slot = root.tx_id % ROOT_SLOT_COUNT
-    try check_root_descriptor(root, slot, limit)
-    let data = try new_page_image()
-    errdefer data.destroy()
-    try set_page_word(data, 0, 8, ROOT_MAGIC)
-    try set_page_word(data, 8, 4, builtin.bitcast[u64](FORMAT_VERSION))
-    try set_page_word(data, 12, 4, builtin.bitcast[u64](slot))
-    try set_page_word(data, 16, 8, builtin.bitcast[u64](root.tx_id))
-    try set_page_word(data, 24, 8, builtin.bitcast[u64](root.root_page.value))
-    try set_page_word(data, 32, 8, builtin.bitcast[u64](root.page_count))
-    try seal_page_image(data)
-    return Ok(data)
+    check_root_descriptor(root, slot, limit)?
+    let mut data = new_page_image()?
+    set_page_word(data.as_mut_slice(), 0, 8, ROOT_MAGIC)?
+    set_page_word(data.as_mut_slice(), 8, 4, builtin.bitcast[u64](FORMAT_VERSION))?
+    set_page_word(data.as_mut_slice(), 12, 4, builtin.bitcast[u64](slot))?
+    set_page_word(data.as_mut_slice(), 16, 8, builtin.bitcast[u64](root.tx_id))?
+    set_page_word(data.as_mut_slice(), 24, 8, builtin.bitcast[u64](root.root_page.value))?
+    set_page_word(data.as_mut_slice(), 32, 8, builtin.bitcast[u64](root.page_count))?
+    seal_page_image(mut data)?
+    return Ok(move data)
 }
 
 fn leaf_cell_offset(index: i64) -> i64 { return PAGE_HEADER_BYTES + index * LEAF_RECORD_BYTES }
 fn branch_cell_offset(index: i64) -> i64 { return PAGE_HEADER_BYTES + index * BRANCH_LINK_BYTES }
 
-fn parse_tree_frame(data: ByteBuffer, limit: i64) -> Result[PageFrame, KvErr] {
+fn parse_tree_frame(data: []u8, limit: i64) -> Result[PageFrame, KvErr] {
     let marker = page_word(data, 0, 4)
     let count = builtin.bitcast[i64](page_word(data, 4, 4))
     if marker == OVERFLOW_MARKER {
@@ -169,17 +172,17 @@ fn parse_tree_frame(data: ByteBuffer, limit: i64) -> Result[PageFrame, KvErr] {
     return Ok(PageFrame { kind: PageKind.Branch, level: builtin.bitcast[i64](marker), count: count })
 }
 
-fn read_tree_frame(data: ByteBuffer, limit: i64) -> Result[PageFrame, KvErr] {
-    try check_page_trailer(data)
+fn read_tree_frame(data: []u8, limit: i64) -> Result[PageFrame, KvErr] {
+    check_page_trailer(data)?
     return parse_tree_frame(data, limit)
 }
 
-fn validate_page_image(data: ByteBuffer) -> Result[void, KvErr] {
-    try check_page_trailer(data)
+fn validate_page_image(data: []u8) -> Result[void, KvErr] {
+    check_page_trailer(data)?
     if page_word(data, 0, 8) == ROOT_MAGIC {
-        let _ = try parse_superblock(data, builtin.bitcast[i64](page_word(data, 12, 4)), MAX_PAGE_COUNT)
+        let _ = parse_superblock(data, builtin.bitcast[i64](page_word(data, 12, 4)), MAX_PAGE_COUNT)?
     } else {
-        let _ = try parse_tree_frame(data, MAX_PAGE_COUNT)
+        let _ = parse_tree_frame(data, MAX_PAGE_COUNT)?
     }
     return Ok(void)
 }

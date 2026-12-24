@@ -90,6 +90,8 @@ int64_t keel_sqlite_last_insert_rowid(int64_t db);
 /* Prepare one statement, allowing trailing whitespace, semicolons and comments.
  * Prepare_next is for scripts. Its input and next_offset are byte offsets into
  * the original SQL. A zero handle with an OK diagnostic marks end of script. */
+int64_t keel_sqlite_prepare_cached(int64_t db, const char* sql, int64_t capacity);
+int32_t keel_sqlite_clear_cache(int64_t db);
 int64_t keel_sqlite_prepare(int64_t db, const char* sql);
 int64_t keel_sqlite_prepare_next(int64_t db, const char* sql, int64_t offset);
 int64_t keel_sqlite_next_offset(int64_t stmt);
@@ -112,6 +114,7 @@ int32_t keel_sqlite_abort_rows(int64_t stmt);
 int32_t keel_sqlite_step(int64_t stmt);
 /* For incremental row consumers. Starts protection on the first step and
  * finishes it on DONE. Capture diagnostics and abort on a step or row error. */
+int32_t keel_sqlite_step_until(int64_t stmt, int64_t deadline_ns);
 int32_t keel_sqlite_step_rows(int64_t stmt);
 int32_t keel_sqlite_reset(int64_t stmt);
 int32_t keel_sqlite_clear_bindings(int64_t stmt);
@@ -122,6 +125,10 @@ int32_t keel_sqlite_finalize(int64_t stmt);
  * They return zero on success and -1 on error, leaving the buffer unchanged.
  * Text and names include a terminating NUL. Blobs retain their exact length. */
 int32_t keel_sqlite_column_count(int64_t stmt);
+int64_t keel_sqlite_column_name_len(int64_t stmt, int64_t col);
+int64_t keel_sqlite_column_bytes_len(int64_t stmt, int64_t col);
+int64_t keel_sqlite_alloc_state(int64_t bytes);
+void keel_sqlite_free_state(int64_t address, int64_t bytes);
 int32_t keel_sqlite_column_name_into(int64_t stmt, int64_t col, int64_t buffer);
 int32_t keel_sqlite_column_type(int64_t stmt, int64_t col);
 int64_t keel_sqlite_column_int64(int64_t stmt, int64_t col);

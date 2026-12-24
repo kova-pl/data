@@ -8,7 +8,8 @@ import auth
 import storage
 
 import x.sql.{SqlObserver}
-import std.bytes.{ByteBuffer}
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
 import std.collections.{Vec}
 import std.mem.{ArenaMgr, ArenaRef, UnsafeCell}
 import std.net.{TcpStream, NetErr}
@@ -16,26 +17,17 @@ import std.tls.{TlsClientConfig, TlsStream, TlsErr}
 import std.task.{monotonic_now_ns}
 import std.text.{starts_with}
 
-struct PgSetting {
-    name: PgOwnedText,
-    value: PgOwnedText,
+struct PgSettingSlot {
+    name: String,
+    value: String,
 }
 
-struct PgPrepared {
+struct PgPreparedSlot {
     id: u64,
-    name: PgOwnedText,
-    sql: PgOwnedText,
+    name: String,
+    sql: String,
     cached: bool,
     last_used: u64,
-}
-
-impl PgPrepared {
-    fn destroy(self) -> void {
-        let name = self.name
-        let sql = self.sql
-        name.destroy()
-        sql.destroy()
-    }
 }
 
 // Channel and payload borrow the data owned by this notification.
@@ -48,57 +40,73 @@ pub struct PgNotification {
 }
 
 impl PgNotification {
-    pub fn destroy(self) -> void {
-        let channel = self.channel_owner
-        let payload = self.payload_owner
-        channel.destroy()
-        payload.destroy()
-    }
+    // Explicit destroy retained for backwards API compatibility; Drop frees automatically.
+    pub fn destroy(move self) -> void { }
 }
 
 const PG_NOTIFICATION_LIMIT: i64 = 256
 
-fn pg_notification(body: ByteBuffer) -> Result[PgNotification, PgError] {
+fn pg_notification(mut body: Bytes) -> Result[PgNotification, PgError] {
     if body.len() > 65536 { return Err(pg_limit()) }
-    let pid = try pg_uint_at(body, 0, 4)
-    let channel_end = try pg_cstring_end(body, 4)
-    let payload_end = try pg_cstring_end(body, channel_end + 1)
+    let pid = pg_uint_at(mut body, 0, 4)?
+    let channel_end = pg_cstring_end(mut body, 4)?
+    let payload_end = pg_cstring_end(mut body, channel_end + 1)?
     if channel_end == 4 || payload_end + 1 != body.len() { return Err(pg_protocol("invalid NotificationResponse")) }
-    let channel = try pg_owned_text(body, 4, channel_end)
-    let payload = pg_owned_text(body, channel_end + 1, payload_end) catch error {
-        channel.destroy()
-        return Err(error)
-    }
+    let channel = pg_owned_text(mut body, 4, channel_end)?
+    let payload = pg_owned_text(mut body, channel_end + 1, payload_end)?
+    let ch_text = channel.text
+    let pl_text = payload.text
     return Ok(PgNotification {
-        process_id: pid, channel: channel.text, payload: payload.text,
-        channel_owner: channel, payload_owner: payload,
+        process_id: pid, channel: ch_text, payload: pl_text,
+        channel_owner: move channel, payload_owner: move payload,
     })
 }
 
 struct PgSession {
+    portal: Option[PgPortal],
     backend_key: Option[PgBackendKey],
     status: PgTxStatus,
     statement_seq: u64,
-    notifications: Option[Vec[PgNotification]],
 }
 
 struct PgConn {
-    wire: PgWire,
     reader: PgReader,
     state: UnsafeCell[PgSession],
-    settings: Vec[PgSetting],
-    prepared: Vec[PgPrepared],
-    arena: ArenaMgr,
+    settings_ptr: *mut Vec[PgSettingSlot],
+    settings_bytes_ptr: *mut Vec[Bytes],
+    prepared_ptr: *mut Vec[PgPreparedSlot],
+    prepared_bytes_ptr: *mut Vec[Bytes],
+    notifications_ptr: *mut Vec[PgNotification],
+    arena_ptr: *mut ArenaMgr,
+    wire: PgWire,
 }
 
 struct PgSlot {
     reference: ArenaRef[PgConn],
 }
 
+@no_suspend
+fn pg_vec_slot_init[T](addr: usize, move v: Vec[T]) -> *mut Vec[T] {
+    let raw = builtin.lossy_to[i64](addr)
+    for b in 0..builtin.size_of[Vec[T]]() { unsafe { ptr_store[u8](raw, b, 0) } }
+    let p = unsafe { ptr.from_addr[*mut Vec[T]](addr) }
+    unsafe { *p = move v }
+    return p
+}
+
 impl PgSlot {
     // The borrow pins the registered generation for the whole exchange,
     // including while I/O suspends. Never load a slot before acquiring it.
     fn acquire(self) -> Result[PgConn, PgError] {
+        let conn = self.acquire_raw()?
+        if conn.state.get().portal.is_some() {
+            self.release()
+            return Err(pg_protocol("close the active PostgreSQL cursor first"))
+        }
+        return Ok(conn)
+    }
+
+    fn acquire_raw(self) -> Result[PgConn, PgError] {
         if self.reference.try_borrow_write() { return Ok(self.load()) }
         if self.reference.is_valid() {
             return Err(pg_protocol("PostgreSQL connection already has an operation in progress"))
@@ -107,7 +115,8 @@ impl PgSlot {
     }
 
     fn load(self) -> PgConn {
-        return unsafe { ptr_load[PgConn](builtin.lossy_to[i64](self.reference.address()), 0) }
+        let p = unsafe { ptr.from_addr[*mut PgConn](self.reference.address()) }
+        return unsafe { *p }
     }
 
     fn release(self) -> void { self.reference.end_borrow_write() }
@@ -116,6 +125,8 @@ impl PgSlot {
 // Client copies share the same session. Closing any copy invalidates all of
 // them. Serialize all operations on a connection.
 pub struct PgClient {
+    host: String,
+    port: i64,
     observer: Option[SqlObserver],
     observed_wait_ns: Option[i64],
     slot: PgSlot,
@@ -132,32 +143,35 @@ struct PgAuthScratch {
 }
 
 fn pg_auth_scratch(initial: PgAuthStep) -> Result[PgAuthScratch, PgError] {
-    let arena = ArenaMgr.try_create(65536) ?? { return Err(pg_memory()) }
+    let arena = ArenaMgr.try_create(ByteSize.b(65536)) ?? { return Err(pg_memory()) }
     let reference = ArenaRef[PgAuthOutcome].try_alloc(arena) ?? {
         arena.destroy()
         return Err(pg_memory())
     }
     let address = builtin.lossy_to[i64](reference.address())
-    unsafe { ptr_store[PgAuthOutcome](address, 0, PgAuthOutcome.Next(initial)) }
+    let p = unsafe { ptr.from_addr[*mut PgAuthOutcome](reference.address()) }
+    unsafe { *p = PgAuthOutcome.Next(initial) }
     return Ok(PgAuthScratch { arena: arena, step_slot: address })
 }
 
 impl PgAuthScratch {
-    fn step(self, wire: PgWire, body: ByteBuffer, config: PgConfig) -> Result[bool, PgError] {
+    fn step(self, wire: PgWire, mut body: Bytes, config: PgConfig) -> Result[bool, PgError] {
         // The challenge strings stay in scratch until the handshake ends.
         // pg_auth uses static error text. Server diagnostics are decoded by
         // the outer reader in the caller's scope.
+        let p = unsafe { ptr.from_addr[*mut PgAuthOutcome](builtin.lossy_to[usize](self.step_slot)) }
         with (mem: self.arena) {
-            let previous = unsafe { ptr_load[PgAuthOutcome](self.step_slot, 0) }
+            let previous = unsafe { *p }
             if let PgAuthOutcome.Next(auth) = previous {
-                let outcome = match pg_auth(wire, body, config, auth) {
+                let outcome = match pg_auth(wire, mut body, config, auth) {
                     Ok(next) => PgAuthOutcome.Next(next),
                     Err(error) => PgAuthOutcome.Failed(error),
                 }
-                unsafe { ptr_store[PgAuthOutcome](self.step_slot, 0, outcome) }
+                unsafe { *p = outcome }
             }
+            let _ = 0
         }
-        let current = unsafe { ptr_load[PgAuthOutcome](self.step_slot, 0) }
+        let current = unsafe { *p }
         return match current {
             PgAuthOutcome.Next(PgAuthStep.Authenticated) => Ok(true),
             PgAuthOutcome.Next(_) => Ok(false),
@@ -167,37 +181,77 @@ impl PgAuthScratch {
 }
 
 fn pg_session(wire: PgWire) -> Result[PgSlot, PgError] {
-    let settings = try pg_vec[PgSetting](8)
-    let prepared = pg_vec[PgPrepared](0) catch error {
-        settings.destroy()
-        return Err(error)
-    }
-    let arena = ArenaMgr.try_create(4096) ?? {
-        settings.destroy()
-        prepared.destroy()
+    let settings = pg_vec[PgSettingSlot](8)?
+    let settings_bytes = pg_vec[Bytes](16)?
+    let prepared = pg_vec[PgPreparedSlot](0)?
+    let prepared_bytes = pg_vec[Bytes](0)?
+    let notifications = pg_vec[PgNotification](0)?
+    let arena = ArenaMgr.try_create(ByteSize.b(4096)) ?? {
         return Err(pg_memory())
     }
     let reference = ArenaRef[PgConn].try_alloc(arena) ?? {
         arena.destroy()
-        settings.destroy()
-        prepared.destroy()
         return Err(pg_memory())
     }
-    let address = builtin.lossy_to[i64](reference.address())
+    let arena_ref = ArenaRef[ArenaMgr].try_alloc(arena) ?? {
+        arena.destroy()
+        return Err(pg_memory())
+    }
+    let settings_ref = ArenaRef[Vec[PgSettingSlot]].try_alloc(arena) ?? {
+        arena.destroy()
+        return Err(pg_memory())
+    }
+    let settings_bytes_ref = ArenaRef[Vec[Bytes]].try_alloc(arena) ?? {
+        arena.destroy()
+        return Err(pg_memory())
+    }
+    let prepared_ref = ArenaRef[Vec[PgPreparedSlot]].try_alloc(arena) ?? {
+        arena.destroy()
+        return Err(pg_memory())
+    }
+    let prepared_bytes_ref = ArenaRef[Vec[Bytes]].try_alloc(arena) ?? {
+        arena.destroy()
+        return Err(pg_memory())
+    }
+    let notifications_ref = ArenaRef[Vec[PgNotification]].try_alloc(arena) ?? {
+        arena.destroy()
+        return Err(pg_memory())
+    }
+    let arena_ptr = unsafe { ptr.from_addr[*mut ArenaMgr](arena_ref.address()) }
+    let conn_ptr = unsafe { ptr.from_addr[*mut PgConn](reference.address()) }
     with (mem: arena) {
-        let conn = PgConn {
-            wire: wire, reader: PgReader.create(), settings: settings, prepared: prepared, arena: arena,
-            state: UnsafeCell[PgSession].create(PgSession {
-                backend_key: None, status: PgTxStatus.Idle, statement_seq: 0, notifications: None,
-            }),
+        let reader = PgReader.create(arena) catch error {
+            arena.destroy()
+            return Err(error)
         }
-        unsafe { ptr_store[PgConn](address, 0, conn) }
+        unsafe { *arena_ptr = arena }
+        let settings_ptr = pg_vec_slot_init[PgSettingSlot](settings_ref.address(), move settings)
+        let settings_bytes_ptr = pg_vec_slot_init[Bytes](settings_bytes_ref.address(), move settings_bytes)
+        let prepared_ptr = pg_vec_slot_init[PgPreparedSlot](prepared_ref.address(), move prepared)
+        let prepared_bytes_ptr = pg_vec_slot_init[Bytes](prepared_bytes_ref.address(), move prepared_bytes)
+        let notifications_ptr = pg_vec_slot_init[PgNotification](notifications_ref.address(), move notifications)
+        let state_cell = UnsafeCell[PgSession].new(PgSession {
+            portal: None, backend_key: None, status: PgTxStatus.Idle, statement_seq: 0,
+        })
+        let conn = PgConn {
+            reader: reader,
+            state: state_cell,
+            settings_ptr: settings_ptr,
+            settings_bytes_ptr: settings_bytes_ptr,
+            prepared_ptr: prepared_ptr,
+            prepared_bytes_ptr: prepared_bytes_ptr,
+            notifications_ptr: notifications_ptr,
+            arena_ptr: arena_ptr,
+            wire: wire,
+        }
+        unsafe { *conn_ptr = conn }
+        let _ = 0
     }
     return Ok(PgSlot { reference: reference })
 }
 
 fn pg_dial(host: String, port: i64) -> Result[TcpStream, PgError] {
-    let tcp = TcpStream.connect(host, port) catch error {
+    let tcp = TcpStream.connect(host, builtin.truncate[u16](port)) catch error {
         if error == NetErr.OutOfMemory { return Err(pg_memory()) }
         return Err(pg_error(PgErrorKind.Network(error), "PostgreSQL TCP connect failed"))
     }
@@ -207,13 +261,13 @@ fn pg_dial(host: String, port: i64) -> Result[TcpStream, PgError] {
 impl PgClient {
     @io
     pub fn connect(host: String, port: i64, config: PgConfig) -> Result[PgClient, PgError] {
-        let tcp = try pg_dial(host, port)
-        return PgClient.open(PgWire.Tcp(tcp), config)
+        let tcp = pg_dial(host, port)?
+        return PgClient.open(PgWire.Tcp(tcp), config, host, port)
     }
 
     @io
     pub fn connect_tls(host: String, port: i64, config: PgConfig, tls_cfg: TlsClientConfig) -> Result[PgClient, PgError] {
-        let mut tcp = try pg_dial(host, port)
+        let mut tcp = pg_dial(host, port)?
         pg_ssl_request(PgWire.Tcp(tcp)) catch error {
             tcp.close()
             return Err(error)
@@ -223,10 +277,10 @@ impl PgClient {
             if error == TlsErr.OutOfMemory { return Err(pg_memory()) }
             return Err(pg_error(PgErrorKind.Tls(error), "PostgreSQL TLS handshake failed"))
         }
-        return PgClient.open(PgWire.Tls(tls), config)
+        return PgClient.open(PgWire.Tls(tls), config, host, port)
     }
 
-    fn open(wire: PgWire, config: PgConfig) -> Result[PgClient, PgError] {
+    fn open(wire: PgWire, config: PgConfig, host: String, port: i64) -> Result[PgClient, PgError] {
         let slot = pg_session(wire) catch error {
             wire.close(false)
             return Err(error)
@@ -236,7 +290,17 @@ impl PgClient {
             conn.disconnect(false)
             return Err(error)
         }
-        return Ok(PgClient { slot: slot, observer: None, observed_wait_ns: None })
+        // Retain the cancel endpoint for the lifetime of this session.
+        let owned = pg_string_owner(host) catch error {
+            conn.disconnect(false)
+            return Err(error)
+        }
+        let endpoint = owned.text
+        conn.retain_setting_bytes(move owned.bytes) catch error {
+            conn.disconnect(false)
+            return Err(error)
+        }
+        return Ok(PgClient { host: endpoint, port: port, slot: slot, observer: None, observed_wait_ns: None })
     }
 
     @io
@@ -247,9 +311,9 @@ impl PgClient {
         let conn = self.slot.acquire() catch { return None }
         defer self.slot.release()
         let index = conn.setting_index(name) ?? { return None }
-        let setting = conn.settings.get(index) ?? { return None }
+        let slot = unsafe { (*conn.settings_ptr).index_get(index) }
         // Preserve the returned String after a ParameterStatus update or close.
-        return Some(setting.value.copy() catch { return None })
+        return Some(pg_copy_string(slot.value) catch { return None })
     }
 
     @io
@@ -268,7 +332,7 @@ impl PgClient {
 
     @io
     pub fn close(self) -> Result[void, PgError] {
-        let conn = self.slot.acquire() catch error {
+        let conn = self.slot.acquire_raw() catch error {
             if error.kind == PgErrorKind.Closed { return Ok(void) }
             return Err(error)
         }
@@ -281,39 +345,58 @@ impl PgClient {
 
 impl PgConn {
     fn terminate(self) -> Result[void, PgError] {
-        let out = try pg_bytes(5)
-        defer out.destroy()
-        try pg_empty_message(out, 88)
+        let mut out = pg_bytes(5)?
+        pg_empty_message(mut out, 88)?
         let deadline = monotonic_now_ns().checked_add(2000000000) ?? 1
-        return self.wire.write_until(out, deadline)
+        return self.wire.write_until(mut out, deadline)
     }
 
     fn disconnect(self, graceful: bool) -> void {
         let wire = self.wire
-        let arena = self.arena
-        let settings = self.settings
-        let prepared = self.prepared
+        let arena = unsafe { *self.arena_ptr }
+        if let Some(portal) = self.state.get().portal { portal.rows.destroy() }
         self.clear_prepared()
         self.clear_notifications()
         self.reader.clear()
-        let mut i = 0
-        while i < settings.len() {
-            let entry = settings.get(i) ?? { break }
-            let name = entry.name
-            let value = entry.value
-            name.destroy()
-            value.destroy()
-            i += 1
+        unsafe {
+            builtin.drop_in_place[Vec[PgSettingSlot]](*self.settings_ptr)
+            builtin.drop_in_place[Vec[Bytes]](*self.settings_bytes_ptr)
+            builtin.drop_in_place[Vec[PgPreparedSlot]](*self.prepared_ptr)
+            builtin.drop_in_place[Vec[Bytes]](*self.prepared_bytes_ptr)
+            builtin.drop_in_place[Vec[PgNotification]](*self.notifications_ptr)
         }
-        settings.destroy()
-        prepared.destroy()
+        self.reader.drop_storage()
         arena.destroy()
         wire.close(graceful)
     }
 
     fn clear_prepared(self) -> void {
-        let prepared = self.prepared
-        while let Some(entry) = prepared.pop() { entry.destroy() }
+        unsafe {
+            (*self.prepared_ptr).clear()
+            (*self.prepared_bytes_ptr).clear()
+        }
+    }
+
+    fn retain_setting_bytes(self, move buf: Bytes) -> Result[void, PgError] {
+        unsafe {
+            if (*self.settings_bytes_ptr).len() == (*self.settings_bytes_ptr).capacity() {
+                let add = if (*self.settings_bytes_ptr).len() == 0 { 8 } else { (*self.settings_bytes_ptr).len() }
+                (*self.settings_bytes_ptr).try_reserve(builtin.lossy_to[usize](add)) catch { return Err(pg_memory()) }
+            }
+            (*self.settings_bytes_ptr).push(move buf)
+        }
+        return Ok(void)
+    }
+
+    fn retain_prepared_bytes(self, move buf: Bytes) -> Result[void, PgError] {
+        unsafe {
+            if (*self.prepared_bytes_ptr).len() == (*self.prepared_bytes_ptr).capacity() {
+                let add = if (*self.prepared_bytes_ptr).len() == 0 { 8 } else { (*self.prepared_bytes_ptr).len() }
+                (*self.prepared_bytes_ptr).try_reserve(builtin.lossy_to[usize](add)) catch { return Err(pg_memory()) }
+            }
+            (*self.prepared_bytes_ptr).push(move buf)
+        }
+        return Ok(void)
     }
 
     fn on_error(self, error: PgError) -> void {
@@ -321,7 +404,7 @@ impl PgConn {
     }
 
     fn startup(self, wire: PgWire, config: PgConfig) -> Result[void, PgError] {
-        try pg_startup(wire, config)
+        pg_startup(wire, config)?
         let mut scratch: Option[PgAuthScratch] = None
         defer {
             if let Some(auth_scratch) = scratch { auth_scratch.arena.destroy() }
@@ -329,27 +412,25 @@ impl PgConn {
         let mut auth = PgAuthStep.Initial
         let mut count = 0
         while count < 256 {
-            let message = try self.reader.message(wire)
-            let body = message.body
-            defer body.destroy()
+            let mut message = self.reader.message(wire)?
             count += 1
-            if body.len() > 65536 { return Err(pg_limit()) }
-            if message.tag == 69 { return Err(try pg_fields(body)) }
+            if message.body.len() > 65536 { return Err(pg_limit()) }
+            if message.tag == 69 { return Err(pg_fields(mut message.body)?) }
             if message.tag == 82 {
-                if (try pg_uint_at(body, 0, 4)) == 10 && scratch == None { scratch = Some(try pg_auth_scratch(auth)) }
+                if (pg_uint_at(mut message.body, 0, 4)?) == 10 && scratch == None { scratch = Some(pg_auth_scratch(auth)?) }
                 if let Some(auth_scratch) = scratch {
-                    if try auth_scratch.step(wire, body, config) { auth = PgAuthStep.Authenticated }
+                    if auth_scratch.step(wire, mut message.body, config)? { auth = PgAuthStep.Authenticated }
                 } else {
-                    auth = try pg_auth(wire, body, config, auth)
+                    auth = pg_auth(wire, mut message.body, config, auth)?
                 }
             } else if message.tag != 78 {
                 if let PgAuthStep.Authenticated = auth {
                     match message.tag {
-                        83 => { try self.update_parameter(body) },
-                        75 => { try self.update_key(body) },
-                        65 => { try self.accept_notification(body) },
+                        83 => { self.update_parameter(mut message.body)? },
+                        75 => { self.update_key(mut message.body)? },
+                        65 => { self.accept_notification(mut message.body)? },
                         90 => {
-                            try self.update_ready(body)
+                            self.update_ready(mut message.body)?
                             return Ok(void)
                         },
                         _ => { return Err(pg_protocol("unexpected startup message")) },
@@ -363,102 +444,96 @@ impl PgConn {
     }
 
     fn setting_index(self, name: String) -> Option[i64] {
+        let len = unsafe { (*self.settings_ptr).len() }
         let mut i = 0
-        while i < self.settings.len() {
-            let setting = self.settings.get(i) ?? { break }
-            if setting.name.text == name { return Some(i) }
+        while i < len {
+            let slot = unsafe { (*self.settings_ptr).index_get(i) }
+            if slot.name == name { return Some(i) }
             i += 1
         }
         return None
     }
 
-    fn update_parameter(self, body: ByteBuffer) -> Result[void, PgError] {
+    fn update_parameter(self, mut body: Bytes) -> Result[void, PgError] {
         if body.len() > 8192 { return Err(pg_limit()) }
-        let end = try pg_cstring_end(body, 0)
-        let stop = try pg_cstring_end(body, end + 1)
+        let end = pg_cstring_end(mut body, 0)?
+        let stop = pg_cstring_end(mut body, end + 1)?
         if end == 0 || stop + 1 != body.len() { return Err(pg_protocol("invalid ParameterStatus")) }
-        let name = try pg_owned_text(body, 0, end)
-        self.store_setting(name, body, end + 1, stop) catch error {
-            name.destroy()
-            return Err(error)
-        }
+        let name = pg_owned_text(mut body, 0, end)?
+        self.store_setting(move name, mut body, end + 1, stop)?
         let index = self.setting_index("DateStyle") ?? { return Ok(void) }
-        let setting = self.settings.get(index) ?? { return Err(pg_protocol("missing DateStyle parameter")) }
-        if !starts_with(setting.value.text, "ISO") {
+        let slot = unsafe { (*self.settings_ptr).index_get(index) }
+        if !starts_with(slot.value, "ISO") {
             return Err(pg_protocol("PostgreSQL DateStyle must be ISO"))
         }
         return Ok(void)
     }
 
-    fn store_setting(self, name: PgOwnedText, body: ByteBuffer, start: i64, stop: i64) -> Result[void, PgError] {
-        let index = self.setting_index(name.text)
-        if index == None && self.settings.len() == 128 { return Err(pg_limit()) }
-        let value = try pg_owned_text(body, start, stop)
-        let setting = PgSetting { name: name, value: value }
+    fn store_setting(self, move name: PgOwnedText, mut body: Bytes, start: i64, stop: i64) -> Result[void, PgError] {
+        let name_text = name.text
+        let index = self.setting_index(name_text)
+        let count = unsafe { (*self.settings_ptr).len() }
+        if index == None && count == 128 { return Err(pg_limit()) }
+        let value = pg_owned_text(mut body, start, stop)?
+        let value_text = value.text
         if let Some(i) = index {
-            let previous = self.settings.get(i) ?? { return Err(pg_protocol("missing parameter status")) }
-            let _updated = self.settings.set(i, setting)
-            let old_name = previous.name
-            let old_value = previous.value
-            old_name.destroy()
-            old_value.destroy()
+            let old = unsafe { (*self.settings_ptr).index_get(i) }
+            self.retain_setting_bytes(move value.bytes)?
+            let _ = unsafe { (*self.settings_ptr).set(i, PgSettingSlot { name: old.name, value: value_text }) }
         } else {
-            pg_push(self.settings, setting) catch error {
-                value.destroy()
-                return Err(error)
+            self.retain_setting_bytes(move name.bytes)?
+            self.retain_setting_bytes(move value.bytes)?
+            unsafe {
+                if (*self.settings_ptr).len() == (*self.settings_ptr).capacity() {
+                    let add = if (*self.settings_ptr).len() == 0 { 8 } else { (*self.settings_ptr).len() }
+                    (*self.settings_ptr).try_reserve(builtin.lossy_to[usize](add)) catch { return Err(pg_memory()) }
+                }
+                (*self.settings_ptr).push(PgSettingSlot { name: name_text, value: value_text })
             }
         }
         return Ok(void)
     }
 
-    fn update_key(self, body: ByteBuffer) -> Result[void, PgError] {
+    fn update_key(self, mut body: Bytes) -> Result[void, PgError] {
         if body.len() != 8 { return Err(pg_protocol("invalid BackendKeyData")) }
         let mut state = self.state.get()
         state.backend_key = Some(PgBackendKey {
-            process_id: try pg_uint_at(body, 0, 4),
-            secret_key: try pg_uint_at(body, 4, 4),
+            process_id: pg_uint_at(mut body, 0, 4)?,
+            secret_key: pg_uint_at(mut body, 4, 4)?,
         })
         self.state.set(state)
         return Ok(void)
     }
 
-    fn update_ready(self, body: ByteBuffer) -> Result[void, PgError] {
+    fn update_ready(self, mut body: Bytes) -> Result[void, PgError] {
         let mut state = self.state.get()
-        state.status = try pg_ready(body)
+        state.status = pg_ready(mut body)?
         self.state.set(state)
         return Ok(void)
     }
-    fn accept_notification(self, body: ByteBuffer) -> Result[void, PgError] {
-        let mut state = self.state.get()
-        let queue = state.notifications ?? {
-            let fresh = try pg_vec[PgNotification](8)
-            state.notifications = Some(fresh)
-            self.state.set(state)
-            fresh
-        }
-        let notice = try pg_notification(body)
+
+    fn accept_notification(self, mut body: Bytes) -> Result[void, PgError] {
+        let notice = pg_notification(mut body)?
         // Drop the oldest entry on overflow. Keep the remaining FIFO order.
-        if queue.len() == PG_NOTIFICATION_LIMIT {
-            if let Some(oldest) = queue.remove(0) { oldest.destroy() }
+        if unsafe { (*self.notifications_ptr).len() } == PG_NOTIFICATION_LIMIT {
+            let _ = unsafe { (*self.notifications_ptr).remove(0) }
         }
-        pg_push(queue, notice) catch error {
-            notice.destroy()
-            return Err(error)
+        unsafe {
+            if (*self.notifications_ptr).len() == (*self.notifications_ptr).capacity() {
+                let add = if (*self.notifications_ptr).len() == 0 { 8 } else { (*self.notifications_ptr).len() }
+                (*self.notifications_ptr).try_reserve(builtin.lossy_to[usize](add)) catch { return Err(pg_memory()) }
+            }
+            (*self.notifications_ptr).push(move notice)
         }
         return Ok(void)
     }
 
     fn pop_notification(self) -> Option[PgNotification] {
-        let queue = self.state.get().notifications ?? { return None }
-        return queue.remove(0)
+        if unsafe { (*self.notifications_ptr).len() } == 0 { return None }
+        return unsafe { (*self.notifications_ptr).remove(0) }
     }
 
     fn clear_notifications(self) -> void {
-        let mut state = self.state.get()
-        let queue = state.notifications ?? { return }
-        state.notifications = None
-        self.state.set(state)
-        while let Some(notice) = queue.pop() { notice.destroy() }
-        queue.destroy()
+        unsafe { (*self.notifications_ptr).clear() }
     }
 }

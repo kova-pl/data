@@ -5,7 +5,7 @@ import observation
 import pg_runner
 import pool_runner
 import request
-import std.bytes.{Bytes, ByteBuffer}
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.encoding.{ByteString, base64_encode_bytes}
 import std.json.{JsonCursor}
@@ -41,15 +41,15 @@ fn pg_pool_observation(client: PgClient, target: Target, op: String, step: Strin
         discard: |p, lease| p.discard(lease), stats: |p| p.stats(), failure: pg_pool_failure,
     }
     if op == "pg.pool_recycle" {
-        let checked = try pg_pool_recycle(adapter, client, step, resources)
+        let checked = pg_pool_recycle(adapter, client, step, resources)?
         let mut obs = pg_observed(client, checked.value)
         obs.pushes = checked.pushes
         return Ok(obs)
     }
     let value = if op == "pg.pool_wait" {
-        try pool_wait[PgPool, PgLease, PgError](adapter, get_bool(step, "cancel_waiter") ?? false, timeout)
+        pool_wait[PgPool, PgLease, PgError](adapter, get_bool(step, "cancel_waiter") ?? false, timeout)?
     } else {
-        try pool_lease_cycle[PgPool, PgLease, PgError](adapter, pg_pool_identity)
+        pool_lease_cycle[PgPool, PgLease, PgError](adapter, pg_pool_identity)?
     }
     return Ok(pg_observed(client, value))
 }
@@ -113,40 +113,35 @@ fn pg_copy_oom() -> PgError {
     return PgError { kind: PgErrorKind.OutOfMemory, sqlstate: "", message: "cannot allocate COPY buffer" }
 }
 
-fn pg_destroy_chunks(chunks: Vec[ByteBuffer]) -> void {
-    while let Some(chunk) = chunks.pop() { chunk.destroy() }
-    chunks.destroy()
-}
-
 fn pg_copy_value(client: PgClient, op: String, step: String, resources: ResourceAudit) -> Result[String, PgError] {
     let sql = get_text(step, "sql") ?? ""
     if op == "pg.copy_from" {
         let input = get_raw(step, "chunks") ?? "[]"
         let invalid = PgError { kind: PgErrorKind.Protocol, sqlstate: "", message: "invalid COPY input chunks" }
         let cursor = open_json_array(input) catch { return Err(invalid) }
-        let chunks = Vec[ByteBuffer].try_owned_with_capacity(0) ?? { return Err(pg_copy_oom()) }
+        let mut chunks = Vec[Bytes].try_with_capacity(0) catch { return Err(pg_copy_oom()) }
         resources.acquire()
-        defer { pg_destroy_chunks(chunks); resources.release() }
+        defer resources.release()
         while true {
             let raw = (next_json_array_elem(cursor) catch { return Err(invalid) }) ?? { break }
             let text = JsonCursor.create(raw).read_string() catch { return Err(invalid) }
-            if !chunks.try_reserve(chunks.len() + 1) { return Err(pg_copy_oom()) }
-            let bytes = Bytes.owned_from_str(text) catch { return Err(pg_copy_oom()) }
-            chunks.push(bytes)
+            chunks.try_reserve(1) catch { return Err(pg_copy_oom()) }
+            let bytes = Bytes.from_str(text) catch { return Err(pg_copy_oom()) }
+            chunks.push(move bytes)
         }
-        let tag = try client.copy_from(sql, chunks)
+        let tag = client.copy_from(sql, mut chunks)?
         return Ok(rowset_value(tag, affected_rows(tag), "[]", "[]"))
     }
-    let chunks = try client.copy_to(sql)
+    let mut chunks = client.copy_to(sql)?
     resources.acquire()
-    defer { pg_destroy_chunks(chunks); resources.release() }
-    let output = Bytes.owned_with_capacity(0) catch { return Err(pg_copy_oom()) }
-    defer output.destroy()
+    defer resources.release()
+    let mut output = Bytes.try_with_capacity(0) catch { return Err(pg_copy_oom()) }
     for i in 0..chunks.len() {
-        let chunk = chunks.index_get(i)
-        output.append_bytes(chunk) catch { return Err(pg_copy_oom()) }
+        if let Ok(chunk) = chunks.replace(i, Bytes.new()) {
+            output.append_bytes(chunk.as_slice()) catch { return Err(pg_copy_oom()) }
+        }
     }
-    return Ok(scalar("bytes_b64", base64_encode_bytes(ByteString.from_bytes(output))))
+    return Ok(scalar("bytes_b64", base64_encode_bytes(ByteString.from_slice(output.as_slice()))))
 }
 
 fn pg_copy_step(client: PgClient, op: String, step: String, resources: ResourceAudit) -> Observation {

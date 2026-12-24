@@ -1,0 +1,440 @@
+import std.fmt.{fmt_i64}
+import std.process.{env_get}
+import std.sync.{Completion}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns, cancel_current}
+import std.text.{parse_i64, repeat}
+import std.net.{NetErr}
+import std.time.{Deadline, Duration}
+import x.pg.{PgTx, PgTxStatus, PgBackendKey, PgCacheLru, PgClient, PgConfig, PgError, PgErrorKind, PgPool, PG_CACHE_CAPACITY, cancel_request_packet}
+import x.sql.{DbDriver, DbErr, DbPool, SqlQuery, CursorConfig, PoolConfig, PoolErr, RetryPolicy, RowCursor, sql_canceled, wait_reconnect}
+import x.sqlite.{SqliteConfig, SqliteDb, SqliteError, SqlitePool}
+
+@test
+fn bounded_fetch() -> void {
+    let config = CursorConfig { batch_size: 20, max_buffered_rows: 3, fetch_timeout_ms: 0 }
+    assert_eq(config.fetch_limit(), 3)
+}
+
+@test
+fn reconnect_backoff() -> void {
+    let policy = RetryPolicy { max_attempts: 5, base_delay_ms: 1, max_delay_ms: 3, jitter: false }
+    assert_eq(policy.next_delay_ms(1) ?? 0, 1)
+    assert_eq(policy.next_delay_ms(2) ?? 0, 2)
+    assert_eq(policy.next_delay_ms(3) ?? 0, 3)
+    assert_eq(policy.next_delay_ms(4) ?? 0, 3)
+    assert_msg(policy.next_delay_ms(5) == None, "retry budget")
+    assert_msg(wait_reconnect(policy, 1), "timer elapsed")
+}
+
+@test
+fn sqlite_probe() -> Result[void, SqliteError] {
+    let db = SqliteDb.open_memory()?
+    db.health_check()?
+    db.close()?
+    db.health_check() catch { return Ok(void) }
+    assert_msg(false, "closed database passed probe")
+    return Ok(void)
+}
+
+@test
+fn sqlite_lru() -> Result[void, SqliteError] {
+    let db = SqliteDb.open_memory()?
+    defer { db.close() catch {} }
+    let cache = db.statement_cache(2)
+    let first = cache.prepare("SELECT ?")?
+    first.bind_int(1, 42)?
+    let second = cache.prepare("SELECT 2")?
+    let hit = cache.prepare("SELECT ?")?
+    assert_msg(hit.step()?, "read reused statement")
+    assert_msg(first.column_is_null(0)?, "same handle with cleared bindings")
+    let third = cache.prepare("SELECT 3")?
+    assert_eq(first.parameter_count()?, 1)
+    assert_eq(second.parameter_count() catch { -1 }, -1)
+    cache.close()?
+    assert_eq(third.parameter_count() catch { -1 }, -1)
+    return Ok(void)
+}
+
+@test
+fn sqlite_pull() -> Result[void, SqliteError] {
+    let db = SqliteDb.open_memory()?
+    defer { db.close() catch {} }
+    let stmt = db.prepare("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100000000) SELECT i FROM n")?
+    let mut cursor = stmt.cursor(CursorConfig { batch_size: 8, max_buffered_rows: 1, fetch_timeout_ms: 1000 })?
+    defer { cursor.close() catch {} }
+    for i in 1..101 {
+        let row = cursor.next()? ?? { assert_msg(false, "early EOF") return Ok(void) }
+        assert_eq(row.row_count(), 1)
+        assert_eq(row.get_i64(0, 0) ?? 0, i)
+        row.destroy()
+    }
+    return Ok(void)
+}
+
+@test
+fn sqlite_step_timeout() -> Result[void, SqliteError] {
+    let db = SqliteDb.open_memory()?
+    defer { db.close() catch {} }
+    let stmt = db.prepare("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000000) SELECT sum(i) FROM n")?
+    let mut cursor = stmt.cursor(CursorConfig { batch_size: 1, max_buffered_rows: 1, fetch_timeout_ms: 1 })?
+    defer { cursor.close() catch {} }
+    let _ = cursor.next() catch error {
+        assert_msg(error.code == 9, "sqlite3_interrupt")
+        return db.health_check()
+    }
+    assert_msg(false, "fetch should time out during step")
+    return Ok(void)
+}
+
+@test
+fn scope_cancel() -> void { check_sqlite_scope(false) }
+
+@test
+fn scope_deadline() -> void { check_sqlite_scope(true) }
+
+fn check_sqlite_scope(use_deadline: bool) -> void {
+    let mgr = TaskMgr.new(1)
+    defer mgr.destroy()
+    let limit = if use_deadline { Deadline.after(Duration.from_ms(150)) } else { Deadline.none() }
+    let scope = TaskScope.new(mgr, limit)
+    defer scope.destroy()
+    let started = Completion.new()
+    defer started.destroy()
+    let observed = Completion.new()
+    defer observed.destroy()
+    scope.spawn(|| {
+        let db = SqliteDb.open_memory() catch { return }
+        defer { db.close() catch {} }
+        let stmt = db.prepare("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000000) SELECT sum(i) FROM n") catch { return }
+        let mut cursor = stmt.cursor(CursorConfig { batch_size: 1, max_buffered_rows: 1, fetch_timeout_ms: 0 }) catch { return }
+        defer { cursor.close() catch {} }
+        started.complete()
+        let _ = cursor.next() catch error {
+            if sql_canceled() && error.code == 9 { observed.complete() }
+            return
+        }
+    }) catch { assert_msg(false, "spawn") }
+    started.wait_until(Deadline.after(Duration.from_secs(5))) catch { assert_msg(false, "start") }
+    if !use_deadline { scope.cancel() }
+    scope.join() catch {}
+    observed.wait_until(Deadline.after(Duration.from_secs(1))) catch { assert_msg(false, "scope cancellation visible") }
+}
+
+@test
+fn pg_lru() -> void {
+    let mut lru = PgCacheLru.new()
+    lru.visit(0, 100) // most recently touched
+    lru.visit(2, 1)   // slot 1 is explicitly named
+    for i in 2..PG_CACHE_CAPACITY {
+        assert_msg(lru.victim() == None, "capacity remaining")
+        lru.visit(i + 1, builtin.lossy_to[u64](i))
+    }
+    assert_eq(lru.victim() ?? -1, 2)
+}
+
+// Optional integration check against a disposable loopback trust cluster.
+@test
+fn pg_cache_live() -> Result[void, PgError] {
+    let port = parse_i64(env_get("KOVA_POOL_PG_PORT") ?? "") ?? { return Ok(void) }
+    let client = PgClient.connect("127.0.0.1", port, PgConfig.create("pooltest", "postgres", ""))?
+    defer { client.close() catch {} }
+    let first = client.prepare_cached("SELECT 0")?
+    for i in 1..PG_CACHE_CAPACITY {
+        let _ = client.prepare_cached("SELECT " + fmt_i64(i))?
+    }
+    let _ = client.prepare_cached("SELECT 0")?
+    let _ = client.prepare_cached("SELECT 99")?
+    let rows = client.query("SELECT count(*) FROM pg_prepared_statements WHERE statement <> 'SELECT 1'")?
+    defer rows.destroy()
+    assert_eq(rows.get_i64(0, 0) ?? -1, PG_CACHE_CAPACITY)
+    first.close()?
+    client.reset_session()?
+    let empty = client.query("SELECT count(*) FROM pg_prepared_statements")?
+    defer empty.destroy()
+    assert_eq(empty.get_i64(0, 0) ?? -1, 0)
+    return Ok(void)
+}
+
+@test
+fn pg_cancel_packet() -> Result[void, PgError] {
+    let packet = cancel_request_packet(PgBackendKey { process_id: 0x01020304, secret_key: 0x8090a0b0 })?
+    let expected: [16]u8 = [0, 0, 0, 16, 4, 210, 22, 46, 1, 2, 3, 4, 128, 144, 160, 176]
+    assert_eq(packet.len(), 16)
+    for i in 0..16 { assert_msg(packet.at(i) == Some(expected[i]), "CancelRequest byte") }
+    return Ok(void)
+}
+
+@test
+fn pg_cursor_live() -> Result[void, PgError] {
+    let port = parse_i64(env_get("KOVA_POOL_PG_PORT") ?? "") ?? { return Ok(void) }
+    let client = PgClient.connect("127.0.0.1", port, PgConfig.create("pooltest", "postgres", ""))?
+    defer { client.close() catch {} }
+    let config = CursorConfig { batch_size: 10, max_buffered_rows: 3, fetch_timeout_ms: 1000 }
+    let mut cursor = client.cursor("SELECT generate_series(1, 12)", config)?
+    defer { cursor.close() catch {} }
+    for i in 1..13 {
+        let row = cursor.next()? ?? { assert_msg(false, "missing row") return Ok(void) }
+        assert_eq(row.get_i64(0) ?? -1, i)
+    }
+    let end = cursor.next()?
+    assert_msg(end.is_none(), "portal EOF")
+    client.health_check()?
+    let mut early = client.cursor("SELECT generate_series(1, 100000000)", config)?
+    early.close()?
+    let _ = client.cursor("SELECT 1/0", config) catch error {
+        assert_msg(error.sqlstate == "22012", "server error preserved")
+        return client.health_check()
+    }
+    assert_msg(false, "division by zero")
+    return Ok(void)
+}
+
+@test
+fn pg_timeout_live() -> Result[void, PoolErr[PgError]] {
+    let port = parse_i64(env_get("KOVA_POOL_PG_PORT") ?? "") ?? { return Ok(void) }
+    let pool = PgPool.open("127.0.0.1", port, PgConfig.create("pooltest", "postgres", ""), PoolConfig.create(1))?
+    defer { pool.destroy() catch {} }
+    let lease = pool.acquire()?
+    let interrupted = pool.with_conn_sync[bool](lease, |client: PgClient| {
+        let config = CursorConfig { batch_size: 1, max_buffered_rows: 1, fetch_timeout_ms: 50 }
+        let _ = client.cursor("SELECT pg_sleep(3)", config) catch error { return !client.is_open() }
+        return false
+    })?
+    assert_msg(interrupted, "fetch timeout")
+    pool.release(lease)?
+    assert_eq(pool.stats().idle, 0)
+    let replacement = pool.acquire()?
+    pool.release(replacement)?
+    assert_eq(pool.stats().idle, 1)
+    return Ok(void)
+}
+
+@test
+fn pg_scope_live() -> void {
+    let port = parse_i64(env_get("KOVA_POOL_PG_PORT") ?? "") ?? { return }
+    let mgr = TaskMgr.new(1)
+    defer mgr.destroy()
+    let scope = TaskScope.new(mgr, Deadline.none())
+    defer scope.destroy()
+    let started = Completion.new()
+    defer started.destroy()
+    let observed = Completion.new()
+    defer observed.destroy()
+    scope.spawn(|| {
+        let client = PgClient.connect("127.0.0.1", port, PgConfig.create("pooltest", "postgres", "")) catch { return }
+        defer { client.close() catch {} }
+        let config = CursorConfig { batch_size: 1, max_buffered_rows: 1, fetch_timeout_ms: 0 }
+        started.complete()
+        let _ = client.cursor("SELECT pg_sleep(4)", config) catch error {
+            if sql_canceled() && !client.is_open() { observed.complete() }
+            return
+        }
+    }) catch { assert_msg(false, "spawn") }
+    started.wait_until(Deadline.after(Duration.from_secs(5))) catch { assert_msg(false, "start") }
+    observed.wait_until(Deadline.after(Duration.from_ms(100))) catch {}
+    scope.cancel()
+    observed.wait_until(Deadline.after(Duration.from_secs(2))) catch { assert_msg(false, "blocked PostgreSQL query not interrupted") }
+    scope.join() catch {}
+}
+
+@test
+fn pg_pool_recycle_live() -> Result[void, PoolErr[PgError]] {
+    let port = parse_i64(env_get("KOVA_POOL_PG_PORT") ?? "") ?? { return Ok(void) }
+    let pool = PgPool.open("127.0.0.1", port, PgConfig.create("pooltest", "postgres", ""), PoolConfig.create(1))?
+    defer { pool.destroy() catch {} }
+    let lease = pool.acquire()?
+    let before = pool.with_conn_sync[i64](lease, pg_prepare_probe)?
+    assert_msg(before > 0, "prepared on lease")
+    pool.release(lease)?
+    let next = pool.acquire()?
+    let after = pool.with_conn_sync[i64](next, pg_check_probe)?
+    assert_eq(before, after)
+    pool.release(next)?
+    return Ok(void)
+}
+
+@test
+fn sqlite_pool_recycle() -> Result[void, PoolErr[SqliteError]] {
+    let path = env_get("KOVA_POOL_SQLITE_PATH") ?? { return Ok(void) }
+    let pool = SqlitePool.open(SqliteConfig.create(path), 1)?
+    defer { pool.destroy() catch {} }
+    let lease = pool.acquire_writer()?
+    let ok = pool.with_writer_sync[bool](lease, sqlite_prepare_probe)?
+    assert_msg(ok, "cached statement on writer")
+    pool.release_writer(lease)?
+    assert_eq(pool.stats().writer.idle, 1)
+    let reader = pool.acquire_reader()?
+    pool.release_reader(reader)?
+    return Ok(void)
+}
+
+fn pg_prepare_probe(client: PgClient) -> i64 {
+    client.health_check() catch { return -1 }
+    let _ = client.prepare_cached("SELECT 123") catch { return -1 }
+    let key = client.backend_key() ?? { return -1 }
+    return key.process_id as i64
+}
+
+fn pg_check_probe(client: PgClient) -> i64 {
+    let rows = client.query("SELECT count(*) FROM pg_prepared_statements") catch { return -1 }
+    defer rows.destroy()
+    if rows.get_i64(0, 0) != Some(0) { return -1 }
+    let key = client.backend_key() ?? { return -1 }
+    return key.process_id as i64
+}
+
+fn sqlite_prepare_probe(db: SqliteDb) -> bool {
+    let _ = db.prepare_cached("SELECT 1") catch { return false }
+    return true
+}
+
+struct ProbeDriver {}
+
+impl DbDriver for ProbeDriver {
+    fn connect(self) -> Result[i64, DbErr] { return Ok(1) }
+    fn disconnect(self, connection: i64) -> void {}
+    fn begin(self, connection: i64) -> Result[void, DbErr] { return Ok(void) }
+    fn exec(self, connection: i64, query: SqlQuery) -> Result[i64, DbErr] {
+        assert_msg(query.sql == "SELECT 1", "canceled SQL reached driver")
+        return Ok(1)
+    }
+    fn commit(self, connection: i64) -> Result[void, DbErr] { return Ok(void) }
+    fn rollback(self, connection: i64) -> Result[void, DbErr] { return Ok(void) }
+}
+
+@test
+fn db_scope_guard() -> void {
+    let mgr = TaskMgr.new(1)
+    defer mgr.destroy()
+    let scope = TaskScope.new(mgr, Deadline.none())
+    defer scope.destroy()
+    let observed = Completion.new()
+    defer observed.destroy()
+    scope.spawn(|| {
+        let driver: dyn DbDriver = ProbeDriver {}
+        let pool = DbPool.open(driver, PoolConfig.create(1)) catch { return }
+        defer { pool.destroy() catch {} }
+        let lease = pool.acquire() catch { return }
+        defer { pool.discard(lease) catch {} }
+        pool.health_check(lease) catch { return }
+        cancel_current()
+        let _ = pool.exec_with_cancel(lease, SqlQuery.raw("DELETE FROM items")) catch error {
+            if error == DbErr.Canceled { observed.complete() }
+            return
+        }
+    }) catch { assert_msg(false, "spawn") }
+    scope.join() catch {}
+    observed.wait_until(Deadline.after(Duration.from_secs(1))) catch { assert_msg(false, "cancellation guard") }
+}
+
+@test
+fn pg_failed_commit_live() -> Result[void, PgError] {
+    let port = parse_i64(env_get("KOVA_POOL_PG_PORT") ?? "") ?? { return Ok(void) }
+    let client = PgClient.connect("127.0.0.1", port, PgConfig.create("pooltest", "postgres", ""))?
+    defer { client.close() catch {} }
+    let tx = PgTx.begin(client)?
+    match tx.exec("SELECT 1/0") {
+        Err(_) => {},
+        Ok(_) => assert(false),
+    }
+    assert(client.transaction_status() == PgTxStatus.FailedTransaction)
+    match tx.commit() {
+        Err(_) => {},
+        Ok(_) => assert(false),
+    }
+    assert(client.transaction_status() == PgTxStatus.Idle)
+    client.begin()?
+    client.exec("SELECT 1/0") catch {}
+    match client.commit() {
+        Err(_) => {},
+        Ok(_) => assert(false),
+    }
+    assert(client.transaction_status() == PgTxStatus.Idle)
+    let clean = PgTx.begin(client)?
+    return clean.commit()
+}
+
+@test
+fn sqlite_busy_deadline() -> Result[void, SqliteError] {
+    let path = env_get("KOVA_POOL_SQLITE_PATH") ?? { return Ok(void) }
+    let db = SqliteDb.open(path + ".lock")?
+    defer { db.close() catch {} }
+    let other = SqliteDb.open(path + ".lock")?
+    defer { other.close() catch {} }
+    db.set_busy_timeout(3000)?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS locked(id INTEGER)")?
+    let stmt = db.prepare("SELECT * FROM locked")?
+    let mut cursor = stmt.cursor(CursorConfig { batch_size: 1, max_buffered_rows: 1, fetch_timeout_ms: 40 })?
+    defer { cursor.close() catch {} }
+    let _ = other.exec("BEGIN EXCLUSIVE")?
+    let start = monotonic_now_ns()
+    match cursor.next() {
+        Err(error) => assert_eq(error.code, 9),
+        Ok(_) => assert(false),
+    }
+    assert(monotonic_now_ns() - start < 1000000000)
+    other.rollback()?
+    let rows = db.query("PRAGMA busy_timeout")?
+    defer rows.destroy()
+    assert_eq(rows.get_i64(0, 0) ?? -1, 3000)
+    return Ok(void)
+}
+
+@test
+fn pg_stalled_write() -> Result[void, PgError] {
+    let port = parse_i64(env_get("KOVA_STALLED_PG_PORT") ?? "") ?? { return Ok(void) }
+    let client = PgClient.connect("127.0.0.1", port, PgConfig.create("test", "test", ""))?
+    defer { client.close() catch {} }
+    let statement = repeat("0123456789abcdef", 786432)
+    let start = monotonic_now_ns()
+    let config = CursorConfig { batch_size: 1, max_buffered_rows: 1, fetch_timeout_ms: 250 }
+    let _ = client.cursor(statement, config) catch error {
+        assert(error.kind == PgErrorKind.Network(NetErr.Timeout))
+        assert(!client.is_open())
+        assert(monotonic_now_ns() - start < 2000000000)
+        return Ok(void)
+    }
+    assert_msg(false, "stalled peer accepted cursor")
+    return Ok(void)
+}
+
+@test
+fn sqlite_busy_cancel_without_deadline() -> Result[void, SqliteError] {
+    let path = env_get("KOVA_POOL_SQLITE_PATH") ?? { return Ok(void) }
+    let db = SqliteDb.open(path + ".cancel")?
+    defer { db.close() catch {} }
+    let other = SqliteDb.open(path + ".cancel")?
+    defer { other.close() catch {} }
+    db.set_busy_timeout(3000)?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS locked(id INTEGER)")?
+    let stmt = db.prepare("SELECT * FROM locked")?
+    let _ = other.exec("BEGIN EXCLUSIVE")?
+    let mgr = TaskMgr.new(1)
+    defer mgr.destroy()
+    let scope = TaskScope.new(mgr, Deadline.none())
+    defer scope.destroy()
+    let started = Completion.new()
+    defer started.destroy()
+    let observed = Completion.new()
+    defer observed.destroy()
+    scope.spawn(|| {
+        let mut cursor = stmt.cursor(CursorConfig { batch_size: 1, max_buffered_rows: 1, fetch_timeout_ms: 0 }) catch { return }
+        defer { cursor.close() catch {} }
+        started.complete()
+        let _ = cursor.next() catch error {
+            if sql_canceled() && error.code == 9 { observed.complete() }
+            return
+        }
+    }) catch { assert_msg(false, "spawn") }
+    started.wait_until(Deadline.after(Duration.from_secs(5))) catch { assert_msg(false, "start") }
+    // Let sqlite3_step enter the busy handler before canceling.
+    observed.wait_until(Deadline.after(Duration.from_ms(100))) catch {}
+    scope.cancel()
+    observed.wait_until(Deadline.after(Duration.from_secs(1))) catch { assert_msg(false, "SQLite lock wait ignored cancellation") }
+    scope.join() catch {}
+    other.rollback()?
+    let rows = db.query("PRAGMA busy_timeout")?
+    defer rows.destroy()
+    assert_eq(rows.get_i64(0, 0) ?? -1, 3000)
+    return Ok(void)
+}

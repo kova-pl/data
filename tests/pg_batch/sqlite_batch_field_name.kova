@@ -5,11 +5,11 @@ import std.mem.{UnsafeCell}
 import x.columnar.{ColumnType, ColumnValue, DecimalType, FieldSpec, RecordBatch, Schema}
 import x.sqlite.{SqliteDb, SqliteError, SqliteErrorKind}
 
-extern "c" fn keel_rt_audit_live_bytes() -> i64
-extern "c" fn keel_rt_audit_alloc_total() -> i64
-extern "c" fn keel_rt_audit_oom_arm(after: i64) -> void
-extern "c" fn keel_rt_audit_oom_disarm() -> void
-extern "c" fn keel_rt_audit_oom_hits() -> i64
+extern "C" fn keel_rt_audit_live_bytes() -> i64
+extern "C" fn keel_rt_audit_alloc_total() -> i64
+extern "C" fn keel_rt_audit_oom_arm(after: i64) -> void
+extern "C" fn keel_rt_audit_oom_disarm() -> void
+extern "C" fn keel_rt_audit_oom_hits() -> i64
 
 fn main() -> void {
     run() catch error { println(error.message); assert(false) }
@@ -18,14 +18,14 @@ fn main() -> void {
 }
 
 fn run() -> Result[void, SqliteError] {
-    let db = try SqliteDb.open_memory()
+    let db = SqliteDb.open_memory()?
     defer { db.close() catch {} }
-    let seed = try db.query("SELECT 17")
+    let seed = db.query("SELECT 17")?
     defer seed.destroy()
     let suffix = seed.get_i64(0, 0) ?? 0
     let first_name = "f" + fmt_i64(suffix)
     let second_name = "g" + fmt_i64(suffix + 1)
-    let source = try db.prepare("SELECT 7, 9 UNION ALL SELECT 8, 10")
+    let source = db.prepare("SELECT 7, 9 UNION ALL SELECT 8, 10")?
     defer { source.close() catch {} }
     let fields = [
         FieldSpec { name: first_name, data_type: ColumnType.Int64, nullable: false },
@@ -34,7 +34,7 @@ fn run() -> Result[void, SqliteError] {
     let seen = UnsafeCell[i64].create(0)
     let schema = Schema.from_fields(fields)
     defer schema.destroy()
-    try source.scan_batches(schema, 1, |batch: RecordBatch| {
+    source.scan_batches(schema, 1, |batch: RecordBatch| {
         assert(batch.num_columns() == 2)
         let first = batch.column(0) ?? { assert(false); return Ok(void) }
         let second = batch.column(1) ?? { assert(false); return Ok(void) }
@@ -54,7 +54,7 @@ fn run() -> Result[void, SqliteError] {
         }
         seen.set(seen.get() + 1)
         return Ok(void)
-    })
+    })?
     assert(seen.get() == 2)
     let mismatch = [
         FieldSpec {
@@ -63,7 +63,7 @@ fn run() -> Result[void, SqliteError] {
             nullable: false,
         },
     ]
-    let mismatch_source = try db.prepare("SELECT 1")
+    let mismatch_source = db.prepare("SELECT 1")?
     defer { mismatch_source.close() catch {} }
     let mismatch_schema = Schema.from_fields(mismatch)
     defer mismatch_schema.destroy()
@@ -71,18 +71,18 @@ fn run() -> Result[void, SqliteError] {
         Err(error) => { assert(error.kind == SqliteErrorKind.Mismatch) },
         Ok(_) => { assert(false) },
     }
-    try verify_field_name_oom()
+    verify_field_name_oom()?
     return Ok(void)
 }
 
 fn verify_field_name_oom() -> Result[void, SqliteError] {
-    let attempts = try count_scan_allocations()
+    let attempts = count_scan_allocations()?
     assert(attempts > 0)
     let mut saw_schema_oom = false
     let mut index = 0
     while index < attempts {
-        let trial = try SqliteDb.open_memory()
-        let source = try trial.prepare("SELECT 7, 9 UNION ALL SELECT 8, 10")
+        let trial = SqliteDb.open_memory()?
+        let source = trial.prepare("SELECT 7, 9 UNION ALL SELECT 8, 10")?
         let fields = [
             FieldSpec { name: "oom_f", data_type: ColumnType.Int64, nullable: false },
             FieldSpec { name: "oom_g", data_type: ColumnType.Int64, nullable: false },
@@ -115,9 +115,9 @@ fn verify_field_name_oom() -> Result[void, SqliteError] {
 }
 
 fn count_scan_allocations() -> Result[i64, SqliteError] {
-    let db = try SqliteDb.open_memory()
+    let db = SqliteDb.open_memory()?
     defer { db.close() catch {} }
-    let source = try db.prepare("SELECT 7, 9 UNION ALL SELECT 8, 10")
+    let source = db.prepare("SELECT 7, 9 UNION ALL SELECT 8, 10")?
     defer { source.close() catch {} }
     let fields = [
         FieldSpec { name: "probe_f", data_type: ColumnType.Int64, nullable: false },
@@ -126,6 +126,6 @@ fn count_scan_allocations() -> Result[i64, SqliteError] {
     let schema = Schema.from_fields(fields)
     defer schema.destroy()
     let before = unsafe { keel_rt_audit_alloc_total() }
-    try source.scan_batches(schema, 1, |_| Ok(void))
+    source.scan_batches(schema, 1, |_| Ok(void))?
     return Ok(unsafe { keel_rt_audit_alloc_total() } - before)
 }

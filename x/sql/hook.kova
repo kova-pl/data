@@ -3,6 +3,7 @@
 package x.sql
 
 import redact
+import std.bytes.bytesize.{ByteSize}
 import std.mem.{ArenaMgr}
 import std.task.{monotonic_now_ns}
 import std.time.{unix_now_ms}
@@ -83,7 +84,7 @@ pub struct SqlErrorEvent {
 // Callbacks run synchronously, outside pool and protocol locks, and may run
 // concurrently. Copy event strings owned by a caller arena before retaining
 // them. Observer state must outlive the observed pool and client handles.
-pub trait SqlHook {
+pub trait SqlHook: NoDrop {
     @io
     fn before_exec(self, event: SqlExecStart) -> void
     @io
@@ -106,6 +107,10 @@ pub struct SqlHookChain {
 impl SqlHookChain {
     pub fn create(first: dyn SqlHook, second: dyn SqlHook) -> SqlHookChain {
         return SqlHookChain { first: first, second: second }
+    }
+
+    pub fn as_hook(self) -> dyn SqlHook {
+        return self
     }
 }
 
@@ -153,7 +158,7 @@ pub struct SqlObserver {
     hook: dyn SqlHook,
     redact_numbers: bool,
     parent: Option[SqlTraceContext],
-    trace_factory: Option[fn(Option[SqlTraceContext]) -> Option[SqlTraceContext]],
+    trace_factory: Option[@no_suspend fn(Option[SqlTraceContext]) -> Option[SqlTraceContext]],
 }
 
 impl SqlObserver {
@@ -173,7 +178,7 @@ impl SqlObserver {
         return observer
     }
 
-    pub fn with_trace_factory(self, make_trace: fn(Option[SqlTraceContext]) -> Option[SqlTraceContext]) -> SqlObserver {
+    pub fn with_trace_factory(self, make_trace: @no_suspend fn(Option[SqlTraceContext]) -> Option[SqlTraceContext]) -> SqlObserver {
         let mut observer = self
         observer.trace_factory = Some(make_trace)
         return observer
@@ -183,8 +188,8 @@ impl SqlObserver {
     @io
     pub fn start(self, driver: String, operation: String, statement: String, param_count: i64,
                  pool_wait_ns: Option[i64]) -> SqlExecObservation {
-        let budget = statement.len.saturating_add(4096)
-        let scratch = ArenaMgr.try_create(budget)
+        let budget = statement.len().saturating_add(4096)
+        let scratch = ArenaMgr.try_create(ByteSize.b(builtin.bitcast[u64](budget)))
         let prepared: (String, Option[SqlTraceContext]) = match scratch {
             Some(arena) => with (mem: arena) {
                 let generated = match self.trace_factory {
@@ -228,7 +233,8 @@ impl SqlObserver {
 // Finish exactly once while preserving the driver's result and ownership.
 @io
 pub fn sql_finish_exec[T, E](observer: SqlObserver, start: SqlExecObservation, result: Result[T, E],
-                             affected: fn(T) -> Option[i64], describe: fn(E) -> SqlHookError) -> Result[T, E] {
+                             affected: @no_suspend fn(T) -> Option[i64],
+                             describe: @no_suspend fn(E) -> SqlHookError) -> Result[T, E] {
     match result {
         Ok(value) => observer.finish(start, affected(value), None),
         Err(error) => observer.finish(start, None, Some(describe(error))),
@@ -238,7 +244,7 @@ pub fn sql_finish_exec[T, E](observer: SqlObserver, start: SqlExecObservation, r
 
 @io
 pub fn sql_finish_exec_status[E](observer: SqlObserver, start: SqlExecObservation, result: Result[void, E],
-                                 describe: fn(E) -> SqlHookError) -> Result[void, E] {
+                                 describe: @no_suspend fn(E) -> SqlHookError) -> Result[void, E] {
     result catch error {
         observer.finish(start, None, Some(describe(error)))
         return Err(error)

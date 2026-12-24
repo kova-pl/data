@@ -3,14 +3,16 @@
 import x.obs
 import x.sql
 import std.bytes.{Bytes}
+import std.collections.{Vec}
 import std.io.{Reactor}
 import std.json.{JsonCursor}
-import std.mem.{ArenaMgr}
+import std.mem.{ArenaMgr, ByteSize}
 import std.sync.{Mutex}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
 import std.text.{contains}
+import std.time.{Deadline, Duration}
 
-extern "c" fn keel_bytes_borrow_cstr(handle: i64, start: i64) -> String
+extern "C" fn keel_bytes_borrow_cstr(handle: i64, start: i64) -> String
 
 fn some[T](value: Option[T], label: String) -> T {
     return value ?? {
@@ -55,17 +57,16 @@ fn test_redaction() -> void {
     assert_eq(redact_redis("  aUtH alice very-private"), "AUTH ?")
     assert_eq(redact_redis("HELLO 3 AUTH alice very-private"), "HELLO ?")
     assert_eq(redact_redis("CONFIG SET requirepass very-private"), "CONFIG ?")
-    let malformed = check(Bytes.owned_from_str("SELECT "), "malformed input buffer")
-    defer malformed.destroy()
-    check(malformed.push_byte(255), "invalid UTF-8 byte")
-    check(malformed.push_byte(0), "terminate invalid string")
+    let mut malformed = Bytes.from_str("SELECT ") catch { assert_msg(false, "malformed input buffer"); return }
+    malformed.push_byte(255) catch { assert_msg(false, "invalid UTF-8 byte") }
+    malformed.push_byte(0) catch { assert_msg(false, "terminate invalid string") }
     assert_eq(redact_sql(unsafe { keel_bytes_borrow_cstr(malformed.runtime_handle(), 0) }), "?")
 }
 
 fn test_threshold() -> void {
     let buffer = some(SlowQueryBuffer.create(1), "allocate slow-query buffer")
     defer buffer.destroy()
-    let logger = SlowQueryLogger.create(5, buffer)
+    let logger = SlowQueryLogger.create(5, buffer.as_sink())
     let start = SqlExecStart {
         driver: "sql", operation: "query", statement: "SELECT ?", param_count: 1, trace: None, parent: None,
         started_at_ns: 1, unix_start_ns: 0, pool_wait_ns: None,
@@ -108,7 +109,7 @@ impl DbDriver for ObsDemoDriver {
     fn disconnect(self, connection: i64) -> void {}
     fn begin(self, connection: i64) -> Result[void, DbErr] { return Ok(void) }
     fn exec(self, connection: i64, query: SqlQuery) -> Result[i64, DbErr] {
-        if query.params.len == 0 { return Err(DbErr.DriverError) }
+        if query.params.len() == 0 { return Err(DbErr.DriverError) }
         return Ok(3)
     }
     fn commit(self, connection: i64) -> Result[void, DbErr] { return Ok(void) }
@@ -133,7 +134,7 @@ fn test_observer(parent: SqlTraceContext) -> void {
     defer logs.destroy()
     let metrics = some(PoolMetrics.create(0), "allocate pool metrics")
     defer metrics.destroy()
-    let observer = compose_observer(SlowQueryLogger.create(0, logs), OtelTracer.create(spans), metrics)
+    let observer = compose_observer(SlowQueryLogger.create(0, logs.as_sink()), OtelTracer.create(spans.as_exporter()), metrics)
 
     let mut config = PoolConfig.create(1).with_observer("primary", "testdb", observer)
     config.acquire_timeout_ms = 1000
@@ -143,9 +144,9 @@ fn test_observer(parent: SqlTraceContext) -> void {
     let first = check(pool.acquire(), "fresh connection")
     assert_eq(metrics.snapshot().active, 1)
     assert_eq(metrics.snapshot().fresh_connect_count, 1)
-    let scratch = ArenaMgr.create(4096)
+    let scratch = ArenaMgr.create(ByteSize.b(4096))
     with (mem: scratch) {
-        assert_msg(match request.exec(first, sql"SELECT ARRAY['secret]leak', 'more_secret']") {
+        assert_msg(match request.exec(first, SqlQuery.raw("SELECT ARRAY['secret]leak', 'more_secret']")) {
             Err(DbErr.DriverError) => true, _ => false,
         }, "capture driver error")
     }
@@ -156,21 +157,23 @@ fn test_observer(parent: SqlTraceContext) -> void {
     let tasks = TaskMgr.isolated(2, 4)
     defer tasks.destroy()
     let deadline = monotonic_now_ns() + 3000000000
-    let scope = TaskScope.create(tasks, deadline)
+    let scope = TaskScope.new(tasks, Deadline.at_ns(deadline))
     defer scope.destroy()
     check(scope.spawn(move || {
         let reused = check(pool.acquire(), "queued lease")
         let secret = "private-data"
-        assert_eq(check(request.exec(reused, sql"SELECT {secret}"), "successful bound query"), 3)
+        let mut secret_params = Vec[SqlParam].new()
+        secret_params.push(SqlParam.Text(secret))
+        assert_eq(check(request.exec(reused, SqlQuery.new("SELECT $1", secret_params.as_slice())), "successful bound query"), 3)
         check(pool.discard(reused), "discard reused connection")
     }), "spawn queued acquisition")
     while metrics.snapshot().waiting != 1 {
         assert_msg(monotonic_now_ns() < deadline, "waiter entered the queue")
-        check(reactor.sleep_ns(1000000), "yield to waiter")
+        check(reactor.sleep(Duration.from_ns(1000000)), "yield to waiter")
     }
     assert_eq(metrics.snapshot().wait_count, 1)
     check(pool.release(first), "release first connection to waiter")
-    assert_eq(scope.join(), 0)
+    assert_msg(match scope.join() { Ok(_) => true, Err(_) => false }, "observer scope join")
 
     let snapshot = metrics.snapshot()
     assert_eq(snapshot.wait_count, 1)
@@ -225,7 +228,7 @@ fn test_observer(parent: SqlTraceContext) -> void {
 fn test_transaction_trace(parent: SqlTraceContext) -> void {
     let spans = some(SpanBuffer.create(2), "allocate transaction span buffer")
     defer spans.destroy()
-    let observer = OtelTracer.create(spans).observer()
+    let observer = OtelTracer.create(spans.as_exporter()).observer()
     let config = PoolConfig.create(1).with_observer("transaction", "testdb", observer)
     let pool = check(DbPool.open(ObsDemoDriver {}, config), "open transaction pool")
     defer check(pool.destroy(), "destroy transaction pool")
@@ -248,7 +251,7 @@ fn test_otlp_exporter() -> void {
         assert_msg(contains(body, "1.234567"), "fractional pool wait")
         let _ = emitted.update(|count| count + 1)
     })
-    let observer = OtelTracer.create(exporter).observer()
+    let observer = OtelTracer.create(exporter.as_exporter()).observer()
     let start = observer.start("sql", "query", "SELECT 'private-data'", 0, Some(1234567))
     observer.finish(start, None, None)
     assert_eq(emitted.get(), 1)

@@ -1,0 +1,233 @@
+import std.sync.{Mutex}
+import x.sqlite.{SqliteDb, SqliteError, SqliteTx}
+import x.sql.{DbDriver, DbErr, DbPool, SqlQuery, Tx, db_pool_open}
+
+// Record ordered calls as digits so an extra callback fails the assertion.
+// 1 begin, 2 save, 3 rollback to, 4 release, 5 commit, 6 rollback, 7 disconnect.
+struct AuditDriver {
+    events: Mutex[i64],
+}
+
+impl AuditDriver {
+    fn record(self, digit: i64) -> void {
+        let _events = self.events.update(|events| events * 10 + digit)
+    }
+}
+
+impl DbDriver for AuditDriver {
+    @io
+    fn connect(self) -> Result[i64, DbErr] { return Ok(1) }
+    @io
+    fn disconnect(self, connection: i64) -> void { self.record(7) }
+    @io
+    fn begin(self, connection: i64) -> Result[void, DbErr] {
+        self.record(1)
+        return Ok(void)
+    }
+    @io
+    fn exec(self, connection: i64, query: SqlQuery) -> Result[i64, DbErr] {
+        if query.sql == "SAVEPOINT sp_1" { self.record(2) }
+        else if query.sql == "ROLLBACK TO SAVEPOINT sp_1" { self.record(3) }
+        else if query.sql == "RELEASE SAVEPOINT sp_1" { self.record(4) }
+        else { return Err(DbErr.DriverError) }
+        return Ok(0)
+    }
+    @io
+    fn commit(self, connection: i64) -> Result[void, DbErr] {
+        self.record(5)
+        return Ok(void)
+    }
+    @io
+    fn rollback(self, connection: i64) -> Result[void, DbErr] {
+        self.record(6)
+        return Ok(void)
+    }
+}
+
+fn fail_tx(pool: DbPool) -> Result[void, DbErr] {
+    let tx = Tx.begin(pool)?
+    let _result = tx.exec(SqlQuery.raw("SELECT 1"))?
+    return tx.commit()
+}
+
+fn fail_savepoint(tx: Tx) -> Result[void, DbErr] {
+    let sp = tx.savepoint("sp_1")?
+    let _result = tx.exec(SqlQuery.raw("SELECT 1"))?
+    return sp.release()
+}
+
+fn exercise_pool(pool: DbPool, events: Mutex[i64]) -> Result[void, DbErr] {
+    match fail_tx(pool) {
+        Err(DbErr.DriverError) => {},
+        _ => assert(false),
+    }
+    assert_eq(events.get(), 16)
+    assert_eq(pool.active(), 0)
+    let tx = Tx.begin(pool)?
+    match fail_savepoint(tx) {
+        Err(DbErr.DriverError) => {},
+        _ => assert(false),
+    }
+    assert_eq(events.get(), 161234)
+    assert_eq(pool.active(), 1)
+    let sp = tx.savepoint("sp_1")?
+    sp.release()?
+    tx.commit()?
+    assert_eq(events.get(), 161234245)
+    let explicit = Tx.begin(pool)?
+    explicit.rollback()?
+    assert_eq(events.get(), 16123424516)
+    assert_eq(pool.active(), 0)
+    assert_eq(pool.idle(), 1)
+    return Ok(void)
+}
+
+@test("Tx and Savepoint clean up exactly once on propagation and explicit finish")
+fn pooled_guards() -> void {
+    let events = Mutex[i64].create(0)
+    defer events.destroy()
+    let pool = db_pool_open(AuditDriver { events: events }, 1) catch { assert(false); return }
+    exercise_pool(pool, events) catch { assert(false) }
+    pool.destroy() catch { assert(false) }
+    assert_eq(events.get(), 161234245167)
+}
+
+fn fail_sqlite_tx(db: SqliteDb) -> Result[void, SqliteError] {
+    let tx = SqliteTx.begin(db)?
+    let _first = tx.exec("INSERT INTO items VALUES (1)")?
+    let _duplicate = tx.exec("INSERT INTO items VALUES (1)")?
+    return tx.commit()
+}
+
+fn fail_sqlite_savepoint(tx: SqliteTx) -> Result[void, SqliteError] {
+    let sp = tx.savepoint("sp_1")?
+    let _second = tx.exec("INSERT INTO items VALUES (2)")?
+    let _duplicate = tx.exec("INSERT INTO items VALUES (1)")?
+    return sp.release()
+}
+
+fn leave_sqlite_tx(db: SqliteDb) -> Result[void, SqliteError] {
+    let tx = SqliteTx.begin(db)?
+    let _insert = tx.exec("INSERT INTO items VALUES (9)")?
+    return Ok(void)
+}
+
+fn check_items(db: SqliteDb, count: i64, total: i64) -> Result[void, SqliteError] {
+    let rows = db.query("SELECT count(*), coalesce(sum(id), 0) FROM items")?
+    defer rows.destroy()
+    assert_eq(rows.get_i64(0, 0) ?? -1, count)
+    assert_eq(rows.get_i64(0, 1) ?? -1, total)
+    return Ok(void)
+}
+
+fn exercise_sqlite(db: SqliteDb) -> Result[void, SqliteError] {
+    let _create = db.exec("CREATE TABLE items(id INTEGER PRIMARY KEY)")?
+    match fail_sqlite_tx(db) {
+        Err(error) => assert(error.is_constraint()),
+        Ok(_) => assert(false),
+    }
+    assert(db.autocommit()?)
+    leave_sqlite_tx(db)?
+    assert(db.autocommit()?)
+    check_items(db, 0, 0)?
+
+    let tx = SqliteTx.begin_immediate(db)?
+    let _first = tx.exec("INSERT INTO items VALUES (1)")?
+    let outer = tx.savepoint("outer_sp")?
+    match fail_sqlite_savepoint(tx) {
+        Err(error) => assert(error.is_constraint()),
+        Ok(_) => assert(false),
+    }
+    assert(!db.autocommit()?)
+    check_items(db, 1, 1)?
+    let keep = tx.savepoint("sp_1")?
+    let _third = tx.exec("INSERT INTO items VALUES (3)")?
+    keep.release()?
+    outer.release()?
+    tx.commit()?
+    assert(db.autocommit()?)
+    check_items(db, 2, 4)?
+
+    let aborted = SqliteTx.begin(db)?
+    let sp = aborted.savepoint("gone")?
+    match aborted.exec("INSERT OR ROLLBACK INTO items VALUES (1)") {
+        Err(error) => assert(error.is_constraint()),
+        Ok(_) => assert(false),
+    }
+    assert(db.autocommit()?)
+    match aborted.exec("INSERT INTO items VALUES (8)") {
+        Err(_) => {},
+        Ok(_) => assert(false),
+    }
+    match aborted.savepoint("unexpected") {
+        Err(_) => {},
+        Ok(_) => assert(false),
+    }
+    match sp.release() {
+        Err(_) => {},
+        Ok(_) => assert(false),
+    }
+    match aborted.commit() {
+        Err(_) => {},
+        Ok(_) => assert(false),
+    }
+    assert(db.autocommit()?)
+
+    let explicit = SqliteTx.begin(db)?
+    let _fourth = explicit.exec("INSERT INTO items VALUES (4)")?
+    explicit.rollback()?
+    assert(db.autocommit()?)
+    return check_items(db, 2, 4)
+}
+
+@test("SQLite guards preserve outer writes and released changes only")
+fn sqlite_guards() -> void {
+    let db = SqliteDb.open_memory() catch { assert(false); return }
+    defer { db.close() catch { assert(false) } }
+    exercise_sqlite(db) catch { assert(false) }
+}
+
+fn deferred_constraint(db: SqliteDb) -> Result[void, SqliteError] {
+    let _enable = db.exec("PRAGMA foreign_keys = ON")?
+    let _parent = db.exec("CREATE TABLE parent(id INTEGER PRIMARY KEY)")?
+    let _child = db.exec("CREATE TABLE child(id REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)")?
+    let tx = SqliteTx.begin(db)?
+    let _insert = tx.exec("INSERT INTO child VALUES (1)")?
+    match tx.commit() {
+        Err(error) => assert(error.is_constraint()),
+        Ok(_) => assert(false),
+    }
+    assert(db.autocommit()?)
+    let rows = db.query("SELECT * FROM child")?
+    defer rows.destroy()
+    assert_eq(rows.row_count(), 0)
+    return Ok(void)
+}
+
+@test("SQLite failed commit rolls back a deferred constraint violation")
+fn sqlite_failed_commit() -> void {
+    let db = SqliteDb.open_memory() catch { assert(false); return }
+    defer { db.close() catch { assert(false) } }
+    deferred_constraint(db) catch { assert(false) }
+}
+
+@test("Stale leases cannot execute after reuse or pool destruction")
+fn stale_lease() -> void {
+    let events = Mutex[i64].create(0)
+    defer events.destroy()
+    let pool = db_pool_open(AuditDriver { events: events }, 1) catch { assert(false); return }
+    let old = pool.acquire() catch { assert(false); return }
+    pool.release(old) catch { assert(false) }
+    let current = pool.acquire() catch { assert(false); return }
+    match pool.exec(old, SqlQuery.raw("SELECT 1")) {
+        Err(DbErr.InvalidLease) => {},
+        _ => assert(false),
+    }
+    pool.release(current) catch { assert(false) }
+    pool.destroy() catch { assert(false) }
+    match pool.exec(old, SqlQuery.raw("SELECT 1")) {
+        Err(DbErr.PoolClosed) => {},
+        _ => assert(false),
+    }
+    pool.destroy() catch { assert(false) }
+}

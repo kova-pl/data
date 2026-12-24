@@ -23,3 +23,9 @@ int64_t keel_data_uuid_v7_next(int64_t unix_ms, uint64_t seed) {
         }
     }
 }
+
+static _Thread_local uint64_t keel_data_sql_id_tls[2];
+
+int64_t keel_data_sql_id_scratch(void) {
+    return (int64_t)(uintptr_t)&keel_data_sql_id_tls[0];
+}

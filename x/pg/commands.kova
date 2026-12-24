@@ -6,13 +6,13 @@ import types
 import wire
 import storage
 
-import std.bytes.{ByteBuffer}
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.encoding.{ByteString}
 import std.text.{byte_address}
 
-extern "c" fn keel_json_format_f64(value: f64, output: i64) -> String
-extern "c" fn keel_json_decimal_point() -> String
+extern "C" fn keel_json_format_f64(value: f64, output: i64) -> String
+extern "C" fn keel_json_decimal_point() -> String
 
 pub enum PgParam {
     Null,
@@ -20,174 +20,188 @@ pub enum PgParam {
     Int(i64),
     Float(f64),
     Text(String),
-    Bytea(ByteBuffer),
+    Bytea(Bytes),
     Json(String),
 }
 
-enum PgBindings {
-    Empty,
-    Text(Vec[Option[String]]),
-    Typed(Vec[PgParam]),
+fn pg_simple(mut out: Bytes, sql: String) -> Result[void, PgError] {
+    let offset = pg_start(mut out, 81)?
+    pg_cstring(mut out, sql)?
+    return pg_finish(mut out, offset)
 }
 
-impl PgBindings {
-    fn len(self) -> i64 {
-        return match self {
-            PgBindings.Empty => 0,
-            PgBindings.Text(values) => values.len(),
-            PgBindings.Typed(values) => values.len(),
-        }
-    }
-
-    fn encode(self, out: ByteBuffer, index: i64) -> Result[void, PgError] {
-        return match self {
-            PgBindings.Empty => Err(pg_protocol("missing PostgreSQL parameter")),
-            PgBindings.Text(values) => {
-                let value = values.get(index) ?? { return Err(pg_protocol("missing PostgreSQL parameter")) }
-                if let Some(text) = value { return pg_bind_text(out, text) }
-                pg_uint(out, 0xffffffff, 4)
-            },
-            PgBindings.Typed(values) => {
-                let value = values.get(index) ?? { return Err(pg_protocol("missing PostgreSQL parameter")) }
-                pg_bind_typed(out, value)
-            },
-        }
-    }
+fn pg_parse(mut out: Bytes, name: String, sql: String) -> Result[void, PgError] {
+    let parse = pg_start(mut out, 80)?
+    pg_cstring(mut out, name)?
+    pg_cstring(mut out, sql)?
+    pg_uint(mut out, 0, 2)? // Infer parameter OIDs in the SQL context.
+    return pg_finish(mut out, parse)
 }
 
-fn pg_simple(out: ByteBuffer, sql: String) -> Result[void, PgError] {
-    let offset = try pg_start(out, 81)
-    try pg_cstring(out, sql)
-    return pg_finish(out, offset)
+fn pg_target(mut out: Bytes, tag: u8, target: u8, name: String) -> Result[void, PgError] {
+    let frame = pg_start(mut out, tag)?
+    pg_put(mut out, target)?
+    pg_cstring(mut out, name)?
+    return pg_finish(mut out, frame)
 }
 
-fn pg_parse(out: ByteBuffer, name: String, sql: String) -> Result[void, PgError] {
-    let parse = try pg_start(out, 80)
-    try pg_cstring(out, name)
-    try pg_cstring(out, sql)
-    try pg_uint(out, 0, 2) // Infer parameter OIDs in the SQL context.
-    return pg_finish(out, parse)
+fn pg_bound_text(mut out: Bytes, sql: String, name: String, params: []Option[String]) -> Result[void, PgError] {
+    pg_pipeline_text(mut out, sql, name, params, false)?
+    return pg_empty_message(mut out, 83)
 }
 
-fn pg_target(out: ByteBuffer, tag: u8, target: u8, name: String) -> Result[void, PgError] {
-    let frame = try pg_start(out, tag)
-    try pg_put(out, target)
-    try pg_cstring(out, name)
-    return pg_finish(out, frame)
+fn pg_bound_typed(mut out: Bytes, sql: String, name: String, mut params: Vec[PgParam]) -> Result[void, PgError] {
+    pg_pipeline_typed(mut out, sql, name, mut params, false)?
+    return pg_empty_message(mut out, 83)
 }
 
-fn pg_bound(out: ByteBuffer, sql: String, name: String, params: PgBindings) -> Result[void, PgError] {
-    try pg_pipeline_query(out, sql, name, params)
-    return pg_empty_message(out, 83)
+fn pg_pipeline_empty(mut out: Bytes, sql: String, name: String) -> Result[void, PgError] {
+    return pg_pipeline_text(mut out, sql, name, [], false)
 }
 
-fn pg_pipeline_query(out: ByteBuffer, sql: String, name: String, params: PgBindings) -> Result[void, PgError] {
-    return pg_pipeline_with_format(out, sql, name, params, false)
+fn pg_pipeline_text(mut out: Bytes, sql: String, name: String, params: []Option[String], binary: bool) -> Result[void, PgError] {
+    pg_bind_portal(mut out, sql, name, params, binary)?
+    return pg_execute_portal(mut out, 0)
 }
 
-fn pg_pipeline_with_format(out: ByteBuffer, sql: String, name: String, params: PgBindings, binary: bool) -> Result[void, PgError] {
+fn pg_bind_portal(mut out: Bytes, sql: String, name: String, params: []Option[String], binary: bool) -> Result[void, PgError] {
     if params.len() > 65535 { return Err(pg_limit()) }
-    if name == "" { try pg_parse(out, "", sql) }
-    let bind = try pg_start(out, 66)
-    try pg_put(out, 0) // Unnamed portal.
-    try pg_cstring(out, name)
-    try pg_uint(out, 0, 2) // Text parameters.
-    try pg_uint(out, builtin.truncate[u32](params.len()), 2)
+    if name == "" { pg_parse(mut out, "", sql)? }
+    let bind = pg_start(mut out, 66)?
+    pg_put(mut out, 0)? // Unnamed portal.
+    pg_cstring(mut out, name)?
+    pg_uint(mut out, 0, 2)? // Text parameters.
+    pg_uint(mut out, builtin.truncate[u32](params.len()), 2)?
     let mut i = 0
     while i < params.len() {
-        try params.encode(out, i)
+        if let Some(text) = params[i] {
+            pg_bind_text(mut out, text)?
+        } else {
+            pg_uint(mut out, 0xffffffff, 4)?
+        }
         i += 1
     }
     // No formats means all text. One format applies to every result column.
-    try pg_uint(out, if binary { 1 } else { 0 }, 2)
-    if binary { try pg_uint(out, 1, 2) }
-    try pg_finish(out, bind)
-
-    try pg_target(out, 68, 80, "") // Describe portal.
-    let execute = try pg_start(out, 69)
-    try pg_put(out, 0)
-    try pg_uint(out, 0, 4)
-    return pg_finish(out, execute)
+    pg_uint(mut out, if binary { 1 } else { 0 }, 2)?
+    if binary { pg_uint(mut out, 1, 2)? }
+    return pg_finish(mut out, bind)
 }
 
-fn pg_bind_text(out: ByteBuffer, text: String) -> Result[void, PgError] {
-    if text.len > max_frame() - out.len() - 4 { return Err(pg_limit()) }
-    try pg_uint(out, builtin.truncate[u32](text.len), 4)
-    return pg_append(out, text)
+fn pg_execute_portal(mut out: Bytes, limit: u32) -> Result[void, PgError] {
+    pg_target(mut out, 68, 80, "")? // Describe portal.
+    let execute = pg_start(mut out, 69)?
+    pg_put(mut out, 0)?
+    pg_uint(mut out, limit, 4)?
+    return pg_finish(mut out, execute)
 }
 
-fn pg_bind_typed(out: ByteBuffer, value: PgParam) -> Result[void, PgError] {
-    return match value {
-        PgParam.Null => pg_uint(out, 0xffffffff, 4),
-        PgParam.Bool(flag) => pg_bind_text(out, if flag { "true" } else { "false" }),
-        PgParam.Int(number) => pg_bind_int(out, number),
-        PgParam.Float(number) => pg_bind_float(out, number),
-        PgParam.Text(text) => pg_bind_text(out, text),
-        PgParam.Json(text) => pg_bind_text(out, text),
-        PgParam.Bytea(bytes) => pg_bind_bytea(out, bytes),
+fn pg_pipeline_typed(mut out: Bytes, sql: String, name: String, mut params: Vec[PgParam], binary: bool) -> Result[void, PgError] {
+    if params.len() > 65535 { return Err(pg_limit()) }
+    if name == "" { pg_parse(mut out, "", sql)? }
+    let bind = pg_start(mut out, 66)?
+    pg_put(mut out, 0)? // Unnamed portal.
+    pg_cstring(mut out, name)?
+    pg_uint(mut out, 0, 2)? // Text parameters.
+    pg_uint(mut out, builtin.truncate[u32](params.len()), 2)?
+    let mut i = 0
+    while i < params.len() {
+        let mut current = params.replace(i, PgParam.Null) catch {
+            return Err(pg_protocol("missing PostgreSQL parameter"))
+        }
+        let encoded = pg_bind_typed(mut out, mut current)
+        match params.replace(i, move current) { Ok(_) => {}, Err(_) => {} }
+        encoded?
+        i += 1
     }
+    // No formats means all text. One format applies to every result column.
+    pg_uint(mut out, if binary { 1 } else { 0 }, 2)?
+    if binary { pg_uint(mut out, 1, 2)? }
+    pg_finish(mut out, bind)?
+
+    pg_target(mut out, 68, 80, "")? // Describe portal.
+    let execute = pg_start(mut out, 69)?
+    pg_put(mut out, 0)?
+    pg_uint(mut out, 0, 4)?
+    return pg_finish(mut out, execute)
 }
 
-fn pg_decimal(out: ByteBuffer, mut value: u64) -> Result[void, PgError] {
+fn pg_bind_text(mut out: Bytes, text: String) -> Result[void, PgError] {
+    if text.len() > max_frame() - out.len() - 4 { return Err(pg_limit()) }
+    pg_uint(mut out, builtin.truncate[u32](text.len()), 4)?
+    return pg_append(mut out, text)
+}
+
+fn pg_bind_typed(mut out: Bytes, mut value: PgParam) -> Result[void, PgError] {
+    match value {
+        PgParam.Null => { pg_uint(mut out, 0xffffffff, 4)? },
+        PgParam.Bool(flag) => { pg_bind_text(mut out, if flag { "true" } else { "false" })? },
+        PgParam.Int(number) => { pg_bind_int(mut out, number)? },
+        PgParam.Float(number) => { pg_bind_float(mut out, number)? },
+        PgParam.Text(text) => { pg_bind_text(mut out, text)? },
+        PgParam.Json(text) => { pg_bind_text(mut out, text)? },
+        PgParam.Bytea(bytes) => { pg_bind_bytea_slice(mut out, bytes.as_slice())? },
+    }
+    return Ok(void)
+}
+
+fn pg_decimal(mut out: Bytes, mut value: u64) -> Result[void, PgError] {
     let mut place: u64 = 1
     while value / place >= 10 { place *= 10 }
     while place > 0 {
-        try pg_put(out, builtin.truncate[u8](value / place) + 48)
+        pg_put(mut out, builtin.truncate[u8](value / place) + 48)?
         value %= place
         place /= 10
     }
     return Ok(void)
 }
 
-fn pg_bind_int(out: ByteBuffer, value: i64) -> Result[void, PgError] {
-    let scratch = try pg_bytes(20)
-    defer scratch.destroy()
-    if value < 0 { try pg_put(scratch, 45) }
+fn pg_bind_int(mut out: Bytes, value: i64) -> Result[void, PgError] {
+    let mut scratch = pg_bytes(20)?
+    if value < 0 { pg_put(mut scratch, 45)? }
     let magnitude = if value < 0 { builtin.bitcast[u64](-(value + 1)) + 1 } else { builtin.bitcast[u64](value) }
-    try pg_decimal(scratch, magnitude)
-    try pg_uint(out, builtin.truncate[u32](scratch.len()), 4)
-    return pg_append_buffer(out, scratch)
+    pg_decimal(mut scratch, magnitude)?
+    pg_uint(mut out, builtin.truncate[u32](scratch.len()), 4)?
+    return pg_append_slice(mut out, scratch.as_slice())
 }
 
-fn pg_bind_float(out: ByteBuffer, value: f64) -> Result[void, PgError] {
-    let scratch = try pg_bytes(80)
-    defer scratch.destroy()
+fn pg_bind_float(mut out: Bytes, value: f64) -> Result[void, PgError] {
+    let mut scratch = pg_bytes(80)?
     // Borrow the stable scratch address through the runtime String ABI.
-    try pg_put(scratch, 0)
+    pg_put(mut scratch, 0)?
     let base = unsafe { keel_bytes_borrow_cstr(scratch.runtime_handle(), 0) }
     let address = byte_address(base)
     let text = unsafe { keel_json_format_f64(value, address) }
-    if text == "inf" { return pg_bind_text(out, "Infinity") }
-    if text == "-inf" { return pg_bind_text(out, "-Infinity") }
-    if text == "nan" || text == "-nan" { return pg_bind_text(out, "NaN") }
+    if text == "inf" { return pg_bind_text(mut out, "Infinity") }
+    if text == "-inf" { return pg_bind_text(mut out, "-Infinity") }
+    if text == "nan" || text == "-nan" { return pg_bind_text(mut out, "NaN") }
     let decimal = unsafe { keel_json_decimal_point() }
     let glyphs = ByteString.from_str(text)
     let mut i = 0
     let offset = out.len()
-    try pg_uint(out, 0, 4)
+    pg_uint(mut out, 0, 4)?
     while i < glyphs.len() {
         let byte = glyphs.at(i) ?? 0
         if (byte >= 48 && byte <= 57) || byte == 45 || byte == 43 || byte == 69 || byte == 101 {
-            try pg_put(out, byte)
+            pg_put(mut out, byte)?
             i += 1
         } else {
-            try pg_put(out, 46)
-            i += decimal.len
+            pg_put(mut out, 46)?
+            i += decimal.len()
         }
     }
-    return pg_set_uint(out, offset, builtin.truncate[u32](out.len() - offset - 4))
+    return pg_set_uint(mut out, offset, builtin.truncate[u32](out.len() - offset - 4))
 }
 
-fn pg_bind_bytea(out: ByteBuffer, bytes: ByteBuffer) -> Result[void, PgError] {
+fn pg_bind_bytea_slice(mut out: Bytes, bytes: []u8) -> Result[void, PgError] {
     if bytes.len() > (max_frame() - out.len() - 6) / 2 { return Err(pg_limit()) }
-    try pg_uint(out, builtin.truncate[u32](bytes.len() * 2 + 2), 4)
-    try pg_append(out, "\\x")
+    pg_uint(mut out, builtin.truncate[u32](bytes.len() * 2 + 2), 4)?
+    pg_append(mut out, "\\x")?
     let digits = ByteString.from_str("0123456789abcdef")
     let mut i = 0
     while i < bytes.len() {
-        let byte = bytes.at(i) ?? 0
-        try pg_put(out, digits.at((byte >> 4) as i64) ?? 0)
-        try pg_put(out, digits.at((byte & 15) as i64) ?? 0)
+        let byte = bytes[i]
+        pg_put(mut out, digits.at((byte >> 4) as i64) ?? 0)?
+        pg_put(mut out, digits.at((byte & 15) as i64) ?? 0)?
         i += 1
     }
     return Ok(void)

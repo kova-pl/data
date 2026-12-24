@@ -7,7 +7,7 @@ import x.nats.kv.{
 }
 import x.nats.{NatsConfig}
 
-import std.bytes.{Bytes, ByteBuffer}
+import std.bytes.{Bytes}
 import std.fmt.{fmt_i64}
 import std.io.{Reactor}
 import std.net.{NetErr, TcpListener, TcpStream, tcp_listen_loopback}
@@ -43,14 +43,14 @@ fn label(error: KvError) -> String {
     }
 }
 
-fn bytes(text: String) -> ByteBuffer {
+fn bytes(text: String) -> Bytes {
     return Bytes.owned_from_str(text) catch {
         require(false, "fixture allocation")
         return bytes("")
     }
 }
 
-fn value_text(value: ByteBuffer) -> String {
+fn value_text(value: Bytes) -> String {
     return value.to_str() catch {
         require(false, "value decoding")
         return ""
@@ -66,14 +66,14 @@ fn send(stream: TcpStream, text: String) -> Result[void, NetErr] {
             return Err(NetErr.OutOfMemory)
         }
         defer part.destroy()
-        let count = try stream.send_bytes(part)
+        let count = stream.send_bytes(part)?
         if count <= 0 { return Err(NetErr.IoFailed) }
         offset += count
     }
     return Ok(void)
 }
 
-fn exact(stream: TcpStream, count: i64) -> Result[ByteBuffer, NetErr] {
+fn exact(stream: TcpStream, count: i64) -> Result[Bytes, NetErr] {
     let out = bytes("")
     while out.len() < count {
         let part = stream.recv_owned_bytes(count - out.len()) catch {
@@ -97,7 +97,7 @@ fn line(stream: TcpStream) -> Result[String, NetErr] {
     let out = bytes("")
     defer out.destroy()
     while out.len() < 8192 {
-        let part = try exact(stream, 1)
+        let part = exact(stream, 1)?
         defer part.destroy()
         let ch = part.at(0) ?? { return Err(NetErr.IoFailed) }
         if ch == 10 as u8 {
@@ -113,20 +113,20 @@ fn line(stream: TcpStream) -> Result[String, NetErr] {
 }
 
 fn eof(stream: TcpStream, label: String) -> Result[void, NetErr] {
-    let data = try stream.recv_owned_bytes(1)
+    let data = stream.recv_owned_bytes(1)?
     defer data.destroy()
     require(data.is_empty(), label)
     return Ok(void)
 }
 
 fn handshake(stream: TcpStream) -> Result[void, NetErr] {
-    try send(stream, "INFO {\"server_id\":\"kv-entry\",\"headers\":true," +
+    send(stream, "INFO {\"server_id\":\"kv-entry\",\"headers\":true," +
         "\"max_payload\":33554432,\"tls_required\":false}\r\n",
-    )
-    require(starts_with(try line(stream), "CONNECT {"), "NATS CONNECT")
-    require(try line(stream) == "PING", "client handshake PING")
-    try send(stream, "+OK\r\nPONG\r\n")
-    let sub = try line(stream)
+    )?
+    require(starts_with(line(stream)?, "CONNECT {"), "NATS CONNECT")
+    require(line(stream)? == "PING", "client handshake PING")
+    send(stream, "+OK\r\nPONG\r\n")?
+    let sub = line(stream)?
     require(starts_with(sub, "SUB _INBOX.") && sub.ends_with(".* 1"),
         "request wildcard subscription",
     )
@@ -137,8 +137,8 @@ struct Request {
     hpub: bool,
     subject: String,
     inbox: String,
-    headers: ByteBuffer,
-    payload: ByteBuffer,
+    headers: Bytes,
+    payload: Bytes,
 }
 
 impl Request {
@@ -155,7 +155,7 @@ impl Request {
 }
 
 fn request(stream: TcpStream) -> Result[Request, NetErr] {
-    let command = try line(stream)
+    let command = line(stream)?
     let fields = split_vec(command, " ")
     defer fields.destroy()
     let hpub = fields.len() == 5 && fields.iter_get(0) == "HPUB"
@@ -175,7 +175,7 @@ fn request(stream: TcpStream) -> Result[Request, NetErr] {
     if header_size < 0 || header_size > total || total > 1048576 {
         return Err(NetErr.IoFailed)
     }
-    let headers = try exact(stream, header_size)
+    let headers = exact(stream, header_size)?
     let payload = exact(stream, total - header_size) catch error {
         headers.destroy()
         return Err(error)
@@ -237,7 +237,7 @@ fn missing_headers() -> String {
 fn expect_direct(stream: TcpStream, subject: String,
     expected_body: String,
 ) -> Result[Request, NetErr] {
-    let request = try request(stream)
+    let request = request(stream)?
     require(!request.hpub, "direct get is PUB")
     require(request.subject == subject, "direct get subject")
     require(value_text(request.payload) == expected_body, "direct get body")
@@ -245,7 +245,7 @@ fn expect_direct(stream: TcpStream, subject: String,
 }
 
 fn mutation(stream: TcpStream) -> Result[Request, NetErr] {
-    let publish = try request(stream)
+    let publish = request(stream)?
     require(publish.hpub && contains(publish.header_text(), "Nats-Expected-Stream: KV_alpha\r\n"),
         "mutation expects the bucket stream",
     )
@@ -256,18 +256,18 @@ fn recreate(stream: TcpStream, key: String, marker: String, marker_revision: i64
     new_revision: Option[i64],
 ) -> Result[void, NetErr] {
     let subject = "$KV.alpha." + key
-    let first = try mutation(stream)
+    let first = mutation(stream)?
     defer first.destroy()
     require(first.subject == subject && contains(first.header_text(),
         "Nats-Expected-Last-Subject-Seq: 0\r\n"), "recreate starts with revision zero")
-    try conflict_ack(stream, first)
+    conflict_ack(stream, first)?
 
-    let latest = try expect_direct(stream, "$JS.API.DIRECT.GET.KV_alpha." + subject, "")
+    let latest = expect_direct(stream, "$JS.API.DIRECT.GET.KV_alpha." + subject, "")?
     defer latest.destroy()
-    try reply_headers(stream, latest.inbox, entry_headers(subject, marker_revision,
-        "KV-Operation: " + marker + "\r\n"), "")
+    reply_headers(stream, latest.inbox, entry_headers(subject, marker_revision,
+        "KV-Operation: " + marker + "\r\n"), "")?
 
-    let retry = try mutation(stream)
+    let retry = mutation(stream)?
     defer retry.destroy()
     require(retry.subject == subject && contains(retry.header_text(),
         "Nats-Expected-Last-Subject-Seq: " + fmt_i64(marker_revision) + "\r\n"),
@@ -279,7 +279,7 @@ fn recreate(stream: TcpStream, key: String, marker: String, marker_revision: i64
 }
 
 fn interrupt_publish(stream: TcpStream) -> Result[void, NetErr] {
-    let command = try line(stream)
+    let command = line(stream)?
     require(starts_with(command, "HPUB $KV.alpha.blocked "), "interrupted publish control line")
 
     // Keep the client backpressured until its publish deadline has elapsed.
@@ -288,7 +288,7 @@ fn interrupt_publish(stream: TcpStream) -> Result[void, NetErr] {
     reactor.sleep_ns(1300000000) catch { return Err(NetErr.IoFailed) }
     let mut received = 0
     while true {
-        let part = try stream.recv_owned_bytes(32768)
+        let part = stream.recv_owned_bytes(32768)?
         defer part.destroy()
         if part.is_empty() { break }
         received += part.len()
@@ -298,114 +298,114 @@ fn interrupt_publish(stream: TcpStream) -> Result[void, NetErr] {
 }
 
 fn broker(listener: TcpListener) -> Result[void, NetErr] {
-    let mut manager = try listener.accept()
+    let mut manager = listener.accept()?
     defer manager.close()
-    try handshake(manager)
-    let info = try request(manager)
+    handshake(manager)?
+    let info = request(manager)?
     require(info.subject == "$JS.API.STREAM.INFO.KV_alpha", "bucket info request")
-    try reply_message(manager, info.inbox, BUCKET_STATUS)
+    reply_message(manager, info.inbox, BUCKET_STATUS)?
     info.destroy()
 
-    let mut data = try listener.accept()
+    let mut data = listener.accept()?
     defer data.close()
-    try handshake(data)
-    try eof(manager, "manager connection released")
+    handshake(data)?
+    eof(manager, "manager connection released")?
 
-    let latest = try expect_direct(
+    let latest = expect_direct(
         data, "$JS.API.DIRECT.GET.KV_alpha.$KV.alpha.foo", "",
-    )
-    try reply_headers(data, latest.inbox,
+    )?
+    reply_headers(data, latest.inbox,
         entry_headers("$KV.alpha.foo", 4, ""), "hello",
-    )
+    )?
     latest.destroy()
 
-    let exact_read = try expect_direct(data, "$JS.API.DIRECT.GET.KV_alpha", "{\"seq\":4}")
-    try reply_headers(data, exact_read.inbox,
+    let exact_read = expect_direct(data, "$JS.API.DIRECT.GET.KV_alpha", "{\"seq\":4}")?
+    reply_headers(data, exact_read.inbox,
         entry_headers("$KV.alpha.foo", 4, ""), "old",
-    )
+    )?
     exact_read.destroy()
 
-    let wrong = try expect_direct(data, "$JS.API.DIRECT.GET.KV_alpha", "{\"seq\":5}")
-    try reply_headers(data, wrong.inbox,
+    let wrong = expect_direct(data, "$JS.API.DIRECT.GET.KV_alpha", "{\"seq\":5}")?
+    reply_headers(data, wrong.inbox,
         entry_headers("$KV.alpha.other", 5, ""), "other",
-    )
+    )?
     wrong.destroy()
 
-    let missing = try expect_direct(
+    let missing = expect_direct(
         data, "$JS.API.DIRECT.GET.KV_alpha.$KV.alpha.missing", "",
-    )
-    try reply_headers(data, missing.inbox, missing_headers(), "")
+    )?
+    reply_headers(data, missing.inbox, missing_headers(), "")?
     missing.destroy()
 
-    let deleted = try expect_direct(
+    let deleted = expect_direct(
         data, "$JS.API.DIRECT.GET.KV_alpha.$KV.alpha.gone", "",
-    )
-    try reply_headers(data, deleted.inbox,
+    )?
+    reply_headers(data, deleted.inbox,
         entry_headers("$KV.alpha.gone", 6, "KV-Operation: DEL\r\n"), "",
-    )
+    )?
     deleted.destroy()
 
-    let purged = try expect_direct(
+    let purged = expect_direct(
         data, "$JS.API.DIRECT.GET.KV_alpha.$KV.alpha.gone", "",
-    )
-    try reply_headers(data, purged.inbox,
+    )?
+    reply_headers(data, purged.inbox,
         entry_headers("$KV.alpha.gone", 7, "KV-Operation: PURGE\r\n"), "",
-    )
+    )?
     purged.destroy()
 
-    let empty = try expect_direct(
+    let empty = expect_direct(
         data, "$JS.API.DIRECT.GET.KV_alpha.$KV.alpha.empty", "",
-    )
-    try reply_headers(data, empty.inbox,
+    )?
+    reply_headers(data, empty.inbox,
         entry_headers("$KV.alpha.empty", 8, ""), "",
-    )
+    )?
     empty.destroy()
 
-    let put = try mutation(data)
+    let put = mutation(data)?
     require(put.subject == "$KV.alpha.foo", "put subject")
     require(value_text(put.payload) == "v1", "put payload")
-    try ack(data, put, 9)
+    ack(data, put, 9)?
     put.destroy()
 
-    let create = try mutation(data)
+    let create = mutation(data)?
     require(create.hpub && create.subject == "$KV.alpha.bar", "create is HPUB")
     require(contains(create.header_text(), "Nats-Expected-Last-Subject-Seq: 0\r\n"),
         "create expects sequence zero",
     )
     require(!contains(create.header_text(), "KV-Operation:"), "create has no marker")
     require(value_text(create.payload) == "new", "create payload")
-    try ack(data, create, 10)
+    ack(data, create, 10)?
     create.destroy()
 
-    let create_race = try mutation(data)
+    let create_race = mutation(data)?
     require(create_race.hpub && create_race.subject == "$KV.alpha.bar", "create race HPUB")
     require(contains(create_race.header_text(), "Nats-Expected-Last-Subject-Seq: 0\r\n"),
         "create race expects zero",
     )
-    try conflict_ack(data, create_race)
+    conflict_ack(data, create_race)?
     create_race.destroy()
 
-    let active = try expect_direct(data, "$JS.API.DIRECT.GET.KV_alpha.$KV.alpha.bar", "")
+    let active = expect_direct(data, "$JS.API.DIRECT.GET.KV_alpha.$KV.alpha.bar", "")?
     defer active.destroy()
-    try reply_headers(data, active.inbox, entry_headers("$KV.alpha.bar", 10, ""), "new")
+    reply_headers(data, active.inbox, entry_headers("$KV.alpha.bar", 10, ""), "new")?
 
-    let update = try mutation(data)
+    let update = mutation(data)?
     require(update.hpub && update.subject == "$KV.alpha.bar", "update HPUB")
     require(contains(update.header_text(), "Nats-Expected-Last-Subject-Seq: 10\r\n"),
         "update expected revision",
     )
     require(value_text(update.payload) == "v2", "update payload")
-    try ack(data, update, 11)
+    ack(data, update, 11)?
     update.destroy()
 
-    let update_conflict = try mutation(data)
+    let update_conflict = mutation(data)?
     require(contains(update_conflict.header_text(),
         "Nats-Expected-Last-Subject-Seq: 9\r\n"), "stale update revision",
     )
-    try conflict_ack(data, update_conflict)
+    conflict_ack(data, update_conflict)?
     update_conflict.destroy()
 
-    let remove = try mutation(data)
+    let remove = mutation(data)?
     require(remove.hpub && remove.subject == "$KV.alpha.bar", "delete HPUB")
     require(contains(remove.header_text(), "Nats-Expected-Last-Subject-Seq: 11\r\n"),
         "delete expected revision",
@@ -413,20 +413,20 @@ fn broker(listener: TcpListener) -> Result[void, NetErr] {
     require(contains(remove.header_text(), "KV-Operation: DEL\r\n"), "delete marker")
     require(!contains(remove.header_text(), "Nats-Rollup:"), "delete has no rollup")
     require(remove.payload.is_empty(), "delete has empty payload")
-    try ack(data, remove, 12)
+    ack(data, remove, 12)?
     remove.destroy()
 
-    let stale_delete = try mutation(data)
+    let stale_delete = mutation(data)?
     require(contains(stale_delete.header_text(),
         "Nats-Expected-Last-Subject-Seq: 11\r\n"), "stale delete revision",
     )
     require(contains(stale_delete.header_text(), "KV-Operation: DEL\r\n"),
         "stale delete marker",
     )
-    try conflict_ack(data, stale_delete)
+    conflict_ack(data, stale_delete)?
     stale_delete.destroy()
 
-    let purge = try mutation(data)
+    let purge = mutation(data)?
     require(purge.hpub && purge.subject == "$KV.alpha.bar", "purge HPUB")
     require(contains(purge.header_text(), "Nats-Expected-Last-Subject-Seq: 12\r\n"),
         "purge expected revision",
@@ -434,10 +434,10 @@ fn broker(listener: TcpListener) -> Result[void, NetErr] {
     require(contains(purge.header_text(), "KV-Operation: PURGE\r\n"), "purge marker")
     require(contains(purge.header_text(), "Nats-Rollup: sub\r\n"), "purge rollup")
     require(purge.payload.is_empty(), "purge has empty payload")
-    try ack(data, purge, 13)
+    ack(data, purge, 13)?
     purge.destroy()
 
-    let unconditional = try mutation(data)
+    let unconditional = mutation(data)?
     require(unconditional.hpub && unconditional.subject == "$KV.alpha.any", "conditional marker HPUB")
     require(!contains(unconditional.header_text(), "Nats-Expected-Last-Subject-Seq:"),
         "unconditional delete omits revision",
@@ -445,30 +445,30 @@ fn broker(listener: TcpListener) -> Result[void, NetErr] {
     require(contains(unconditional.header_text(), "KV-Operation: DEL\r\n"),
         "unconditional delete marker",
     )
-    try ack(data, unconditional, 14)
+    ack(data, unconditional, 14)?
     let completed_inbox = unconditional.inbox
     unconditional.destroy()
 
-    try recreate(data, "any", "DEL", 14, Some(15))
-    try recreate(data, "bar", "PURGE", 13, Some(16))
-    try recreate(data, "race", "DEL", 17, None)
+    recreate(data, "any", "DEL", 14, Some(15))?
+    recreate(data, "bar", "PURGE", 13, Some(16))?
+    recreate(data, "race", "DEL", 17, None)?
 
-    let wrong_stream = try mutation(data)
+    let wrong_stream = mutation(data)?
     defer wrong_stream.destroy()
     require(wrong_stream.subject == "$KV.alpha.foo", "stale bucket publish subject")
-    try reply_message(data, wrong_stream.inbox, "{\"stream\":\"OTHER\",\"seq\":15}")
+    reply_message(data, wrong_stream.inbox, "{\"stream\":\"OTHER\",\"seq\":15}")?
 
-    let abandoned = try expect_direct(data, "$JS.API.DIRECT.GET.KV_alpha.$KV.alpha.slow", "")
+    let abandoned = expect_direct(data, "$JS.API.DIRECT.GET.KV_alpha.$KV.alpha.slow", "")?
     defer abandoned.destroy()
-    let follow_up = try expect_direct(data, "$JS.API.DIRECT.GET.KV_alpha.$KV.alpha.foo", "")
+    let follow_up = expect_direct(data, "$JS.API.DIRECT.GET.KV_alpha.$KV.alpha.foo", "")?
     defer follow_up.destroy()
     for _ in 0..2 {
-        try reply_headers(data, abandoned.inbox, missing_headers(), "")
-        try reply_message(data, completed_inbox, "{\"stream\":\"KV_alpha\",\"seq\":14}")
+        reply_headers(data, abandoned.inbox, missing_headers(), "")?
+        reply_message(data, completed_inbox, "{\"stream\":\"KV_alpha\",\"seq\":14}")?
     }
-    try reply_headers(data, follow_up.inbox, entry_headers("$KV.alpha.foo", 9, ""), "v1")
+    reply_headers(data, follow_up.inbox, entry_headers("$KV.alpha.foo", 9, ""), "v1")?
 
-    try interrupt_publish(data)
+    interrupt_publish(data)?
     return Ok(void)
 }
 

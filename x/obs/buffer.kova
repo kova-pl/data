@@ -3,9 +3,10 @@
 package x.obs
 
 import std.bytes.{Bytes, BytesErr}
+import std.bytes.bytesize.{ByteSize}
 import std.collections.{Vec}
-import std.mem.{ArenaMgr}
-import std.sync.{CoMutex}
+import std.mem.{ArenaMgr, ArenaRef}
+import std.sync.{Semaphore}
 import x.sql.{SqlTraceContext, SqlHookError}
 
 struct ObsRecord[T] {
@@ -14,87 +15,128 @@ struct ObsRecord[T] {
 }
 
 struct ObsBuffer[T] {
-    gate: CoMutex,
-    records: Vec[ObsRecord[T]],
-    oldest: Vec[i64],
+    arena: ArenaMgr,
+    gate: Semaphore,
+    records_ptr: *mut Vec[ObsRecord[T]],
+    oldest_ptr: *mut i64,
     capacity: i64,
 }
+
+@no_suspend
+fn obs_vec_init[T](addr: usize, move v: Vec[T]) -> *mut Vec[T] {
+    let raw = builtin.lossy_to[i64](addr)
+    for b in 0..builtin.size_of[Vec[T]]() { unsafe { ptr_store[u8](raw, b, 0) } }
+    let p = unsafe { ptr.from_addr[*mut Vec[T]](addr) }
+    unsafe { *p = move v }
+    return p
+}
+
+@no_suspend
+fn obs_vec_len[T](p: *mut Vec[T]) -> i64 { return unsafe { (*p).len() } }
+
+@no_suspend
+fn obs_vec_get[T](p: *mut Vec[T], index: i64) -> T { return unsafe { (*p).index_get(index) } }
+
+@no_suspend
+fn obs_vec_set[T](p: *mut Vec[T], index: i64, value: T) -> void { let _ = unsafe { (*p).set(index, value) } }
+
+@no_suspend
+fn obs_vec_push[T](p: *mut Vec[T], value: T) -> void { unsafe { (*p).push(value) } }
+
+@no_suspend
+fn obs_vec_pop[T](p: *mut Vec[T]) -> Option[T] { return unsafe { (*p).pop() } }
+
+@no_suspend
+fn obs_vec_drop[T](p: *mut Vec[T]) -> void { unsafe { builtin.drop_in_place[Vec[T]](*p) } }
 
 impl[T] ObsBuffer[T] {
     fn create(capacity: i64) -> Option[ObsBuffer[T]] {
         if capacity < 0 { return None }
-        let records = Vec[ObsRecord[T]].try_owned_with_capacity(capacity) ?? { return None }
-        let oldest = Vec[i64].try_owned_with_capacity(1) ?? { records.destroy(); return None }
-        let gate = CoMutex.try_create() ?? { records.destroy(); oldest.destroy(); return None }
-        oldest.push(0)
-        return Some(ObsBuffer[T] { gate: gate, records: records, oldest: oldest, capacity: capacity })
+        let budget = builtin.size_of[Vec[ObsRecord[T]]]().saturating_add(4096)
+        let arena = ArenaMgr.try_create(ByteSize.b(builtin.bitcast[u64](budget))) ?? { return None }
+        let rec_slot = ArenaRef[Vec[ObsRecord[T]]].try_alloc(arena) ?? { arena.destroy(); return None }
+        let old_slot = ArenaRef[i64].try_alloc(arena) ?? { arena.destroy(); return None }
+        let records = Vec[ObsRecord[T]].try_with_capacity(capacity) catch { arena.destroy(); return None }
+        let gate = Semaphore.new(1)
+        let records_ptr = obs_vec_init[ObsRecord[T]](rec_slot.address(), move records)
+        let oldest_ptr = unsafe { ptr.from_addr[*mut i64](old_slot.address()) }
+        unsafe { *oldest_ptr = 0 }
+        return Some(ObsBuffer[T] {
+            arena: arena, gate: gate, records_ptr: records_ptr, oldest_ptr: oldest_ptr, capacity: capacity,
+        })
     }
 
     fn append(self, value: T, bytes: i64, copy: fn(T) -> Result[T, BytesErr]) -> void {
         if self.capacity == 0 { return }
-        let arena = ArenaMgr.try_create(bytes.saturating_add(4096)) ?? { return }
+        let budget = bytes.saturating_add(4096)
+        let arena = ArenaMgr.try_create(ByteSize.b(builtin.bitcast[u64](budget))) ?? { return }
         let written = with (mem: arena) { copy(value) }
         let frozen = written catch { arena.destroy(); return }
         let entry = ObsRecord[T] { arena: arena, value: frozen }
-        self.gate.lock()
-        defer self.gate.unlock()
-        if self.records.len() == self.capacity {
-            let at = self.oldest.index_get(0)
-            self.records.index_get(at).arena.destroy()
-            let _ = self.records.set(at, entry)
-            let _ = self.oldest.set(0, (at + 1) % self.capacity)
+        let mut retired: Option[ArenaMgr] = None
+        self.gate.acquire()
+        let len = obs_vec_len[ObsRecord[T]](self.records_ptr)
+        if len == self.capacity {
+            let at = unsafe { *self.oldest_ptr }
+            retired = Some(obs_vec_get[ObsRecord[T]](self.records_ptr, at).arena)
+            obs_vec_set[ObsRecord[T]](self.records_ptr, at, entry)
+            unsafe { *self.oldest_ptr = (at + 1) % self.capacity }
         } else {
-            self.records.push(entry)
+            obs_vec_push[ObsRecord[T]](self.records_ptr, entry)
         }
+        self.gate.release()
+        if let Some(old_arena) = retired { old_arena.destroy() }
     }
 
     fn len(self) -> i64 {
-        self.gate.lock()
-        defer self.gate.unlock()
-        return self.records.len()
+        self.gate.acquire()
+        defer self.gate.release()
+        return obs_vec_len[ObsRecord[T]](self.records_ptr)
     }
 
     fn get(self, index: i64, copy: fn(T) -> Result[T, BytesErr]) -> Option[T] {
-        self.gate.lock()
-        defer self.gate.unlock()
-        let size = self.records.len()
+        self.gate.acquire()
+        defer self.gate.release()
+        let size = obs_vec_len[ObsRecord[T]](self.records_ptr)
         if index < 0 || index >= size { return None }
-        let at = (self.oldest.index_get(0) + index) % size
-        let entry = self.records.index_get(at)
+        let at = (unsafe { *self.oldest_ptr } + index) % size
+        let entry = obs_vec_get[ObsRecord[T]](self.records_ptr, at)
         let value = copy(entry.value) catch { return None }
         return Some(value)
     }
 
     fn destroy(self) -> void {
-        let records = self.records
-        let oldest = self.oldest
-        let gate = self.gate
-        for i in 0..records.len() { records.index_get(i).arena.destroy() }
-        records.destroy()
-        oldest.destroy()
-        gate.destroy()
+        let mut arenas = Vec[ArenaMgr].new()
+        while let Some(rec) = obs_vec_pop[ObsRecord[T]](self.records_ptr) {
+            arenas.push(rec.arena)
+        }
+        obs_vec_drop[ObsRecord[T]](self.records_ptr)
+        self.gate.destroy()
+        self.arena.destroy()
+        for i in 0..arenas.len() {
+            arenas.index_get(i).destroy()
+        }
     }
 }
 
 fn obs_copy_text(text: String) -> Result[String, BytesErr] {
     if text == "" { return Ok("") }
-    let bytes = try Bytes.owned_from_str(text)
-    defer bytes.destroy()
+    let bytes = Bytes.from_str(text)?
     return bytes.to_str()
 }
 
 fn obs_copy_context(trace: SqlTraceContext) -> Result[SqlTraceContext, BytesErr] {
-    return Ok(SqlTraceContext { trace_id: try obs_copy_text(trace.trace_id),
-        span_id: try obs_copy_text(trace.span_id), flags: trace.flags })
+    return Ok(SqlTraceContext { trace_id: obs_copy_text(trace.trace_id)?,
+        span_id: obs_copy_text(trace.span_id)?, flags: trace.flags })
 }
 
 fn obs_copy_error(error: Option[SqlHookError]) -> Result[Option[SqlHookError], BytesErr] {
     if let Some(cause) = error {
-        return Ok(Some(SqlHookError { kind: try obs_copy_text(cause.kind), message: try obs_copy_text(cause.message) }))
+        return Ok(Some(SqlHookError { kind: obs_copy_text(cause.kind)?, message: obs_copy_text(cause.message)? }))
     }
     return Ok(None)
 }
 
 fn obs_error_size(error: Option[SqlHookError]) -> i64 {
-    return match error { Some(cause) => cause.kind.len.saturating_add(cause.message.len), None => 0 }
+    return match error { Some(cause) => cause.kind.len().saturating_add(cause.message.len()), None => 0 }
 }

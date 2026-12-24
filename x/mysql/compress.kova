@@ -7,12 +7,12 @@ import packet
 import zlib
 import zstd
 
-import std.bytes.{ByteBuffer}
+import std.bytes.{Bytes}
 
 struct MysqlCompressed {
     algorithm: MysqlCompression,
     sequence: u8,
-    pending: Option[ByteBuffer],
+    pending: Option[MysqlBuf],
     offset: i64,
     // Oracle's server can start its inner reply at the next frame ID
     // when an outgoing command spans more frames than inner packets.
@@ -25,13 +25,13 @@ impl MysqlCompressed {
     }
 }
 
-fn mysql_compressed_header(out: ByteBuffer, size: i64, sequence: u8, expanded: i64) -> Result[void, MysqlError] {
-    try mysql_uint(out, builtin.bitcast[u64](size), 3)
-    try mysql_put(out, sequence)
-    return mysql_uint(out, builtin.bitcast[u64](expanded), 3)
+fn mysql_compressed_header(mut out: Bytes, size: i64, sequence: u8, expanded: i64) -> Result[void, MysqlError] {
+    mysql_uint(mut out, builtin.bitcast[u64](size), 3)?
+    mysql_put(mut out, sequence)?
+    return mysql_uint(mut out, builtin.bitcast[u64](expanded), 3)
 }
 
-fn mysql_compress(algorithm: MysqlCompression, data: ByteBuffer) -> Result[ByteBuffer, MysqlError] {
+fn mysql_compress(algorithm: MysqlCompression, data: []u8) -> Result[Bytes, MysqlError] {
     return match algorithm {
         MysqlCompression.Zlib => mysql_zlib_encode(data),
         MysqlCompression.Zstd => mysql_zstd_encode(data),
@@ -39,14 +39,13 @@ fn mysql_compress(algorithm: MysqlCompression, data: ByteBuffer) -> Result[ByteB
     }
 }
 
-fn mysql_decompress(algorithm: MysqlCompression, data: ByteBuffer, expanded: i64) -> Result[ByteBuffer, MysqlError] {
+fn mysql_decompress(algorithm: MysqlCompression, mut data: Bytes, expanded: i64) -> Result[Bytes, MysqlError] {
     let decoded = match algorithm {
-        MysqlCompression.Zlib => try mysql_zlib_decode(data, expanded),
-        MysqlCompression.Zstd => try mysql_zstd_decode(data, expanded),
+        MysqlCompression.Zlib => mysql_zlib_decode(data.as_slice(), expanded)?,
+        MysqlCompression.Zstd => mysql_zstd_decode(data.as_slice(), expanded)?,
         _ => { return Err(mysql_protocol("invalid negotiated MySQL compression algorithm")) },
     }
     if decoded.len() != expanded {
-        decoded.destroy()
         return Err(mysql_protocol("incorrect MySQL compressed frame size"))
     }
     return Ok(decoded)

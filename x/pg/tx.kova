@@ -1,0 +1,99 @@
+//! The caller owns the connection. Use it exclusively until the transaction
+//! finishes, and finish savepoints in reverse creation order.
+
+package x.pg
+
+@unique
+pub struct PgTx {
+    client: PgClient,
+}
+
+impl PgTx {
+    @io
+    pub fn begin(client: PgClient) -> Result[PgTx, PgError] {
+        return PgTx.begin_tx(client, PgTxOptions.create())
+    }
+
+    @io
+    pub fn begin_tx(client: PgClient, options: PgTxOptions) -> Result[PgTx, PgError] {
+        if client.transaction_status() != PgTxStatus.Idle {
+            return Err(pg_protocol("transaction already active"))
+        }
+        client.begin_tx(options)?
+        return Ok(PgTx { client: client })
+    }
+
+    @io
+    pub fn exec(self, statement: String) -> Result[String, PgError] {
+        return self.client.exec(statement)
+    }
+
+    @io
+    pub fn savepoint(self, name: String) -> Result[PgSavepoint, PgError] {
+        self.client.savepoint(name)?
+        return Ok(PgSavepoint { client: self.client, name: name })
+    }
+
+    @io
+    pub fn commit(move self) -> Result[void, PgError] {
+        let PgTx { client: client } = move self
+        if client.transaction_status() != PgTxStatus.InTransaction {
+            rollback_guard(client)?
+            return Err(pg_protocol("cannot commit a failed or ended transaction"))
+        }
+        client.commit() catch error {
+            rollback_guard(client) catch {}
+            return Err(error)
+        }
+        return Ok(void)
+    }
+
+    @io
+    pub fn rollback(move self) -> Result[void, PgError] {
+        let PgTx { client: client } = move self
+        return rollback_guard(client)
+    }
+}
+
+impl Drop for PgTx {
+    fn drop(move self) -> void { rollback_guard(self.client) catch {} }
+}
+
+// A failed statement may already have ended the transaction.
+fn rollback_guard(client: PgClient) -> Result[void, PgError] {
+    if client.transaction_status() == PgTxStatus.Idle { return Ok(void) }
+    client.rollback() catch error {
+        client.close() catch {}
+        return Err(error)
+    }
+    return Ok(void)
+}
+
+@unique
+pub struct PgSavepoint {
+    client: PgClient,
+    name: String,
+}
+
+impl PgSavepoint {
+    @io
+    pub fn release(move self) -> Result[void, PgError] {
+        let PgSavepoint { client: client, name: name } = move self
+        client.release_savepoint(name) catch error {
+            rollback_guard(client) catch {}
+            return Err(error)
+        }
+        return Ok(void)
+    }
+}
+
+impl Drop for PgSavepoint {
+    fn drop(move self) -> void {
+        self.client.rollback_to(self.name) catch {
+            rollback_guard(self.client) catch {}
+            return
+        }
+        // ROLLBACK TO keeps the named savepoint active.
+        self.client.release_savepoint(self.name) catch { rollback_guard(self.client) catch {} }
+    }
+}

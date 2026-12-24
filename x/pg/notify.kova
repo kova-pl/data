@@ -21,34 +21,34 @@ impl PgClient {
     // messages already received by the driver without reading the socket.
     @io
     pub fn drain_notifications(self) -> Vec[PgNotification] {
-        let conn = self.slot.acquire() catch { return Vec[PgNotification].create() }
+        let conn = self.slot.acquire() catch { return Vec[PgNotification].new() }
         defer self.slot.release()
-        let mut state = conn.state.get()
-        let queue = state.notifications ?? { return Vec[PgNotification].create() }
-        state.notifications = None
-        conn.state.set(state)
-        return queue
+        let count = unsafe { (*conn.notifications_ptr).len() }
+        let mut out = Vec[PgNotification].with_capacity(count)
+        while let Some(move notice) = conn.pop_notification() {
+            out.push(move notice)
+        }
+        return move out
     }
 
     @io
     pub fn wait_notification(self) -> Result[PgNotification, PgError] {
-        let conn = try self.slot.acquire()
+        let conn = self.slot.acquire()?
         defer self.slot.release()
         let notice = conn.wait_notification() catch error {
             conn.on_error(error)
             return Err(error)
         }
-        return Ok(notice)
+        return Ok(move notice)
     }
 }
 
 impl PgConn {
     fn wait_notification(self) -> Result[PgNotification, PgError] {
-        if let Some(notice) = self.pop_notification() { return Ok(notice) }
+        if let Some(move notice) = self.pop_notification() { return Ok(move notice) }
         let mut reader = PgResponse.start(self)
-        let message = try reader.checked_message_with_notifications()
-        defer message.body.destroy()
+        let mut message = reader.checked_message_with_notifications()?
         if message.tag != 65 { return Err(pg_protocol("unexpected message while waiting for notification")) }
-        return pg_notification(message.body)
+        return pg_notification(mut message.body)
     }
 }

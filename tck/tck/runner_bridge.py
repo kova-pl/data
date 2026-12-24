@@ -37,6 +37,13 @@ TOXIPROXY = "http://127.0.0.1:8474"
 TLS_DIR = ROOT / "docker/tls"
 TRUNCATION_ERRORS = {"transport_error", "protocol_violation", "tls_error"}
 RSS_TOLERANCE_KB = 8192
+NATIVE_DRIVER_SOURCES = (
+    "sqlite/native/rt_sqlite_dyn.c",
+    "pg/native/batch_copy.c",
+    "sql/native/uuid.c",
+    "columnar/native/columnar.c",
+    "columnar/native/arrow.c",
+)
 
 
 class InfraError(RuntimeError):
@@ -458,6 +465,8 @@ class Suite:
         self.binaries = {}
         self.capabilities = {}
         self.build_errors = {}
+        self.native_drivers_lib = None
+        self.native_drivers_built = False
         self.compose_started = set()
         self.compose_errors = {}
         self.twins = None
@@ -465,6 +474,35 @@ class Suite:
     @staticmethod
     def _build_name(runner, protocol):
         return f"{runner}-{protocol}" if runner == "kova" else runner
+
+    def _build_native_drivers(self):
+        if self.native_drivers_built:
+            return self.native_drivers_lib
+        self.native_drivers_built = True
+        x_root = self.target.resolved_package_roots.get("x")
+        if x_root is None:
+            return None
+        sources = [(rel, x_root / rel) for rel in NATIVE_DRIVER_SOURCES if (x_root / rel).is_file()]
+        if not sources:
+            return None
+        obj_dir = self.build_dir / "native-obj"
+        obj_dir.mkdir(exist_ok=True)
+        cc = os.environ.get("CC", "cc")
+        ar = os.environ.get("AR", "ar")
+        objects = []
+        for rel, src in sources:
+            stem = rel.replace("/", "_").removesuffix(".c")
+            obj = obj_dir / f"{stem}.o"
+            result = _execute([cc, "-std=gnu11", "-O2", "-c", str(src), "-o", str(obj)],
+                              cwd=self.build_dir, directory=obj_dir, name=f"cc-{stem}", timeout=120)
+            _require_success(result, f"native driver compile ({rel})", obj_dir / f"cc-{stem}.stderr")
+            objects.append(str(obj))
+        archive = self.build_dir / "libdrivers_native.a"
+        result = _execute([ar, "rcs", str(archive), *objects],
+                          cwd=self.build_dir, directory=obj_dir, name="ar-drivers", timeout=60)
+        _require_success(result, "native driver archive", obj_dir / "ar-drivers.stderr")
+        self.native_drivers_lib = archive
+        return archive
 
     def build(self, runner, protocol=None):
         build_name = self._build_name(runner, protocol)
@@ -483,14 +521,17 @@ class Suite:
                 raise InfraError(f"{self.target.name} is missing {', '.join(locations)}")
             try:
                 entry = self.target.stage_kova_runner(self.build_dir, protocol)
-            except OSError as exc:
-                message = f"cannot stage Kova runner: {exc}"
-                self.build_errors[build_name] = message
-                raise InfraError(message) from exc
+                native_lib = self._build_native_drivers()
+            except (OSError, InfraError) as exc:
+                message = exc if isinstance(exc, InfraError) else f"cannot stage Kova runner: {exc}"
+                self.build_errors[build_name] = str(message)
+                raise InfraError(str(message)) from exc
             command = [str(self.target.kova), "build", str(entry),
                        "-o", str(output), f"--global-cache-dir={self.build_dir / 'kova-cache'}"]
             if sys.platform.startswith("linux"):
                 command.append("--libc=gnu")
+            if native_lib is not None:
+                command.append(f"--link-lib={native_lib}")
             cwd = self.build_dir
             # RC2's partitioned LLVM build cannot pass SQL query views across units.
             compat = ROOT.parent / "tests/support/kova_rc2_build_env.json"

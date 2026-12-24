@@ -36,6 +36,10 @@ SQLITE_WASM_ABI const char* keel_sqlite_status_message(int32_t status) {
 }
 STUB1(int32_t, get_autocommit, db, 0)
 STUB1(int32_t, reset_session, db, KEEL_SQLITE_UNAVAILABLE)
+STUB1(int32_t, clear_cache, db, KEEL_SQLITE_UNAVAILABLE)
+SQLITE_WASM_ABI int64_t keel_sqlite_prepare_cached(int64_t db, const char* sql, int64_t capacity) {
+    (void)db; (void)sql; (void)capacity; return 0;
+}
 STUB1(int32_t, interrupt, db, KEEL_SQLITE_UNAVAILABLE)
 SQLITE_WASM_ABI int32_t keel_sqlite_wal_checkpoint(int64_t db, int32_t mode, keel_sqlite_checkpoint_frames_t* frames) {
     (void)db; (void)mode;
@@ -69,11 +73,16 @@ STUB1(int32_t, begin_rows, stmt, KEEL_SQLITE_UNAVAILABLE)
 STUB1(int32_t, finish_rows, stmt, KEEL_SQLITE_UNAVAILABLE)
 STUB1(int32_t, abort_rows, stmt, KEEL_SQLITE_UNAVAILABLE)
 STUB1(int32_t, step, stmt, KEEL_SQLITE_UNAVAILABLE)
+STUB2(int32_t, step_until, stmt, deadline, KEEL_SQLITE_UNAVAILABLE)
 STUB1(int32_t, step_rows, stmt, KEEL_SQLITE_UNAVAILABLE)
 STUB1(int32_t, reset, stmt, KEEL_SQLITE_UNAVAILABLE)
 STUB1(int32_t, clear_bindings, stmt, KEEL_SQLITE_UNAVAILABLE)
 STUB1(int32_t, finalize, stmt, KEEL_SQLITE_UNAVAILABLE)
 STUB1(int32_t, column_count, stmt, 0)
+STUB2(int64_t, column_name_len, stmt, col, -1)
+STUB2(int64_t, column_bytes_len, stmt, col, -1)
+SQLITE_WASM_ABI int64_t keel_sqlite_alloc_state(int64_t bytes) { (void)bytes; return 0; }
+SQLITE_WASM_ABI void keel_sqlite_free_state(int64_t address, int64_t bytes) { (void)address; (void)bytes; }
 COLUMN_STUB(name)
 STUB2(int32_t, column_type, stmt, col, 0)
 STUB2(int64_t, column_int64, stmt, col, 0)
@@ -199,6 +208,8 @@ typedef void (*sqlite_destructor_t)(void*);
     X(int, sqlite3_threadsafe, (void)) \
     X(int, sqlite3_open_v2, (const char*, sqlite3**, int, const char*)) \
     X(int, sqlite3_close_v2, (sqlite3*)) \
+    X(int, sqlite3_busy_handler, (sqlite3*, int (*)(void*, int), void*)) \
+    X(int, sqlite3_sleep, (int)) \
     X(int, sqlite3_busy_timeout, (sqlite3*, int)) \
     X(int, sqlite3_extended_result_codes, (sqlite3*, int)) \
     X(int, sqlite3_prepare_v2, (sqlite3*, const char*, int, sqlite3_stmt**, const char**)) \
@@ -228,6 +239,7 @@ typedef void (*sqlite_destructor_t)(void*);
     X(sqlite3_int64, sqlite3_last_insert_rowid, (sqlite3*)) \
     X(int, sqlite3_errcode, (sqlite3*)) \
     X(int, sqlite3_extended_errcode, (sqlite3*)) \
+    X(void, sqlite3_progress_handler, (sqlite3*, int, int (*)(void*), void*)) \
     X(void, sqlite3_interrupt, (sqlite3*)) \
     X(const char*, sqlite3_errmsg, (sqlite3*)) \
     X(const char*, sqlite3_errstr, (int)) \
@@ -368,6 +380,7 @@ static void mutex_unlock(sqlite_mutex_t* mutex) { pthread_mutex_unlock(mutex); }
 
 typedef struct {
     sqlite3* native;
+    int64_t handle;
     sqlite_statement_t* first;
     sqlite_blob_t* first_blob;
     sqlite_mutex_t mutex;
@@ -388,6 +401,7 @@ struct sqlite_statement {
     bool on_row;
     bool done;
     bool dml;
+    bool cached;
 };
 
 struct sqlite_blob {
@@ -616,6 +630,7 @@ int64_t keel_sqlite_open(const char* path, int32_t flags) {
     }
     if (open_status == KEEL_SQLITE_OK) {
         int64_t handle = add_slot(db, DB_SLOT, NULL);
+        db->handle = handle;
         if (handle) return handle;
         open_status = KEEL_SQLITE_NOMEM;
     } else if (db->native) {
@@ -1417,6 +1432,115 @@ static int finalize(sqlite_statement_t* stmt) {
     return rollback == KEEL_SQLITE_OK ? native_status(db, status) : record(db, rollback, NULL);
 }
 
+/* The existing connection-owned list doubles as the MRU list. SQLite owns
+ * the SQL text. Explicit finalize and connection close unlink entries too. */
+static int trim_cache(sqlite_db_t* db, int64_t capacity) {
+    sqlite_statement_t* next;
+    for (sqlite_statement_t* stmt = db->first; stmt; stmt = next) {
+        next = stmt->next;
+        if (stmt->cached && capacity-- <= 0) {
+            int status = finalize(stmt);
+            if (status != KEEL_SQLITE_OK) return status;
+        }
+    }
+    return KEEL_SQLITE_OK;
+}
+
+static int64_t prepare_cached(sqlite_db_t* db, const char* sql, int64_t capacity) {
+    if (!sql || capacity <= 0) {
+        record(db, KEEL_SQLITE_MISUSE, "invalid SQLite statement cache request");
+        return 0;
+    }
+    if (db->row_writer) {
+        collecting_rows(db);
+        return 0;
+    }
+    const char* key = skip_empty_statements(sql);
+    for (sqlite_statement_t* stmt = db->first; stmt; stmt = stmt->next) {
+        if (!stmt->cached || !*key || strcmp(statement_sql(stmt->native), key)) continue;
+        if (reset(stmt) != KEEL_SQLITE_OK ||
+            native_status(db, sqlite.sqlite3_clear_bindings(stmt->native)) != KEEL_SQLITE_OK) return 0;
+        *stmt->prev_link = stmt->next;
+        if (stmt->next) stmt->next->prev_link = stmt->prev_link;
+        stmt->next = db->first;
+        stmt->prev_link = &db->first;
+        if (stmt->next) stmt->next->prev_link = &stmt->next;
+        db->first = stmt;
+        return trim_cache(db, capacity) == KEEL_SQLITE_OK ? stmt->handle : 0;
+    }
+    int64_t handle = prepare(db, sql, 0, true);
+    if (!handle) return 0;
+    db->first->cached = true;
+    return trim_cache(db, capacity) == KEEL_SQLITE_OK ? handle : 0;
+}
+
+DB_CALL(int64_t, prepare_cached, (int64_t handle, const char* sql, int64_t capacity), 0,
+        prepare_cached(db, sql, capacity))
+DB_CALL(int32_t, clear_cache, (int64_t handle), KEEL_SQLITE_CLOSED, trim_cache(db, 0))
+
+extern bool keel_task_is_cancelled(void);
+extern int64_t keel_monotonic_now_ns(void);
+extern int64_t keel_task_deadline_ns(void);
+
+typedef struct {
+    int64_t db;
+    int64_t deadline;
+    int timeout_ms;
+    int waited_ms;
+    bool interrupted;
+} cursor_limit_t;
+
+/* sqlite3_step can run for an arbitrarily long time before the first row.
+ * This callback runs on the stepping task, while the connection is pinned. */
+static int cursor_progress(void* context) {
+    cursor_limit_t* limit = context;
+    if (!keel_task_is_cancelled() &&
+        (!limit->deadline || keel_monotonic_now_ns() < limit->deadline)) return 0;
+    limit->interrupted = true;
+    keel_sqlite_interrupt(limit->db);
+    return 1;
+}
+
+static int cursor_timeout(void* context, int count, char** values, char** names) {
+    (void)names;
+    if (count != 1 || !values[0]) return 1;
+    ((cursor_limit_t*)context)->timeout_ms = atoi(values[0]);
+    return 0;
+}
+
+/* Progress callbacks do not run while SQLite waits for a file lock.
+ * Check task cancellation on every retry, even without a deadline. */
+static int cursor_busy(void* context, int attempts) {
+    cursor_limit_t* limit = context;
+    if (!attempts) limit->waited_ms = 0;
+    if (cursor_progress(limit) || limit->waited_ms >= limit->timeout_ms) return 0;
+    sqlite.sqlite3_sleep(1);
+    limit->waited_ms++;
+    return !cursor_progress(limit);
+}
+
+static int step_until(sqlite_statement_t* stmt, int64_t deadline) {
+    int64_t scope = keel_task_deadline_ns();
+    if (scope > 0 && (!deadline || scope < deadline)) deadline = scope;
+    sqlite_db_t* db = stmt->db;
+    cursor_limit_t limit = {.db = db->handle, .deadline = deadline};
+    if (cursor_progress(&limit)) return record(db, KEEL_SQLITE_INTERRUPT, NULL);
+    /* SQL can change the timeout independently of the bridge setter. */
+    int rc = sqlite.sqlite3_exec(db->native, "PRAGMA busy_timeout", cursor_timeout, &limit, NULL);
+    if (rc != KEEL_SQLITE_OK) return native_status(db, rc);
+    if (limit.timeout_ms > 0) {
+        rc = sqlite.sqlite3_busy_handler(db->native, cursor_busy, &limit);
+        if (rc != KEEL_SQLITE_OK) return native_status(db, rc);
+    }
+    sqlite.sqlite3_progress_handler(db->native, 512, cursor_progress, &limit);
+    int status = step_rows(stmt);
+    sqlite.sqlite3_progress_handler(db->native, 0, NULL, NULL);
+    if (limit.timeout_ms > 0) sqlite.sqlite3_busy_timeout(db->native, limit.timeout_ms);
+    if (limit.interrupted) return record(db, KEEL_SQLITE_INTERRUPT, NULL);
+    return status;
+}
+
+STMT_CALL(int32_t, step_until, (int64_t handle, int64_t deadline), KEEL_SQLITE_CLOSED, step_until(stmt, deadline))
 STMT_CALL(int32_t, step, (int64_t handle), KEEL_SQLITE_CLOSED, step(stmt))
 STMT_CALL(int32_t, step_rows, (int64_t handle), KEEL_SQLITE_CLOSED, step_rows(stmt))
 STMT_CALL(int32_t, reset, (int64_t handle), KEEL_SQLITE_CLOSED, reset(stmt))
@@ -1448,6 +1572,10 @@ static int32_t copy_column(sqlite_db_t* db, const void* data, size_t size, bool 
         return -1;
     }
     int64_t length = (int64_t)size + text;
+    if (length > 0 && !keel_rt_audit_allow_alloc()) {
+        record(db, KEEL_SQLITE_NOMEM, NULL);
+        return -1;
+    }
     if (length > keel_bytes_capacity(buffer) && !keel_bytes_reserve(buffer, length - keel_bytes_len(buffer))) {
         record(db, KEEL_SQLITE_NOMEM, NULL);
         return -1;
@@ -1496,6 +1624,33 @@ static int32_t column_blob_into(sqlite_statement_t* stmt, int64_t col, int64_t b
     return copy_column(stmt->db, data, (size_t)size, false, buffer);
 }
 
+static int64_t column_name_len(sqlite_statement_t* stmt, int64_t col) {
+    if (!column_valid(stmt, col, false)) return -1;
+    const char* name = sqlite.sqlite3_column_name(stmt->native, (int)col);
+    if (name) return (int64_t)strlen(name) + 1;
+    record(stmt->db, KEEL_SQLITE_NOMEM, NULL);
+    return -1;
+}
+
+static int64_t column_bytes_len(sqlite_statement_t* stmt, int64_t col) {
+    if (!column_valid(stmt, col, true)) return -1;
+    int size = sqlite.sqlite3_column_bytes(stmt->native, (int)col);
+    if (size < 0) return -1;
+    return (int64_t)size;
+}
+
+STMT_CALL(int64_t, column_name_len, (int64_t handle, int64_t col), -1,
+          column_name_len(stmt, col))
+STMT_CALL(int64_t, column_bytes_len, (int64_t handle, int64_t col), -1,
+          column_bytes_len(stmt, col))
+int64_t keel_sqlite_alloc_state(int64_t bytes) {
+    if (bytes <= 0) return 0;
+    return (int64_t)(uintptr_t)sqlite_audit_calloc((size_t)bytes);
+}
+void keel_sqlite_free_state(int64_t address, int64_t bytes) {
+    if (!address || bytes <= 0) return;
+    sqlite_audit_free((void*)(uintptr_t)address, (size_t)bytes);
+}
 STMT_CALL(int32_t, column_name_into, (int64_t handle, int64_t col, int64_t buffer), -1,
           column_name_into(stmt, col, buffer))
 STMT_CALL(int32_t, column_text_into, (int64_t handle, int64_t col, int64_t buffer), -1,
@@ -1555,6 +1710,9 @@ static int read_blob(sqlite_db_t* db, sqlite_blob_t* blob, int64_t offset, int64
     }
     if (!blob_range_valid(blob, offset, size)) {
         return record(db, KEEL_SQLITE_RANGE, "SQLite BLOB read out of range");
+    }
+    if (size > 0 && !keel_rt_audit_allow_alloc()) {
+        return record(db, KEEL_SQLITE_NOMEM, NULL);
     }
     if (size > keel_bytes_capacity(buffer) && !keel_bytes_reserve(buffer, size - keel_bytes_len(buffer))) {
         return record(db, KEEL_SQLITE_NOMEM, NULL);

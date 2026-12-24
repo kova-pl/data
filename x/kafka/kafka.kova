@@ -16,7 +16,7 @@ import fetch
 import consumer
 import admin
 
-import std.bytes.{ByteBuffer}
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.time.{unix_now_ms}
 
@@ -24,7 +24,7 @@ struct PendingBatch {
     topic: String,
     partition: i32,
     leader: KafkaBroker,
-    data: ByteBuffer,
+    data: OwnedSlot[Bytes],
     count: i64,
     sequence: i32,
     result: Option[KafkaProduceResult],
@@ -32,7 +32,7 @@ struct PendingBatch {
 
 struct ProduceRequest {
     client: KafkaSession,
-    batches: Vec[PendingBatch],
+    batches: OwnedVec[PendingBatch],
     first: PendingBatch,
     version: i16,
 }
@@ -44,48 +44,60 @@ fn send_produce(request: ProduceRequest) -> Result[void, KafkaError] {
 impl KafkaClient {
     @io
     pub fn init_producer_id(self) -> Result[KafkaProducerId, KafkaError] {
-        let session = try self.acquire()
+        let session = self.acquire()?
         defer self.release()
         return session.guard(session.ensure_producer())
     }
 
     @io
-    pub fn produce(self, records: Vec[KafkaProduceRecord], codec: KafkaCompression) -> Result[Vec[KafkaProduceResult], KafkaError] {
-        let session = try self.acquire()
+    pub fn produce(self, mut records: Vec[KafkaProduceRecord], codec: KafkaCompression) -> Result[Vec[KafkaProduceResult], KafkaError] {
+        let owned = clone_produce_records(records.as_slice())?
+        defer owned.destroy()
+        let session = self.acquire()?
         defer self.release()
-        return session.guard(session.produce_impl(records, codec, true))
+        let res = session.produce_impl(owned, codec, true)
+        return session.guard(move res)
     }
 
     // Keep producer identity and acknowledgements, with one delivery attempt.
     @io
-    pub fn produce_once(self, records: Vec[KafkaProduceRecord], codec: KafkaCompression) -> Result[Vec[KafkaProduceResult], KafkaError] {
-        let session = try self.acquire()
+    pub fn produce_once(self, mut records: Vec[KafkaProduceRecord], codec: KafkaCompression) -> Result[Vec[KafkaProduceResult], KafkaError] {
+        let owned = clone_produce_records(records.as_slice())?
+        defer owned.destroy()
+        let session = self.acquire()?
         defer self.release()
-        return session.guard(session.produce_impl(records, codec, false))
+        let res = session.produce_impl(owned, codec, false)
+        return session.guard(move res)
     }
 
     // Override delivery options for this batch while keeping the client's
     // producer identity and partition sequences.
     @io
-    pub fn produce_with(self, records: Vec[KafkaProduceRecord], codec: KafkaCompression,
+    pub fn produce_with(self, mut records: Vec[KafkaProduceRecord], codec: KafkaCompression,
                         idempotent: bool, recover: bool) -> Result[Vec[KafkaProduceResult], KafkaError] {
-        let mut session = try self.acquire()
+        let owned = clone_produce_records(records.as_slice())?
+        defer owned.destroy()
+        let mut session = self.acquire()?
         defer self.release()
         session.idempotent = idempotent
-        return session.guard(session.produce_impl(records, codec, recover))
+        let res = session.produce_impl(owned, codec, recover)
+        return session.guard(move res)
     }
 
     @io
-    pub fn produce_default(self, records: Vec[KafkaProduceRecord]) -> Result[Vec[KafkaProduceResult], KafkaError] {
-        let session = try self.acquire()
+    pub fn produce_default(self, mut records: Vec[KafkaProduceRecord]) -> Result[Vec[KafkaProduceResult], KafkaError] {
+        let owned = clone_produce_records(records.as_slice())?
+        defer owned.destroy()
+        let session = self.acquire()?
         defer self.release()
-        return session.guard(session.produce_impl(records, session.compression, true))
+        let res = session.produce_impl(owned, session.compression, true)
+        return session.guard(move res)
     }
 
     @io
     pub fn fetch(self, topic: String, partition: i32, offset: i64, max_bytes: i64,
                  max_wait_ms: i64) -> Result[Vec[KafkaRecord], KafkaError] {
-        let result = try self.fetch_with_offset(topic, partition, offset, max_bytes, max_wait_ms)
+        let result = self.fetch_with_offset(topic, partition, offset, max_bytes, max_wait_ms)?
         return Ok(result.records)
     }
 
@@ -93,14 +105,14 @@ impl KafkaClient {
     @io
     pub fn fetch_with_offset(self, topic: String, partition: i32, offset: i64, max_bytes: i64,
                              max_wait_ms: i64) -> Result[KafkaFetchResult, KafkaError] {
-        let session = try self.acquire()
+        let session = self.acquire()?
         defer self.release()
         return session.guard(session.fetch_retry(topic, partition, offset, max_bytes, max_wait_ms))
     }
 
     @io
     pub fn list_offsets(self, topic: String, partition: i32, timestamp: i64) -> Result[KafkaOffset, KafkaError] {
-        let session = try self.acquire()
+        let session = self.acquire()?
         defer self.release()
         return session.guard(session.list_offsets_retry(topic, partition, timestamp))
     }
@@ -110,38 +122,37 @@ impl KafkaSession {
     fn ensure_producer(self) -> Result[KafkaProducerId, KafkaError] {
         let current = self.state.get().producer
         if current.id >= 0 { return Ok(current) }
-        let version = try self.version(22, 0, 4)
+        let version = self.version(22, 0, 4)?
         let compact = version >= 2
-        let body = try buffer(16)
-        defer body.destroy()
-        try null_string(body, compact)
-        try integer(body, self.timeout as i64, 4)
+        let mut body = buffer(16)?
+        null_string(mut body, compact)?
+        integer(mut body, self.timeout as i64, 4)?
         if version >= 3 {
-            try integer(body, -1, 8)
-            try integer(body, -1, 2)
+            integer(mut body, -1, 8)?
+            integer(mut body, -1, 2)?
         }
-        try empty_tags(body, compact)
-        let reply = try self.exchange(22, version, compact, body)
-        defer reply.destroy()
-        let r = try kafka_response_body(reply, compact)
+        empty_tags(mut body, compact)?
+        let reply = self.exchange(22, version, compact, move body)?
+        let r = kafka_response_body_raw(bytes_addr(reply.as_slice()), reply.len(), compact)?
         defer r.destroy()
-        try r.skip(4)
-        let error = try r.i16()
-        let id = try r.i64()
-        let epoch = try r.i16()
-        try r.tags(compact)
-        try r.finish()
-        try check_broker(error)
+        r.skip(4)?
+        let error = r.i16()?
+        let id = r.i64()?
+        let epoch = r.i16()?
+        r.tags(compact)?
+        r.finish()?
+        check_broker(error)?
         if id < 0 || epoch < 0 { return Err(protocol("invalid Kafka producer identity")) }
         let mut state = self.state.get()
-        state.producer = KafkaProducerId { id: id, epoch: epoch }
+        let pid = KafkaProducerId { id: id, epoch: epoch }
+        state.producer = pid
         self.state.set(state)
-        return Ok(state.producer)
+        return Ok(pid)
     }
 
     fn reset_producer(self) -> void {
         let mut state = self.state.get()
-        if let Some(sequences) = state.sequences { destroy_sequences(sequences.items) }
+        if let Some(sequences) = state.sequences { sequences.destroy() }
         state.sequences = None
         state.producer = KafkaProducerId { id: -1, epoch: -1 }
         self.state.set(state)
@@ -150,20 +161,17 @@ impl KafkaSession {
     fn sequence(self, topic: String, partition: i32) -> Result[i32, KafkaError] {
         let mut state = self.state.get()
         let seqs = state.sequences ?? {
-            let entries = try OwnedVec[PartitionSequence].create(0)
+            let entries = OwnedVec[PartitionSequence].create(0)?
             state.sequences = Some(entries)
             self.state.set(state)
             entries
         }
-        for entry_index in 0..seqs.items.len() {
-            let entry = seqs.items.iter_get(entry_index)
+        for entry_index in 0..seqs.len() {
+            let entry = seqs.index_get(entry_index)
             if entry.topic == topic && entry.partition == partition { return Ok(entry.next) }
         }
-        let stable_topic = try own_text(topic)
-        seqs.push(PartitionSequence { topic: stable_topic, partition: partition, next: 0 }) catch error {
-            free_text(stable_topic)
-            return Err(error)
-        }
+        let stable_topic = own_text(topic)?
+        seqs.push(PartitionSequence { topic: stable_topic, partition: partition, next: 0 })?
         return Ok(0)
     }
 
@@ -171,103 +179,127 @@ impl KafkaSession {
         if batch.sequence < 0 { return }
         let seqs = self.state.get().sequences ?? { return }
         let mut i = 0
-        while i < seqs.items.len() {
-            let entry = seqs.items.iter_get(i)
+        while i < seqs.len() {
+            let entry = seqs.index_get(i)
             if entry.topic == batch.topic && entry.partition == batch.partition {
                 let next = (batch.sequence as i64 + batch.count) % 2147483648
-                let _stored = seqs.items.set(i, PartitionSequence { topic: entry.topic, partition: entry.partition, next: builtin.truncate[i32](next) })
+                let _stored = seqs.set(i, PartitionSequence { topic: entry.topic, partition: entry.partition, next: builtin.truncate[i32](next) })
                 return
             }
             i += 1
         }
     }
 
-    fn produce_impl(self, records: Vec[KafkaProduceRecord], codec: KafkaCompression, recover: bool) -> Result[Vec[KafkaProduceResult], KafkaError] {
-        let batches = try OwnedVec[PendingBatch].create(0)
-        defer destroy_pending(batches.items)
-        if records.is_empty() { return Ok((try OwnedVec[KafkaProduceResult].create(0)).items) }
-        let min_version = if codec == KafkaCompression.Zstd { builtin.truncate[i16](7) } else { builtin.truncate[i16](3) }
-        let producer = if self.idempotent { try self.ensure_producer() } else { KafkaProducerId { id: -1, epoch: -1 } }
-        try self.make_batches(records, batches, producer, codec)
-        let results = try OwnedVec[KafkaProduceResult].create(batches.items.len())
-        self.write_batches(batches.items, min_version, recover) catch error {
-            results.items.destroy()
-            return Err(error)
+    fn produce_impl(self, records: OwnedVec[KafkaProduceRecord], codec: KafkaCompression, recover: bool) -> Result[Vec[KafkaProduceResult], KafkaError] {
+        let batches = OwnedVec[PendingBatch].create(0)?
+        defer destroy_pending(batches)
+        if records.len() == 0 {
+            let empty = Vec[KafkaProduceResult].try_with_capacity(0) catch { return Err(memory()) }
+            return Ok(empty)
         }
-        for batch_index in 0..batches.items.len() {
-            let batch = batches.items.iter_get(batch_index)
+        let min_version = if codec == KafkaCompression.Zstd { builtin.truncate[i16](7) } else { builtin.truncate[i16](3) }
+        let producer = if self.idempotent { self.ensure_producer()? } else { KafkaProducerId { id: -1, epoch: -1 } }
+        self.make_batches(records, batches, producer, codec)?
+        let mut results = Vec[KafkaProduceResult].try_with_capacity(batches.len()) catch { return Err(memory()) }
+        self.write_batches(batches, min_version, recover)?
+        for batch_index in 0..batches.len() {
+            let batch = batches.index_get(batch_index)
             let ack = batch.result ?? {
-                destroy_kafka_produce_results(results.items)
+                destroy_kafka_produce_results(move results)
                 return Err(protocol("missing Kafka Produce acknowledgement"))
             }
             if self.idempotent && ack.error_code == 45 { self.reset_producer() }
-            let name = own_text(ack.topic) catch error { destroy_kafka_produce_results(results.items); return Err(error) }
-            results.items.push(KafkaProduceResult {
+            let name = own_text(ack.topic) catch error { destroy_kafka_produce_results(move results); return Err(error) }
+            results.push(KafkaProduceResult {
                 topic: name, partition: ack.partition, offset: ack.offset, error_code: ack.error_code,
             })
         }
-        return Ok(results.items)
+        return Ok(results)
     }
 
-    fn make_batches(self, records: Vec[KafkaProduceRecord], batches: OwnedVec[PendingBatch],
+    fn make_batches(self, records: OwnedVec[KafkaProduceRecord], batches: OwnedVec[PendingBatch],
                     producer: KafkaProducerId, codec: KafkaCompression) -> Result[void, KafkaError] {
         let timestamp = unix_now_ms()
-        for record_index in 0..records.len() {
-            let record = records.iter_get(record_index)
+        let count = records.len()
+        for record_index in 0..count {
+            let inner = records.take_inner()
+            let dest = produce_record_dest(inner.as_slice(), record_index)
+            records.restore_inner(move inner)
+            let topic = raw_text_copy(dest.topic)?
+            let partition = dest.partition
             let mut found = false
-            for batch_index in 0..batches.items.len() {
-                let batch = batches.items.iter_get(batch_index)
-                if batch.topic == record.topic && batch.partition == record.partition { found = true; break }
+            for batch_index in 0..batches.len() {
+                let batch = batches.index_get(batch_index)
+                if batch.topic == topic && batch.partition == partition { found = true; break }
             }
-            if !found {
-                let pending = try self.make_batch(records, record, producer, codec, timestamp)
+            if found {
+                free_text(topic)
+            } else {
+                let pending = self.make_batch(records, topic, partition, producer, codec, timestamp) catch error {
+                    free_text(topic)
+                    return Err(error)
+                }
                 batches.push(pending) catch error { destroy_batch(pending); return Err(error) }
             }
         }
         return Ok(void)
     }
 
-    fn make_batch(self, records: Vec[KafkaProduceRecord], record: KafkaProduceRecord, producer: KafkaProducerId,
+    fn make_batch(self, records: OwnedVec[KafkaProduceRecord], topic: String, partition: i32, producer: KafkaProducerId,
                   codec: KafkaCompression, timestamp: i64) -> Result[PendingBatch, KafkaError] {
-        if record.partition < 0 || record.topic == "" { return Err(protocol("invalid Kafka produce destination")) }
-        let group = try OwnedVec[KafkaProduceRecord].create(0)
-        defer group.items.destroy()
-        for candidate_index in 0..records.len() {
-            let candidate = records.iter_get(candidate_index)
-            if candidate.topic == record.topic && candidate.partition == record.partition { try group.push(candidate) }
+        if partition < 0 || topic == "" { return Err(protocol("invalid Kafka produce destination")) }
+        let leader = self.leader(topic, partition)?
+        let sequence = if self.idempotent { self.sequence(topic, partition)? } else { -builtin.truncate[i32](1) }
+        let mut raw = buffer(0)?
+        let inner = records.take_inner()
+        let slice = inner.as_slice()
+        let mut count = 0
+        let mut enc_err: Option[KafkaError] = None
+        for candidate_index in 0..slice.len() {
+            if slice[candidate_index].topic == topic && slice[candidate_index].partition == partition {
+                write_record_slice(mut raw, slice, candidate_index, count) catch error {
+                    enc_err = Some(error)
+                    break
+                }
+                count += 1
+            }
         }
-        let leader = try self.leader(record.topic, record.partition)
-        let sequence = if self.idempotent { try self.sequence(record.topic, record.partition) } else { -builtin.truncate[i32](1) }
-        let batch = try encode_kafka_batch(group.items, codec, producer, sequence, timestamp)
-        let target = leader.copy() catch error { batch.destroy(); return Err(error) }
+        records.restore_inner(move inner)
+        if let Some(error) = enc_err { return Err(error) }
+        if count == 0 || count > 2147483647 { return Err(protocol("invalid Kafka batch record count")) }
+        let payload = kafka_compress_slice(codec, raw.as_slice())?
+        let mut batch = buffer(61 + payload.len())?
+        write_batch(mut batch, payload.as_slice(), count, codec, producer, sequence, timestamp, 0)?
+        let target = leader.copy()?
+        let data_slot = OwnedSlot[Bytes].create_move(move batch) catch error { target.destroy(); return Err(error) }
         return Ok(PendingBatch {
-            topic: record.topic, partition: record.partition, leader: target, data: batch,
-            count: group.items.len(), sequence: sequence, result: None,
+            topic: topic, partition: partition, leader: target, data: data_slot,
+            count: count, sequence: sequence, result: None,
         })
     }
 
-    fn write_batches(self, batches: Vec[PendingBatch], version: i16, recover: bool) -> Result[void, KafkaError] {
+    fn write_batches(self, batches: OwnedVec[PendingBatch], version: i16, recover: bool) -> Result[void, KafkaError] {
         let mut i = 0
         while i < batches.len() {
-            let batch = batches.iter_get(i)
+            let batch = batches.index_get(i)
             if batch.result == None {
-                try self.send_with_replay(batches, batch, version, recover)
+                self.send_with_replay(batches, batch, version, recover)?
             }
             i += 1
         }
         if !recover { return Ok(void) }
         i = 0
         while i < batches.len() {
-            let mut batch = batches.iter_get(i)
+            let mut batch = batches.index_get(i)
             if let Some(ack) = batch.result {
                 if retry_leader(ack.error_code) {
-                    try self.refresh_topic(batch.topic)
-                    let target = try (try self.leader(batch.topic, batch.partition)).copy()
+                    self.refresh_topic(batch.topic)?
+                    let target = (self.leader(batch.topic, batch.partition)?).copy()?
                     free_text(batch.leader.host)
                     batch.leader = target
                     batch.result = None
                     let _stored = batches.set(i, batch)
-                    try self.send_with_replay(batches, batch, version, true)
+                    self.send_with_replay(batches, batch, version, true)?
                 }
             }
             i += 1
@@ -275,10 +307,15 @@ impl KafkaSession {
         return Ok(void)
     }
 
-    fn send_with_replay(self, batches: Vec[PendingBatch], first: PendingBatch,
+    fn send_with_replay(self, batches: OwnedVec[PendingBatch], first: PendingBatch,
                         version: i16, recover: bool) -> Result[void, KafkaError] {
         let request = ProduceRequest { client: self, batches: batches, first: first, version: version }
-        with_transport_retry(request, send_produce, recover && self.idempotent) catch error {
+        let recover_replay = recover && self.idempotent
+        let send_res: Result[void, KafkaError] = match send_produce(request) {
+            Ok(_) => Ok(void),
+            Err(error) => if recover_replay && retry_transport(error) { send_produce(request) } else { Err(error) },
+        }
+        send_res catch error {
             if retry_transport(error) {
                 return Err(kafka_error(KafkaErrorKind.AmbiguousDelivery, "Kafka Produce delivery could not be confirmed"))
             }
@@ -287,61 +324,62 @@ impl KafkaSession {
         return Ok(void)
     }
 
-    fn send_partition_set(self, batches: Vec[PendingBatch], first: PendingBatch, minimum: i16) -> Result[void, KafkaError] {
-        try self.route(first.leader)
-        let version = try self.version(0, minimum, 9)
-        let body = try buffer(0)
-        defer body.destroy()
+    fn send_partition_set(self, batches: OwnedVec[PendingBatch], first: PendingBatch, minimum: i16) -> Result[void, KafkaError] {
+        self.route(first.leader)?
+        let version = self.version(0, minimum, 9)?
+        let mut body = buffer(0)?
         let compact = version >= 9
-        try null_string(body, compact)
-        try integer(body, if self.idempotent { -1 } else { 1 }, 2)
-        try integer(body, self.timeout as i64, 4)
-        try array_size(body, 1, compact)
-        try string(body, first.topic, compact)
+        null_string(mut body, compact)?
+        integer(mut body, if self.idempotent { -1 } else { 1 }, 2)?
+        integer(mut body, self.timeout as i64, 4)?
+        array_size(mut body, 1, compact)?
+        string(mut body, first.topic, compact)?
         let mut count = 0
         for batch_index in 0..batches.len() {
-            let batch = batches.iter_get(batch_index)
+            let batch = batches.index_get(batch_index)
             if same_destination(batch, first) { count += 1 }
         }
-        try array_size(body, count, compact)
+        array_size(mut body, count, compact)?
         for batch_index in 0..batches.len() {
-            let batch = batches.iter_get(batch_index)
+            let batch = batches.index_get(batch_index)
             if same_destination(batch, first) {
-                try integer(body, batch.partition as i64, 4)
-                try bytes_field(body, batch.data, compact)
-                try empty_tags(body, compact)
+                integer(mut body, batch.partition as i64, 4)?
+                let data_bytes = batch.data.replace(Bytes.new())
+                let st = bytes_field(mut body, data_bytes.as_slice(), compact)
+                batch.data.set_move(move data_bytes)
+                st?
+                empty_tags(mut body, compact)?
             }
         }
-        try empty_tags(body, compact)
-        try empty_tags(body, compact)
-        let reply = try self.exchange(0, version, compact, body)
-        defer reply.destroy()
-        let r = try kafka_response_body(reply, compact)
+        empty_tags(mut body, compact)?
+        empty_tags(mut body, compact)?
+        let reply = self.exchange(0, version, compact, move body)?
+        let r = kafka_response_body_raw(bytes_addr(reply.as_slice()), reply.len(), compact)?
         defer r.destroy()
-        try self.read_produce(r, batches, first, version, count)
+        self.read_produce(r, batches, first, version, count)?
         return Ok(void)
     }
 
-    fn read_produce(self, r: KafkaWireReader, batches: Vec[PendingBatch], first: PendingBatch,
+    fn read_produce(self, r: KafkaWireReader, batches: OwnedVec[PendingBatch], first: PendingBatch,
                     version: i16, expected: i64) -> Result[void, KafkaError] {
         let compact = version >= 9
-        if try r.count(compact, false) != 1 || !(try r.matches_string(first.topic, compact)) ||
-           try r.count(compact, false) != expected {
+        if r.count(compact, false)? != 1 || !(r.matches_string(first.topic, compact)?) ||
+           r.count(compact, false)? != expected {
             return Err(protocol("Kafka Produce response does not match request"))
         }
         let mut i = 0
         while i < expected {
-            let partition = try r.i32()
-            let code = try r.i16()
-            let offset = try r.i64()
-            try r.skip(8)
-            if version >= 5 { try r.skip(8) }
-            if version >= 8 { try skip_produce_errors(r, compact) }
-            try r.tags(compact)
+            let partition = r.i32()?
+            let code = r.i16()?
+            let offset = r.i64()?
+            r.skip(8)?
+            if version >= 5 { r.skip(8)? }
+            if version >= 8 { skip_produce_errors(r, compact)? }
+            r.tags(compact)?
             let index = pending_index(batches, first, partition) ?? {
                 return Err(protocol("unexpected Kafka Produce partition"))
             }
-            let mut batch = batches.iter_get(index)
+            let mut batch = batches.index_get(index)
             let accepted = code == 0 || (self.idempotent && code == 46)
             batch.result = Some(KafkaProduceResult {
                 topic: batch.topic, partition: partition, offset: offset, error_code: if accepted { builtin.truncate[i16](0) } else { code },
@@ -350,16 +388,16 @@ impl KafkaSession {
             if accepted { self.advance_sequence(batch) }
             i += 1
         }
-        try r.tags(compact)
-        try r.skip(4)
-        try r.tags(compact)
+        r.tags(compact)?
+        r.skip(4)?
+        r.tags(compact)?
         return r.finish()
     }
 
     fn fetch_retry(self, topic: String, partition: i32, offset: i64, bytes: i64, wait: i64) -> Result[KafkaFetchResult, KafkaError] {
         return Ok(self.fetch_impl(topic, partition, offset, bytes, wait) catch error {
             if !stale_leader(error.code) { return Err(error) }
-            try self.refresh_topic(topic)
+            self.refresh_topic(topic)?
             return self.fetch_impl(topic, partition, offset, bytes, wait)
         })
     }
@@ -368,36 +406,56 @@ impl KafkaSession {
         if offset < 0 || bytes <= 0 || bytes > kafka_max_frame() || wait < 0 || wait > 2147483647 {
             return Err(protocol("invalid Kafka fetch parameters"))
         }
-        try self.route(try self.leader(topic, partition))
-        let version = try self.version(1, 4, 11)
+        self.route(self.leader(topic, partition)?)?
+        let version = self.version(1, 4, 11)?
         let request = KafkaPartitionFetch {
             topic: topic, partition: partition, offset: offset, bytes: bytes, wait: wait,
             isolation: KafkaIsolationLevel.ReadUncommitted,
         }
-        let body = try partition_fetch_body(request, version)
-        defer body.destroy()
-        let reply = try self.exchange(1, version, false, body)
-        defer reply.destroy()
-        return read_partition_fetch(reply, request, version)
+        let body = partition_fetch_body(request, version)?
+        let mut reply = self.exchange(1, version, false, move body)?
+        return read_partition_fetch_raw(bytes_addr_mut(mut reply), reply.len(), request, version)
     }
 
     fn list_offsets_retry(self, topic: String, partition: i32, timestamp: i64) -> Result[KafkaOffset, KafkaError] {
         return Ok(self.list_offsets_impl(topic, partition, timestamp) catch error {
             if !stale_leader(error.code) { return Err(error) }
-            try self.refresh_topic(topic)
+            self.refresh_topic(topic)?
             return self.list_offsets_impl(topic, partition, timestamp)
         })
     }
 
     fn list_offsets_impl(self, topic: String, partition: i32, timestamp: i64) -> Result[KafkaOffset, KafkaError] {
-        try self.route(try self.leader(topic, partition))
-        let version = try self.version(2, 1, 5)
-        let body = try list_partition_offset_body(topic, partition, timestamp, version, KafkaIsolationLevel.ReadUncommitted)
-        defer body.destroy()
-        let reply = try self.exchange(2, version, false, body)
-        defer reply.destroy()
-        return read_partition_offset(reply, topic, partition, version)
+        self.route(self.leader(topic, partition)?)?
+        let version = self.version(2, 1, 5)?
+        let body = list_partition_offset_body(topic, partition, timestamp, version, KafkaIsolationLevel.ReadUncommitted)?
+        let mut reply = self.exchange(2, version, false, move body)?
+        return read_partition_offset_raw(bytes_addr_mut(mut reply), reply.len(), topic, partition, version)
     }
+}
+
+struct RecordDest {
+    topic: RawText,
+    partition: i32,
+}
+
+fn produce_record_dest(records: []KafkaProduceRecord, index: i64) -> RecordDest {
+    return RecordDest { topic: raw_text(records[index].topic), partition: records[index].partition }
+}
+
+fn clone_produce_records(records: []KafkaProduceRecord) -> Result[OwnedVec[KafkaProduceRecord], KafkaError] {
+    let out = OwnedVec[KafkaProduceRecord].create(records.len())?
+    let base = if records.len() == 0 { builtin.lossy_to[usize](0) } else { unsafe { builtin.addr(records.as_ptr()) } }
+    for index in 0..records.len() {
+        let addr = builtin.lossy_to[usize](builtin.lossy_to[i64](base) + index * builtin.size_of[KafkaProduceRecord]())
+        let p = unsafe { ptr.from_addr[*mut KafkaProduceRecord](addr) }
+        let rec = unsafe { *p }
+        let copied = rec.copy_with_topic(rec.topic)
+        unsafe { *p = move rec }
+        let item = copied catch error { out.destroy(); return Err(error) }
+        out.push_move(move item) catch error { out.destroy(); return Err(error) }
+    }
+    return Ok(out)
 }
 
 fn with_transport_retry[C, T](request: C, send: fn(C) -> Result[T, KafkaError],
@@ -427,50 +485,44 @@ fn same_destination(batch: PendingBatch, first: PendingBatch) -> bool {
     return batch.result == None && batch.topic == first.topic && same_address(batch.leader, first.leader)
 }
 
-fn pending_index(batches: Vec[PendingBatch], first: PendingBatch, partition: i32) -> Option[i64] {
+fn pending_index(batches: OwnedVec[PendingBatch], first: PendingBatch, partition: i32) -> Option[i64] {
     let mut i = 0
     while i < batches.len() {
-        let batch = batches.iter_get(i)
+        let batch = batches.index_get(i)
         if batch.partition == partition && same_destination(batch, first) { return Some(i) }
         i += 1
     }
     return None
 }
 
-fn destroy_pending(batches: Vec[PendingBatch]) -> void {
+fn destroy_pending(batches: OwnedVec[PendingBatch]) -> void {
     for batch_index in 0..batches.len() {
-        let batch = batches.iter_get(batch_index)
-        destroy_batch(batch)
+        destroy_batch(batches.index_get(batch_index))
     }
     batches.destroy()
 }
 
 fn destroy_batch(batch: PendingBatch) -> void {
-    let leader = batch.leader
+    free_text(batch.topic)
     batch.data.destroy()
-    leader.destroy()
-}
-
-fn destroy_sequences(sequences: Vec[PartitionSequence]) -> void {
-    for index in 0..sequences.len() { free_text(sequences.iter_get(index).topic) }
-    sequences.destroy()
+    batch.leader.destroy()
 }
 
 fn skip_produce_errors(r: KafkaWireReader, compact: bool) -> Result[void, KafkaError] {
-    let count = try r.count(compact, false)
+    let count = r.count(compact, false)?
     let mut i = 0
     while i < count {
-        try r.skip(4)
-        try r.skip_string(compact, true)
-        try r.tags(compact)
+        r.skip(4)?
+        r.skip_string(compact, true)?
+        r.tags(compact)?
         i += 1
     }
     return r.skip_string(compact, true)
 }
 
 fn single_partition(r: KafkaWireReader, topic: String, partition: i32) -> Result[void, KafkaError] {
-    if try r.count(false, false) != 1 || !(try r.matches_string(topic, false)) ||
-       try r.count(false, false) != 1 || try r.i32() != partition {
+    if r.count(false, false)? != 1 || !(r.matches_string(topic, false)?) ||
+       r.count(false, false)? != 1 || r.i32()? != partition {
         return Err(protocol("Kafka response did not match requested partition"))
     }
     return Ok(void)

@@ -4,64 +4,17 @@ package x.nats.tls
 
 import x.nats.{NatsConfig}
 
-import std.bytes.{Bytes, ByteBuffer}
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
 import std.net.{NetErr, TcpStream}
+import std.sync.{Channel}
+import std.task.{SpawnErr, TaskMgr, TaskScope, is_canceled, monotonic_now_ns}
 import std.text.scan.{byte_at, byte_len, byte_slice, ends_with, starts_with}
 import std.text.{trim_ascii}
+import std.time.{Deadline}
 import std.tls.{TlsClientConfig, TlsErr, TlsStream}
-
-extern "c" fn keel_default_reactor() -> i64
-extern "c" fn keel_cancel_current() -> i64
-extern "c" fn keel_reactor_wait_fd(reactor: i64, fd: i64, events: i64, cancel: i64, deadline_ns: u64) -> i32
-
-@cfg(target_os: "macos")
-extern "c" fn recv(fd: i32, buffer: *mut u8, count: usize, flags: i32) -> i64
-@cfg(target_os: "linux")
-extern "c" fn recv(fd: i32, buffer: *mut u8, count: usize, flags: i32) -> i64
-@cfg(target_os: "windows")
-extern "c" fn recv(fd: usize, buffer: *mut u8, count: i32, flags: i32) -> i32
-
-@cfg(target_os: "macos")
-extern "c" fn __error() -> *mut i32
-@cfg(target_os: "linux")
-extern "c" fn __errno_location() -> *mut i32
-@cfg(target_os: "windows")
-extern "c" fn WSAGetLastError() -> i32
-
-@cfg(target_os: "macos")
-fn nats_tls_recv_retryable() -> bool {
-    let error = unsafe { *__error() }
-    return error == 4 || error == 35 // EINTR or EAGAIN/EWOULDBLOCK
-}
-
-@cfg(target_os: "linux")
-fn nats_tls_recv_retryable() -> bool {
-    let error = unsafe { *__errno_location() }
-    return error == 4 || error == 11 // EINTR or EAGAIN/EWOULDBLOCK
-}
-
-@cfg(target_os: "windows")
-fn nats_tls_recv_retryable() -> bool {
-    let error = unsafe { WSAGetLastError() }
-    return error == 10004 || error == 10035 // WSAEINTR or WSAEWOULDBLOCK
-}
-
-@cfg(target_os: "macos")
-fn nats_tls_recv_once(fd: i64, data: *mut u8, size: i64) -> i64 {
-    return unsafe { recv(fd as i32, data, size as usize, 0) }
-}
-
-@cfg(target_os: "linux")
-fn nats_tls_recv_once(fd: i64, data: *mut u8, size: i64) -> i64 {
-    return unsafe { recv(fd as i32, data, size as usize, 0) }
-}
-
-@cfg(target_os: "windows")
-fn nats_tls_recv_once(fd: i64, data: *mut u8, size: i64) -> i64 {
-    return unsafe { recv(fd as usize, data, size as i32, 0) as i64 }
-}
 
 pub enum NatsTlsState {
     Open,
@@ -74,15 +27,13 @@ pub struct NatsTlsMessage {
     pub subject: String,
     pub sid: i64,
     pub reply_to: Option[String],
-    pub headers: Option[ByteBuffer],
-    pub payload: ByteBuffer,
+    pub headers: Option[Bytes],
+    pub payload: Bytes,
 }
 
 impl NatsTlsMessage {
-    pub fn destroy(self) -> void {
-        let payload = self.payload
-        if let Some(headers) = self.headers { headers.destroy() }
-        payload.destroy()
+    pub fn destroy(move self) -> void {
+        let _ = move self
     }
 
     fn byte_count(self) -> i64 {
@@ -98,6 +49,11 @@ impl NatsTlsMessage {
 struct NatsTlsSpan {
     first: i64,
     last: i64,
+}
+
+struct TlsInfoReadOutcome {
+    data: Option[Bytes],
+    err: Option[NetErr],
 }
 
 fn nats_tls_token(value: String) -> bool {
@@ -128,7 +84,7 @@ fn nats_tls_subject(value: String, wildcards: bool) -> bool {
     return true
 }
 
-fn nats_tls_fields(text: String, fields: Vec[NatsTlsSpan]) -> Result[void, NatsTlsError] {
+fn nats_tls_fields(text: String, mut fields: Vec[NatsTlsSpan]) -> Result[void, NatsTlsError] {
     let size = byte_len(text)
     let mut i = 0
     while i < size {
@@ -153,69 +109,79 @@ fn nats_tls_number(text: String, field: NatsTlsSpan) -> Result[i64, NatsTlsError
     return Ok(value)
 }
 
-fn nats_tls_wait_for_info(stream: TcpStream, deadline_ns: u64) -> Result[void, NatsTlsError] {
-    let reactor = unsafe { keel_default_reactor() }
-    if reactor == 0 { return Err(NatsTlsError.Network(NetErr.IoFailed)) }
-    let ready = unsafe {
-        keel_reactor_wait_fd(reactor, stream.fd, 1, keel_cancel_current(), deadline_ns)
-    }
-    // Match the TLS handshake's timeout and cancellation errors.
-    return match ready {
-        0 => Ok(void),
-        4 => Err(NatsTlsError.Tls(TlsErr.Canceled)),
-        9 => Err(NatsTlsError.Tls(TlsErr.TimedOut)),
-        _ => Err(NatsTlsError.Network(NetErr.IoFailed)),
-    }
-}
-
-fn nats_tls_recv_info(stream: TcpStream, deadline_ns: u64) -> Result[ByteBuffer, NatsTlsError] {
-    if deadline_ns == 0 {
-        let chunk = stream.recv_owned_bytes(32768) catch error {
+fn nats_tls_recv_info(stream: TcpStream, deadline_ns: i64) -> Result[Bytes, NatsTlsError] {
+    if deadline_ns <= 0 {
+        let chunk = stream.recv_bytes(ByteSize.b(32768)) catch error {
             if error == NetErr.OutOfMemory { return Err(NatsTlsError.OutOfMemory) }
+            if error == NetErr.Canceled { return Err(NatsTlsError.Tls(TlsErr.Canceled)) }
+            if error == NetErr.Timeout { return Err(NatsTlsError.Tls(TlsErr.TimedOut)) }
             return Err(NatsTlsError.Network(error))
         }
-        return Ok(chunk)
+        return Ok(move chunk)
     }
 
-    let chunk = Bytes.owned_with_capacity(32768) catch { return Err(NatsTlsError.OutOfMemory) }
-    let data = chunk.as_mut_ptr()
-    let capacity = chunk.capacity()
-    while true {
-        nats_tls_wait_for_info(stream, deadline_ns) catch error {
-            chunk.destroy()
-            return Err(error)
+    if is_canceled() { return Err(NatsTlsError.Tls(TlsErr.Canceled)) }
+    if monotonic_now_ns() >= deadline_ns { return Err(NatsTlsError.Tls(TlsErr.TimedOut)) }
+
+    let mgr = TaskMgr.isolated(1, 1)
+    defer mgr.destroy()
+    let ch = Channel[TlsInfoReadOutcome].new(1)
+    defer ch.destroy()
+    let scope = TaskScope.new(mgr, Deadline.at_ns(deadline_ns))
+    scope.spawn(move || {
+        let outcome = match stream.recv_bytes(ByteSize.b(32768)) {
+            Ok(move data) => TlsInfoReadOutcome { data: Some(move data), err: None },
+            Err(error) => TlsInfoReadOutcome { data: None, err: Some(error) },
         }
-        // TcpStream sockets are nonblocking. Retry readiness with the same
-        // deadline if the native read would block after the reactor wakes us.
-        let count = nats_tls_recv_once(stream.fd, data, capacity)
-        if count >= 0 {
-            chunk.set_len(count)
-            return Ok(chunk)
+        ch.send(move outcome) catch {}
+    }) catch {
+        scope.destroy()
+        if is_canceled() { return Err(NatsTlsError.Tls(TlsErr.Canceled)) }
+        if monotonic_now_ns() >= deadline_ns { return Err(NatsTlsError.Tls(TlsErr.TimedOut)) }
+        return Err(NatsTlsError.Network(NetErr.IoFailed))
+    }
+    let join_status = scope.join()
+    scope.destroy()
+    if let Some(move outcome) = ch.try_recv() {
+        let _ = join_status.is_ok()
+        let TlsInfoReadOutcome { data: move data, err: err } = move outcome
+        if let Some(error) = err {
+            if error == NetErr.OutOfMemory { return Err(NatsTlsError.OutOfMemory) }
+            if error == NetErr.Canceled { return Err(NatsTlsError.Tls(TlsErr.Canceled)) }
+            if error == NetErr.Timeout { return Err(NatsTlsError.Tls(TlsErr.TimedOut)) }
+            return Err(NatsTlsError.Network(error))
         }
-        if !nats_tls_recv_retryable() {
-            chunk.destroy()
-            return Err(NatsTlsError.Network(NetErr.IoFailed))
+        if let Some(move buf) = move data {
+            return Ok(move buf)
         }
+        return Err(NatsTlsError.Closed)
+    }
+    return match join_status {
+        Err(SpawnErr.Canceled) => Err(NatsTlsError.Tls(TlsErr.Canceled)),
+        Err(SpawnErr.TimedOut) => Err(NatsTlsError.Tls(TlsErr.TimedOut)),
+        _ => {
+            if is_canceled() { Err(NatsTlsError.Tls(TlsErr.Canceled)) }
+            else if monotonic_now_ns() >= deadline_ns { Err(NatsTlsError.Tls(TlsErr.TimedOut)) }
+            else { Err(NatsTlsError.Network(NetErr.IoFailed)) }
+        },
     }
 }
 
-fn nats_tls_read_info_line(stream: TcpStream, deadline_ns: u64) -> Result[String, NatsTlsError] {
-    let out = Bytes.owned_with_capacity(0) catch { return Err(NatsTlsError.OutOfMemory) }
-    defer out.destroy()
+fn nats_tls_read_info_line(stream: TcpStream, deadline_ns: i64) -> Result[String, NatsTlsError] {
+    let mut out = Bytes.try_with_capacity(0) catch { return Err(NatsTlsError.OutOfMemory) }
     while out.len() <= 65536 {
-        let chunk = try nats_tls_recv_info(stream, deadline_ns)
-        defer chunk.destroy()
+        let chunk = nats_tls_recv_info(stream, deadline_ns)?
         if chunk.is_empty() { return Err(NatsTlsError.Closed) }
         if chunk.len() > 65537 - out.len() {
             return Err(nats_tls_protocol("NATS INFO exceeds control line limit"))
         }
-        out.append_bytes(chunk) catch error { return Err(nats_tls_bytes(error)) }
+        out.append_bytes(chunk.as_slice()) catch error { return Err(nats_tls_bytes(error)) }
         if let Some(newline) = chunk.index_of_byte(10, 0) {
             let consumed = out.len() - chunk.len() + newline + 1
             if consumed != out.len() {
                 return Err(nats_tls_protocol("unexpected plaintext after NATS INFO"))
             }
-            if consumed < 2 || out.at(consumed - 2) != Some(13 as u8) {
+            if consumed < 2 || out.at(consumed - 2) != Some(builtin.truncate[u8](13)) {
                 return Err(nats_tls_protocol("expected NATS INFO CRLF"))
             }
             let text = out.to_str() catch error { return Err(nats_tls_bytes(error)) }
@@ -227,7 +193,7 @@ fn nats_tls_read_info_line(stream: TcpStream, deadline_ns: u64) -> Result[String
 
 pub struct NatsTlsClient {
     wire: NatsTlsWire,
-    pending: Option[Vec[NatsTlsMessage]],
+    pending: Vec[NatsTlsMessage],
     pending_size: i64,
     next_sid: i64,
     server_info: NatsTlsInfo,
@@ -240,12 +206,13 @@ pub struct NatsTlsClient {
 impl NatsTlsClient {
     // The TLS client accepts nats+tls:// (or tls://) URLs and requires TLS
     // settings. A plain nats:// URL is rejected rather than downgraded.
+    @io
     pub fn connect_url(url: String, config: NatsConfig,
         tls: Option[NatsTlsConfig],
     ) -> Result[NatsTlsClient, NatsTlsError] {
-        let endpoint = try NatsEndpoint.parse(url)
+        let endpoint = NatsEndpoint.parse(url)?
         if !endpoint.secure { return Err(nats_tls_invalid("NATS TLS client requires a secure URL")) }
-        let selected = try nats_select_tls(endpoint, tls)
+        let selected = nats_select_tls(endpoint, tls)?
         let tls_config = selected ?? {
             return Err(nats_tls_invalid("nats+tls:// URL requires TLS configuration"))
         }
@@ -267,6 +234,7 @@ impl NatsTlsClient {
 
     // The INFO line is read as plaintext, its TLS capability is validated, and
     // only then is the existing socket upgraded before CONNECT is written.
+    @io
     pub fn connect(host: String, port: i64, config: NatsConfig,
         tls_config: NatsTlsConfig,
     ) -> Result[NatsTlsClient, NatsTlsError] {
@@ -280,23 +248,20 @@ impl NatsTlsClient {
     fn connect_resolved(host: String, port: i64, config: NatsConfig,
         client_config: TlsClientConfig,
     ) -> Result[NatsTlsClient, NatsTlsError] {
-        try nats_tls_validate_settings(host, port, config)
-        let pending = Vec[NatsTlsMessage].try_owned_with_capacity(0) ?? {
+        nats_tls_validate_settings(host, port, config)?
+        let pending = Vec[NatsTlsMessage].try_with_capacity(0) catch {
             return Err(NatsTlsError.OutOfMemory)
         }
-        let mut stream = TcpStream.connect(host, port) catch error {
-            pending.destroy()
+        let mut stream = TcpStream.connect(host, builtin.truncate[u16](port)) catch error {
             if error == NetErr.OutOfMemory { return Err(NatsTlsError.OutOfMemory) }
             return Err(NatsTlsError.Network(error))
         }
         let info_line = nats_tls_read_info_line(stream, client_config.deadline_ns) catch error {
             stream.close()
-            pending.destroy()
             return Err(error)
         }
         if !starts_with(info_line, "INFO ") {
             stream.close()
-            pending.destroy()
             return Err(nats_tls_protocol("expected initial NATS INFO"))
         }
         let info = parse_nats_tls_info(byte_slice(
@@ -305,23 +270,20 @@ impl NatsTlsClient {
             byte_len(info_line),
         )) catch error {
             stream.close()
-            pending.destroy()
             return Err(error)
         }
         if !info.tls_required && !info.tls_available {
             stream.close()
-            pending.destroy()
             return Err(nats_tls_protocol("NATS server did not advertise TLS"))
         }
         let tls = TlsStream.connect(stream, client_config) catch error {
             stream.close()
-            pending.destroy()
             if error == TlsErr.OutOfMemory { return Err(NatsTlsError.OutOfMemory) }
             return Err(NatsTlsError.Tls(error))
         }
         let mut client = NatsTlsClient {
             wire: NatsTlsWire { stream: tls, chunk: None, offset: 0 },
-            pending: Some(pending), pending_size: 0, next_sid: 1, server_info: info,
+            pending: move pending, pending_size: 0, next_sid: 1, server_info: info,
             max_message_bytes: config.max_message_bytes,
             max_pending_messages: config.max_pending_messages,
             max_pending_bytes: config.max_pending_bytes,
@@ -331,7 +293,7 @@ impl NatsTlsClient {
             client.destroy()
             return Err(error)
         }
-        return Ok(client)
+        return Ok(move client)
     }
 
     pub fn is_open(self) -> bool {
@@ -355,23 +317,23 @@ impl NatsTlsClient {
     }
 
     fn update_server_info(mut self, line: String) -> Result[void, NatsTlsError] {
-        let mut info = try parse_nats_tls_info(byte_slice(line, 5, byte_len(line)))
+        let mut info = parse_nats_tls_info(byte_slice(line, 5, byte_len(line)))?
         if info.max_payload == None { info.max_payload = self.server_info.max_payload }
         self.server_info = info
         return Ok(void)
     }
 
     fn handshake(mut self, config: NatsConfig) -> Result[void, NatsTlsError] {
-        try self.wire.command(try nats_tls_connect_line(config, self.server_info.headers))
-        try self.wire.command("PING\r\n")
+        self.wire.command(nats_tls_connect_line(config, self.server_info.headers)?)?
+        self.wire.command("PING\r\n")?
         while true {
-            let line = try self.wire.line()
+            let line = self.wire.line()?
             if line == "PONG" { return Ok(void) }
             if line == "PING" {
-                try self.wire.command("PONG\r\n")
+                self.wire.command("PONG\r\n")?
             } else if line == "+OK" {
             } else if starts_with(line, "INFO ") {
-                try self.update_server_info(line)
+                self.update_server_info(line)?
             } else if line == "-ERR" || starts_with(line, "-ERR ") {
                 let message = trim_ascii(byte_slice(line, 4, byte_len(line)))
                 return Err(NatsTlsError.Server(nats_tls_quote_strip(message)))
@@ -383,12 +345,8 @@ impl NatsTlsClient {
     }
 
     fn destroy_pending(mut self) -> void {
-        if let Some(pending) = self.pending {
-            self.pending = None
-            for i in 0..pending.len() { pending.iter_get(i).destroy() }
-            pending.destroy()
-            self.pending_size = 0
-        }
+        self.pending.clear()
+        self.pending_size = 0
     }
 
     fn mark_peer_closed(mut self) -> void {
@@ -412,14 +370,16 @@ impl NatsTlsClient {
         return error
     }
 
-    pub fn publish(mut self, subject: String, payload: ByteBuffer) -> Result[void, NatsTlsError] {
-        return self.publish_with_reply(subject, None, payload)
+    @io
+    pub fn publish(mut self, subject: String, mut payload: Bytes) -> Result[void, NatsTlsError] {
+        return self.publish_with_reply(subject, None, mut payload)
     }
 
+    @io
     pub fn publish_with_reply(mut self, subject: String,
-        reply_to: Option[String], payload: ByteBuffer,
+        reply_to: Option[String], mut payload: Bytes,
     ) -> Result[void, NatsTlsError] {
-        try self.require_open()
+        self.require_open()?
         if byte_len(subject) + byte_len(reply_to ?? "") > 4020 ||
         !nats_tls_subject(subject, false) ||
         (reply_to != None && !nats_tls_subject(reply_to ?? "", false)) {
@@ -433,15 +393,16 @@ impl NatsTlsClient {
         self.wire.command("PUB " + subject + reply + " " + fmt_i64(payload.len()) + "\r\n") catch error {
             return Err(self.wire_error(error))
         }
-        self.wire.send(payload) catch error { return Err(self.wire_error(error)) }
+        self.wire.send(mut payload) catch error { return Err(self.wire_error(error)) }
         self.wire.command("\r\n") catch error { return Err(self.wire_error(error)) }
         return Ok(void)
     }
 
+    @io
     pub fn subscribe(mut self, subject: String,
         queue_group: Option[String],
     ) -> Result[i64, NatsTlsError] {
-        try self.require_open()
+        self.require_open()?
         if !nats_tls_subject(subject, true) ||
         (queue_group != None && !nats_tls_token(queue_group ?? "")) ||
         byte_len(subject) > 2000 || byte_len(queue_group ?? "") > 2000 ||
@@ -457,10 +418,11 @@ impl NatsTlsClient {
         return Ok(sid)
     }
 
+    @io
     pub fn unsubscribe(mut self, sid: i64,
         max_msgs: Option[i64],
     ) -> Result[void, NatsTlsError] {
-        try self.require_open()
+        self.require_open()?
         if sid < 1 || sid >= self.next_sid || (max_msgs != None && (max_msgs ?? 0) < 1) {
             return Err(nats_tls_invalid("invalid NATS unsubscribe"))
         }
@@ -471,31 +433,34 @@ impl NatsTlsClient {
         return Ok(void)
     }
 
+    @io
     pub fn flush(mut self) -> Result[void, NatsTlsError] {
-        try self.require_open()
+        self.require_open()?
         self.wire.command("PING\r\n") catch error { return Err(self.wire_error(error)) }
         let _reply = self.receive(None, true) catch error { return Err(self.wire_error(error)) }
         return Ok(void)
     }
 
+    @io
     pub fn next_message(mut self) -> Result[NatsTlsMessage, NatsTlsError] {
-        try self.require_open()
-        if let Some(pending) = self.pending {
-            if let Some(message) = pending.remove(0) {
-                self.pending_size -= message.byte_count()
-                return Ok(message)
-            }
+        self.require_open()?
+        if let Some(move message) = self.pending.remove(0) {
+            self.pending_size -= message.byte_count()
+            return Ok(move message)
         }
         let result = self.receive(None, false) catch error { return Err(self.wire_error(error)) }
-        let message = result
-        return Ok(message ?? { return Err(nats_tls_protocol("missing NATS message")) })
+        return match move result {
+            Some(move msg) => Ok(move msg),
+            None => Err(nats_tls_protocol("missing NATS message")),
+        }
     }
 
     // Waits until the peer sends close_notify. State is PeerClosed on a clean
     // TLS EOF and Failed when the underlying stream breaks unexpectedly.
+    @io
     pub fn wait_for_eof(mut self) -> Result[void, NatsTlsError] {
         if self.state == NatsTlsState.PeerClosed { return Ok(void) }
-        try self.require_open()
+        self.require_open()?
         self.wire.recv_eof() catch error {
             let failure = self.wire_error(error)
             return Err(failure)
@@ -507,6 +472,7 @@ impl NatsTlsClient {
     }
 
     // Sends close_notify and releases the socket. The operation is idempotent.
+    @io
     pub fn close(mut self) -> Result[void, NatsTlsError] {
         if self.state != NatsTlsState.Open { return Ok(void) }
         self.state = NatsTlsState.Closed
@@ -520,6 +486,7 @@ impl NatsTlsClient {
     }
 
     // Releases the socket without sending close_notify.
+    @io
     pub fn abort(mut self) -> void {
         if self.state != NatsTlsState.Open { return }
         self.state = NatsTlsState.Closed
@@ -527,6 +494,7 @@ impl NatsTlsClient {
         self.wire.close(false) catch {}
     }
 
+    @io
     pub fn destroy(mut self) -> void {
         self.abort()
     }
@@ -536,22 +504,19 @@ impl NatsTlsClient {
         return Ok(void)
     }
 
-    fn stash(mut self, message: NatsTlsMessage) -> Result[void, NatsTlsError] {
-        let pending = self.pending ?? {
-            message.destroy()
-            return Err(NatsTlsError.Closed)
-        }
+    fn stash(mut self, move message: NatsTlsMessage) -> Result[void, NatsTlsError] {
+        if self.state != NatsTlsState.Open { return Err(NatsTlsError.Closed) }
         let size = message.byte_count()
-        if pending.len() >= self.max_pending_messages ||
+        if self.pending.len() >= self.max_pending_messages ||
         size > self.max_pending_bytes - self.pending_size {
-            message.destroy()
             return Err(nats_tls_invalid("NATS pending message limit exceeded"))
         }
-        if pending.len() == pending.capacity() && !pending.try_reserve(pending.len() + 1) {
-            message.destroy()
-            return Err(NatsTlsError.OutOfMemory)
+        if self.pending.len() == self.pending.capacity() {
+            self.pending.try_reserve(1) catch {
+                return Err(NatsTlsError.OutOfMemory)
+            }
         }
-        pending.push(message)
+        self.pending.push(move message)
         self.pending_size += size
         return Ok(void)
     }
@@ -567,9 +532,9 @@ impl NatsTlsClient {
                     return Err(self.wire_error(error))
                 }
                 if !wait_pong && (sid == None || sid == Some(message.sid)) {
-                    return Ok(Some(message))
+                    return Ok(Some(move message))
                 }
-                try self.stash(message)
+                self.stash(move message)?
             } else if line == "PING" {
                 self.wire.command("PONG\r\n") catch error { return Err(self.wire_error(error)) }
             } else if line == "PONG" {
@@ -578,7 +543,7 @@ impl NatsTlsClient {
                 let message = trim_ascii(byte_slice(line, 4, byte_len(line)))
                 return Err(NatsTlsError.Server(nats_tls_quote_strip(message)))
             } else if starts_with(line, "INFO ") {
-                try self.update_server_info(line)
+                self.update_server_info(line)?
             } else if line != "+OK" {
                 return Err(nats_tls_protocol("unknown NATS command"))
             }
@@ -587,9 +552,8 @@ impl NatsTlsClient {
     }
 
     fn read_message(mut self, line: String) -> Result[NatsTlsMessage, NatsTlsError] {
-        let fields = Vec[NatsTlsSpan].with_capacity(7)
-        defer fields.destroy()
-        try nats_tls_fields(line, fields)
+        let mut fields = Vec[NatsTlsSpan].with_capacity(7)
+        nats_tls_fields(line, mut fields)?
         let hmsg = byte_at(line, 0) == 72
         let minimum = if hmsg { 5 } else { 4 }
         if fields.len() < minimum || fields.len() > minimum + 1 {
@@ -597,7 +561,7 @@ impl NatsTlsClient {
         }
         let subject_field = fields.iter_get(1)
         let subject = byte_slice(line, subject_field.first, subject_field.last)
-        let sid = try nats_tls_number(line, fields.iter_get(2))
+        let sid = nats_tls_number(line, fields.iter_get(2))?
         let has_reply = fields.len() > minimum
         let reply: Option[String] = if has_reply {
             let field = fields.iter_get(3)
@@ -605,9 +569,9 @@ impl NatsTlsClient {
         } else {
             None
         }
-        let total = try nats_tls_number(line, fields.iter_get(fields.len() - 1))
+        let total = nats_tls_number(line, fields.iter_get(fields.len() - 1))?
         let head_size = if hmsg {
-            try nats_tls_number(line, fields.iter_get(fields.len() - 2))
+            nats_tls_number(line, fields.iter_get(fields.len() - 2))?
         } else {
             0
         }
@@ -616,18 +580,11 @@ impl NatsTlsClient {
         (reply != None && !nats_tls_subject(reply ?? "", false)) {
             return Err(nats_tls_protocol("invalid NATS message metadata"))
         }
-        let headers: Option[ByteBuffer] = if hmsg { Some(try self.wire.bytes(head_size)) } else { None }
-        let payload = self.wire.bytes(total - head_size) catch error {
-            if let Some(bytes) = headers { bytes.destroy() }
-            return Err(error)
-        }
-        self.wire.terminator() catch error {
-            if let Some(bytes) = headers { bytes.destroy() }
-            payload.destroy()
-            return Err(error)
-        }
+        let headers: Option[Bytes] = if hmsg { Some(self.wire.bytes(head_size)?) } else { None }
+        let payload = self.wire.bytes(total - head_size)?
+        self.wire.terminator()?
         return Ok(NatsTlsMessage {
-            subject: subject, sid: sid, reply_to: reply, headers: headers, payload: payload,
+            subject: subject, sid: sid, reply_to: reply, headers: move headers, payload: move payload,
         })
     }
 }

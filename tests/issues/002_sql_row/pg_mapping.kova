@@ -1,27 +1,34 @@
 // Use PostgreSQL's storage and scan adapters with text and binary JSON cells.
 package x.pg
 
-import x.pg
 import models
+import x.pg
 
+import std.bytes.{Bytes}
 import x.sql.{SqlRowMapping}
 
 fn check_pg_mapping() -> Result[void, PgError] {
-    let mut rows = try PgRows.create()
+    let rows = PgRows.create()?
     defer rows.destroy()
     let names = ["required", "account_id", "metadata", "rank", "detail", "note"]
     let oids: [6]u32 = [114, 20, 3802, 20, 114, 25]
     for i in 0..6 {
-        rows.columns.push(PgColumn { name: try pg_string_owner(names[i]), oid: oids[i], binary: i == 2 })
+        rows.push_column(pg_string_owner(names[i])?, oids[i], i == 2)?
     }
-    rows.cells.push(Some(PgCell.Text(try pg_string_owner("{\"n\":3}"))))
-    rows.cells.push(Some(PgCell.Text(try pg_string_owner("47"))))
-    let binary = try pg_bytes(8)
-    try pg_put(binary, 1)
-    binary.append_str("{\"n\":4}") catch { binary.destroy(); return Err(pg_memory()) }
-    rows.cells.push(Some(PgCell.Bytes(binary)))
-    for i in 0..3 { rows.cells.push(None) }
-    rows.count = 1
+    let mut cell0 = Bytes.from_str("{\"n\":3}") catch { return Err(pg_memory()) }
+    pg_store_cell(rows, rows.col_slot(0) ?? { return Err(pg_protocol("col 0")) }, mut cell0, 0, cell0.len())?
+    let mut cell1 = Bytes.from_str("47") catch { return Err(pg_memory()) }
+    pg_store_cell(rows, rows.col_slot(1) ?? { return Err(pg_protocol("col 1")) }, mut cell1, 0, cell1.len())?
+    let mut binary = pg_bytes(8)?
+    pg_put(mut binary, 1)?
+    binary.append_str("{\"n\":4}") catch { return Err(pg_memory()) }
+    pg_store_cell(rows, rows.col_slot(2) ?? { return Err(pg_protocol("col 2")) }, mut binary, 0, binary.len())?
+    for _i in 0..3 {
+        rows.push_cell_slot(PgCellSlot {
+            kind: 0, text: "", bytes_handle: 0, bytes_len: 0, has_decoded: false,
+        })?
+    }
+    rows.inc_row_count()
 
     let mapped = SqlRowMapping[Model].bind_header(rows.col_count(), |i| rows.col_name(i))
         catch { return Err(pg_protocol("bind PostgreSQL header")) }

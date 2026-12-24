@@ -11,9 +11,9 @@ import x.columnar.{ColumnType, ColumnValue, DecimalType, FieldSpec, RecordBatch,
 import x.pg.{PgClient, PgConfig, PgError, PgErrorKind, PgParam}
 import x.sql.{SqlValue}
 
-extern "c" fn keel_rt_audit_live_bytes() -> i64
-extern "c" fn keel_rt_audit_live_handles() -> i64
-extern "c" fn getrusage(who: i32, usage: *mut u8) -> i32
+extern "C" fn keel_rt_audit_live_bytes() -> i64
+extern "C" fn keel_rt_audit_live_handles() -> i64
+extern "C" fn getrusage(who: i32, usage: *mut u8) -> i32
 
 const COPY_OUT: String = "COPY (SELECT * FROM pg_batch_input ORDER BY id) TO STDOUT WITH (FORMAT BINARY)"
 const COPY_IN: String = "COPY pg_batch_output FROM STDIN WITH (FORMAT BINARY)"
@@ -59,7 +59,7 @@ fn peak_rss() -> i64 {
 
 fn run(port: i64, mode: String) -> Result[Metrics, PgError] {
     let config = PgConfig.create("postgres", "postgres", "")
-    let source = try PgClient.connect("127.0.0.1", port, config)
+    let source = PgClient.connect("127.0.0.1", port, config)?
     defer { source.close() catch {} }
     if mode == "rows" { return read_rows(source) }
 
@@ -77,13 +77,13 @@ fn run(port: i64, mode: String) -> Result[Metrics, PgError] {
     if mode == "copy" { return read_batches(source, schema, None) }
 
     assert(mode == "roundtrip")
-    let target = try PgClient.connect("127.0.0.1", port, config)
+    let target = PgClient.connect("127.0.0.1", port, config)?
     defer { target.close() catch {} }
-    let _created = try target.exec("CREATE TEMP TABLE pg_batch_output (LIKE pg_batch_input INCLUDING ALL)")
-    let _begin = try target.exec("BEGIN")
-    let metrics = try read_batches(source, schema, Some(target))
-    let _commit = try target.exec("COMMIT")
-    let outcome = try target.query("SELECT count(*) FROM pg_batch_input a FULL JOIN pg_batch_output b USING (id) WHERE ROW(a.*) IS DISTINCT FROM ROW(b.*) OR float8send(a.ratio) IS DISTINCT FROM float8send(b.ratio)")
+    let _created = target.exec("CREATE TEMP TABLE pg_batch_output (LIKE pg_batch_input INCLUDING ALL)")?
+    let _begin = target.exec("BEGIN")?
+    let metrics = read_batches(source, schema, Some(target))?
+    let _commit = target.exec("COMMIT")?
+    let outcome = target.query("SELECT count(*) FROM pg_batch_input a FULL JOIN pg_batch_output b USING (id) WHERE ROW(a.*) IS DISTINCT FROM ROW(b.*) OR float8send(a.ratio) IS DISTINCT FROM float8send(b.ratio)")?
     defer outcome.destroy()
     assert(outcome.get_i64(0, 0) == Some(0))
     return Ok(metrics)
@@ -104,7 +104,7 @@ fn read_rows(source: PgClient) -> Result[Metrics, PgError] {
         "SELECT * FROM pg_batch_input WHERE id > 74000 ORDER BY id",
     ]
     for sql in queries {
-        let part = try read_row_range(source, sql, params)
+        let part = read_row_range(source, sql, params)?
         count += part.count
         checksum += part.checksum
         if part.live > live { live = part.live }
@@ -113,7 +113,7 @@ fn read_rows(source: PgClient) -> Result[Metrics, PgError] {
 }
 
 fn read_row_range(source: PgClient, sql: String, params: Vec[PgParam]) -> Result[Metrics, PgError] {
-    let rows = try source.query_binary(sql, params)
+    let rows = source.query_binary(sql, params)?
     defer rows.destroy()
     let live = unsafe { keel_rt_audit_live_bytes() }
     let mut checksum = 0
@@ -144,7 +144,7 @@ fn read_batches(source: PgClient, schema: Schema, target: Option[PgClient]) -> R
     let checksum = UnsafeCell[i64].create(0)
     let peak = UnsafeCell[i64].create(0)
     let start = monotonic_now_ns()
-    try source.copy_out_batches(COPY_OUT, schema, 1024, |batch: RecordBatch| {
+    source.copy_out_batches(COPY_OUT, schema, 1024, |batch: RecordBatch| {
         let live = unsafe { keel_rt_audit_live_bytes() }
         if live > peak.get() { peak.set(live) }
         let mut sum = 0
@@ -163,11 +163,11 @@ fn read_batches(source: PgClient, schema: Schema, target: Option[PgClient]) -> R
         count.set(count.get() + batch.num_rows())
         checksum.set(checksum.get() + sum)
         if let Some(dest) = target {
-            let tag = try dest.copy_in_batch(COPY_IN, batch)
+            let tag = dest.copy_in_batch(COPY_IN, batch)?
             assert(tag == "COPY " + fmt_i64(batch.num_rows()))
         }
         return Ok(void)
-    })
+    })?
     return Ok(Metrics { count: count.get(), checksum: checksum.get(), live: peak.get(),
         elapsed: monotonic_now_ns() - start })
 }

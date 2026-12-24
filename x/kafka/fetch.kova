@@ -7,7 +7,7 @@ import wire
 import broker_pool
 import record_batch
 
-import std.bytes.{ByteBuffer}
+import std.bytes.{Bytes}
 
 pub enum KafkaIsolationLevel { ReadUncommitted, ReadCommitted }
 
@@ -39,91 +39,90 @@ impl KafkaBrokerPool {
     }
 
     fn fetch_partition(self, request: KafkaPartitionFetch) -> Result[KafkaFetchResult, KafkaError] {
-        let peer = try self.broker(try self.leader_id(request.topic, request.partition))
-        let version = try peer.version(self, 1, 4, 11)
-        let body = try partition_fetch_body(request, version)
-        defer body.destroy()
-        let reply = try peer.request_with_timeout(self, 1, version, false, body, broker_poll_timeout(self, request.wait))
-        defer reply.destroy()
-        return read_partition_fetch(reply, request, version)
+        let peer = self.broker(self.leader_id(request.topic, request.partition)?)?
+        let version = peer.version(self, 1, 4, 11)?
+        let body = partition_fetch_body(request, version)?
+        let mut reply = peer.request_with_timeout(self, 1, version, false, move body, broker_poll_timeout(self, request.wait))?
+        return read_partition_fetch_raw(bytes_addr_mut(mut reply), reply.len(), request, version)
     }
 }
 
-fn partition_fetch_body(request: KafkaPartitionFetch, version: i16) -> Result[ByteBuffer, KafkaError] {
-    let body = try buffer(64)
-    write_fetch_fields(body, request, version) catch error { body.destroy(); return Err(error) }
+fn partition_fetch_body(request: KafkaPartitionFetch, version: i16) -> Result[Bytes, KafkaError] {
+    let mut body = buffer(64)?
+    write_fetch_fields(mut body, request, version)?
     return Ok(body)
 }
 
-fn write_fetch_fields(body: ByteBuffer, request: KafkaPartitionFetch, version: i16) -> Result[void, KafkaError] {
-    try integer(body, -1, 4)
-    try integer(body, request.wait, 4)
-    try integer(body, 1, 4)
-    try integer(body, request.bytes, 4)
-    try put(body, if request.isolation == KafkaIsolationLevel.ReadCommitted { 1 } else { 0 })
+fn write_fetch_fields(mut body: Bytes, request: KafkaPartitionFetch, version: i16) -> Result[void, KafkaError] {
+    integer(mut body, -1, 4)?
+    integer(mut body, request.wait, 4)?
+    integer(mut body, 1, 4)?
+    integer(mut body, request.bytes, 4)?
+    put(mut body, if request.isolation == KafkaIsolationLevel.ReadCommitted { 1 } else { 0 })?
     if version >= 7 {
-        try integer(body, 0, 4)
-        try integer(body, -1, 4)
+        integer(mut body, 0, 4)?
+        integer(mut body, -1, 4)?
     }
-    try write_single_partition(body, request.topic, request.partition, false)
-    if version >= 9 { try integer(body, -1, 4) }
-    try integer(body, request.offset, 8)
-    if version >= 5 { try integer(body, -1, 8) }
-    try integer(body, request.bytes, 4)
-    if version >= 7 { try integer(body, 0, 4) }
-    if version >= 11 { try string(body, "", false) }
+    write_single_partition(mut body, request.topic, request.partition, false)?
+    if version >= 9 { integer(mut body, -1, 4)? }
+    integer(mut body, request.offset, 8)?
+    if version >= 5 { integer(mut body, -1, 8)? }
+    integer(mut body, request.bytes, 4)?
+    if version >= 7 { integer(mut body, 0, 4)? }
+    if version >= 11 { string(mut body, "", false)? }
     return Ok(void)
 }
 
-fn read_partition_fetch(reply: ByteBuffer, request: KafkaPartitionFetch, version: i16) -> Result[KafkaFetchResult, KafkaError] {
-    let r = try kafka_response_body(reply, false)
+fn read_partition_fetch_raw(addr: usize, total_len: i64, request: KafkaPartitionFetch, version: i16) -> Result[KafkaFetchResult, KafkaError] {
+    let r = kafka_response_body_raw(addr, total_len, false)?
     defer r.destroy()
-    try r.skip(4)
+    r.skip(4)?
     if version >= 7 {
-        try check_broker(try r.i16())
-        try r.skip(4)
+        check_broker(r.i16()?)?
+        r.skip(4)?
     }
-    try single_partition(r, request.topic, request.partition)
-    try check_broker(try r.i16())
-    try r.skip(8)
-    let stable = try r.i64()
-    if version >= 5 { try r.skip(8) }
-    let count = try r.count(false, true)
+    single_partition(r, request.topic, request.partition)?
+    check_broker(r.i16()?)?
+    r.skip(8)?
+    let stable = r.i64()?
+    if version >= 5 { r.skip(8)? }
+    let count = r.count(false, true)?
     if count > r.remaining() / 16 { return Err(protocol("truncated Kafka aborted transactions")) }
     if request.isolation == KafkaIsolationLevel.ReadUncommitted {
-        try r.skip(16 * count)
+        r.skip(16 * count)?
         return read_fetch_records(r, request, version, None)
     }
-    let aborted = try OwnedVec[KafkaAbortedTransaction].create(count)
-    defer aborted.items.destroy()
+    let aborted = OwnedVec[KafkaAbortedTransaction].create(count)?
+    defer aborted.destroy()
     for index in 0..count {
-        let producer = try r.i64()
-        let first = try r.i64()
+        let producer = r.i64()?
+        let first = r.i64()?
         if producer < 0 || first < 0 { return Err(protocol("invalid Kafka aborted transaction")) }
-        aborted.items.push(KafkaAbortedTransaction { producer: producer, first: first })
+        aborted.push(KafkaAbortedTransaction { producer: producer, first: first })?
     }
-    return read_fetch_records(r, request, version, Some(KafkaFetchVisibility { aborted: aborted.items, stable_offset: stable }))
+    return read_fetch_records(r, request, version, Some(KafkaFetchVisibility { aborted: aborted, stable_offset: stable }))
 }
 
 fn read_fetch_records(r: KafkaWireReader, request: KafkaPartitionFetch, version: i16,
                       visibility: Option[KafkaFetchVisibility]) -> Result[KafkaFetchResult, KafkaError] {
-    if version >= 11 { try r.skip(4) }
-    let size = try r.i32()
-    let records = try OwnedVec[KafkaRecord].create(0)
+    if version >= 11 { r.skip(4)? }
+    let size = r.i32()?
+    let records = OwnedVec[KafkaRecord].create(0)?
     let next = decode_fetch_payload(r, records, request, size, visibility) catch error {
-        destroy_kafka_records(records.items)
+        records.destroy()
         return Err(error)
     }
-    return Ok(KafkaFetchResult { records: records.items, next_offset: next })
+    return Ok(KafkaFetchResult { records: records.into_vec(), next_offset: next })
 }
 
 fn decode_fetch_payload(r: KafkaWireReader, records: OwnedVec[KafkaRecord], request: KafkaPartitionFetch,
                         size: i32, visibility: Option[KafkaFetchVisibility]) -> Result[i64, KafkaError] {
     let mut next = request.offset
     if size != -1 {
-        next = try read_batches(try r.sub(size as i64), records, request.topic, request.partition, request.offset, true, visibility)
+        let sub = r.sub(size as i64)?
+        next = read_batches(sub, records, request.topic, request.partition, request.offset, true, visibility)?
     }
-    try r.finish()
+    r.finish()?
     return Ok(next)
 }
 
@@ -140,55 +139,50 @@ impl KafkaBrokerPool {
 
     fn request_list_offset(self, topic: String, partition: i32, timestamp: i64,
                            isolation: KafkaIsolationLevel) -> Result[KafkaOffset, KafkaError] {
-        let peer = try self.broker(try self.leader_id(topic, partition))
+        let peer = self.broker(self.leader_id(topic, partition)?)?
         let minimum = if isolation == KafkaIsolationLevel.ReadCommitted { builtin.truncate[i16](2) } else { builtin.truncate[i16](1) }
-        let version = try peer.version(self, 2, minimum, 5)
-        let body = try list_partition_offset_body(topic, partition, timestamp, version, isolation)
-        defer body.destroy()
-        let reply = try peer.request(self, 2, version, false, body)
-        defer reply.destroy()
-        return read_partition_offset(reply, topic, partition, version)
+        let version = peer.version(self, 2, minimum, 5)?
+        let body = list_partition_offset_body(topic, partition, timestamp, version, isolation)?
+        let mut reply = peer.request(self, 2, version, false, move body)?
+        return read_partition_offset_raw(bytes_addr_mut(mut reply), reply.len(), topic, partition, version)
     }
 }
 
 fn list_partition_offset_body(topic: String, partition: i32, timestamp: i64, version: i16,
-                              isolation: KafkaIsolationLevel) -> Result[ByteBuffer, KafkaError] {
-    let body = try buffer(48)
-    let mut complete = false
-    defer { if !complete { body.destroy() } }
-    try write_list_offsets_header(body, version, isolation)
-    try write_single_partition(body, topic, partition, false)
-    try write_list_offset_timestamp(body, version, timestamp)
-    complete = true
+                              isolation: KafkaIsolationLevel) -> Result[Bytes, KafkaError] {
+    let mut body = buffer(48)?
+    write_list_offsets_header(mut body, version, isolation)?
+    write_single_partition(mut body, topic, partition, false)?
+    write_list_offset_timestamp(mut body, version, timestamp)?
     return Ok(body)
 }
 
-fn write_list_offsets_header(body: ByteBuffer, version: i16, isolation: KafkaIsolationLevel) -> Result[void, KafkaError] {
-    try integer(body, -1, 4)
-    if version >= 2 { try put(body, if isolation == KafkaIsolationLevel.ReadCommitted { 1 } else { 0 }) }
+fn write_list_offsets_header(mut body: Bytes, version: i16, isolation: KafkaIsolationLevel) -> Result[void, KafkaError] {
+    integer(mut body, -1, 4)?
+    if version >= 2 { put(mut body, if isolation == KafkaIsolationLevel.ReadCommitted { 1 } else { 0 })? }
     return Ok(void)
 }
 
-fn write_list_offset_timestamp(body: ByteBuffer, version: i16, timestamp: i64) -> Result[void, KafkaError] {
-    if version >= 4 { try integer(body, -1, 4) }
-    return integer(body, timestamp, 8)
+fn write_list_offset_timestamp(mut body: Bytes, version: i16, timestamp: i64) -> Result[void, KafkaError] {
+    if version >= 4 { integer(mut body, -1, 4)? }
+    return integer(mut body, timestamp, 8)
 }
 
-fn read_partition_offset(reply: ByteBuffer, topic: String, partition: i32, version: i16) -> Result[KafkaOffset, KafkaError] {
-    let r = try kafka_response_body(reply, false)
+fn read_partition_offset_raw(addr: usize, total_len: i64, topic: String, partition: i32, version: i16) -> Result[KafkaOffset, KafkaError] {
+    let r = kafka_response_body_raw(addr, total_len, false)?
     defer r.destroy()
-    if version >= 2 { try r.skip(4) }
-    try single_partition(r, topic, partition)
-    let code = try r.i16()
-    let offset = try read_offset_fields(r, version)
-    try r.finish()
-    try check_broker(code)
+    if version >= 2 { r.skip(4)? }
+    single_partition(r, topic, partition)?
+    let code = r.i16()?
+    let offset = read_offset_fields(r, version)?
+    r.finish()?
+    check_broker(code)?
     return Ok(offset)
 }
 
 fn read_offset_fields(r: KafkaWireReader, version: i16) -> Result[KafkaOffset, KafkaError] {
-    let time = try r.i64()
-    let offset = try r.i64()
-    let epoch = if version >= 4 { try r.i32() } else { -builtin.truncate[i32](1) }
+    let time = r.i64()?
+    let offset = r.i64()?
+    let epoch = if version >= 4 { r.i32()? } else { -builtin.truncate[i32](1) }
     return Ok(KafkaOffset { offset: offset, timestamp: time, leader_epoch: epoch })
 }

@@ -7,133 +7,194 @@ import operator
 import std.bytes.{Bytes}
 import std.collections.{HashMap, Vec}
 import std.fmt.{fmt_u64}
-import std.mem.{ArenaMgr, __alloc_state, __free_state}
-import std.sync.{CoMutex, Mutex}
+import std.sync.{Mutex, Semaphore}
 import std.text.{starts_with}
 import std.task.{is_canceled}
 
-struct MemObject {
+@no_suspend
+extern "C" fn keel_blob_alloc_state(size: i64) -> usize
+@no_suspend
+extern "C" fn keel_blob_free_state(addr: usize) -> void
+
+struct MemObjectBox {
     data: Bytes,
-    etag: String,
-    content_type: String,
-    text: ArenaMgr,
+    etag: Bytes,
+    content_type: Bytes,
+}
+
+struct MemObject {
+    box_addr: usize,
     refs: Mutex[i64],
+}
+
+fn mem_box_ptr(object: MemObject) -> *mut MemObjectBox {
+    return unsafe { ptr.from_addr[*mut MemObjectBox](object.box_addr) }
+}
+
+fn mem_box_etag(object: MemObject) -> String {
+    let ptr = mem_box_ptr(object)
+    return unsafe { (*ptr).etag.to_str() } catch { "" }
+}
+
+fn mem_box_content_type(object: MemObject) -> String {
+    let ptr = mem_box_ptr(object)
+    return unsafe { (*ptr).content_type.to_str() } catch { "" }
+}
+
+fn mem_box_size(object: MemObject) -> i64 {
+    let ptr = mem_box_ptr(object)
+    return unsafe { (*ptr).data.len() }
+}
+
+fn mem_box_read_range(object: MemObject, offset: i64, max_bytes: i64) -> Result[Bytes, BlobErr] {
+    if offset < 0 || max_bytes < 0 { return Err(BlobErr.Corrupt) }
+    let ptr = mem_box_ptr(object)
+    let slen = unsafe { (*ptr).data.len() }
+    let start = if offset < slen { offset } else { slen }
+    let available = slen - start
+    let count = if available < max_bytes { available } else { max_bytes }
+    let mut data = Bytes.try_with_capacity(count) catch { return Err(BlobErr.Corrupt) }
+    let mut i = 0
+    while i < count {
+        let byte = unsafe { (*ptr).data.at(start + i) } ?? { return Err(BlobErr.Corrupt) }
+        data.push_byte(byte) catch { return Err(BlobErr.Corrupt) }
+        i += 1
+    }
+    return Ok(move data)
+}
+
+fn mem_box_read_into(object: MemObject, offset: i64, dst: []mut u8, max_bytes: i64) -> Result[usize, BlobErr] {
+    if offset < 0 || max_bytes < 0 || max_bytes > dst.len() { return Err(BlobErr.Corrupt) }
+    let ptr = mem_box_ptr(object)
+    let slen = unsafe { (*ptr).data.len() }
+    if offset >= slen { return Ok(0) }
+    let available = slen - offset
+    let count = if max_bytes < available { max_bytes } else { available }
+    let mut i = 0
+    while i < count {
+        let byte = unsafe { (*ptr).data.at(offset + i) } ?? { return Err(BlobErr.Corrupt) }
+        dst[i] = byte
+        i += 1
+    }
+    return Ok(builtin.lossy_to[usize](count))
 }
 
 fn mem_release(object: MemObject) -> void {
     let refs = object.refs.update(|count| count - 1)
     if refs == 0 {
-        let data = object.data
-        let text = object.text
-        let count = object.refs
-        data.destroy()
-        count.destroy()
-        text.destroy()
+        let ptr = mem_box_ptr(object)
+        unsafe {
+            builtin.drop_in_place[Bytes]((*ptr).data)
+            builtin.drop_in_place[Bytes]((*ptr).etag)
+            builtin.drop_in_place[Bytes]((*ptr).content_type)
+            keel_blob_free_state(object.box_addr)
+        }
+        object.refs.destroy()
     }
-}
-
-struct MemState {
-    gate: CoMutex,
-    revision: Mutex[u64],
-    storage: ArenaMgr,
-    objects: HashMap[String, MemObject],
-}
-
-fn mem_state(address: i64) -> MemState {
-    return unsafe { ptr_load[MemState](address, 0) }
-}
-
-fn mem_store(address: i64, state: MemState) -> void {
-    unsafe { ptr_store[MemState](address, 0, state) }
 }
 
 fn mem_capability() -> BlobCapability {
     return BlobCapability.full(1)
 }
 
+fn mem_lookup(objects_ptr: *mut HashMap[String, MemObject], key: String) -> Option[MemObject] {
+    let rank = unsafe { (*objects_ptr).index_of(key) } ?? { return None }
+    let entry = unsafe { (*objects_ptr).get_index(rank) } ?? { return None }
+    return Some(entry.value)
+}
+
+fn mem_data_etag(data: Bytes) -> String {
+    return blob_etag(data.as_slice())
+}
+
 // The caller transfers the payload on successful publication.
-fn mem_publish(self: MemBlob, key: String, data: Bytes, opts: PutOpts) -> Result[String, BlobErr] {
+@io
+fn mem_publish(self: MemBlob, key: String, move data: Bytes, opts: PutOpts) -> Result[String, BlobErr] {
     if is_canceled() { return Err(BlobErr.Canceled) }
-    let hash = blob_etag(data)
-    let state = mem_state(self.state)
-    state.gate.lock()
-    defer state.gate.unlock()
+    let hash = mem_data_etag(data)
+    self.gate.acquire()
+    defer self.gate.release()
     if is_canceled() { return Err(BlobErr.Canceled) }
-    let current = state.objects.get(key)
-    if opts.if_none_match_star && current != None { return Err(BlobErr.PreconditionFailed) }
+    let current = mem_lookup(self.objects_ptr, key)
+    let has_current = match current { Some(_) => true, None => false }
+    if opts.if_none_match_star && has_current { return Err(BlobErr.PreconditionFailed) }
     if let Some(expected) = opts.if_match_etag {
         let existing = current ?? { return Err(BlobErr.PreconditionFailed) }
-        if existing.etag != expected { return Err(BlobErr.PreconditionFailed) }
+        if mem_box_etag(existing) != expected { return Err(BlobErr.PreconditionFailed) }
     }
-    if state.revision.get() == 18446744073709551615 { return Err(BlobErr.Corrupt) }
-    let budget = key.len.saturating_add(opts.content_type.len).saturating_mul(2).saturating_add(4096)
-    let text = ArenaMgr.try_create(budget) ?? { return Err(BlobErr.Corrupt) }
-    let revision = state.revision.update(|value| value + 1)
+    if self.revision.get() == 18446744073709551615 { return Err(BlobErr.Corrupt) }
+    let box_addr = unsafe { keel_blob_alloc_state(builtin.size_of[MemObjectBox]()) }
+    if box_addr == 0 { return Err(BlobErr.Corrupt) }
+    let revision = self.revision.update(|value| value + 1)
     let etag = fmt_u64(revision) + "-" + hash
-    with (mem: text) {
-        let object = MemObject {
-            data: data, etag: blob_copy_text(etag), content_type: blob_copy_text(opts.content_type),
-            text: text, refs: Mutex[i64].create(1),
-        }
-        // HashMap.insert retains the old key on overwrite.
-        if let Some(old) = state.objects.remove(key) { mem_release(old) }
-        let _ = state.objects.insert(blob_copy_text(key), object)
+    let etag_buf = Bytes.from_str(etag) catch {
+        unsafe { keel_blob_free_state(box_addr) }
+        return Err(BlobErr.Corrupt)
     }
+    let ct_buf = Bytes.from_str(opts.content_type) catch {
+        unsafe { keel_blob_free_state(box_addr) }
+        return Err(BlobErr.Corrupt)
+    }
+    let bptr = unsafe { ptr.from_addr[*mut MemObjectBox](box_addr) }
+    unsafe {
+        *bptr = MemObjectBox { data: move data, etag: move etag_buf, content_type: move ct_buf }
+    }
+    let object = MemObject {
+        box_addr: box_addr,
+        refs: Mutex[i64].create(1),
+    }
+    if let Some(old) = unsafe { (*self.objects_ptr).remove(key) } { mem_release(old) }
+    let _ = unsafe { (*self.objects_ptr).insert(blob_copy_text(key), object) }
     return Ok(etag)
 }
 
+@io
 fn mem_put(self: MemBlob, key: String, data: Bytes, opts: PutOpts) -> Result[String, BlobErr] {
-    try blob_check_put(mem_capability(), opts)
+    blob_check_put(mem_capability(), opts)?
     if !blob_valid_key(key) { return Err(BlobErr.PermissionDenied) }
     if is_canceled() { return Err(BlobErr.Canceled) }
-    let copy = try blob_copy_bytes(data)
-    return match mem_publish(self, key, copy, opts) {
-        Ok(tag) => Ok(tag),
-        Err(error) => {
-            copy.destroy()
-            Err(error)
-        },
-    }
+    let copy = blob_copy_bytes(data.as_slice())?
+    return mem_publish(self, key, move copy, opts)
 }
 
+@io
 fn mem_read_range_into(self: MemBlob, key: String, offset: i64,
-                       dst: Bytes, max_bytes: i64) -> Result[usize, BlobErr] {
+                       dst: []mut u8, max_bytes: i64) -> Result[usize, BlobErr] {
     if !mem_capability().read_range { return Err(BlobErr.UnsupportedCapability) }
     if !blob_valid_key(key) { return Err(BlobErr.PermissionDenied) }
     if offset < 0 || max_bytes < 0 || max_bytes > dst.len() { return Err(BlobErr.Corrupt) }
     if is_canceled() { return Err(BlobErr.Canceled) }
-    let state = mem_state(self.state)
-    state.gate.lock()
-    defer state.gate.unlock()
+    self.gate.acquire()
+    defer self.gate.release()
     if is_canceled() { return Err(BlobErr.Canceled) }
-    let object = state.objects.get(key) ?? { return Err(BlobErr.NotFound) }
-    return blob_bytes_read_into(object.data, offset, dst, max_bytes)
+    let object = mem_lookup(self.objects_ptr, key) ?? { return Err(BlobErr.NotFound) }
+    return mem_box_read_into(object, offset, dst, max_bytes)
 }
 
+@io
 fn mem_read_range(self: MemBlob, key: String, offset: i64,
                   max_bytes: i64) -> Result[Bytes, BlobErr] {
     if !mem_capability().read_range { return Err(BlobErr.UnsupportedCapability) }
     if !blob_valid_key(key) { return Err(BlobErr.PermissionDenied) }
     if offset < 0 || max_bytes < 0 { return Err(BlobErr.Corrupt) }
     if is_canceled() { return Err(BlobErr.Canceled) }
-    let state = mem_state(self.state)
-    state.gate.lock()
-    defer state.gate.unlock()
+    self.gate.acquire()
+    defer self.gate.release()
     if is_canceled() { return Err(BlobErr.Canceled) }
-    let object = state.objects.get(key) ?? { return Err(BlobErr.NotFound) }
-    return blob_bytes_read_range(object.data, offset, max_bytes)
+    let object = mem_lookup(self.objects_ptr, key) ?? { return Err(BlobErr.NotFound) }
+    return mem_box_read_range(object, offset, max_bytes)
 }
 
+@io
 fn mem_stat(self: MemBlob, key: String) -> Result[BlobStat, BlobErr] {
     if !mem_capability().stat { return Err(BlobErr.UnsupportedCapability) }
     if !blob_valid_key(key) { return Err(BlobErr.PermissionDenied) }
-    let state = mem_state(self.state)
-    state.gate.lock()
-    defer state.gate.unlock()
-    let object = state.objects.get(key) ?? { return Err(BlobErr.NotFound) }
+    self.gate.acquire()
+    defer self.gate.release()
+    let object = mem_lookup(self.objects_ptr, key) ?? { return Err(BlobErr.NotFound) }
     return Ok(BlobStat {
-        key: blob_copy_text(key), size: object.data.len(),
-        etag: blob_copy_text(object.etag), content_type: blob_copy_text(object.content_type),
+        key: blob_copy_text(key), size: mem_box_size(object),
+        etag: mem_box_etag(object), content_type: mem_box_content_type(object),
     })
 }
 
@@ -141,167 +202,203 @@ struct MemReadSource { object: MemObject }
 
 impl BlobReadSource for MemReadSource {
     @io
-    fn read_into(self, offset: i64, dst: Bytes, max_bytes: i64) -> Result[usize, BlobErr] {
-        return blob_bytes_read_into(self.object.data, offset, dst, max_bytes)
+    fn read_into(self, offset: i64, dst: []mut u8, max_bytes: i64) -> Result[usize, BlobErr] {
+        return mem_box_read_into(self.object, offset, dst, max_bytes)
     }
 
     @io
     fn read_bytes(self, offset: i64, count: i64) -> Result[Bytes, BlobErr] {
-        return blob_bytes_read_range(self.object.data, offset, count)
+        return mem_box_read_range(self.object, offset, count)
     }
 
     @io
     fn close(self) -> void { mem_release(self.object) }
 }
 
+@io
 fn mem_read(self: MemBlob, key: String, max_bytes: i64) -> Result[Bytes, BlobErr] {
-    using let mut reader = try mem_get_reader(self, key, max_bytes)
-    return reader.read_all(max_bytes)
+    let mut reader = mem_get_reader(self, key, max_bytes)?
+    let res = reader.read_all(max_bytes)
+    reader.close()
+    return res
 }
 
+@io
 fn mem_get_reader(self: MemBlob, key: String, max_bytes: i64) -> Result[BlobReader, BlobErr] {
     if !blob_valid_key(key) { return Err(BlobErr.PermissionDenied) }
     if max_bytes < 0 { return Err(BlobErr.Corrupt) }
-    let state = mem_state(self.state)
-    state.gate.lock()
-    defer state.gate.unlock()
-    let object = state.objects.get(key) ?? { return Err(BlobErr.NotFound) }
-    if object.data.len() > max_bytes { return Err(BlobErr.Corrupt) }
+    self.gate.acquire()
+    defer self.gate.release()
+    let object = mem_lookup(self.objects_ptr, key) ?? { return Err(BlobErr.NotFound) }
+    let size = mem_box_size(object)
+    if size > max_bytes { return Err(BlobErr.Corrupt) }
     let _ = object.refs.update(|count| count + 1)
     let source = MemReadSource { object: object }
-    return Ok(blob_reader(source, blob_copy_text(key), blob_copy_text(object.etag), object.data.len()))
+    return Ok(blob_reader(source, blob_copy_text(key), mem_box_etag(object), size))
 }
 
 struct MemUpload {
     sink: MemBlob,
     key: String,
     opts: PutOpts,
-    pending: Vec[Bytes],
+    data_addr: usize,
+    alive_addr: usize,
 }
 
 impl BlobUploadStage for MemUpload {
     @io
-    fn append(self, part: Bytes) -> Result[void, BlobErr] {
-        self.pending.index_get(0).append_bytes(part) catch { return Err(BlobErr.Corrupt) }
+    fn append(self, part: []u8) -> Result[void, BlobErr] {
+        let alive_ptr = unsafe { ptr.from_addr[*mut bool](self.alive_addr) }
+        if !(unsafe { *alive_ptr }) { return Err(BlobErr.Corrupt) }
+        let data_ptr = unsafe { ptr.from_addr[*mut Bytes](self.data_addr) }
+        unsafe { (*data_ptr).append_bytes(part) } catch { return Err(BlobErr.Corrupt) }
         return Ok(void)
     }
 
     @io
     fn commit(self) -> Result[String, BlobErr] {
-        let data = self.pending.index_get(0)
-        let tag = try mem_publish(self.sink, self.key, data, self.opts)
-        let _ = self.pending.pop()
-        return Ok(tag)
+        let alive_ptr = unsafe { ptr.from_addr[*mut bool](self.alive_addr) }
+        if !(unsafe { *alive_ptr }) { return Err(BlobErr.Corrupt) }
+        let data_ptr = unsafe { ptr.from_addr[*mut Bytes](self.data_addr) }
+        let copy = blob_copy_bytes_ptr(data_ptr)?
+        return mem_publish(self.sink, self.key, move copy, self.opts)
     }
 
     @io
     fn abort(self) -> void {
-        let pending = self.pending
-        if let Some(data) = pending.pop() { data.destroy() }
-        pending.destroy()
+        let alive_ptr = unsafe { ptr.from_addr[*mut bool](self.alive_addr) }
+        if unsafe { *alive_ptr } {
+            let data_ptr = unsafe { ptr.from_addr[*mut Bytes](self.data_addr) }
+            unsafe {
+                *alive_ptr = false
+                builtin.drop_in_place[Bytes](*data_ptr)
+                keel_blob_free_state(self.data_addr)
+                keel_blob_free_state(self.alive_addr)
+            }
+        }
     }
 }
 
+@io
 fn mem_open_writer(self: MemBlob, key: String, content_type: String,
                    opts: PutOpts) -> Result[MultipartWriter, BlobErr] {
-    try blob_check_multipart(mem_capability(), opts)
+    blob_check_multipart(mem_capability(), opts)?
     if !blob_valid_key(key) { return Err(BlobErr.PermissionDenied) }
     if is_canceled() { return Err(BlobErr.Canceled) }
-    let data = Bytes.owned_with_capacity(0) catch { return Err(BlobErr.Corrupt) }
-    let pending = Vec[Bytes].try_owned_with_capacity(1) ?? {
-        data.destroy()
+    let data_addr = unsafe { keel_blob_alloc_state(builtin.size_of[Bytes]()) }
+    if data_addr == 0 { return Err(BlobErr.Corrupt) }
+    let alive_addr = unsafe { keel_blob_alloc_state(builtin.size_of[bool]()) }
+    if alive_addr == 0 {
+        unsafe { keel_blob_free_state(data_addr) }
         return Err(BlobErr.Corrupt)
     }
-    pending.push(data)
+    let data = Bytes.try_with_capacity(0) catch {
+        unsafe {
+            keel_blob_free_state(alive_addr)
+            keel_blob_free_state(data_addr)
+        }
+        return Err(BlobErr.Corrupt)
+    }
+    let data_ptr = unsafe { ptr.from_addr[*mut Bytes](data_addr) }
+    let alive_ptr = unsafe { ptr.from_addr[*mut bool](alive_addr) }
+    unsafe {
+        *data_ptr = move data
+        *alive_ptr = true
+    }
     let options = PutOpts.create(content_type, opts.if_none_match_star, opts.if_match_etag)
-    let stage = MemUpload { sink: self, key: key, opts: options, pending: pending }
+    let stage = MemUpload {
+        sink: self, key: key, opts: options, data_addr: data_addr, alive_addr: alive_addr,
+    }
     return Ok(blob_multipart_writer(stage, mem_capability().min_part_bytes))
 }
 
+@io
 fn mem_delete(self: MemBlob, key: String) -> Result[void, BlobErr] {
     if !mem_capability().delete { return Err(BlobErr.UnsupportedCapability) }
     if !blob_valid_key(key) { return Err(BlobErr.PermissionDenied) }
-    let state = mem_state(self.state)
-    state.gate.lock()
-    defer state.gate.unlock()
+    self.gate.acquire()
+    defer self.gate.release()
     if is_canceled() { return Err(BlobErr.Canceled) }
-    if let Some(removed) = state.objects.remove(key) { mem_release(removed) }
+    if let Some(removed) = unsafe { (*self.objects_ptr).remove(key) } { mem_release(removed) }
     return Ok(void)
 }
 
+@io
 fn mem_list_prefix(self: MemBlob, prefix: String) -> Result[Vec[BlobEntry], BlobErr] {
     if !mem_capability().list_prefix { return Err(BlobErr.UnsupportedCapability) }
     if !blob_valid_prefix(prefix) { return Err(BlobErr.PermissionDenied) }
-    let state = mem_state(self.state)
-    state.gate.lock()
-    defer state.gate.unlock()
-    let entries = Vec[BlobEntry].create()
+    self.gate.acquire()
+    defer self.gate.release()
+    let mut entries = Vec[BlobEntry].new()
+    let count = unsafe { (*self.objects_ptr).len() }
     let mut i = 0
-    while i < state.objects.len() {
-        let item = state.objects.iter_get(i)
+    while i < count {
+        let item = unsafe { (*self.objects_ptr).iter_get(i) }
         if starts_with(item.key, prefix) {
             entries.push(BlobEntry {
-                key: blob_copy_text(item.key), size: item.value.data.len(),
-                etag: blob_copy_text(item.value.etag),
+                key: blob_copy_text(item.key), size: mem_box_size(item.value),
+                etag: mem_box_etag(item.value),
             })
         }
         i += 1
     }
-    blob_sort_entries(entries)
-    return Ok(entries)
+    blob_sort_entries(mut entries)
+    return Ok(move entries)
 }
 
 // Copies share one state. Register one destroy call after the last use.
 pub struct MemBlob {
-    state: i64,
+    objects_addr: usize,
+    objects_ptr: *mut HashMap[String, MemObject],
+    gate: Semaphore,
+    revision: Mutex[u64],
 }
 
 impl MemBlob {
     @io
     pub fn create() -> MemBlob {
-        let address = __alloc_state(sizeof[MemState]())
-        assert_msg(address != 0, "cannot allocate MemBlob state")
-        let storage = ArenaMgr.create(0)
-        let objects = with (mem: storage) { HashMap[String, MemObject].create() }
-        let state = MemState {
-            gate: CoMutex.create(), revision: Mutex[u64].create(0), storage: storage, objects: objects,
+        let objects_addr = unsafe { keel_blob_alloc_state(builtin.size_of[HashMap[String, MemObject]]()) }
+        assert_msg(objects_addr != 0, "cannot allocate MemBlob state")
+        let objects_ptr = unsafe { ptr.from_addr[*mut HashMap[String, MemObject]](objects_addr) }
+        unsafe { *objects_ptr = HashMap[String, MemObject].new() }
+        return MemBlob {
+            objects_addr: objects_addr,
+            objects_ptr: objects_ptr,
+            gate: Semaphore.new(1),
+            revision: Mutex[u64].create(0),
         }
-        mem_store(address, state)
-        return MemBlob { state: address }
     }
 
     @io
     pub fn new() -> MemBlob { return MemBlob.create() }
 
-    pub fn capability(self) -> BlobCapability { return mem_capability() }
+    pub fn as_operator(self) -> dyn BlobOperator { return self }
+    pub fn operator(self) -> Operator { return Operator.from(self) }
 
     @io
     pub fn object_count(self) -> i64 {
-        let state = mem_state(self.state)
-        state.gate.lock()
-        defer state.gate.unlock()
-        return state.objects.len()
+        self.gate.acquire()
+        defer self.gate.release()
+        return unsafe { (*self.objects_ptr).len() }
     }
 
     @io
     pub fn destroy(self) -> void {
-        let state = mem_state(self.state)
-        let gate = state.gate
-        let objects = state.objects
-        let revision = state.revision
-        gate.lock()
+        self.gate.acquire()
+        let count = unsafe { (*self.objects_ptr).len() }
         let mut i = 0
-        while i < objects.len() {
-            let item = objects.iter_get(i)
+        while i < count {
+            let item = unsafe { (*self.objects_ptr).iter_get(i) }
             mem_release(item.value)
             i += 1
         }
-        objects.destroy()
-        state.storage.destroy()
-        revision.destroy()
-        gate.unlock()
-        gate.destroy()
-        __free_state(self.state)
+        unsafe {
+            builtin.drop_in_place[HashMap[String, MemObject]](*self.objects_ptr)
+            keel_blob_free_state(self.objects_addr)
+        }
+        self.revision.destroy()
+        self.gate.release()
+        self.gate.destroy()
     }
 }
 
@@ -310,7 +407,7 @@ impl BlobOperator for MemBlob {
 
     @io
     pub fn read_range_into(self, key: String, offset: i64,
-                           dst: Bytes, max_bytes: i64) -> Result[usize, BlobErr] {
+                           dst: []mut u8, max_bytes: i64) -> Result[usize, BlobErr] {
         return mem_read_range_into(self, key, offset, dst, max_bytes)
     }
 

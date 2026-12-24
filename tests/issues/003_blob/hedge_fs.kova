@@ -5,21 +5,22 @@ import std.crypto.{sha256_hex}
 import std.fs.{OsFs}
 import std.io.{Reactor}
 import std.mem.{__alloc_state, __free_state}
-import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
-import x.blob.{BlobErr, BlobOperator, BlobPolicy, BlobPolicyConfig, FsBlob}
+import std.task.{SpawnErr, TaskMgr, TaskScope, monotonic_now_ns}
+import std.time.{Deadline, Duration}
+import x.blob.{BlobErr, BlobOperator, BlobPolicy, BlobPolicyConfig, FsBlob, PutOpts}
 
-extern "c" fn getenv(name: String) -> i64
-extern "c" fn setenv(name: String, value: String, overwrite: i32) -> i32
-extern "c" fn unsetenv(name: String) -> i32
-extern "c" fn mkdir(path: i64, mode: i32) -> i32
-extern "c" fn access(path: i64, mode: i32) -> i32
-extern "c" fn opendir(path: i64) -> i64
-extern "c" fn dirfd(dir: i64) -> i32
-extern "c" fn closedir(dir: i64) -> i32
-extern "c" fn mkdirat(dir: i32, name: String, mode: i32) -> i32
-extern "c" fn faccessat(dir: i32, name: String, mode: i32, flags: i32) -> i32
-extern "c" fn usleep(microseconds: u32) -> i32
-extern "c" fn preadv(fd: i32, vector: i64, count: i32, offset: i64) -> i64
+extern "C" fn getenv(name: String) -> i64
+extern "C" fn setenv(name: String, value: String, overwrite: i32) -> i32
+extern "C" fn unsetenv(name: String) -> i32
+extern "C" fn mkdir(path: i64, mode: i32) -> i32
+extern "C" fn access(path: i64, mode: i32) -> i32
+extern "C" fn opendir(path: i64) -> i64
+extern "C" fn dirfd(dir: i64) -> i32
+extern "C" fn closedir(dir: i64) -> i32
+extern "C" fn mkdirat(dir: i32, name: String, mode: i32) -> i32
+extern "C" fn faccessat(dir: i32, name: String, mode: i32, flags: i32) -> i32
+extern "C" fn usleep(microseconds: u32) -> i32
+extern "C" fn preadv(fd: i32, vector: i64, count: i32, offset: i64) -> i64
 
 @repr(c)
 struct IoVector {
@@ -28,7 +29,7 @@ struct IoVector {
 }
 
 fn positional_read(fd: i32, out: *mut u8, count: usize, offset: i64) -> i64 {
-    let vector = __alloc_state(sizeof[IoVector]())
+    let vector = __alloc_state(builtin.size_of[IoVector]())
     assert_msg(vector != 0, "allocate test iovec")
     defer __free_state(vector)
     unsafe { ptr_store[IoVector](vector, 0, IoVector { base: out, length: count }) }
@@ -81,27 +82,25 @@ fn gated_pread(fd: i32, out: *mut u8, count: usize, offset: i64) -> i64 {
 }
 
 fn verify_winning_read(cwd: OsFs, root: String, entered: String, finished: String) -> Result[void, BlobErr] {
-    let fs = try FsBlob.open(root)
+    let fs = FsBlob.open(root)?
     defer fs.destroy()
-    let data = Bytes.owned_with_capacity(733) catch { return Err(BlobErr.Corrupt) }
-    defer data.destroy()
+    let mut data = Bytes.try_with_capacity(733) catch { return Err(BlobErr.Corrupt) }
     data.set_len(733)
     data.set(732, 37) catch { return Err(BlobErr.Corrupt) }
-    let _ = try fs.put("blocking", data)
+    let _ = fs.put("blocking", data)?
 
     let mut config = BlobPolicyConfig.create()
     config.max_concurrent = 2
     config.hedge_after_ns = 100000000
-    let policy = BlobPolicy.create(fs, config)
+    let policy = BlobPolicy.create(fs.as_operator(), config)
     defer policy.destroy()
-    let output = try policy.read("blocking", 733)
-    defer output.destroy()
+    let output = policy.read("blocking", 733)?
     assert_msg(cwd.exists(entered), "primary must enter the gated pread")
     assert_msg(!cwd.exists(finished), "winner waited for the blocked pread")
-    assert_msg(output.eq(data), "hedge must return the complete payload")
+    assert_msg(output.eq(data.as_slice()), "hedge must return the complete payload")
     assert_eq(policy.stats().hedges_won, 1)
     assert_eq(policy.stats().active, 0)
-    try fs.delete("blocking")
+    fs.delete("blocking")?
     return Ok(void)
 }
 
@@ -129,7 +128,7 @@ fn blocked_filesystem_read() -> void {
     defer reactor.destroy()
     let deadline = monotonic_now_ns() + 2000000000
     while !cwd.exists(finished) && monotonic_now_ns() < deadline {
-        reactor.sleep_ns(1000000) catch { assert_msg(false, "wait for worker to finish"); return }
+        reactor.sleep(Duration.from_ns(1000000)) catch { assert_msg(false, "wait for worker to finish"); return }
     }
     assert_msg(cwd.exists(finished), "abandoned pread must finish using its retained descriptor")
     cwd.remove(finished) catch { assert_msg(false, "remove finished gate") }
@@ -148,7 +147,7 @@ fn wait_for_gates(cwd: OsFs, gates: String, stage: String) -> Result[void, BlobE
         let path = f"{gates}/{stage}-{offset}"
         while !cwd.exists(path) {
             if monotonic_now_ns() >= deadline { return Err(BlobErr.TimedOut) }
-            reactor.sleep_ns(1000000) catch { return Err(BlobErr.Corrupt) }
+            reactor.sleep(Duration.from_ns(1000000)) catch { return Err(BlobErr.Corrupt) }
         }
         offset += 1
     }
@@ -156,14 +155,14 @@ fn wait_for_gates(cwd: OsFs, gates: String, stage: String) -> Result[void, BlobE
 }
 
 fn abandon_saturated_reads(cwd: OsFs, root: String, gates: String) -> Result[void, BlobErr] {
-    let fs = try FsBlob.open(root)
+    let fs = FsBlob.open(root)?
     defer fs.destroy()
     let workers = TaskMgr.isolated(4, 64)
     defer workers.destroy()
-    let scope = TaskScope.create(workers, 0)
+    let scope = TaskScope.new(workers, Deadline.none())
     defer {
         scope.cancel()
-        scope.destroy()
+        let _ = scope.join()
     }
     let mut index = 0
     while index < 64 {
@@ -171,62 +170,57 @@ fn abandon_saturated_reads(cwd: OsFs, root: String, gates: String) -> Result[voi
         scope.spawn(move || {
             match fs.read_range("stalled", offset, 749) {
                 Err(error) => assert_msg(error == BlobErr.Canceled, "abandon a gated read"),
-                Ok(data) => {
-                    data.destroy()
+                Ok(_) => {
                     assert_msg(false, "gated read returned before release")
                 },
             }
         }) catch { return Err(BlobErr.Corrupt) }
         index += 1
     }
-    try wait_for_gates(cwd, gates, "entered")
+    wait_for_gates(cwd, gates, "entered")?
     scope.cancel()
-    assert_eq(scope.join(), -1)
+    assert_msg(match scope.join() { Err(SpawnErr.Canceled) => true, _ => false }, "canceled scope join")
     return Ok(void)
 }
 
 fn verify_root_isolation(cwd: OsFs, root: String, healthy_root: String, gates: String) -> Result[void, BlobErr] {
     // Keep only the snapshot alive across cancellation and root teardown.
-    using let mut reader = {
-        let fs = try FsBlob.open(root)
+    let mut reader = {
+        let fs = FsBlob.open(root)?
         defer fs.destroy()
-        let data = Bytes.owned_with_capacity(900) catch { return Err(BlobErr.Corrupt) }
-        defer data.destroy()
+        let mut data = Bytes.try_with_capacity(900) catch { return Err(BlobErr.Corrupt) }
         data.set_len(900)
-        let _ = try fs.put("stalled", data)
-        try fs.get_reader("stalled")
+        let _ = fs.put("stalled", data)?
+        fs.get_reader("stalled")?
     }
-    let healthy = try FsBlob.open(healthy_root)
+    let healthy = FsBlob.open(healthy_root)?
     defer healthy.destroy()
-    let input = Bytes.owned_from_str("healthy") catch { return Err(BlobErr.Corrupt) }
-    defer input.destroy()
-    let tag = try healthy.put_with("healthy", input, PutOpts.create_only("text/plain"))
+    let input = Bytes.from_str("healthy") catch { return Err(BlobErr.Corrupt) }
+    let tag = healthy.put_with("healthy", input, PutOpts.create_only("text/plain"))?
 
-    try abandon_saturated_reads(cwd, root, gates)
+    abandon_saturated_reads(cwd, root, gates)?
     match reader.read_all(900) {
         Err(error) => assert_msg(error == BlobErr.RateLimited, "snapshot shares its original root's worker limit"),
-        Ok(data) => {
-            data.destroy()
+        Ok(_) => {
             assert_msg(false, "saturated root admitted another payload read")
         },
     }
     reader.close()
-    let reopened = try FsBlob.open(root + "/.")
+    let reopened = FsBlob.open(root + "/.")?
     defer reopened.destroy()
     match reopened.stat("stalled") {
         Err(error) => assert_msg(error == BlobErr.RateLimited, "reopened root shares the worker limit"),
         Ok(_) => assert_msg(false, "saturated root admitted another snapshot open"),
     }
-    let info = try healthy.stat("healthy")
+    let info = healthy.stat("healthy")?
     assert_eq(info.etag, tag)
     assert_eq(info.content_type, "text/plain")
-    let output = try healthy.read("healthy", 7)
-    defer output.destroy()
-    assert_msg(output.eq(input), "healthy root must read while the first root is saturated")
+    let output = healthy.read("healthy", 7)?
+    assert_msg(output.eq(input.as_slice()), "healthy root must read while the first root is saturated")
     assert_msg(!cwd.exists(gates + "/finished-47"), "stalled workers must still hold their slots")
 
     cwd.mkdir_all(gates + "/release") catch { return Err(BlobErr.Corrupt) }
-    try wait_for_gates(cwd, gates, "finished")
+    wait_for_gates(cwd, gates, "finished")?
     let reactor = Reactor.create()
     defer reactor.destroy()
     let deadline = monotonic_now_ns() + 5000000000
@@ -241,7 +235,7 @@ fn verify_root_isolation(cwd: OsFs, root: String, healthy_root: String, gates: S
             },
         }
         if monotonic_now_ns() >= deadline { return Err(BlobErr.TimedOut) }
-        reactor.sleep_ns(1000000) catch { return Err(BlobErr.Corrupt) }
+        reactor.sleep(Duration.from_ns(1000000)) catch { return Err(BlobErr.Corrupt) }
     }
     return Err(BlobErr.Corrupt)
 }

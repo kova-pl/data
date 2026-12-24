@@ -2,12 +2,12 @@
 
 package x.sql
 
-import std.bytes.{ByteBuffer, Bytes}
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.text.{byte_at}
 
-extern "c" fn keel_utf8_validate(bytes: *mut u8, size: usize) -> bool
-extern "c" fn keel_bytes_borrow_cstr(handle: i64, start: i64) -> String
+extern "C" fn keel_utf8_validate(bytes: *mut u8, size: usize) -> bool
+extern "C" fn keel_bytes_borrow_cstr(handle: i64, start: i64) -> String
 
 pub enum DsnErr {
     InvalidScheme,
@@ -33,7 +33,7 @@ pub struct Dsn {
     pub port: Option[i64],
     pub path: String,
     pub params: Vec[DsnParam],
-    storage: ByteBuffer,
+    storage: Bytes,
 }
 
 impl Dsn {
@@ -46,10 +46,9 @@ impl Dsn {
         return None
     }
 
-    pub fn destroy(self) -> void {
-        let storage = self.storage
-        self.params.destroy()
-        storage.destroy()
+    pub fn destroy(move self) -> void {
+        let _params = move self.params
+        let _storage = move self.storage
     }
 }
 
@@ -75,12 +74,12 @@ fn dsn_hex(byte: i64) -> i64 {
     return -1
 }
 
-fn dsn_push(storage: ByteBuffer, byte: i64) -> Result[void, DsnErr] {
+fn dsn_push(mut storage: Bytes, byte: i64) -> Result[void, DsnErr] {
     storage.push_byte(builtin.truncate[u8](byte)) catch { return Err(DsnErr.OutOfMemory) }
     return Ok(void)
 }
 
-fn dsn_decode(raw: String, start: i64, end: i64, storage: ByteBuffer) -> Result[String, DsnErr] {
+fn dsn_decode(raw: String, start: i64, end: i64, mut storage: Bytes) -> Result[String, DsnErr] {
     if start == end { return Ok("") }
     let offset = storage.len()
     let mut i = start
@@ -95,7 +94,7 @@ fn dsn_decode(raw: String, start: i64, end: i64, storage: ByteBuffer) -> Result[
             i += 2
         }
         if byte == 0 { return Err(DsnErr.InvalidText) }
-        try dsn_push(storage, byte)
+        dsn_push(mut storage, byte)?
         i += 1
     }
     let length = storage.len() - offset
@@ -111,13 +110,13 @@ fn dsn_decode(raw: String, start: i64, end: i64, storage: ByteBuffer) -> Result[
     if !unsafe { keel_utf8_validate(text_ptr, builtin.lossy_to[usize](length)) } {
         return Err(DsnErr.InvalidText)
     }
-    try dsn_push(storage, 0)
+    dsn_push(mut storage, 0)?
     return Ok(unsafe { keel_bytes_borrow_cstr(storage.runtime_handle(), offset) })
 }
 
 fn dsn_scheme_end(raw: String) -> Result[i64, DsnErr] {
-    let end = dsn_find(raw, 0, raw.len, 58)
-    if end == 0 || raw.len - end < 3 || !dsn_alpha(dsn_byte(raw, 0)) ||
+    let end = dsn_find(raw, 0, raw.len(), 58)
+    if end == 0 || raw.len() - end < 3 || !dsn_alpha(dsn_byte(raw, 0)) ||
         dsn_byte(raw, end + 1) != 47 || dsn_byte(raw, end + 2) != 47 {
         return Err(DsnErr.InvalidScheme)
     }
@@ -196,14 +195,14 @@ fn dsn_ipv6(raw: String, start: i64, end: i64) -> bool {
     return if compressed { groups < 8 } else { groups == 8 }
 }
 
-fn dsn_authority(raw: String, start: i64, end: i64, mut dsn: Dsn) -> Result[Dsn, DsnErr] {
+fn dsn_authority(raw: String, start: i64, end: i64, mut dsn: Dsn) -> Result[void, DsnErr] {
     let at = dsn_find(raw, start, end, 64)
     let mut host_start = start
     if at < end {
         if dsn_find(raw, at + 1, end, 64) < end { return Err(DsnErr.InvalidAuthority) }
         let colon = dsn_find(raw, start, at, 58)
-        dsn.user = try dsn_decode(raw, start, colon, dsn.storage)
-        if colon < at { dsn.password = try dsn_decode(raw, colon + 1, at, dsn.storage) }
+        dsn.user = dsn_decode(raw, start, colon, mut dsn.storage)?
+        if colon < at { dsn.password = dsn_decode(raw, colon + 1, at, mut dsn.storage)? }
         host_start = at + 1
     }
     let mut host_end = dsn_find(raw, host_start, end, 58)
@@ -221,65 +220,61 @@ fn dsn_authority(raw: String, start: i64, end: i64, mut dsn: Dsn) -> Result[Dsn,
     }
     if port_start < end {
         if dsn_byte(raw, port_start) != 58 || host_start == host_end { return Err(DsnErr.InvalidAuthority) }
-        dsn.port = Some(try dsn_port(raw, port_start + 1, end))
+        dsn.port = Some(dsn_port(raw, port_start + 1, end)?)
     }
-    dsn.host = try dsn_decode(raw, host_start, host_end, dsn.storage)
-    return Ok(dsn)
+    dsn.host = dsn_decode(raw, host_start, host_end, mut dsn.storage)?
+    return Ok(void)
 }
 
-fn dsn_params(raw: String, start: i64, dsn: Dsn) -> Result[void, DsnErr] {
+fn dsn_params(raw: String, start: i64, mut dsn: Dsn) -> Result[void, DsnErr] {
     let mut i = start
-    while i < raw.len {
-        let end = dsn_find(raw, i, raw.len, 38)
+    while i < raw.len() {
+        let end = dsn_find(raw, i, raw.len(), 38)
         let equal = dsn_find(raw, i, end, 61)
-        if equal == i || equal == end || end == raw.len - 1 { return Err(DsnErr.InvalidParam) }
-        let key = try dsn_decode(raw, i, equal, dsn.storage)
-        let value = try dsn_decode(raw, equal + 1, end, dsn.storage)
+        if equal == i || equal == end || end == raw.len() - 1 { return Err(DsnErr.InvalidParam) }
+        let key = dsn_decode(raw, i, equal, mut dsn.storage)?
+        let value = dsn_decode(raw, equal + 1, end, mut dsn.storage)?
         dsn.params.push(DsnParam { key: key, value: value })
         i = end + 1
     }
     return Ok(void)
 }
 
-fn dsn_read(raw: String, scheme_end: i64, query: i64, mut dsn: Dsn) -> Result[Dsn, DsnErr] {
+fn dsn_read(raw: String, scheme_end: i64, query: i64, mut dsn: Dsn) -> Result[void, DsnErr] {
     let start = scheme_end + 3
     let authority_end = dsn_find(raw, start, query, 47)
-    dsn.scheme = try dsn_decode(raw, 0, scheme_end, dsn.storage)
-    dsn = try dsn_authority(raw, start, authority_end, dsn)
-    dsn.path = try dsn_decode(raw, authority_end, query, dsn.storage)
-    try dsn_params(raw, query + 1, dsn)
-    return Ok(dsn)
+    dsn.scheme = dsn_decode(raw, 0, scheme_end, mut dsn.storage)?
+    dsn_authority(raw, start, authority_end, mut dsn)?
+    dsn.path = dsn_decode(raw, authority_end, query, mut dsn.storage)?
+    dsn_params(raw, query + 1, mut dsn)?
+    return Ok(void)
 }
 
 @io
 pub fn parse_dsn(raw: String) -> Result[Dsn, DsnErr] {
-    let scheme_end = try dsn_scheme_end(raw)
-    for i in (scheme_end + 3)..raw.len {
+    let scheme_end = dsn_scheme_end(raw)?
+    for i in (scheme_end + 3)..raw.len() {
         let byte = dsn_byte(raw, i)
         if byte <= 32 || byte == 127 || byte == 35 { return Err(DsnErr.InvalidText) }
     }
-    let query = dsn_find(raw, scheme_end + 3, raw.len, 63)
-    let mut count = if query + 1 < raw.len { 1 } else { 0 }
-    for i in (query + 1)..raw.len {
+    let query = dsn_find(raw, scheme_end + 3, raw.len(), 63)
+    let mut count = if query + 1 < raw.len() { 1 } else { 0 }
+    for i in (query + 1)..raw.len() {
         if dsn_byte(raw, i) == 38 { count += 1 }
     }
 
     // Separators pay for parameter terminators. The extra bytes cover the
     // fixed fields and keep all borrowed strings stable throughout parsing.
-    let size = raw.len.checked_add(15) ?? { return Err(DsnErr.OutOfMemory) }
-    let storage = Bytes.owned_with_capacity(size) catch { return Err(DsnErr.OutOfMemory) }
+    let size = raw.len().checked_add(15) ?? { return Err(DsnErr.OutOfMemory) }
+    if !unsafe { keel_rt_audit_allow_alloc() } { return Err(DsnErr.OutOfMemory) }
+    let mut storage = Bytes.try_with_capacity(size) catch { return Err(DsnErr.OutOfMemory) }
     storage.set_len(8)
-    let params = Vec[DsnParam].try_owned_with_capacity(count) ?? {
-        storage.destroy()
-        return Err(DsnErr.OutOfMemory)
-    }
-    let initial = Dsn {
+    if !unsafe { keel_rt_audit_allow_alloc() } { return Err(DsnErr.OutOfMemory) }
+    let params = Vec[DsnParam].try_with_capacity(count) catch { return Err(DsnErr.OutOfMemory) }
+    let mut dsn = Dsn {
         scheme: "", user: "", password: "", host: "", port: None, path: "",
-        params: params, storage: storage,
+        params: move params, storage: move storage,
     }
-    let dsn = dsn_read(raw, scheme_end, query, initial) catch error {
-        initial.destroy()
-        return Err(error)
-    }
-    return Ok(dsn)
+    dsn_read(raw, scheme_end, query, mut dsn)?
+    return Ok(move dsn)
 }

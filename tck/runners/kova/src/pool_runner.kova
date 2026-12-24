@@ -7,6 +7,7 @@ import std.json.{JsonCursor}
 import std.mem.{UnsafeCell}
 import std.sync.{Completion, SyncErr}
 import std.task.{SpawnErr, TaskMgr, TaskScope, monotonic_now_ns}
+import std.time.{Deadline}
 import x.sql.{PoolErr, PoolStats}
 
 pub struct TckPool[P, L, E] {
@@ -66,8 +67,7 @@ pub fn pool_wait[P, L, E](adapter: TckPool[P, L, E], cancel_waiter: bool,
     defer completed.destroy()
     let step_deadline = current_deadline()
     let deadline = monotonic_now_ns() + (timeout_ms + 1000) * 1000000
-    let scope = TaskScope.create(tasks, deadline)
-    defer scope.destroy()
+    let scope = TaskScope.new(tasks, Deadline.at_ns(deadline))
     let result = UnsafeCell[Option[PoolWaitResult[E]]].create(None)
     scope.spawn(move || {
         let started_ns = monotonic_now_ns()
@@ -102,7 +102,7 @@ pub fn pool_wait[P, L, E](adapter: TckPool[P, L, E], cancel_waiter: bool,
                 break
             }
             // The waiter can enter and leave the queue between polls.
-            match completed.wait_until(monotonic_now_ns() + 1000000) {
+            match completed.wait_until(Deadline.at_ns(monotonic_now_ns() + 1000000)) {
                 Ok(_) => { break },
                 Err(SyncErr.Canceled) => { break },
                 Err(SyncErr.TimedOut) => {
@@ -118,8 +118,10 @@ pub fn pool_wait[P, L, E](adapter: TckPool[P, L, E], cancel_waiter: bool,
         return Err(pool_unexpected("pool waiter left incorrect slot counts"))
     }
     let waiter = result.get() ?? {
-        if joined < 0 && step_deadline > 0 && monotonic_now_ns() >= step_deadline {
-            return Err(failed("timeout", "step deadline expired before pool waiter ran"))
+        if let Err(_) = joined {
+            if step_deadline > 0 && monotonic_now_ns() >= step_deadline {
+                return Err(failed("timeout", "step deadline expired before pool waiter ran"))
+            }
         }
         return Err(pool_unexpected("pool waiter did not run"))
     }
@@ -161,7 +163,7 @@ pub fn pool_lease_cycle[P, L, E](adapter: TckPool[P, L, E],
     let failure = adapter.failure
     let first = acquire(pool) catch error { return Err(failure(error)) }
     defer { discard(pool, first) catch {} }
-    let initial_id = try identity(pool, first, true)
+    let initial_id = identity(pool, first, true)?
     release(pool, first) catch error { return Err(failure(error)) }
     if stats(pool).idle != 1 { return Err(pool_unexpected("returned connection did not become idle")) }
 
@@ -171,7 +173,7 @@ pub fn pool_lease_cycle[P, L, E](adapter: TckPool[P, L, E],
         !(match discard(pool, first) { Err(PoolErr[E].InvalidLease) => true, _ => false }) {
         return Err(pool_unexpected("stale lease affected the current borrower"))
     }
-    if (try identity(pool, second, false)) != initial_id {
+    if (identity(pool, second, false)?) != initial_id {
         return Err(pool_unexpected("release did not reuse the connection"))
     }
     discard(pool, second) catch error { return Err(failure(error)) }
@@ -181,7 +183,7 @@ pub fn pool_lease_cycle[P, L, E](adapter: TckPool[P, L, E],
 
     let third = acquire(pool) catch error { return Err(failure(error)) }
     defer { discard(pool, third) catch {} }
-    if (try identity(pool, third, false)) == initial_id {
+    if (identity(pool, third, false)?) == initial_id {
         return Err(pool_unexpected("discard reused the evicted connection"))
     }
     return Ok(void_value())
@@ -191,13 +193,12 @@ pub fn pool_lease_cycle[P, L, E](adapter: TckPool[P, L, E],
 pub fn pool_dirty_sql(step: String, execute: fn(String) -> Result[void, Observation]) -> Result[void, Observation] {
     let commands = get_raw(step, "dirty_sql") ?? "[]"
     let entries = read_steps(commands) catch { return Err(pool_unexpected("invalid pool commands")) }
-    defer entries.destroy()
     let mut index = 0
     while index < entries.len() {
         let raw = entries.index_get(index)
         index += 1
         let sql = JsonCursor.create(raw).read_string() catch { return Err(pool_unexpected("invalid pool command")) }
-        try execute(sql)
+        execute(sql)?
     }
     return Ok(void)
 }
@@ -209,7 +210,7 @@ pub fn pool_recycle[P, L, E, R](adapter: TckPool[P, L, E],
     let pool = adapter.pool
     let first = adapter.acquire(pool) catch error { return Err(adapter.failure(error)) }
     defer { adapter.discard(pool, first) catch {} }
-    try dirty(pool, first)
+    dirty(pool, first)?
     adapter.release(pool, first) catch error { return Err(adapter.failure(error)) }
     let second = adapter.acquire(pool) catch error { return Err(adapter.failure(error)) }
     defer { adapter.discard(pool, second) catch {} }

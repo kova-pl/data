@@ -5,17 +5,21 @@ package x.sql
 import db_pool
 import decimal
 import dsn
+import dst
 import hook
 import pool
 import pool_slots
 import retry
 import row_mapping
+import typed_row
 import safe_str
+import safe_query
 import schema
 import schema_query
 import schema_tokens
 import scanner
 import temporal
+import tx
 import uuid
 
 import std.text.{byte_at}
@@ -44,6 +48,30 @@ pub enum DbErr {
     ConnectionLost,
 }
 
+pub enum SqlParam {
+    Signed(i64),
+    Unsigned(u64),
+    Real(f64),
+    Bool(bool),
+    Text(String),
+    Character(char),
+}
+
+pub struct SqlQuery {
+    pub sql: String,
+    pub params: []SqlParam,
+}
+
+impl SqlQuery {
+    pub fn raw(sql: String) -> SqlQuery {
+        return SqlQuery { sql: sql, params: [] }
+    }
+
+    pub fn new(sql: String, params: []SqlParam) -> SqlQuery {
+        return SqlQuery { sql: sql, params: params }
+    }
+}
+
 fn query_byte(statement: String, pos: i64) -> i64 {
     return byte_at(statement, pos)
 }
@@ -60,7 +88,7 @@ fn query_param_neighbor(ch: i64) -> bool {
 // dialect-dependent interpretation of quote boundaries.
 fn query_quoted_end(statement: String, start: i64, quote: i64) -> Result[i64, DbErr] {
     let mut pos = start + 1
-    let size = statement.len
+    let size = statement.len()
     while pos < size {
         let ch = query_byte(statement, pos)
         if ch == 92 { return Err(DbErr.InvalidQuery) }
@@ -75,7 +103,7 @@ fn query_quoted_end(statement: String, start: i64, quote: i64) -> Result[i64, Db
 
 fn query_keyword(statement: String, start: i64, keyword: String) -> bool {
     let mut i = 0
-    while i < keyword.len {
+    while i < keyword.len() {
         let byte = query_byte(statement, start + i)
         let upper = if byte >= 97 && byte <= 122 { byte - 32 } else { byte }
         if upper != query_byte(keyword, i) { return false }
@@ -99,7 +127,7 @@ fn query_tx_control(statement: String, pos: i64) -> bool {
 // transaction control.
 pub fn sql_validate_query(query: SqlQuery) -> Result[i64, DbErr] {
     let statement = query.sql
-    let size = statement.len
+    let size = statement.len()
     let mut pos = 0
     let mut count = 0
     let mut has_code = false
@@ -125,7 +153,7 @@ pub fn sql_validate_query(query: SqlQuery) -> Result[i64, DbErr] {
             has_code = true
         }
         if ch == 39 || ch == 34 {
-            pos = try query_quoted_end(statement, pos, ch)
+            pos = query_quoted_end(statement, pos, ch)?
             continue
         }
         if ch == 36 {
@@ -141,13 +169,13 @@ pub fn sql_validate_query(query: SqlQuery) -> Result[i64, DbErr] {
                 digit = query_byte(statement, pos) - 48
             }
             if query_param_neighbor(query_byte(statement, pos)) { return Err(DbErr.InvalidQuery) }
-            if count == query.params.len || index != count + 1 { return Err(DbErr.ParameterMismatch) }
+            if count == query.params.len() || index != count + 1 { return Err(DbErr.ParameterMismatch) }
             count += 1
             continue
         }
         pos += 1
     }
     if !has_code { return Err(DbErr.InvalidQuery) }
-    if count != query.params.len { return Err(DbErr.ParameterMismatch) }
+    if count != query.params.len() { return Err(DbErr.ParameterMismatch) }
     return Ok(count)
 }

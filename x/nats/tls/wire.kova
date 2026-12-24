@@ -2,40 +2,39 @@
 
 package x.nats.tls
 
-import std.bytes.{Bytes, ByteBuffer}
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
 import std.task.{monotonic_now_ns}
+import std.time.{Deadline}
 import std.tls.{TlsErr, TlsStream}
 
 struct NatsTlsWire {
     stream: TlsStream,
-    chunk: Option[ByteBuffer],
+    chunk: Option[Bytes],
     offset: i64,
 }
 
 fn nats_tls_copy(
-    out: ByteBuffer,
-    source: ByteBuffer,
+    mut out: Bytes,
+    source: []u8,
     first: i64,
     last: i64,
 ) -> Result[void, NatsTlsError] {
     if first == last { return Ok(void) }
-    let part = source.slice_owned(first, last) catch error { return Err(nats_tls_bytes(error)) }
-    defer part.destroy()
-    out.append_bytes(part) catch error { return Err(nats_tls_bytes(error)) }
+    out.append_bytes(source[first..last]) catch error { return Err(nats_tls_bytes(error)) }
     return Ok(void)
 }
 
 impl NatsTlsWire {
-    fn send(self, data: ByteBuffer) -> Result[void, NatsTlsError] {
+    fn send(self, mut data: Bytes) -> Result[void, NatsTlsError] {
         let mut sent = 0
         while sent < data.len() {
             let last = if data.len() - sent > 16384 { sent + 16384 } else { data.len() }
-            let part = data.slice_owned(
+            let mut part = data.slice_copy(
                 sent,
                 last,
             ) catch error { return Err(nats_tls_bytes(error)) }
-            defer part.destroy()
-            let count = self.stream.send_bytes(part) catch error {
+            let count = self.stream.send_bytes(mut part) catch error {
                 if error == TlsErr.OutOfMemory { return Err(NatsTlsError.OutOfMemory) }
                 return Err(NatsTlsError.Tls(error))
             }
@@ -48,42 +47,48 @@ impl NatsTlsWire {
     }
 
     fn command(self, text: String) -> Result[void, NatsTlsError] {
-        let data = Bytes.owned_from_str(text) catch error { return Err(nats_tls_bytes(error)) }
-        defer data.destroy()
-        return self.send(data)
+        let mut data = Bytes.from_str(text) catch error { return Err(nats_tls_bytes(error)) }
+        return self.send(mut data)
     }
 
-    fn available(mut self) -> Result[ByteBuffer, NatsTlsError] {
-        if let Some(chunk) = self.chunk {
-            if self.offset < chunk.len() { return Ok(chunk) }
-            chunk.destroy()
-            self.chunk = None
+    fn ensure_available(mut self) -> Result[void, NatsTlsError] {
+        let has_data = match self.chunk {
+            Some(chunk) => self.offset < chunk.len(),
+            None => false,
         }
-        let chunk = self.stream.recv_owned_bytes(32768) catch error {
+        if has_data { return Ok(void) }
+        self.chunk = None
+        self.offset = 0
+        let chunk = self.stream.recv_bytes(ByteSize.b(32768)) catch error {
             if error == TlsErr.OutOfMemory { return Err(NatsTlsError.OutOfMemory) }
             return Err(NatsTlsError.Tls(error))
         }
         if chunk.is_empty() {
-            chunk.destroy()
             return Err(NatsTlsError.Closed)
         }
-        self.chunk = Some(chunk)
+        self.chunk = Some(move chunk)
         self.offset = 0
-        return Ok(chunk)
+        return Ok(void)
     }
 
-    fn fill_line(mut self, out: ByteBuffer) -> Result[void, NatsTlsError] {
+    fn fill_line(mut self, mut out: Bytes) -> Result[void, NatsTlsError] {
         while true {
-            let chunk = try self.available()
-            let newline = chunk.index_of_byte(10, self.offset)
-            let last = newline ?? chunk.len()
-            if last - self.offset > 65536 - out.len() {
-                return Err(nats_tls_protocol("NATS control line exceeds limit"))
+            self.ensure_available()?
+            let mut next_offset = self.offset
+            let mut found = false
+            if let Some(chunk) = self.chunk {
+                let newline = chunk.index_of_byte(10, self.offset)
+                let last = newline ?? chunk.len()
+                if last - self.offset > 65536 - out.len() {
+                    return Err(nats_tls_protocol("NATS control line exceeds limit"))
+                }
+                nats_tls_copy(mut out, chunk.as_slice(), self.offset, last)?
+                next_offset = if newline == None { last } else { last + 1 }
+                found = newline != None
             }
-            try nats_tls_copy(out, chunk, self.offset, last)
-            self.offset = if newline == None { last } else { last + 1 }
-            if newline != None {
-                if out.at(out.len() - 1) != Some(13 as u8) {
+            self.offset = next_offset
+            if found {
+                if out.at(out.len() - 1) != Some(builtin.truncate[u8](13)) {
                     return Err(nats_tls_protocol("expected NATS control line CRLF"))
                 }
                 out.set_len(out.len() - 1)
@@ -94,74 +99,67 @@ impl NatsTlsWire {
     }
 
     fn line(mut self) -> Result[String, NatsTlsError] {
-        let out = try nats_tls_buffer(0)
-        defer out.destroy()
-        try self.fill_line(out)
+        let mut out = nats_tls_buffer(0)?
+        self.fill_line(mut out)?
         return Ok(out.to_str() catch error { return Err(nats_tls_bytes(error)) })
     }
 
-    fn fill(mut self, out: ByteBuffer, size: i64) -> Result[void, NatsTlsError] {
+    fn fill(mut self, mut out: Bytes, size: i64) -> Result[void, NatsTlsError] {
         while out.len() < size {
-            let chunk = self.available() catch error {
+            self.ensure_available() catch error {
                 if error == NatsTlsError.Closed {
                     return Err(nats_tls_protocol("truncated NATS message"))
                 }
                 return Err(error)
             }
-            let remaining = size - out.len()
-            let last = if remaining < chunk.len() - self.offset { self.offset + remaining } else { chunk.len() }
-            try nats_tls_copy(out, chunk, self.offset, last)
-            self.offset = last
+            let mut next_offset = self.offset
+            if let Some(chunk) = self.chunk {
+                let remaining = size - out.len()
+                let last = if remaining < chunk.len() - self.offset { self.offset + remaining } else { chunk.len() }
+                nats_tls_copy(mut out, chunk.as_slice(), self.offset, last)?
+                next_offset = last
+            }
+            self.offset = next_offset
         }
         return Ok(void)
     }
 
-    fn bytes(mut self, size: i64) -> Result[ByteBuffer, NatsTlsError] {
-        let out = try nats_tls_buffer(0)
-        self.fill(out, size) catch error {
-            out.destroy()
-            return Err(error)
-        }
-        return Ok(out)
+    fn bytes(mut self, size: i64) -> Result[Bytes, NatsTlsError] {
+        let mut out = nats_tls_buffer(0)?
+        self.fill(mut out, size)?
+        return Ok(move out)
     }
 
     fn terminator(mut self) -> Result[void, NatsTlsError] {
-        let end = try self.bytes(2)
-        defer end.destroy()
-        if end.at(0) != Some(13 as u8) || end.at(1) != Some(10 as u8) {
+        let end = self.bytes(2)?
+        if end.at(0) != Some(builtin.truncate[u8](13)) || end.at(1) != Some(builtin.truncate[u8](10)) {
             return Err(nats_tls_protocol("invalid NATS payload delimiter"))
         }
         return Ok(void)
     }
 
     fn recv_eof(mut self) -> Result[void, NatsTlsError] {
-        if let Some(chunk) = self.chunk {
-            chunk.destroy()
-            self.chunk = None
-        }
+        self.chunk = None
+        self.offset = 0
         while true {
-            let chunk = self.stream.recv_owned_bytes(32768) catch error {
+            let chunk = self.stream.recv_bytes(ByteSize.b(32768)) catch error {
                 if error == TlsErr.OutOfMemory { return Err(NatsTlsError.OutOfMemory) }
                 return Err(NatsTlsError.Tls(error))
             }
-            let empty = chunk.is_empty()
-            chunk.destroy()
-            if empty { return Ok(void) }
+            if chunk.is_empty() { return Ok(void) }
         }
         return Err(nats_tls_protocol("NATS TLS EOF loop ended unexpectedly"))
     }
 
     fn close(mut self, graceful: bool) -> Result[void, NatsTlsError] {
-        if let Some(chunk) = self.chunk {
-            chunk.destroy()
-            self.chunk = None
-        }
+        self.chunk = None
+        self.offset = 0
         if !graceful {
             self.stream.abort()
             return Ok(void)
         }
         let deadline = monotonic_now_ns().checked_add(2000000000) ?? 1
-        match self.stream.close_with_deadline(deadline) {
+        match self.stream.close_with_deadline(Deadline.at_ns(deadline)) {
             Ok(_) => { return Ok(void) },
             Err(error) => {
                 if error == TlsErr.OutOfMemory { return Err(NatsTlsError.OutOfMemory) }

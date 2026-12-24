@@ -3,10 +3,10 @@
 package x.mysql
 
 import types
-import wire
+import packet
 import digest
 
-import std.bytes.{ByteBuffer}
+import std.bytes.{Bytes}
 import std.crypto.{random_bytes}
 import std.encoding.{ByteString, base64_decode, hex_decode}
 
@@ -29,15 +29,15 @@ impl MysqlDer {
     }
 
     fn field(mut self, tag: u8) -> Result[MysqlDer, MysqlError] {
-        if (try self.byte()) != tag { return Err(mysql_rsa_key_error()) }
-        let first = (try self.byte()) as i64
+        if (self.byte()?) != tag { return Err(mysql_rsa_key_error()) }
+        let first = builtin.to[i64](self.byte()?)
         let mut length = first
         if first >= 128 {
             let count = first - 128
             if count < 1 || count > 2 { return Err(mysql_rsa_key_error()) }
-            length = (try self.byte()) as i64
+            length = builtin.to[i64](self.byte()?)
             if length == 0 { return Err(mysql_rsa_key_error()) }
-            if count == 2 { length = length * 256 + (try self.byte()) as i64 }
+            if count == 2 { length = length * 256 + builtin.to[i64](self.byte()?) }
             if length < 128 { return Err(mysql_rsa_key_error()) }
         }
         if length > self.end - self.offset { return Err(mysql_rsa_key_error()) }
@@ -49,7 +49,7 @@ impl MysqlDer {
     fn finished(self) -> bool { return self.offset == self.end }
 
     fn integer(mut self) -> Result[MysqlDer, MysqlError] {
-        let mut field = try self.field(2)
+        let mut field = self.field(2)?
         let first = (field.data.at(field.offset) ?? 0)
         if field.finished() || first >= 128 { return Err(mysql_rsa_key_error()) }
         if first == 0 {
@@ -79,28 +79,28 @@ struct MysqlRsaKey {
 
 fn mysql_rsa_der(data: ByteString, spki: bool) -> Result[MysqlRsaKey, MysqlError] {
     let mut input = MysqlDer { data: data, offset: 0, end: data.len() }
-    let mut key = try input.field(48)
+    let mut key = input.field(48)?
     if !input.finished() { return Err(mysql_rsa_key_error()) }
     if spki {
-        let mut algorithm = try key.field(48)
-        let mut oid = try algorithm.field(6)
+        let mut algorithm = key.field(48)?
+        let mut oid = algorithm.field(6)?
         // 1.2.840.113549.1.1.1 (rsaEncryption).
         let expected = hex_decode("2a864886f70d010101") catch { return Err(mysql_rsa_key_error()) }
         for i in 0..9 {
-            if Some(try oid.byte()) != expected.at(i) { return Err(mysql_rsa_key_error()) }
+            if Some(oid.byte()?) != expected.at(i) { return Err(mysql_rsa_key_error()) }
         }
         if !oid.finished() { return Err(mysql_rsa_key_error()) }
         if !algorithm.finished() {
-            let null = try algorithm.field(5)
+            let null = algorithm.field(5)?
             if !null.finished() || !algorithm.finished() { return Err(mysql_rsa_key_error()) }
         }
-        let mut bits = try key.field(3)
-        if !key.finished() || (try bits.byte()) != 0 { return Err(mysql_rsa_key_error()) }
-        key = try bits.field(48)
+        let mut bits = key.field(3)?
+        if !key.finished() || (bits.byte()?) != 0 { return Err(mysql_rsa_key_error()) }
+        key = bits.field(48)?
         if !bits.finished() { return Err(mysql_rsa_key_error()) }
     }
-    let modulus = try key.integer()
-    let exponent = try key.integer()
+    let modulus = key.integer()?
+    let exponent = key.integer()?
     let size = modulus.end - modulus.offset
     let e_size = exponent.end - exponent.offset
     if !key.finished() || size < 128 || size > 1024 ||
@@ -120,8 +120,8 @@ fn mysql_rsa_der(data: ByteString, spki: bool) -> Result[MysqlRsaKey, MysqlError
     return Ok(MysqlRsaKey { modulus: modulus, exponent: exponent })
 }
 
-fn mysql_rsa_pem(pem: String, base64: ByteBuffer) -> Result[MysqlRsaKey, MysqlError] {
-    if pem.len > 4096 { return Err(mysql_rsa_key_error()) }
+fn mysql_rsa_pem(pem: String, mut base64: Bytes) -> Result[MysqlRsaKey, MysqlError] {
+    if pem.len() > 4096 { return Err(mysql_rsa_key_error()) }
     let raw = ByteString.from_str(pem)
     let mut pos = 0
     while mysql_pem_space(raw.at(pos) ?? 0) { pos += 1 }
@@ -129,34 +129,32 @@ fn mysql_rsa_pem(pem: String, base64: ByteBuffer) -> Result[MysqlRsaKey, MysqlEr
     let begin = if spki { "-----BEGIN PUBLIC KEY-----" } else { "-----BEGIN RSA PUBLIC KEY-----" }
     let end = if spki { "-----END PUBLIC KEY-----" } else { "-----END RSA PUBLIC KEY-----" }
     if !mysql_pem_at(raw, pos, begin) { return Err(mysql_rsa_key_error()) }
-    pos += begin.len
+    pos += begin.len()
     if raw.at(pos) != Some(builtin.truncate[u8](10)) && raw.at(pos) != Some(builtin.truncate[u8](13)) { return Err(mysql_rsa_key_error()) }
     while pos < raw.len() && raw.at(pos) != Some(builtin.truncate[u8](45)) {
         let byte = raw.at(pos) ?? 0
-        if !mysql_pem_space(byte) { try mysql_put(base64, byte) }
+        if !mysql_pem_space(byte) { mysql_put(mut base64, byte)? }
         pos += 1
     }
     if pos == 0 || !mysql_pem_space(raw.at(pos - 1) ?? 0) || !mysql_pem_at(raw, pos, end) {
         return Err(mysql_rsa_key_error())
     }
-    pos += end.len
+    pos += end.len()
     while mysql_pem_space(raw.at(pos) ?? 0) { pos += 1 }
     if pos != raw.len() { return Err(mysql_rsa_key_error()) }
-    let text = (try mysql_text_view(base64)) ?? { return Err(mysql_rsa_key_error()) }
+    let text = (mysql_text_view(mut base64)?) ?? { return Err(mysql_rsa_key_error()) }
     let der = base64_decode(text) catch { return Err(mysql_rsa_key_error()) }
     return mysql_rsa_der(der, spki)
 }
 
-fn mysql_oaep_mask(target: ByteBuffer, source: ByteBuffer) -> Result[void, MysqlError] {
-    let block = try mysql_bytes(source.len() + 4)
-    defer block.destroy()
-    try mysql_append(block, source)
+fn mysql_oaep_mask(mut target: Bytes, source: []u8) -> Result[void, MysqlError] {
+    let mut block = mysql_bytes(source.len() + 4)?
+    mysql_append(mut block, source)?
     let mut pos = 0
     while pos < target.len() {
         block.set_len(source.len())
-        try mysql_hash_word(block, builtin.truncate[u32](pos / 20))
-        let digest = try mysql_digest(block, false)
-        defer digest.destroy()
+        mysql_hash_word(mut block, builtin.truncate[u32](pos / 20))?
+        let digest = mysql_digest(block.as_slice(), false)?
         let count = if target.len() - pos < 20 { target.len() - pos } else { 20 }
         for i in 0..count {
             target.set(pos + i, (target.at(pos + i) ?? 0) ^ (digest.at(i) ?? 0)) catch {
@@ -168,30 +166,28 @@ fn mysql_oaep_mask(target: ByteBuffer, source: ByteBuffer) -> Result[void, Mysql
     return Ok(void)
 }
 
-fn mysql_rsa_oaep(out: ByteBuffer, password: String, salt: ByteBuffer, size: i64) -> Result[void, MysqlError] {
+fn mysql_rsa_oaep(mut out: Bytes, password: String, salt: []u8, size: i64) -> Result[void, MysqlError] {
     if salt.len() != 20 { return Err(mysql_auth_error("invalid MySQL RSA authentication challenge length")) }
-    if password.len >= size - 42 { return Err(mysql_auth_error("password is too long for MySQL RSA OAEP")) }
-    let db = try mysql_bytes(size - 21)
-    defer db.destroy()
+    if password.len() >= size - 42 { return Err(mysql_auth_error("password is too long for MySQL RSA OAEP")) }
+    let mut db = mysql_bytes(size - 21)?
     // SHA-1 of the empty label.
-    try mysql_hash_word(db, 0xda39a3ee)
-    try mysql_hash_word(db, 0x5e6b4b0d)
-    try mysql_hash_word(db, 0x3255bfef)
-    try mysql_hash_word(db, 0x95601890)
-    try mysql_hash_word(db, 0xafd80709)
-    for i in 0..(size - 43 - password.len) { try mysql_put(db, 0) }
-    try mysql_put(db, 1)
+    mysql_hash_word(mut db, 0xda39a3ee)?
+    mysql_hash_word(mut db, 0x5e6b4b0d)?
+    mysql_hash_word(mut db, 0x3255bfef)?
+    mysql_hash_word(mut db, 0x95601890)?
+    mysql_hash_word(mut db, 0xafd80709)?
+    for i in 0..(size - 43 - password.len()) { mysql_put(mut db, 0)? }
+    mysql_put(mut db, 1)?
     let plain = ByteString.from_str(password)
     for i in 0..(plain.len() + 1) {
-        try mysql_put(db, (plain.at(i) ?? 0) ^ (salt.at(i % 20) ?? 0))
+        mysql_put(mut db, (plain.at(i) ?? 0) ^ salt[i % 20])?
     }
-    let seed = random_bytes(20) catch { return Err(mysql_auth_error("could not generate MySQL RSA OAEP seed")) }
-    defer seed.destroy()
-    try mysql_oaep_mask(db, seed)
-    try mysql_oaep_mask(seed, db)
-    try mysql_put(out, 0)
-    try mysql_append(out, seed)
-    return mysql_append(out, db)
+    let mut seed = random_bytes(20) catch { return Err(mysql_auth_error("could not generate MySQL RSA OAEP seed")) }
+    mysql_oaep_mask(mut db, seed.as_slice())?
+    mysql_oaep_mask(mut seed, db.as_slice())?
+    mysql_put(mut out, 0)?
+    mysql_append(mut out, seed.as_slice())?
+    return mysql_append(mut out, db.as_slice())
 }
 
 struct MysqlRsaLimbs {
@@ -217,8 +213,8 @@ impl MysqlMontgomery {
         if high == 0 && i >= 0 && number.get(i) < self.modulus.get(i) { return }
         let mut borrow: u64 = 0
         for j in 0..self.width {
-            let left = number.get(j) as u64
-            let right = self.modulus.get(j) as u64 + borrow
+            let left = builtin.to[u64](number.get(j))
+            let right = builtin.to[u64](self.modulus.get(j)) + borrow
             number.set(j, builtin.truncate[u32](left.wrapping_sub(right)))
             borrow = if left < right { 1 } else { 0 }
         }
@@ -241,18 +237,18 @@ impl MysqlMontgomery {
         let width = self.width
         for i in 0..(width + 1) { t.set(i, 0) }
         for i in 0..width {
-            let limb = left.get(i) as u64
+            let limb = builtin.to[u64](left.get(i))
             let mut carry: u64 = 0
             for j in 0..width {
-                let sum = limb * right.get(j) as u64 + t.get(j) as u64 + carry
+                let sum = limb * builtin.to[u64](right.get(j)) + builtin.to[u64](t.get(j)) + carry
                 t.set(j, builtin.truncate[u32](sum))
                 carry = sum >> 32
             }
-            let top = t.get(width) as u64 + carry
-            let scale = t.get(0).wrapping_mul(self.factor) as u64
-            carry = (scale * self.modulus.get(0) as u64 + t.get(0) as u64) >> 32
+            let top = builtin.to[u64](t.get(width)) + carry
+            let scale = builtin.to[u64](t.get(0).wrapping_mul(self.factor))
+            carry = (scale * builtin.to[u64](self.modulus.get(0)) + builtin.to[u64](t.get(0))) >> 32
             for j in 1..width {
-                let sum = scale * self.modulus.get(j) as u64 + t.get(j) as u64 + carry
+                let sum = scale * builtin.to[u64](self.modulus.get(j)) + builtin.to[u64](t.get(j)) + carry
                 t.set(j - 1, builtin.truncate[u32](sum))
                 carry = sum >> 32
             }
@@ -265,12 +261,12 @@ impl MysqlMontgomery {
     }
 }
 
-fn mysql_rsa_modpow(out: ByteBuffer, input: ByteBuffer, key: MysqlRsaKey) -> Result[void, MysqlError] {
+fn mysql_rsa_modpow(mut out: Bytes, input: []u8, key: MysqlRsaKey) -> Result[void, MysqlError] {
     let n = key.modulus
     let e = key.exponent
     let size = n.end - n.offset
     let width = (size + 3) / 4
-    let storage = try MysqlList[u32].create(width * 5 + 1)
+    let storage = MysqlList[u32].create(width * 5 + 1)?
     defer storage.destroy()
     let address = mysql_storage_data(storage.bytes)
     let modulus = MysqlRsaLimbs { address: address }
@@ -288,8 +284,8 @@ fn mysql_rsa_modpow(out: ByteBuffer, input: ByteBuffer, key: MysqlRsaKey) -> Res
     power.set(0, 1)
     for i in 0..size {
         let shift = builtin.truncate[u32]((i % 4) * 8)
-        modulus.set(i / 4, modulus.get(i / 4) | ((n.data.at(n.end - i - 1) ?? 0) as u32 << shift))
-        base.set(i / 4, base.get(i / 4) | ((input.at(size - i - 1) ?? 0) as u32 << shift))
+        modulus.set(i / 4, modulus.get(i / 4) | (builtin.to[u32](n.data.at(n.end - i - 1) ?? 0) << shift))
+        base.set(i / 4, base.get(i / 4) | (builtin.to[u32](input[size - i - 1]) << shift))
     }
     let low = modulus.get(0)
     let mut inverse: u32 = 1
@@ -309,23 +305,18 @@ fn mysql_rsa_modpow(out: ByteBuffer, input: ByteBuffer, key: MysqlRsaKey) -> Res
     mont.mul(power, power, one)
     for i in 0..size {
         let index = size - i - 1
-        try mysql_put(out, builtin.truncate[u8](power.get(index / 4) >> builtin.truncate[u32]((index % 4) * 8)))
+        mysql_put(mut out, builtin.truncate[u8](power.get(index / 4) >> builtin.truncate[u32]((index % 4) * 8)))?
     }
     return Ok(void)
 }
 
-fn mysql_rsa_encrypt(pem: String, password: String, salt: ByteBuffer) -> Result[ByteBuffer, MysqlError] {
-    let base64 = try mysql_bytes(4096)
-    defer base64.destroy()
-    let key = try mysql_rsa_pem(pem, base64)
+fn mysql_rsa_encrypt(pem: String, password: String, salt: []u8) -> Result[Bytes, MysqlError] {
+    let mut base64 = mysql_bytes(4096)?
+    let key = mysql_rsa_pem(pem, mut base64)?
     let size = key.modulus.end - key.modulus.offset
-    let padded = try mysql_bytes(size)
-    defer padded.destroy()
-    try mysql_rsa_oaep(padded, password, salt, size)
-    let encrypted = try mysql_bytes(size)
-    mysql_rsa_modpow(encrypted, padded, key) catch error {
-        encrypted.destroy()
-        return Err(error)
-    }
+    let mut padded = mysql_bytes(size)?
+    mysql_rsa_oaep(mut padded, password, salt, size)?
+    let mut encrypted = mysql_bytes(size)?
+    mysql_rsa_modpow(mut encrypted, padded.as_slice(), key)?
     return Ok(encrypted)
 }

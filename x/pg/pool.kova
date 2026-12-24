@@ -2,7 +2,7 @@
 
 package x.pg
 
-import x.sql.{ConnManager, PoolConfig, PoolErr, PoolStats, Pooled, RecycleAction, SqlConnPool, SqlObserver, SqlWireResult}
+import x.sql.{reconnect_policy, wait_reconnect, ConnManager, PoolConfig, PoolErr, PoolStats, Pooled, RecycleAction, SqlConnPool, SqlObserver, SqlWireResult, sql_pool_with_conn_sync, sql_pool_with_conn_observed_sync, sql_pool_with_wire_sync, sql_pool_with_wire_observed_sync}
 import std.tls.{TlsClientConfig}
 
 // Cross-package trait specialization requires public manager methods.
@@ -13,18 +13,48 @@ pub struct PgPoolManager {
     tls: Option[TlsClientConfig],
 }
 
+impl PgClient {
+    @io
+    pub fn health_check(self) -> Result[void, PgError] {
+        if !self.is_open() { return Err(pg_closed()) }
+        // A failed transaction can only be rolled back. Recycle does that.
+        if self.transaction_status() == PgTxStatus.FailedTransaction { return Ok(void) }
+        return self.ping()
+    }
+}
+
+impl PgPoolManager {
+    @io
+    fn connect_once(self) -> Result[PgClient, PgError] {
+        if let Some(tls) = self.tls { return PgClient.connect_tls(self.host, self.port, self.config, tls) }
+        return PgClient.connect(self.host, self.port, self.config)
+    }
+}
+
 impl ConnManager for PgPoolManager {
     type Connection = PgClient
     type Error = PgError
 
     @io
     pub fn connect(self) -> Result[PgClient, PgError] {
-        if let Some(tls) = self.tls { return PgClient.connect_tls(self.host, self.port, self.config, tls) }
-        return PgClient.connect(self.host, self.port, self.config)
+        let mut attempt = 1
+        while true {
+            let connection = self.connect_once() catch error {
+                if !error.is_connection_lost() || !wait_reconnect(reconnect_policy(), attempt) {
+                    return Err(error)
+                }
+                attempt += 1
+                continue
+            }
+            return Ok(connection)
+        }
     }
 
     @io
-    pub fn is_broken(self, client: PgClient) -> bool { return !client.is_open() }
+    pub fn is_broken(self, client: PgClient) -> bool {
+        client.health_check() catch { return true }
+        return false
+    }
 
     @io
     pub fn recycle(self, client: PgClient) -> RecycleAction {
@@ -40,7 +70,6 @@ impl ConnManager for PgPoolManager {
 pub type PgLease = Pooled[PgClient, PgError]
 
 pub struct PgPool {
-    observer: Option[SqlObserver],
     pool: SqlConnPool[PgClient, PgError],
 }
 
@@ -61,8 +90,8 @@ impl PgPool {
                      tls: Option[TlsClientConfig]) -> Result[PgPool, PoolErr[PgError]] {
         let options = pool_config.for_driver("postgresql", "pg")
         let manager = PgPoolManager { host: host, port: port, config: config, tls: tls }
-        let pool = try SqlConnPool[PgClient, PgError].open[PgPoolManager](manager, options)
-        return Ok(PgPool { pool: pool, observer: options.observer })
+        let pool = SqlConnPool[PgClient, PgError].open[PgPoolManager](manager, options)?
+        return Ok(PgPool { pool: pool })
     }
 
     @io
@@ -71,21 +100,44 @@ impl PgPool {
     // Use the client only within the callback.
     @io
     pub fn with_conn[R](self, lease: PgLease, use_conn: fn(PgClient) -> R) -> Result[R, PoolErr[PgError]] {
-        if let Some(observer) = self.observer {
+        if let Some(observer) = self.pool.observer() {
             let wait = lease.pool_wait_ns()
             return self.pool.with_conn[R](lease, |client: PgClient| use_conn(client.observed_lease(observer, wait)))
         }
         return self.pool.with_conn[R](lease, use_conn)
     }
 
+    // Select the synchronous callback ABI explicitly for non-suspending
+    // visitors. Keep with_conn available for suspending task closures.
+    @io
+    pub fn with_conn_sync[R](self, lease: PgLease, use_conn: @no_suspend fn(PgClient) -> R) -> Result[R, PoolErr[PgError]] {
+        if let Some(observer) = self.pool.observer() {
+            let wait = lease.pool_wait_ns()
+            return sql_pool_with_conn_observed_sync[PgClient, PgError, R](
+                self.pool, lease, observer, wait, pg_observe_lease, use_conn)
+        }
+        return sql_pool_with_conn_sync[PgClient, PgError, R](self.pool, lease, use_conn)
+    }
+
     // Report synchronization only after the exchange consumes its ReadyForQuery frame.
     @io
     pub fn with_wire[R](self, lease: PgLease, exchange: fn(PgClient) -> SqlWireResult[R]) -> Result[R, PoolErr[PgError]] {
-        if let Some(observer) = self.observer {
+        if let Some(observer) = self.pool.observer() {
             let wait = lease.pool_wait_ns()
             return self.pool.with_wire[R](lease, |client: PgClient| exchange(client.observed_lease(observer, wait)))
         }
         return self.pool.with_wire[R](lease, exchange)
+    }
+
+    @io
+    pub fn with_wire_sync[R](self, lease: PgLease,
+                             exchange: @no_suspend fn(PgClient) -> SqlWireResult[R]) -> Result[R, PoolErr[PgError]] {
+        if let Some(observer) = self.pool.observer() {
+            let wait = lease.pool_wait_ns()
+            return sql_pool_with_wire_observed_sync[PgClient, PgError, R](
+                self.pool, lease, observer, wait, pg_observe_lease, exchange)
+        }
+        return sql_pool_with_wire_sync[PgClient, PgError, R](self.pool, lease, exchange)
     }
 
     @io
@@ -100,4 +152,8 @@ impl PgPool {
     pub fn close(self) -> Result[void, PoolErr[PgError]] { return self.pool.close() }
     @io
     pub fn destroy(self) -> Result[void, PoolErr[PgError]] { return self.pool.destroy() }
+}
+
+fn pg_observe_lease(client: PgClient, observer: SqlObserver, wait_ns: i64) -> PgClient {
+    return client.observed_lease(observer, wait_ns)
 }

@@ -1,0 +1,222 @@
+//! Seeded database fault simulation.
+package x.sql
+
+import retry
+import std.mem.{ArenaMgr}
+import std.collections.{Vec}
+
+pub enum DbFaultKind {
+    Deadlock,
+    SerializationFailure,
+    ReplicaLag(i64),
+    HalfOpenSocketDrop,
+    PartialFsyncCrash,
+    BusyTimeout,
+}
+
+pub enum DbFaultDomain {
+    Sql,
+    Pg,
+    Sqlite,
+    Kv,
+    Redis,
+}
+
+pub struct DstRng {
+    state: u64,
+}
+
+impl DstRng {
+    pub fn new(seed: u64) -> DstRng {
+        return DstRng { state: seed }
+    }
+
+    pub fn next_u64(mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e3779b97f4a7c15)
+        let mut z = self.state
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb)
+        return z ^ (z >> 31)
+    }
+}
+
+// Rates are basis points (0..10000). At each matching boundary, try
+// applicable faults in declaration order and stop at the first hit.
+pub struct DbFaultPolicy {
+    pub seed: u64,
+    pub domain: DbFaultDomain,
+    pub max_injected_faults: i64,
+    pub deadlock_bp: i64,
+    pub serialization_failure_bp: i64,
+    pub replica_lag_bp: i64,
+    pub replica_lag_ms: i64,
+    pub half_open_socket_drop_bp: i64,
+    pub partial_fsync_crash_bp: i64,
+    pub busy_timeout_bp: i64,
+}
+
+impl DbFaultPolicy {
+    pub fn new(seed: u64, domain: DbFaultDomain, limit: i64) -> DbFaultPolicy {
+        return DbFaultPolicy {
+            seed: seed, domain: domain, max_injected_faults: limit,
+            deadlock_bp: 0, serialization_failure_bp: 0, replica_lag_bp: 0,
+            replica_lag_ms: 0, half_open_socket_drop_bp: 0,
+            partial_fsync_crash_bp: 0, busy_timeout_bp: 0,
+        }
+    }
+}
+
+impl DstRng {
+    fn hit(mut self, bp: i64) -> bool {
+        if bp <= 0 { return false }
+        if bp >= 10000 { return true }
+        return builtin.bitcast[i64](self.next_u64() % 10000) < bp
+    }
+
+    fn sample(mut self, p: DbFaultPolicy) -> Option[DbFaultKind] {
+        let d = p.domain
+        if d == DbFaultDomain.Sql || d == DbFaultDomain.Pg {
+            if self.hit(p.deadlock_bp) { return Some(DbFaultKind.Deadlock) }
+            if self.hit(p.serialization_failure_bp) { return Some(DbFaultKind.SerializationFailure) }
+        }
+        if d == DbFaultDomain.Sql || d == DbFaultDomain.Pg || d == DbFaultDomain.Redis {
+            if self.hit(p.replica_lag_bp) {
+                let ms = if p.replica_lag_ms > 0 { p.replica_lag_ms } else { 0 }
+                return Some(DbFaultKind.ReplicaLag(ms))
+            }
+            if self.hit(p.half_open_socket_drop_bp) { return Some(DbFaultKind.HalfOpenSocketDrop) }
+        }
+        if d == DbFaultDomain.Sql || d == DbFaultDomain.Sqlite || d == DbFaultDomain.Kv {
+            if self.hit(p.partial_fsync_crash_bp) { return Some(DbFaultKind.PartialFsyncCrash) }
+        }
+        if d == DbFaultDomain.Sql || d == DbFaultDomain.Sqlite {
+            if self.hit(p.busy_timeout_bp) { return Some(DbFaultKind.BusyTimeout) }
+        }
+        return None
+    }
+}
+
+impl DbFaultKind {
+    pub fn sqlstate(self) -> Option[String] {
+        return match self {
+            DbFaultKind.Deadlock => Some("40P01"),
+            DbFaultKind.SerializationFailure => Some("40001"),
+            DbFaultKind.HalfOpenSocketDrop => Some("08006"),
+            _ => None,
+        }
+    }
+}
+
+pub struct FaultTrace {
+    pub domain: DbFaultDomain,
+    pub fault: DbFaultKind,
+    pub sqlstate: Option[String],
+    pub attempt: i64,
+    // None means no retry was scheduled, Some(0) is an immediate retry.
+    pub retry_delay_ms: Option[i64],
+}
+
+pub struct DbFaultInjector {
+    policy: DbFaultPolicy,
+    rng: DstRng,
+    events: Vec[FaultTrace],
+}
+
+impl DbFaultInjector {
+    pub fn count(self) -> i64 { return self.events.len() }
+
+    pub fn trace(self, index: i64) -> FaultTrace { return self.events[index] }
+
+    pub fn inject(mut self, domain: DbFaultDomain) -> Option[DbFaultKind] {
+        if domain != self.policy.domain || self.count() >= self.policy.max_injected_faults {
+            return None
+        }
+        let fault = self.rng.sample(self.policy)
+        if let Some(kind) = fault {
+            let state: Option[String] = if domain == DbFaultDomain.Redis { None } else { kind.sqlstate() }
+            self.events.push(FaultTrace {
+                domain: domain, fault: kind, sqlstate: state,
+                attempt: 1, retry_delay_ms: None,
+            })
+        }
+        return fault
+    }
+}
+
+// Move the injector into a mutable local inside the callback. Its trace
+// is owned by the injector and released when the injector is dropped.
+pub fn with_db_faults[R](policy: DbFaultPolicy, body: fn(DbFaultInjector) -> R) -> R {
+    return body(DbFaultInjector {
+        policy: policy, rng: DstRng.new(policy.seed), events: Vec[FaultTrace].new(),
+    })
+}
+
+// Bind the caller's arena for operations simulated inside the scope.
+@io
+pub fn with_db_fault_arena[R](arena: ArenaMgr, policy: DbFaultPolicy, body: fn(DbFaultInjector) -> R) -> R {
+    return with (mem: arena) {
+        with_db_faults(policy, body)
+    }
+}
+
+impl DbFaultKind {
+    pub fn sqlite_code(self) -> Option[i64] {
+        return match self {
+            DbFaultKind.BusyTimeout => Some(5), // SQLITE_BUSY
+            DbFaultKind.PartialFsyncCrash => Some(1034), // SQLITE_IOERR_FSYNC
+            _ => None,
+        }
+    }
+
+    pub fn error_class(self) -> SqlErrorClass {
+        return match self {
+            DbFaultKind.Deadlock => SqlErrorClass.Deadlock,
+            DbFaultKind.SerializationFailure => SqlErrorClass.Serialization,
+            DbFaultKind.BusyTimeout => SqlErrorClass.Busy,
+            DbFaultKind.PartialFsyncCrash => SqlErrorClass.Fatal,
+            _ => SqlErrorClass.RetryableTransient,
+        }
+    }
+}
+
+impl DbFaultInjector {
+    // Checkpoints for driver test doubles. Lag is a virtual delay, and a
+    // socket drop means the current exchange must abandon its connection.
+    pub fn pg_exchange(mut self) -> Option[DbFaultKind] {
+        return self.inject(DbFaultDomain.Pg)
+    }
+
+    pub fn sqlite_write(mut self) -> Option[DbFaultKind] {
+        return self.inject(DbFaultDomain.Sqlite)
+    }
+
+    pub fn kv_page_fsync(mut self) -> Option[DbFaultKind] {
+        return self.inject(DbFaultDomain.Kv)
+    }
+
+    pub fn redis_exchange(mut self) -> Option[DbFaultKind] {
+        return self.inject(DbFaultDomain.Redis)
+    }
+
+    // Simulate failures before dispatching a replay-safe operation. The operation
+    // receives the one-based successful attempt. Delays are virtual, never slept.
+    // A torn write always returns to the caller for recovery before any replay.
+    @io
+    pub fn retry_with_faults[T](mut self, domain: DbFaultDomain,
+                               policy: RetryPolicy, operation: fn(i64) -> T) -> Result[T, DbFaultKind] {
+        let mut attempt = 1
+        while true {
+            let fault = self.inject(domain) ?? { return Ok(operation(attempt)) }
+            let delay: Option[i64] = match fault.error_class() {
+                SqlErrorClass.Fatal => None,
+                _ => policy.next_delay_ms_seeded(attempt, self.policy.seed),
+            }
+            let index = self.count() - 1
+            let mut event = self.trace(index)
+            event.attempt = attempt
+            event.retry_delay_ms = delay
+            self.events[index] = event
+            if let Some(_) = delay { attempt += 1 } else { return Err(fault) }
+        }
+    }
+}

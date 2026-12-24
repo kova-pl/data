@@ -9,7 +9,7 @@ package rpc.grpc
 
 import metadata.{Metadata}
 
-import std.bytes.{ByteBuffer, Bytes}
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.text.scan.{byte_slice}
 
@@ -220,8 +220,8 @@ fn hpack_huffman_symbol(code: i64, bits: i64) -> i64 {
     return -1
 }
 
-fn hpack_huffman_decode(raw: ByteBuffer, max_bytes: i64) -> Result[ByteBuffer, HpackError] {
-    let output = Bytes.owned_with_capacity(raw.len()) catch {
+fn hpack_huffman_decode(raw: Bytes, max_bytes: i64) -> Result[Bytes, HpackError] {
+    let mut output = Bytes.try_with_capacity(raw.len()) catch {
         return Err(HpackError.OutOfMemory)
     }
     let mut accumulator: i64 = 0
@@ -240,7 +240,6 @@ fn hpack_huffman_decode(raw: ByteBuffer, max_bytes: i64) -> Result[ByteBuffer, H
                 symbol = entry >> 8
                 consumed = entry & 255
             } else if entry == -2 {
-                output.destroy()
                 return Err(HpackError.InvalidString)
             } else {
                 let mut bits = 9
@@ -255,7 +254,6 @@ fn hpack_huffman_decode(raw: ByteBuffer, max_bytes: i64) -> Result[ByteBuffer, H
                 }
                 if symbol < 0 {
                     if available >= 30 {
-                        output.destroy()
                         return Err(HpackError.InvalidString)
                     }
                     break
@@ -268,15 +266,12 @@ fn hpack_huffman_decode(raw: ByteBuffer, max_bytes: i64) -> Result[ByteBuffer, H
                 accumulator &= (1 << available) - 1
             }
             if symbol == 256 {
-                output.destroy()
                 return Err(HpackError.InvalidString)
             }
             if output.len() >= max_bytes {
-                output.destroy()
                 return Err(HpackError.HeaderTooLarge)
             }
             output.push_byte(builtin.truncate[u8](symbol)) catch {
-                output.destroy()
                 return Err(HpackError.OutOfMemory)
             }
         }
@@ -305,109 +300,102 @@ fn hpack_huffman_decode(raw: ByteBuffer, max_bytes: i64) -> Result[ByteBuffer, H
             accumulator &= (1 << available) - 1
         }
         if symbol == 256 {
-            output.destroy()
             return Err(HpackError.InvalidString)
         }
         if output.len() >= max_bytes {
-            output.destroy()
             return Err(HpackError.HeaderTooLarge)
         }
         output.push_byte(builtin.truncate[u8](symbol)) catch {
-            output.destroy()
             return Err(HpackError.OutOfMemory)
         }
     }
     if available > 7 {
-        output.destroy()
         return Err(HpackError.InvalidString)
     }
     if available > 0 && accumulator != ((1 << available) - 1) {
-        output.destroy()
         return Err(HpackError.InvalidString)
     }
-    return Ok(output)
+    return Ok(move output)
 }
 
-fn hpack_push(out: ByteBuffer, byte: u8) -> Result[void, HpackError] {
+fn hpack_push(mut out: Bytes, byte: u8) -> Result[void, HpackError] {
     out.push_byte(byte) catch { return Err(HpackError.OutOfMemory) }
     return Ok(void)
 }
 
 fn hpack_integer(
-    out: ByteBuffer,
+    mut out: Bytes,
     first: u8,
     prefix_bits: i64,
     value: i64,
 ) -> Result[void, HpackError] {
     let mask = (1 << prefix_bits) - 1
     if value < mask {
-        try hpack_push(out, first | (builtin.truncate[u8](value)))
+        hpack_push(out, first | (builtin.truncate[u8](value)))?
         return Ok(void)
     }
-    try hpack_push(out, first | (builtin.truncate[u8](mask)))
+    hpack_push(out, first | (builtin.truncate[u8](mask)))?
     let mut remaining = value - mask
     while remaining >= 128 {
-        try hpack_push(out, builtin.truncate[u8]((remaining & 127) | 128))
+        hpack_push(out, builtin.truncate[u8]((remaining & 127) | 128))?
         remaining >>= 7
     }
-    try hpack_push(out, builtin.truncate[u8](remaining))
+    hpack_push(out, builtin.truncate[u8](remaining))?
     return Ok(void)
 }
 
-fn hpack_string(out: ByteBuffer, value: String) -> Result[void, HpackError] {
-    if value.len > 2147483647 { return Err(HpackError.HeaderTooLarge) }
-    try hpack_integer(out, 0, 7, value.len)
+fn hpack_string(mut out: Bytes, value: String) -> Result[void, HpackError] {
+    if value.len() > 2147483647 { return Err(HpackError.HeaderTooLarge) }
+    hpack_integer(out, 0, 7, value.len())?
     out.append_str(value) catch { return Err(HpackError.OutOfMemory) }
     return Ok(void)
 }
 
-pub fn hpack_encode(headers: Vec[Metadata], max_bytes: i64) -> Result[ByteBuffer, HpackError] {
-    let out = Bytes.owned_with_capacity(64) catch { return Err(HpackError.OutOfMemory) }
+pub fn hpack_encode(headers: Vec[Metadata], max_bytes: i64) -> Result[Bytes, HpackError] {
+    let mut out = Bytes.try_with_capacity(64) catch { return Err(HpackError.OutOfMemory) }
     let mut index = 0
     while index < headers.len() {
         let header = headers.index_get(index)
         let exact = hpack_exact_index(header.name, header.value)
         if exact > 0 {
-            try hpack_integer(out, 128, 7, exact)
+            hpack_integer(out, 128, 7, exact)?
         } else {
             let name_index = hpack_name_index(header.name)
             if name_index > 0 {
-                try hpack_integer(out, 0, 4, name_index)
+                hpack_integer(out, 0, 4, name_index)?
             } else {
-                try hpack_push(out, 0)
-                try hpack_string(out, header.name)
+                hpack_push(out, 0)?
+                hpack_string(out, header.name)?
             }
-            try hpack_string(out, header.value)
+            hpack_string(out, header.value)?
         }
         if out.len() > max_bytes {
-            out.destroy()
             return Err(HpackError.HeaderTooLarge)
         }
         index += 1
     }
-    return Ok(out)
+    return Ok(move out)
 }
 
 struct HpackCursor {
-    data: ByteBuffer,
     position: i64,
 }
 
 impl HpackCursor {
-    fn read_byte(mut self) -> Result[u8, HpackError] {
-        if self.position >= self.data.len() { return Err(HpackError.InvalidString) }
-        let byte = self.data.at(self.position) ?? { return Err(HpackError.InvalidString) }
+    fn read_byte(mut self, data: Bytes) -> Result[u8, HpackError] {
+        if self.position >= data.len() { return Err(HpackError.InvalidString) }
+        let byte = data.at(self.position) ?? { return Err(HpackError.InvalidString) }
         self.position += 1
         return Ok(byte)
     }
 
-    fn read_integer(mut self, first: u8, prefix_bits: i64) -> Result[i64, HpackError] {
+    fn read_integer(mut self, data: Bytes, first: u8, prefix_bits: i64) -> Result[i64, HpackError] {
         let mask = (1 << prefix_bits) - 1
         let mut value = (first as i64) & mask
         if value < mask { return Ok(value) }
         let mut shift = 0
         while shift < 63 {
-            let byte = try self.read_byte()
+            let byte = self.read_byte(data)?
             let part = ((byte & 127) as i64) << shift
             value = value.checked_add(part) ?? { return Err(HpackError.InvalidInteger) }
             if (byte & 128) == 0 { return Ok(value) }
@@ -416,21 +404,17 @@ impl HpackCursor {
         return Err(HpackError.InvalidInteger)
     }
 
-    fn read_string(mut self, max_bytes: i64) -> Result[String, HpackError] {
-        let first = try self.read_byte()
+    fn read_string(mut self, data: Bytes, max_bytes: i64) -> Result[String, HpackError] {
+        let first = self.read_byte(data)?
         let huffman = (first & 128) != 0
-        let size = try self.read_integer(first, 7)
-        if size < 0 || size > self.data.len() - self.position { return Err(HpackError.InvalidString) }
-        let raw = self.data.slice(self.position, self.position + size) catch {
+        let size = self.read_integer(data, first, 7)?
+        if size < 0 || size > data.len() - self.position { return Err(HpackError.InvalidString) }
+        let raw = data.slice_copy(self.position, self.position + size) catch {
             return Err(HpackError.OutOfMemory)
         }
-        defer raw.destroy()
         self.position += size
         if huffman {
-            let decoded = hpack_huffman_decode(raw, max_bytes) catch error {
-                return Err(error)
-            }
-            defer decoded.destroy()
+            let decoded = hpack_huffman_decode(raw, max_bytes)?
             let text = decoded.to_str() catch { return Err(HpackError.InvalidString) }
             return Ok(text)
         }
@@ -449,8 +433,7 @@ pub struct HpackState {
 impl HpackState {
     pub fn create(max_size: i64) -> Result[HpackState, HpackError] {
         if max_size < 0 || max_size > 65536 { return Err(HpackError.HeaderTooLarge) }
-        let dynamic = Vec[Metadata].create()
-        return Ok(HpackState { dynamic: dynamic, size: 0, max_size: max_size,
+        return Ok(HpackState { dynamic: Vec[Metadata].new(), size: 0, max_size: max_size,
             allowed_size: max_size,
         })
     }
@@ -458,12 +441,12 @@ impl HpackState {
     fn evict(mut self) -> void {
         while self.size > self.max_size && self.dynamic.len() > 0 {
             let entry = self.dynamic.pop() ?? { return }
-            self.size -= entry.name.len + entry.value.len + 32
+            self.size -= entry.name.len() + entry.value.len() + 32
         }
     }
 
     fn insert(mut self, name: String, value: String) -> void {
-        let cost = name.len + value.len + 32
+        let cost = name.len() + value.len() + 32
         if cost > self.max_size {
             while self.dynamic.len() > 0 { let _ = self.dynamic.pop() }
             self.size = 0
@@ -473,7 +456,7 @@ impl HpackState {
         self.dynamic.push(Metadata { name: name, value: value })
         let mut index = self.dynamic.len() - 1
         while index > 0 {
-            let previous = self.dynamic.get(index - 1) ?? { break }
+            let previous = self.dynamic.get_copy(index - 1) ?? { break }
             let _ = self.dynamic.set(index, previous)
             index -= 1
         }
@@ -501,74 +484,42 @@ impl HpackState {
 
     pub fn decode(
         mut self,
-        block: ByteBuffer,
+        block: Bytes,
         max_bytes: i64,
     ) -> Result[Vec[Metadata], HpackError] {
         if block.len() > max_bytes { return Err(HpackError.HeaderTooLarge) }
-        let headers = Vec[Metadata].create()
-        let mut cursor = HpackCursor { data: block, position: 0 }
+        let mut headers = Vec[Metadata].new()
+        let mut cursor = HpackCursor { position: 0 }
         let mut decoded_bytes = 0
         while cursor.position < block.len() {
-            let first = cursor.read_byte() catch error {
-                headers.destroy()
-                return Err(error)
-            }
+            let first = cursor.read_byte(block)?
             if (first & 128) != 0 {
-                let index = cursor.read_integer(first, 7) catch error {
-                    headers.destroy()
-                    return Err(error)
-                }
-                let entry = self.lookup(index) catch error {
-                    headers.destroy()
-                    return Err(error)
-                }
+                let index = cursor.read_integer(block, first, 7)?
+                let entry = self.lookup(index)?
                 headers.push(entry)
-                decoded_bytes += entry.name.len + entry.value.len + 32
+                decoded_bytes += entry.name.len() + entry.value.len() + 32
             } else if (first & 224) == 32 {
-                let size = cursor.read_integer(first, 5) catch error {
-                    headers.destroy()
-                    return Err(error)
-                }
-                self.resize(size) catch error {
-                    headers.destroy()
-                    return Err(error)
-                }
+                let size = cursor.read_integer(block, first, 5)?
+                self.resize(size)?
             } else {
                 let incremental = (first & 64) != 0
                 let prefix = if incremental { 6 } else { 4 }
-                let name_index = cursor.read_integer(first, prefix) catch error {
-                    headers.destroy()
-                    return Err(error)
-                }
+                let name_index = cursor.read_integer(block, first, prefix)?
                 let name = if name_index == 0 {
-                    cursor.read_string(max_bytes) catch error {
-                        headers.destroy()
-                        return Err(error)
-                    }
+                    cursor.read_string(block, max_bytes)?
                 } else {
-                    let entry = self.lookup(name_index) catch error {
-                        headers.destroy()
-                        return Err(error)
-                    }
+                    let entry = self.lookup(name_index)?
                     entry.name
                 }
-                let value = cursor.read_string(max_bytes) catch error {
-                    headers.destroy()
-                    return Err(error)
-                }
-                decoded_bytes += name.len + value.len + 32
+                let value = cursor.read_string(block, max_bytes)?
+                decoded_bytes += name.len() + value.len() + 32
                 if incremental { self.insert(name, value) }
                 headers.push(Metadata { name: name, value: value })
             }
             if decoded_bytes > max_bytes {
-                headers.destroy()
                 return Err(HpackError.HeaderTooLarge)
             }
         }
-        return Ok(headers)
-    }
-
-    pub fn destroy(self) -> void {
-        self.dynamic.destroy()
+        return Ok(move headers)
     }
 }

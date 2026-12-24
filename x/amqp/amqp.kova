@@ -8,7 +8,7 @@ import delivery
 
 import std.bytes.{BytesErr}
 import std.collections.{Vec}
-import std.net.{TcpStream, NetErr}
+import std.net.{NetErr}
 import std.text.scan.{byte_at, byte_len, contains}
 import std.task.{monotonic_now_ns}
 
@@ -74,14 +74,14 @@ fn amqp_negotiate_limit(first: i64, second: i64) -> i64 {
     return second
 }
 
-fn amqp_broker_error(frame: AmqpFrame) -> Result[AmqpError, AmqpError] {
-    let mut fields = frame.fields()
-    let code = builtin.truncate[u16](try fields.number(2))
-    let message = try fields.string(1)
-    let class_id = builtin.truncate[u16](try fields.number(2))
-    let method_id = builtin.truncate[u16](try fields.number(2))
-    try fields.done()
-    return Ok(AmqpError.Broker(frame.channel, code, message, class_id, method_id))
+fn amqp_broker_error(channel: u16, mut payload: Bytes) -> Result[AmqpError, AmqpError] {
+    let mut fields = AmqpFields { data: payload.as_slice(), pos: 4 }
+    let code = builtin.truncate[u16](fields.number(2)?)
+    let message = fields.string(1)?
+    let class_id = builtin.truncate[u16](fields.number(2)?)
+    let method_id = builtin.truncate[u16](fields.number(2)?)
+    fields.done()?
+    return Ok(AmqpError.Broker(channel, code, message, class_id, method_id))
 }
 
 impl AmqpClient {
@@ -94,117 +94,105 @@ impl AmqpClient {
             config.max_message_bytes < 0 || config.max_pending_bytes < 0 || config.max_pending_events < 1 {
             return Err(AmqpError.Invalid("invalid AMQP connection settings"))
         }
-        let channels = Vec[AmqpChannel].try_owned_with_capacity(0) ?? { return Err(AmqpError.OutOfMemory) }
-        let pending = Vec[AmqpEvent].try_owned_with_capacity(0) ?? {
-            channels.destroy()
-            return Err(AmqpError.OutOfMemory)
-        }
-        let mut stream = TcpStream.connect(host, port) catch e {
-            channels.destroy()
-            pending.destroy()
-            return Err(AmqpError.Network(e))
+        let channels = Vec[AmqpChannel].try_with_capacity(0) catch { return Err(AmqpError.OutOfMemory) }
+        let pending = Vec[AmqpEvent].try_with_capacity(0) catch { return Err(AmqpError.OutOfMemory) }
+        let fd = unsafe { keel_tcp_connect_addr(host, port) }
+        if fd < 0 {
+            return Err(AmqpError.Network(amqp_net_interruption() ?? NetErr.ConnectFailed))
         }
         let buffered_input = amqp_buffer(0) catch e {
-            stream.close()
-            channels.destroy()
-            pending.destroy()
+            unsafe { keel_tcp_close(fd) }
             return Err(e)
         }
         let mut client = AmqpClient {
             wire: AmqpWire {
-                stream: stream, frame_max: config.frame_max, heartbeat_secs: 0,
+                fd: fd, frame_max: config.frame_max, heartbeat_secs: 0,
                 last_write_ns: monotonic_now_ns(), last_read_ns: monotonic_now_ns(),
-                buffered_input: Some(buffered_input), buffered_offset: 0,
+                buffered_input: move buffered_input, buffered_offset: 0,
             },
-            channel_max: 0, channels: channels, pending: pending, pending_bytes: 0,
+            channel_max: 0, channels: move channels, pending: move pending, pending_bytes: 0,
             max_message_bytes: config.max_message_bytes, max_pending_bytes: config.max_pending_bytes,
             max_pending_events: config.max_pending_events,
         }
         client.handshake(config) catch e { client.destroy(); return Err(e) }
-        return Ok(client)
+        return Ok(move client)
     }
 
     fn connection_frame(mut self, method: u16) -> Result[AmqpFrame, AmqpError] {
-        let frame = try self.wire.next_frame()
-        if frame.channel == 0 && frame.is_method(10, method) { return Ok(frame) }
-        defer frame.destroy()
-        if frame.channel == 0 && frame.is_method(10, 50) { return self.remote_connection_close(frame) }
+        let frame = self.wire.next_frame()?
+        if frame.channel == 0 && frame.is_method(10, method) { return Ok(move frame) }
+        if frame.channel == 0 && frame.is_method(10, 50) { return self.remote_connection_close(move frame) }
         return Err(AmqpError.Protocol("unexpected AMQP connection method"))
     }
 
-    fn remote_connection_close[T](mut self, frame: AmqpFrame) -> Result[T, AmqpError] {
-        let error = try amqp_broker_error(frame)
-        let reply = try amqp_method(10, 51)
-        defer reply.destroy()
-        try self.wire.send_frame(1, 0, reply)
+    fn remote_connection_close[T](mut self, move frame: AmqpFrame) -> Result[T, AmqpError] {
+        let mut frame = move frame
+        let error = amqp_broker_error(frame.channel, mut frame.payload)?
+        let mut reply = amqp_method(10, 51)?
+        self.wire.send_frame(1, 0, mut reply)?
         return Err(error)
     }
 
     fn handshake(mut self, config: AmqpConfig) -> Result[void, AmqpError] {
-        let protocol = try amqp_buffer(8)
-        defer protocol.destroy()
-        try amqp_text(protocol, "AMQP")
-        try amqp_write(protocol, 0x00000901, 4)
-        try self.wire.send(protocol)
-        try self.start(config)
-        try self.tune(config)
+        let mut protocol = amqp_buffer(8)?
+        amqp_text(mut protocol, "AMQP")?
+        amqp_write(mut protocol, 0x00000901, 4)?
+        self.wire.send(mut protocol)?
+        self.start(config)?
+        self.tune(config)?
         return self.open_vhost(config.vhost)
     }
 
     fn start(mut self, config: AmqpConfig) -> Result[void, AmqpError] {
-        let frame = try self.connection_frame(10)
-        defer frame.destroy()
+        let frame = self.connection_frame(10)?
         let mut fields = frame.fields()
-        let version = try fields.number(2)
+        let version = fields.number(2)?
         if version != 9 { return Err(AmqpError.Protocol("expected AMQP 0-9-1 Start")) }
-        try fields.skip_string(4)
-        let mechanisms = try fields.string(4)
-        let locales = try fields.string(4)
-        try fields.done()
+        fields.skip_string(4)?
+        let mechanisms = fields.string(4)?
+        let locales = fields.string(4)?
+        fields.done()?
         if !contains(" " + mechanisms + " ", " PLAIN ") || !contains(" " + locales + " ", " en_US ") {
             return Err(AmqpError.Protocol("broker did not offer PLAIN and en_US"))
         }
-        let reply = try amqp_method(10, 11)
-        defer reply.destroy()
+        let mut reply = amqp_method(10, 11)?
         let capabilities = "capabilities"
         let cancel_notify = "consumer_cancel_notify"
         let capabilities_size = 1 + byte_len(cancel_notify) + 2
-        try amqp_write(reply, builtin.bitcast[u64](1 + byte_len(capabilities) + 1 + 4 + capabilities_size), 4)
-        try amqp_shortstr(reply, capabilities)
-        try amqp_write(reply, 70, 1) // 'F': field table
-        try amqp_write(reply, builtin.bitcast[u64](capabilities_size), 4)
-        try amqp_shortstr(reply, cancel_notify)
-        try amqp_write(reply, 116, 1) // 't': boolean
-        try amqp_write(reply, 1, 1)
-        try amqp_shortstr(reply, "PLAIN")
-        try amqp_write(reply, builtin.bitcast[u64](2 + byte_len(config.user) + byte_len(config.password)), 4)
-        try amqp_write(reply, 0, 1)
-        try amqp_text(reply, config.user)
-        try amqp_write(reply, 0, 1)
-        try amqp_text(reply, config.password)
-        try amqp_shortstr(reply, "en_US")
+        amqp_write(mut reply, builtin.bitcast[u64](1 + byte_len(capabilities) + 1 + 4 + capabilities_size), 4)?
+        amqp_shortstr(mut reply, capabilities)?
+        amqp_write(mut reply, 70, 1)? // 'F': field table
+        amqp_write(mut reply, builtin.bitcast[u64](capabilities_size), 4)?
+        amqp_shortstr(mut reply, cancel_notify)?
+        amqp_write(mut reply, 116, 1)? // 't': boolean
+        amqp_write(mut reply, 1, 1)?
+        amqp_shortstr(mut reply, "PLAIN")?
+        amqp_write(mut reply, builtin.bitcast[u64](2 + byte_len(config.user) + byte_len(config.password)), 4)?
+        amqp_write(mut reply, 0, 1)?
+        amqp_text(mut reply, config.user)?
+        amqp_write(mut reply, 0, 1)?
+        amqp_text(mut reply, config.password)?
+        amqp_shortstr(mut reply, "en_US")?
         if reply.len() > 4096 - 8 { return Err(AmqpError.FrameTooLarge) }
-        return self.wire.send_frame(1, 0, reply)
+        return self.wire.send_frame(1, 0, mut reply)
     }
 
     fn tune(mut self, config: AmqpConfig) -> Result[void, AmqpError] {
-        let frame = try self.connection_frame(30)
-        defer frame.destroy()
+        let frame = self.connection_frame(30)?
         let mut fields = frame.fields()
-        let offered_channels = builtin.bitcast[i64](try fields.number(2))
-        let offered_frame = builtin.bitcast[i64](try fields.number(4))
-        let offered_heartbeat = builtin.bitcast[i64](try fields.number(2))
-        try fields.done()
+        let offered_channels = builtin.bitcast[i64](fields.number(2)?)
+        let offered_frame = builtin.bitcast[i64](fields.number(4)?)
+        let offered_heartbeat = builtin.bitcast[i64](fields.number(2)?)
+        fields.done()?
         if offered_frame != 0 && offered_frame < 4096 { return Err(AmqpError.Protocol("broker frame_max is below 4096")) }
-        let channel_max = amqp_negotiate_limit(config.channel_max as i64, offered_channels)
+        let channel_max = amqp_negotiate_limit(builtin.to[i64](config.channel_max), offered_channels)
         let frame_max = amqp_negotiate_limit(config.frame_max, offered_frame)
-        let heartbeat = amqp_negotiate_limit(config.heartbeat_secs as i64, offered_heartbeat)
-        let reply = try amqp_method(10, 31)
-        defer reply.destroy()
-        try amqp_write(reply, builtin.bitcast[u64](channel_max), 2)
-        try amqp_write(reply, builtin.bitcast[u64](frame_max), 4)
-        try amqp_write(reply, builtin.bitcast[u64](heartbeat), 2)
-        try self.wire.send_frame(1, 0, reply)
+        let heartbeat = amqp_negotiate_limit(builtin.to[i64](config.heartbeat_secs), offered_heartbeat)
+        let mut reply = amqp_method(10, 31)?
+        amqp_write(mut reply, builtin.bitcast[u64](channel_max), 2)?
+        amqp_write(mut reply, builtin.bitcast[u64](frame_max), 4)?
+        amqp_write(mut reply, builtin.bitcast[u64](heartbeat), 2)?
+        self.wire.send_frame(1, 0, mut reply)?
         self.channel_max = if channel_max == 0 { builtin.truncate[u16](65535) } else { builtin.truncate[u16](channel_max) }
         self.wire.frame_max = frame_max
         self.wire.heartbeat_secs = heartbeat
@@ -212,19 +200,17 @@ impl AmqpClient {
     }
 
     fn open_vhost(mut self, vhost: String) -> Result[void, AmqpError] {
-        let open = try amqp_method(10, 40)
-        defer open.destroy()
-        try amqp_shortstr(open, vhost)
-        try amqp_write(open, 0, 2)
-        try self.wire.send_frame(1, 0, open)
-        let frame = try self.connection_frame(41)
-        defer frame.destroy()
+        let mut open = amqp_method(10, 40)?
+        amqp_shortstr(mut open, vhost)?
+        amqp_write(mut open, 0, 2)?
+        self.wire.send_frame(1, 0, mut open)?
+        let frame = self.connection_frame(41)?
         let mut fields = frame.fields()
-        try fields.skip_string(1)
+        fields.skip_string(1)?
         return fields.done()
     }
 
-    pub fn is_open(self) -> bool { return self.wire.stream.fd >= 0 }
+    pub fn is_open(self) -> bool { return self.wire.fd >= 0 }
 
     pub fn heartbeat_secs(self) -> i64 { return self.wire.heartbeat_secs }
 
@@ -237,14 +223,12 @@ impl AmqpClient {
     }
 
     fn close_exchange(mut self) -> Result[void, AmqpError] {
-        let close = try amqp_method(10, 50)
-        defer close.destroy()
-        try amqp_write(close, 200, 2)
-        try amqp_shortstr(close, "")
-        try amqp_write(close, 0, 4)
-        try self.wire.send_frame(1, 0, close)
-        let frame = try self.expect_method(0, 10, 51)
-        defer frame.destroy()
+        let mut close = amqp_method(10, 50)?
+        amqp_write(mut close, 200, 2)?
+        amqp_shortstr(mut close, "")?
+        amqp_write(mut close, 0, 4)?
+        self.wire.send_frame(1, 0, mut close)?
+        let frame = self.expect_method(0, 10, 51)?
         return frame.fields().done()
     }
 
@@ -259,23 +243,15 @@ impl AmqpClient {
     @io
     pub fn destroy(mut self) -> void {
         if !self.is_open() { return }
-        if let Some(buffered_input) = self.wire.buffered_input {
-            buffered_input.destroy()
-            self.wire.buffered_input = None
-        }
-        self.wire.stream.close()
-        for i in 0..self.channels.len() {
-            if let Some(incoming) = self.channels.iter_get(i).incoming { incoming.destroy() }
-        }
-        for i in 0..self.pending.len() { self.pending.iter_get(i).destroy() }
-        let channels = self.channels
-        let pending = self.pending
-        channels.destroy()
-        pending.destroy()
+        self.wire.buffered_input.clear()
+        self.wire.buffered_offset = 0
+        self.wire.close_fd()
+        self.channels.clear()
+        self.pending.clear()
         self.pending_bytes = 0
     }
 
-    fn wire_result[T](mut self, result: Result[T, AmqpError]) -> Result[T, AmqpError] {
+    fn wire_result[T](mut self, move result: Result[T, AmqpError]) -> Result[T, AmqpError] {
         return Ok(result catch error {
             match error {
                 AmqpError.Broker(channel, _, _, _, _) => { if channel == 0 { self.destroy() } },
