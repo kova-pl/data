@@ -9,7 +9,7 @@ import std.collections.{Vec}
 import std.json.{JsonBuilder}
 import std.encoding.{ByteString, hex_encode}
 import std.mem.{UnsafeCell}
-import std.text.{byte_slice, find_byte_offset, parse_i64, replace_all, starts_with, to_upper, trim_start}
+import std.text.{byte_len, byte_slice, find_byte_offset, parse_i64, replace_all, starts_with, to_upper, trim_start}
 import x.mysql.{MysqlClient, MysqlConfig, MysqlError, MysqlErrorKind, MysqlLease, MysqlParam, MysqlPool, MysqlStmt, MysqlTxStatus}
 import x.sql.{PoolConfig, PoolErr}
 
@@ -87,7 +87,7 @@ fn mysql_command(mut sql: String) -> String {
         let comment = starts_with(sql, "/*")
         let end = find_byte_offset(sql, if comment { "*/" } else { "\n" }, if comment { 2 } else { 0 })
             ?? { return "" }
-        sql = trim_start(byte_slice(sql, end + (if comment { 2 } else { 1 }), sql.len))
+        sql = trim_start(byte_slice(sql, end + (if comment { 2 } else { 1 }), byte_len(sql)))
     }
     return sql
 }
@@ -112,23 +112,23 @@ fn mysql_sentinel_sql(step: String) -> String {
     return "SELECT '" + replace_all(token, "'", "''") + "' AS sentinel"
 }
 
-fn mysql_statement_value(stmt: MysqlStmt, params: Vec[MysqlParam],
+fn mysql_statement_value(stmt: MysqlStmt, mut params: Vec[MysqlParam],
     query: bool, resources: ResourceAudit) -> Result[String, MysqlError] {
     if query {
-        let rows = stmt.query(params)?
+        let rows = stmt.query(mut params)?
         resources.acquire()
         defer { rows.destroy(); resources.release() }
         return mysql_rows_value(rows)
     }
-    let result = stmt.exec(params)?
+    let result = stmt.exec(mut params)?
     return Ok(mysql_affected_rows(result))
 }
 
-fn mysql_prepare_once(session: TckMysqlSession, sql: String, params: Vec[MysqlParam], query: bool,
+fn mysql_prepare_once(session: TckMysqlSession, sql: String, mut params: Vec[MysqlParam], query: bool,
     resources: ResourceAudit) -> Result[String, MysqlError] {
     let stmt = session.client.prepare(sql)?
     resources.acquire()
-    let value = mysql_statement_value(stmt, params, query, resources)
+    let value = mysql_statement_value(stmt, mut params, query, resources)
     let closed = mysql_close_statement(session.client, stmt, resources)
     if let Err(error) = value {
         if let Err(secondary) = closed {
@@ -149,10 +149,10 @@ fn mysql_prepared_value(session: TckMysqlSession, op: String, sql: String, step:
     resources: ResourceAudit) -> Result[String, MysqlError] {
     let iterations = if op == "mysql.prepare_loop" { get_int(step, "iterations") ?? 0 } else { 1 }
     if iterations <= 0 { return Err(mysql_invalid("MySQL prepare_loop requires positive iterations")) }
-    let params = Vec[MysqlParam].try_owned_with_capacity(0) ?? { return Err(mysql_allocation()) }
+    let mut params = Vec[MysqlParam].try_with_capacity(0) catch { return Err(mysql_allocation()) }
     resources.acquire()
-    defer mysql_destroy_params(params, resources)
-    mysql_read_params(step, params, resources)?
+    defer mysql_destroy_params(mut params, resources)
+    mysql_read_params(step, mut params, resources)?
 
     if reuse {
         let mut state = session.state.get()
@@ -164,7 +164,7 @@ fn mysql_prepared_value(session: TckMysqlSession, op: String, sql: String, step:
             session.state.set(state)
             cached
         }
-        return mysql_statement_value(prepared.statement, params, true, resources)
+        return mysql_statement_value(prepared.statement, mut params, true, resources)
     }
 
     let query = if op == "mysql.prepare_loop" {
@@ -175,7 +175,7 @@ fn mysql_prepared_value(session: TckMysqlSession, op: String, sql: String, step:
     let mut value = void_value()
     let mut iteration = 0
     while iteration < iterations {
-        value = mysql_prepare_once(session, sql, params, query, resources)?
+        value = mysql_prepare_once(session, sql, mut params, query, resources)?
         iteration += 1
     }
     return Ok(value)
@@ -320,13 +320,11 @@ fn mysql_stream_value(client: MysqlClient, sql: String, limit: i64, resources: R
         resources.release()
     }
     let metadata = stream.copy_columns()?
-    defer metadata.destroy()
     let mut columns = JsonBuilder.create()
     defer columns.close()
     columns.begin_array()
     for col in 0..metadata.len() {
         let name = (stream.copy_col_name(col)?) ?? { return Err(mysql_allocation()) }
-        defer name.destroy()
         let text = name.to_str() catch { return Err(mysql_allocation()) }
         columns.elem_str(text)
     }

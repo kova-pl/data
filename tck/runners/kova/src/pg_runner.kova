@@ -109,7 +109,7 @@ fn rows_value(rows: PgRows, include_data: bool) -> String {
     return json.finish()
 }
 
-fn read_pg_params(step: String, params: Vec[Option[String]]) -> Result[void, PgError] {
+fn read_pg_params(step: String, mut params: Vec[Option[String]]) -> Result[void, PgError] {
     let bad_param = PgError { kind: PgErrorKind.Protocol, sqlstate: "", message: "invalid PostgreSQL parameter" }
     let values = get_raw(step, "params") ?? "[]"
     let cursor = open_json_array(values) catch { return Err(bad_param) }
@@ -167,11 +167,11 @@ fn pg_pipeline(client: PgClient, step: String, resources: ResourceAudit) -> Resu
     while true {
         let query = (next_json_array_elem(cursor) catch { return Err(invalid) }) ?? { break }
         let sql = get_text(query, "sql") ?? { return Err(invalid) }
-        let params = Vec[Option[String]].create()
+        let mut params = Vec[Option[String]].new()
         resources.acquire()
-        defer { params.destroy(); resources.release() }
-        read_pg_params(query, params)?
-        batch.queue_params(sql, params)?
+        defer resources.release()
+        read_pg_params(query, mut params)?
+        batch.queue_params(sql, mut params)?
     }
     let results = client.send_batch(batch)?
     resources.acquire()
@@ -201,11 +201,11 @@ fn pg_value(client: PgClient, op: String, step: String, resources: ResourceAudit
     if op == "pg.pipeline" { return pg_pipeline(client, step, resources) }
     let sql = pg_sql(client, op, step)?
     let extended = op == "pg.query_params" || op == "pg.exec_params"
-    let params = Vec[Option[String]].create()
+    let mut params = Vec[Option[String]].new()
     resources.acquire()
-    defer { params.destroy(); resources.release() }
-    if extended { read_pg_params(step, params)? }
-    let rows = if extended { client.query_params(sql, params)? } else { client.query(sql)? }
+    defer resources.release()
+    if extended { read_pg_params(step, mut params)? }
+    let rows = if extended { client.query_params(sql, mut params)? } else { client.query(sql)? }
     resources.acquire()
     defer { rows.destroy(); resources.release() }
     if op == "pg.query" || op == "pg.query_params" || op == "pg.sentinel" { return Ok(rows_value(rows, true)) }
@@ -215,17 +215,16 @@ fn pg_value(client: PgClient, op: String, step: String, resources: ResourceAudit
 
 @io
 pub fn pg_pushes(client: PgClient) -> String {
-    let notices = client.drain_notifications()
+    let mut notices = client.drain_notifications()
     defer {
         while let Some(notice) = notices.pop() { notice.destroy() }
-        notices.destroy()
     }
     let mut json = JsonBuilder.create()
     defer json.close()
     json.begin_array()
     let mut i = 0
     while i < notices.len() {
-        let notice = notices.get(i) ?? { break }
+        let notice = notices.get_copy(i) ?? { break }
         json.elem_raw("{\"kind\":\"array\",\"items\":[" + scalar("text", notice.channel) +
             "," + scalar("text", notice.payload) + "]}")
         i += 1

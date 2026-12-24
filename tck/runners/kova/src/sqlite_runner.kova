@@ -20,10 +20,10 @@ import std.text.{byte_len, byte_slice, find_byte_offset, parse_i64, repeat, repl
 import x.sqlite.{SqliteConfig, SqliteDb, SqliteError, SqliteErrorKind, SqliteLease, SqliteRows, SqliteStmt, SqliteValue}
 import x.sql.{PoolErr}
 
-extern "c" fn strtod(text: String, end: *mut *mut u8) -> f64
-extern "c" fn atof(text: String) -> f64
-extern "c" fn fopen(path: String, mode: String) -> i64
-extern "c" fn fclose(file: i64) -> i32
+extern "C" fn strtod(text: String, end: *mut *mut u8) -> f64
+extern "C" fn atof(text: String) -> f64
+extern "C" fn fopen(path: String, mode: String) -> i64
+extern "C" fn fclose(file: i64) -> i32
 
 struct SqlitePrepared {
     sql: String,
@@ -159,8 +159,7 @@ fn sqlite_parse_float(text: String, invalid: Observation) -> Result[f64, Observa
         lower == "infinity" || lower == "+infinity" || lower == "-infinity"
     let first = ByteString.from_str(text).at(0) ?? { return Err(invalid) }
     if !special && !(first >= 48 && first <= 57) && first != 43 && first != 45 && first != 46 { return Err(invalid) }
-    let end = Bytes.with_capacity(sizeof[i64]()) catch { return Err(sqlite_oom()) }
-    defer end.destroy()
+    let mut end = Bytes.try_with_capacity(8) catch { return Err(sqlite_oom()) }
     let slot = unsafe { end.as_mut_ptr() }
     let value = unsafe { strtod(text, slot as *mut *mut u8) }
     let address = unsafe { *(slot as *mut i64) }
@@ -174,8 +173,7 @@ fn sqlite_parse_float(text: String, invalid: Observation) -> Result[f64, Observa
 // below 1e-4 and at 1e6. gcvt supplies the digits at a given precision.
 fn sqlite_float_text(value: f64) -> Result[String, Observation] {
     if (value - value) != 0.0 { return Ok(if value < 0.0 { "-Inf" } else { "+Inf" }) }
-    let buffer = Bytes.owned_with_capacity(64) catch { return Err(sqlite_oom()) }
-    defer buffer.destroy()
+    let mut buffer = Bytes.try_with_capacity(64) catch { return Err(sqlite_oom()) }
     let data = unsafe { buffer.as_mut_ptr() }
     let mut digits: i32 = 1
     let mut text = unsafe { gcvt(value, digits, data) }
@@ -213,13 +211,13 @@ fn sqlite_float_text(value: f64) -> Result[String, Observation] {
     return Ok(sign + byte_slice(significant, 0, decimal) + "." + byte_slice(significant, decimal, end))
 }
 
-fn sqlite_cell(value: SqliteValue) -> Result[String, Observation] {
-    return match value {
+fn sqlite_cell(move value: SqliteValue) -> Result[String, Observation] {
+    return match move value {
         SqliteValue.Null => Ok("{\"kind\":\"null\"}"),
         SqliteValue.Int(value) => Ok(int_value(value)),
         SqliteValue.Float(value) => Ok(scalar("double", sqlite_float_text(value)?)),
         SqliteValue.Text(value) => Ok(scalar("text", value)),
-        SqliteValue.Blob(value) => Ok(scalar("bytes_b64", base64_encode_bytes(ByteString.from_bytes(value)))),
+        SqliteValue.Blob(move value) => Ok(scalar("bytes_b64", base64_encode_bytes(ByteString.from_slice(value.as_slice())))),
     }
 }
 
@@ -260,15 +258,7 @@ fn sqlite_rows_value(rows: SqliteRows) -> Result[String, Observation] {
     return Ok(json.finish())
 }
 
-fn sqlite_drop_params(params: Vec[SqliteValue]) -> void {
-    while true {
-        let param = params.pop() ?? { break }
-        if let SqliteValue.Blob(blob) = param { blob.destroy() }
-    }
-    params.destroy()
-}
-
-fn sqlite_read_params(step: String, params: Vec[SqliteValue]) -> Result[void, Observation] {
+fn sqlite_read_params(step: String, mut params: Vec[SqliteValue]) -> Result[void, Observation] {
     let raw = get_raw(step, "params") ?? "[]"
     if raw == "null" { return Ok(void) }
     let invalid = failed("protocol_violation", "invalid SQLite parameter")
@@ -277,7 +267,7 @@ fn sqlite_read_params(step: String, params: Vec[SqliteValue]) -> Result[void, Ob
         let param = (next_json_array_elem(cursor) catch { return Err(invalid) }) ?? { break }
         let kind = get_text(param, "kind") ?? ""
         let text = get_text(param, "val") ?? ""
-        if !params.try_reserve(params.len() + 1) { return Err(sqlite_oom()) }
+        params.try_reserve(1) catch { return Err(sqlite_oom()) }
         let value = if kind == "null" { SqliteValue.Null }
         else if kind == "int" { SqliteValue.Int(parse_i64(text) ?? { return Err(invalid) }) }
         else if kind == "float" { SqliteValue.Float(sqlite_parse_float(text, invalid)?) }
@@ -288,12 +278,12 @@ fn sqlite_read_params(step: String, params: Vec[SqliteValue]) -> Result[void, Ob
         } else {
             return Err(invalid)
         }
-        params.push(value)
+        params.push(move value)
     }
     return Ok(void)
 }
 
-fn sqlite_run_prepared(stmt: SqliteStmt, params: Vec[SqliteValue], query: bool) -> Result[SqliteRows, SqliteError] {
+fn sqlite_run_prepared(stmt: SqliteStmt, mut params: Vec[SqliteValue], query: bool) -> Result[SqliteRows, SqliteError] {
     // Preserve the original error and leave the statement ready for reuse.
     defer {
         stmt.reset() catch {}
@@ -301,24 +291,46 @@ fn sqlite_run_prepared(stmt: SqliteStmt, params: Vec[SqliteValue], query: bool) 
     }
     let count = stmt.parameter_count()?
     for index in 0..count {
-        let value = params.get(index) ?? {
+        let current = params.replace(index, SqliteValue.Null) catch {
             // The Go oracle reports missing positional arguments without a SQLite code.
             return Err(SqliteError { kind: SqliteErrorKind.Io, code: 0, extended_code: 0,
                 message: "missing SQLite argument" })
         }
-        stmt.bind(index + 1, value)?
+        let mut restored = SqliteValue.Null
+        let bound = match move current {
+            SqliteValue.Null => stmt.bind_null(index + 1),
+            SqliteValue.Int(v) => {
+                restored = SqliteValue.Int(v)
+                stmt.bind_int(index + 1, v)
+            },
+            SqliteValue.Float(v) => {
+                restored = SqliteValue.Float(v)
+                stmt.bind_float(index + 1, v)
+            },
+            SqliteValue.Text(v) => {
+                restored = SqliteValue.Text(v)
+                stmt.bind_text(index + 1, v)
+            },
+            SqliteValue.Blob(move v) => {
+                let r = stmt.bind_blob(index + 1, v.as_slice())
+                restored = SqliteValue.Blob(move v)
+                r
+            },
+        }
+        params.set(index, move restored)
+        bound?
     }
     return stmt.collect(query)
 }
 
-fn sqlite_prepared_value(stmt: SqliteStmt, params: Vec[SqliteValue], query: bool) -> Result[String, Observation] {
-    let rows = sqlite_run_prepared(stmt, params, query) catch error { return Err(sqlite_failure(error)) }
+fn sqlite_prepared_value(stmt: SqliteStmt, mut params: Vec[SqliteValue], query: bool) -> Result[String, Observation] {
+    let rows = sqlite_run_prepared(stmt, mut params, query) catch error { return Err(sqlite_failure(error)) }
     defer rows.destroy()
     if query { return sqlite_rows_value(rows) }
     return Ok(sqlite_exec_value(rows.affected_rows()))
 }
 
-fn sqlite_prepare_loop(db: SqliteDb, sql: String, params: Vec[SqliteValue],
+fn sqlite_prepare_loop(db: SqliteDb, sql: String, mut params: Vec[SqliteValue],
     iterations: i64, resources: ResourceAudit) -> Result[String, Observation] {
     if iterations < 1 { return Err(failed("protocol_violation", "SQLite prepare_loop requires positive iterations")) }
     let mut value = void_value()
@@ -335,7 +347,7 @@ fn sqlite_prepare_loop(db: SqliteDb, sql: String, params: Vec[SqliteValue],
             let columns = stmt.column_count() catch error { return Err(sqlite_failure(error)) }
             query = columns > 0
         }
-        value = sqlite_prepared_value(stmt, params, query)?
+        value = sqlite_prepared_value(stmt, mut params, query)?
         i += 1
     }
     return Ok(value)
@@ -343,24 +355,23 @@ fn sqlite_prepare_loop(db: SqliteDb, sql: String, params: Vec[SqliteValue],
 
 fn sqlite_parameterized(session: SqliteSession, op: String, sql: String,
     step: String, resources: ResourceAudit) -> Result[String, Observation] {
-    let params = Vec[SqliteValue].try_owned_with_capacity(0) ?? { return Err(sqlite_oom()) }
-    defer sqlite_drop_params(params)
+    let mut params = Vec[SqliteValue].try_with_capacity(0) catch { return Err(sqlite_oom()) }
     if op == "sqlite.sentinel" {
-        if !params.try_reserve(1) { return Err(sqlite_oom()) }
+        params.try_reserve(1) catch { return Err(sqlite_oom()) }
         params.push(SqliteValue.Text(get_text(step, "token") ?? "kova_sync_ok"))
-        let rows = session.db.query_params("SELECT ? AS sentinel", params) catch error { return Err(sqlite_failure(error)) }
+        let rows = session.db.query_params("SELECT ? AS sentinel", mut params) catch error { return Err(sqlite_failure(error)) }
         defer rows.destroy()
         return sqlite_rows_value(rows)
     }
-    sqlite_read_params(step, params)?
+    sqlite_read_params(step, mut params)?
     if op == "sqlite.prepare_loop" {
-        return sqlite_prepare_loop(session.db, sql, params, get_int(step, "iterations") ?? 0, resources)
+        return sqlite_prepare_loop(session.db, sql, mut params, get_int(step, "iterations") ?? 0, resources)
     }
     if op == "sqlite.stmt_exec" || op == "sqlite.stmt_query" {
         let prepared = session.explicit_stmt.get() ?? {
             return Err(failed("protocol_violation", "SQLite statement is not prepared"))
         }
-        return sqlite_prepared_value(prepared.stmt, params, op == "sqlite.stmt_query")
+        return sqlite_prepared_value(prepared.stmt, mut params, op == "sqlite.stmt_query")
     }
     let prepared = session.cached.get() ?? {
         let stmt = session.db.prepare(sql) catch error { return Err(sqlite_failure(error)) }
@@ -369,7 +380,7 @@ fn sqlite_parameterized(session: SqliteSession, op: String, sql: String,
         session.cached.set(Some(entry))
         entry
     }
-    return sqlite_prepared_value(prepared.stmt, params, op == "sqlite.query_params")
+    return sqlite_prepared_value(prepared.stmt, mut params, op == "sqlite.query_params")
 }
 
 fn sqlite_command(db: SqliteDb, op: String, step: String) -> Result[void, Observation] {

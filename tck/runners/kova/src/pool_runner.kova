@@ -7,6 +7,7 @@ import std.json.{JsonCursor}
 import std.mem.{UnsafeCell}
 import std.sync.{Completion, SyncErr}
 import std.task.{SpawnErr, TaskMgr, TaskScope, monotonic_now_ns}
+import std.time.{Deadline}
 import x.sql.{PoolErr, PoolStats}
 
 pub struct TckPool[P, L, E] {
@@ -66,8 +67,7 @@ pub fn pool_wait[P, L, E](adapter: TckPool[P, L, E], cancel_waiter: bool,
     defer completed.destroy()
     let step_deadline = current_deadline()
     let deadline = monotonic_now_ns() + (timeout_ms + 1000) * 1000000
-    let scope = TaskScope.create(tasks, deadline)
-    defer scope.destroy()
+    let scope = TaskScope.new(tasks, Deadline.at_ns(deadline))
     let result = UnsafeCell[Option[PoolWaitResult[E]]].create(None)
     scope.spawn(move || {
         let started_ns = monotonic_now_ns()
@@ -102,7 +102,7 @@ pub fn pool_wait[P, L, E](adapter: TckPool[P, L, E], cancel_waiter: bool,
                 break
             }
             // The waiter can enter and leave the queue between polls.
-            match completed.wait_until(monotonic_now_ns() + 1000000) {
+            match completed.wait_until(Deadline.at_ns(monotonic_now_ns() + 1000000)) {
                 Ok(_) => { break },
                 Err(SyncErr.Canceled) => { break },
                 Err(SyncErr.TimedOut) => {
@@ -118,8 +118,10 @@ pub fn pool_wait[P, L, E](adapter: TckPool[P, L, E], cancel_waiter: bool,
         return Err(pool_unexpected("pool waiter left incorrect slot counts"))
     }
     let waiter = result.get() ?? {
-        if joined < 0 && step_deadline > 0 && monotonic_now_ns() >= step_deadline {
-            return Err(failed("timeout", "step deadline expired before pool waiter ran"))
+        if let Err(_) = joined {
+            if step_deadline > 0 && monotonic_now_ns() >= step_deadline {
+                return Err(failed("timeout", "step deadline expired before pool waiter ran"))
+            }
         }
         return Err(pool_unexpected("pool waiter did not run"))
     }
@@ -191,7 +193,6 @@ pub fn pool_lease_cycle[P, L, E](adapter: TckPool[P, L, E],
 pub fn pool_dirty_sql(step: String, execute: fn(String) -> Result[void, Observation]) -> Result[void, Observation] {
     let commands = get_raw(step, "dirty_sql") ?? "[]"
     let entries = read_steps(commands) catch { return Err(pool_unexpected("invalid pool commands")) }
-    defer entries.destroy()
     let mut index = 0
     while index < entries.len() {
         let raw = entries.index_get(index)

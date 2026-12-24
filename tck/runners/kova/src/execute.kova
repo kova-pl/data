@@ -6,13 +6,14 @@ import observation
 import request
 import session_storage
 import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
 import std.json.{JsonBuilder}
 import std.mem.{ArenaMgr}
 import std.task.{monotonic_now_ns}
 
-extern "c" fn read(fd: i32, buffer: *mut u8, count: usize) -> i64
+extern "C" fn read(fd: i32, buffer: *mut u8, count: usize) -> i64
 
 pub trait RunnerDriver {
     @io
@@ -88,7 +89,6 @@ fn execute(driver: dyn RunnerDriver, expected_protocol: String, doc: String, out
     let target = read_target(target_doc)
     let steps = get_raw(doc, "steps") ?? "[]"
     let plan = read_steps(steps) catch { return 1 }
-    defer plan.destroy()
     if protocol != expected_protocol { return 1 }
     let mut json = JsonBuilder.create()
     defer json.close()
@@ -178,19 +178,17 @@ fn execute_request(driver: dyn RunnerDriver, protocol: String, request_path: Str
 fn execute_cli(driver: dyn RunnerDriver, protocol: String, request_path: String, output_path: String, oom: i64) -> i64 {
     // The debug RESP decoder can reach its depth limit on the main stack.
     // Give the root frame a cancellation token so its I/O still has deadlines.
-    let token_buffer = Bytes.with_capacity(256) catch { return 1 }
-    defer token_buffer.destroy()
-    let saved = install_root_cancel(token_buffer)
+    let mut token_buffer = Bytes.try_with_capacity(256) catch { return 1 }
+    let saved = install_root_cancel(mut token_buffer)
     defer restore_root_cancel(saved)
 
-    let memory = ArenaMgr.create(268435456)
+    let memory = ArenaMgr.new(ByteSize.b(268435456))
     defer memory.destroy()
     return with (mem: memory) { execute_request(driver, protocol, request_path, output_path, oom) }
 }
 
 fn wait_for_round() -> i64 {
-    let buffer = Bytes.with_capacity(1) catch { return -1 }
-    defer buffer.destroy()
+    let mut buffer = Bytes.try_with_capacity(1) catch { return -1 }
     return unsafe { read(0, buffer.as_mut_ptr(), 1) }
 }
 

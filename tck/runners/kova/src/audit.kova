@@ -2,12 +2,14 @@ package kova_tck_runner
 
 import runtime_abi
 import std.json.{JsonBuilder}
-import std.collections.{Vec}
-import std.os.{pid, run_process}
+import std.mem.{UnsafeCell}
+import std.os.{pid}
+import std.process.{Cmd}
 import std.fmt.{fmt_i64}
 import std.text.{parse_i64, trim}
+import std.time.{Duration}
 
-extern "c" fn fcntl(fd: i32, command: i32) -> i32
+extern "C" fn fcntl(fd: i32, command: i32) -> i32
 fn runtime_audit_fields(mut json: JsonBuilder, before: RuntimeAudit, after: RuntimeAudit) -> void {
     json.field_bool("runtime_audit", true)
     json.field_i64("live_bytes_delta", after.live_bytes - before.live_bytes)
@@ -29,41 +31,39 @@ pub fn open_fds() -> i64 {
 
 fn resident_kb() -> i64 {
     // ps reports current RSS in KiB on Darwin and Linux.
-    let args = Vec[String].create()
-    defer args.destroy()
-    args.push("-o")
-    args.push("rss=")
-    args.push("-p")
-    args.push(fmt_i64(pid()))
-    let output = run_process("/bin/ps", args, 1024, 1000000000) catch { return 0 }
-    defer output.destroy()
-    let value = output.stdout.to_str() catch { return 0 }
+    let mut cmd = Cmd.new("/bin/ps") catch { return 0 }
+    cmd.push_arg("-o")
+    cmd.push_arg("rss=")
+    cmd.push_arg("-p")
+    cmd.push_arg(fmt_i64(pid()))
+    cmd.set_max_output_bytes(1024)
+    cmd.set_timeout(Duration.from_ns(1000000000))
+    let output = (move cmd).output() catch { return 0 }
+    let value = output.stdout_str() catch { return 0 }
     return parse_i64(trim(value)) ?? 0
 }
 
 // Counts owned driver handles and buffers acquired by the runner. Kova's
 // arena-managed strings and internal driver caches are outside this count.
 pub struct ResourceAudit {
-    count: Vec[i64],
+    count: UnsafeCell[i64],
 }
 
 impl ResourceAudit {
     pub fn create() -> ResourceAudit {
-        let count = Vec[i64].with_capacity(1)
-        count.push(0)
-        return ResourceAudit { count: count }
+        return ResourceAudit { count: UnsafeCell[i64].new(0) }
     }
 
-    pub fn destroy(self) -> void { self.count.destroy() }
-    pub fn live(self) -> i64 { return self.count.get(0) ?? 0 }
-    pub fn acquire(self) -> void { self.count.set(0, self.live() + 1) }
-    pub fn release(self) -> void { self.count.set(0, self.live() - 1) }
+    pub fn destroy(self) -> void {}
+    pub fn live(self) -> i64 { return self.count.get() }
+    pub fn acquire(self) -> void { self.count.set(self.live() + 1) }
+    pub fn release(self) -> void { self.count.set(self.live() - 1) }
 }
 
 @io
 pub fn audit_value(before: i64, after: i64, live_delta: i64, runtime_before: RuntimeAudit) -> String {
     let runtime_after = runtime_audit_snapshot()
-    let mut json = JsonBuilder.create()
+    let mut json = JsonBuilder.new()
     defer json.close()
     json.begin_object()
     json.field_bool("supported", true)
