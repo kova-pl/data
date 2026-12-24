@@ -115,12 +115,37 @@ try {
     }
     Copy-Item -LiteralPath $shim -Destination (Join-Path $Runtime 'dlopen_shim.dll')
 
+    $nativeBuild = Join-Path $build 'native'
+    New-Item -ItemType Directory -Path $nativeBuild -Force | Out-Null
+    $nativeSources = @(
+        'x/sqlite/native/rt_sqlite_dyn.c',
+        'x/sql/native/uuid.c',
+        'x/columnar/native/columnar.c',
+        'x/columnar/native/arrow.c'
+    )
+    $nativeObjs = @()
+    foreach ($relative in $nativeSources) {
+        $source = Join-Path $project $relative
+        $obj = Join-Path $nativeBuild ("$([System.IO.Path]::GetFileNameWithoutExtension($relative)).obj")
+        Invoke-Native -Command clang.exe -Arguments @(
+            '-std=gnu11', '-O2', '-fno-autolink', '-D_CRT_SECURE_NO_WARNINGS',
+            '-c', $source, '-o', $obj
+        )
+        $nativeObjs += $obj
+    }
+    $driversLib = Join-Path $build 'drivers_native.lib'
+    Invoke-Native -Command lib.exe -Arguments (@('/nologo', "/OUT:$driversLib") + $nativeObjs)
+    if (-not (Test-Path -LiteralPath $driversLib -PathType Leaf)) {
+        throw "The native driver library was not produced at $driversLib."
+    }
+
     $exe = Join-Path $Runtime 'dwu031_windows_runtime.exe'
     Push-Location -LiteralPath $project
     try {
         Invoke-Native -Command $Kova -Arguments @(
             'build', 'tests/dwu/031/windows_runtime.kova', '-o', $exe,
-            "--link-lib=$shimLib"
+            "--link-lib=$shimLib",
+            "--link-lib=$driversLib"
         )
     }
     finally {

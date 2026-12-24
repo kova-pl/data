@@ -5,44 +5,43 @@ import std.task.{monotonic_now_ns}
 import x.blob.{BlobErr, BlobOperator, ChaosBlob, ChaosConfig, MemBlob}
 
 fn test_read_buffer(values: []u8) -> Bytes {
-    let out = Bytes.owned_with_capacity(values.len) catch {
+    let mut out = Bytes.try_with_capacity(values.len()) catch {
         assert_msg(false, "blob test allocation failed")
         return test_read_buffer([])
     }
     for byte in values {
         out.push_byte(byte) catch { assert(false) }
     }
-    return out
+    return move out
 }
 
 fn seeded_faults() -> void {
     let mem = MemBlob.create()
     defer mem.destroy()
-    let data = Bytes.owned_from_str("abcdef") catch { assert_msg(false, "input"); return }
-    defer data.destroy()
+    let data = Bytes.from_str("abcdef") catch { assert_msg(false, "input"); return }
     let _ = mem.put("object", data) catch { assert_msg(false, "put object"); return }
-    let dst = test_read_buffer([0, 0, 0, 0])
-    defer dst.destroy()
+    let mut dst = test_read_buffer([0, 0, 0, 0])
 
     let mut partial_config = ChaosConfig.create(1)
     partial_config.partial_read_per_million = 1000000
     partial_config.partial_max_bytes = 2
-    let partial = ChaosBlob.create(mem, partial_config)
+    let partial = ChaosBlob.create(mem.as_operator(), partial_config)
     defer partial.destroy()
-    let got = partial.read_range_into("object", 1, dst, dst.len()) catch { assert_msg(false, "partial read"); return }
+    let dst_len = dst.len()
+    let got = partial.read_range_into("object", 1, dst.as_mut_slice(), dst_len) catch { assert_msg(false, "partial read"); return }
     assert_eq(builtin.lossy_to[i64](got), 2)
     assert(dst.at(0) == Some(98))
     assert(dst.at(1) == Some(99))
     assert(dst.at(2) == Some(0))
-    using let mut reader = partial.get_reader("object") catch { assert_msg(false, "partial reader"); return }
-    match reader.read(dst) {
+    let mut reader = partial.get_reader("object") catch { assert_msg(false, "partial reader"); return }
+    match reader.read(mut dst) {
         Err(BlobErr.Corrupt) => assert_eq(reader.remaining(), 6),
         _ => assert_msg(false, "stream accepted truncation"),
     }
 
     let mut io_config = ChaosConfig.create(0)
     io_config.io_failure_per_million = 1000000
-    let broken = ChaosBlob.create(mem, io_config)
+    let broken = ChaosBlob.create(mem.as_operator(), io_config)
     defer broken.destroy()
     match broken.stat("object") {
         Err(BlobErr.Corrupt) => {},
@@ -51,9 +50,9 @@ fn seeded_faults() -> void {
 
     let mut rate_config = ChaosConfig.create(0)
     rate_config.rate_limit_per_million = 500000
-    let limited = ChaosBlob.create(mem, rate_config)
+    let limited = ChaosBlob.create(mem.as_operator(), rate_config)
     defer limited.destroy()
-    using let mut upload = limited.open_multipart_writer("aborted", "") catch {
+    let mut upload = limited.open_multipart_writer("aborted", "") catch {
         assert_msg(false, "first draw should open a stage")
         return
     }
@@ -61,6 +60,7 @@ fn seeded_faults() -> void {
         Err(BlobErr.RateLimited) => {},
         _ => assert_msg(false, "second draw should rate limit the upload"),
     }
+    upload.abort()
     match mem.stat("aborted") {
         Err(BlobErr.NotFound) => {},
         _ => assert_msg(false, "failed stage became visible"),
@@ -69,7 +69,7 @@ fn seeded_faults() -> void {
     let mut slow_config = ChaosConfig.create(0)
     slow_config.latency_per_million = 1000000
     slow_config.latency_ns = 10000000
-    let slow = ChaosBlob.create(mem, slow_config)
+    let slow = ChaosBlob.create(mem.as_operator(), slow_config)
     defer slow.destroy()
     let start = monotonic_now_ns()
     let _ = slow.stat("object") catch { assert_msg(false, "delayed stat"); return }

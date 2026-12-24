@@ -653,7 +653,10 @@ fn broker_write_io(pool: KafkaBrokerPool, wire: KafkaWire, addr: usize, total_le
         result.set(KafkaBrokerIoOutcome[void] { result: timed_broker_write(timeout, wire, addr, total_len) })
         done.complete()
     }) catch { return Err(memory()) }
-    done.wait() catch { return Err(closed()) }
+    let shield_prev = unsafe { keel_cancel_shield_enter(builtin.bitcast[u64](Duration.from_ms(2147483647).as_ns())) }
+    let waited = done.wait()
+    unsafe { keel_cancel_shield_leave(shield_prev) }
+    waited catch { return Err(closed()) }
     return result.get().result
 }
 
@@ -670,7 +673,10 @@ fn broker_dial_io(pool: KafkaBrokerPool, broker: KafkaBroker, client_id: String)
         result.set(KafkaBrokerIoOutcome[KafkaOpenedBroker] { result: timed_broker_dial(timeout, broker, client_id) })
         done.complete()
     }) catch { return Err(memory()) }
-    done.wait() catch { return Err(closed()) }
+    let shield_prev = unsafe { keel_cancel_shield_enter(builtin.bitcast[u64](Duration.from_ms(2147483647).as_ns())) }
+    let waited = done.wait()
+    unsafe { keel_cancel_shield_leave(shield_prev) }
+    waited catch { return Err(closed()) }
     return result.get().result
 }
 
@@ -739,10 +745,15 @@ fn run_connection_scope(manager: TaskMgr, connection: KafkaMultiplex, started: C
     let h = scope.handle()
     match scope.spawn(move || { connection.read_replies() }) {
         Ok(_) => {
+            connection.lock.acquire()
             connection.scope_handle.set(Some(h))
+            connection.lock.release()
             ok.set(true)
             started.complete()
             scope.join() catch {}
+            connection.lock.acquire()
+            connection.scope_handle.set(None)
+            connection.lock.release()
             scope.destroy()
             connection.joined.complete()
         },
@@ -773,6 +784,8 @@ impl KafkaMultiplex {
     }
 
     fn cancel_scope(self) -> void {
+        self.lock.acquire()
+        defer self.lock.release()
         if let Some(h) = self.scope_handle.get() { h.cancel() }
     }
 
