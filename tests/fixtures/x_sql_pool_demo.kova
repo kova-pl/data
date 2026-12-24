@@ -108,7 +108,7 @@ impl DemoManager {
 @no_suspend
 fn demo_bytes_init(addr: usize, move b: Bytes) -> *mut Bytes {
     let raw = builtin.lossy_to[i64](addr)
-    for i in 0..sizeof[Bytes]() { unsafe { ptr_store[u8](raw, i, 0) } }
+    for i in 0..builtin.size_of[Bytes]() { unsafe { ptr_store[u8](raw, i, 0) } }
     let p = unsafe { ptr.from_addr[*mut Bytes](addr) }
     unsafe { *p = move b }
     return p
@@ -193,34 +193,34 @@ fn wait_for_queue(pool: DemoPool, timer: Reactor, count: i64) -> void {
     }
 }
 
-fn verify_lifecycle(timer: Reactor) -> Result[void, PoolErr[DemoErr]] {
+fn verify_lifecycle(timer: Reactor) -> Result[void, SqlPoolErr[DemoErr]] {
     let manager = DemoManager.create()
     defer manager.destroy()
     let mut config = PoolConfig.create(1)
     config.min_idle = 1
     config.idle_timeout_ms = 20
     config.test_on_acquire_idle_ms = 5
-    let pool = DemoPool.open[DemoManager](manager, config)?
+    let pool = SqlConnPool[TestConnection, DemoErr].open[DemoManager](manager, config)?
     defer { pool.destroy() catch { assert_msg(false, "idle pool destroy") } }
     assert_eq(pool.stats().idle, 1)
     let first = pool.acquire()?
     assert_eq(pool.with_conn[i64](first, connection_id)?, 1)
-    assert_msg(match pool.acquire() { Err(PoolErr[DemoErr].PoolExhausted) => true, _ => false }, "zero timeout")
-    assert_msg(match pool.close() { Err(PoolErr[DemoErr].Busy) => true, _ => false }, "close preserves leased slots")
+    assert_msg(match pool.acquire() { Err(SqlPoolErr[DemoErr].PoolExhausted) => true, _ => false }, "zero timeout")
+    assert_msg(match pool.close() { Err(SqlPoolErr[DemoErr].Busy) => true, _ => false }, "close preserves leased slots")
 
-    let other = DemoPool.open[DemoManager](manager, PoolConfig.create(1))?
-    assert_msg(match other.release(first) { Err(PoolErr[DemoErr].InvalidLease) => true, _ => false }, "cross-pool lease")
+    let other = SqlConnPool[TestConnection, DemoErr].open[DemoManager](manager, PoolConfig.create(1))?
+    assert_msg(match other.release(first) { Err(SqlPoolErr[DemoErr].InvalidLease) => true, _ => false }, "cross-pool lease")
     other.destroy()?
 
     pool.release(first)?
-    assert_msg(match pool.release(first) { Err(PoolErr[DemoErr].InvalidLease) => true, _ => false }, "double release")
+    assert_msg(match pool.release(first) { Err(SqlPoolErr[DemoErr].InvalidLease) => true, _ => false }, "double release")
     nap(timer, 35)
     assert_eq(pool.evict_idle()?, 1)
     assert_eq(pool.stats().idle, 1)
     let current = pool.acquire()?
     assert_eq(pool.with_conn[i64](current, connection_id)?, 2)
     assert_msg(match pool.with_conn[i64](first, connection_id) {
-        Err(PoolErr[DemoErr].InvalidLease) => true, _ => false
+        Err(SqlPoolErr[DemoErr].InvalidLease) => true, _ => false
     }, "stale use after slot reuse")
     pool.release(current)?
 
@@ -237,7 +237,7 @@ fn verify_lifecycle(timer: Reactor) -> Result[void, PoolErr[DemoErr]] {
 
     manager.reject_next()
     assert_msg(match pool.acquire() {
-        Err(err) => match err { PoolErr[DemoErr].Driver(c) => c == DemoErr.Connect, _ => false },
+        Err(err) => match err.driver_error() { Some(DemoErr.Connect) => true, _ => false },
         Ok(_) => false,
     }, "connect error")
     assert_eq(pool.stats().active, 0)
@@ -251,13 +251,13 @@ fn verify_lifecycle(timer: Reactor) -> Result[void, PoolErr[DemoErr]] {
     return Ok(void)
 }
 
-fn verify_lifetime(timer: Reactor) -> Result[void, PoolErr[DemoErr]] {
+fn verify_lifetime(timer: Reactor) -> Result[void, SqlPoolErr[DemoErr]] {
     let manager = DemoManager.create()
     defer manager.destroy()
     let mut config = PoolConfig.create(1)
     config.max_lifetime_ms = 18
     config.max_lifetime_jitter_ms = 3
-    let pool = DemoPool.open[DemoManager](manager, config)?
+    let pool = SqlConnPool[TestConnection, DemoErr].open[DemoManager](manager, config)?
     let alias = pool
     let first = pool.acquire()?
     pool.release(first)?
@@ -268,8 +268,8 @@ fn verify_lifetime(timer: Reactor) -> Result[void, PoolErr[DemoErr]] {
     pool.release(second)?
     assert_eq(pool.stats().idle, 0)
     pool.destroy()?
-    assert_msg(match alias.acquire() { Err(PoolErr[DemoErr].Closed) => true, _ => false }, "destroyed pool copy")
-    assert_msg(match alias.release(second) { Err(PoolErr[DemoErr].Closed) => true, _ => false }, "destroyed lease owner")
+    assert_msg(match alias.acquire() { Err(SqlPoolErr[DemoErr].Closed) => true, _ => false }, "destroyed pool copy")
+    assert_msg(match alias.release(second) { Err(SqlPoolErr[DemoErr].Closed) => true, _ => false }, "destroyed lease owner")
     return Ok(void)
 }
 
@@ -366,7 +366,7 @@ fn spawn_waiter(scope: TaskScope, pool: DemoPool, order_addr: usize, gate: Semap
         let result = pool.acquire()
         if fail_connect {
             assert_msg(match result {
-                Err(err) => match err { PoolErr[DemoErr].Driver(c) => c == DemoErr.Connect, _ => false },
+                Err(err) => match err.driver_error() { Some(DemoErr.Connect) => true, _ => false },
                 Ok(_) => false,
             }, "head connect error")
             return
@@ -380,12 +380,12 @@ fn spawn_waiter(scope: TaskScope, pool: DemoPool, order_addr: usize, gate: Semap
 }
 
 @io
-fn verify_waiters(timer: Reactor) -> Result[void, PoolErr[DemoErr]] {
+fn verify_waiters(timer: Reactor) -> Result[void, SqlPoolErr[DemoErr]] {
     let manager = DemoManager.create()
     defer manager.destroy()
     let mut config = PoolConfig.create(1)
     config.acquire_timeout_ms = 3000
-    let pool = DemoPool.open[DemoManager](manager, config)?
+    let pool = SqlConnPool[TestConnection, DemoErr].open[DemoManager](manager, config)?
     defer { pool.destroy() catch { assert_msg(false, "waiter pool destroy") } }
     let tasks = TaskMgr.isolated(8, 256)
     defer tasks.destroy()
@@ -395,7 +395,7 @@ fn verify_waiters(timer: Reactor) -> Result[void, PoolErr[DemoErr]] {
     defer canceled.destroy()
     let order_arena = ArenaMgr.create(ByteSize.b(1024))
     defer order_arena.destroy()
-    let order_slot = ArenaRef[Vec[i64]].try_alloc(order_arena) ?? { return Err(PoolErr[DemoErr].OutOfMemory) }
+    let order_slot = ArenaRef[Vec[i64]].try_alloc(order_arena) ?? { return Err(SqlPoolErr[DemoErr].OutOfMemory) }
     let order_addr = order_slot.address()
     let order_ptr = unsafe { ptr.from_addr[*mut Vec[i64]](order_addr) }
     unsafe { *order_ptr = Vec[i64].with_capacity(4) }
@@ -405,7 +405,7 @@ fn verify_waiters(timer: Reactor) -> Result[void, PoolErr[DemoErr]] {
 
     let held = pool.acquire()?
     canceled.spawn(move || {
-        assert_msg(match pool.acquire() { Err(PoolErr[DemoErr].Canceled) => true, _ => false }, "queued canceled waiter")
+        assert_msg(match pool.acquire() { Err(SqlPoolErr[DemoErr].Canceled) => true, _ => false }, "queued canceled waiter")
     }) catch { assert_msg(false, "cancel spawn") }
     wait_for_queue(pool, timer, 1)
     for i in 1..4 {
@@ -454,20 +454,20 @@ fn verify_waiters(timer: Reactor) -> Result[void, PoolErr[DemoErr]] {
     return Ok(void)
 }
 
-fn verify_timeout() -> Result[void, PoolErr[DemoErr]] {
+fn verify_timeout() -> Result[void, SqlPoolErr[DemoErr]] {
     let manager = DemoManager.create()
     defer manager.destroy()
     let mut config = PoolConfig.create(1)
     config.acquire_timeout_ms = 25
-    let pool = DemoPool.open[DemoManager](manager, config)?
+    let pool = SqlConnPool[TestConnection, DemoErr].open[DemoManager](manager, config)?
     let held = pool.acquire()?
     unsafe { keel_rt_audit_oom_arm(0) }
     let oom = pool.acquire()
     unsafe { keel_rt_audit_oom_disarm() }
-    assert_msg(match oom { Err(PoolErr[DemoErr].OutOfMemory) => true, _ => false }, "OOM while enqueueing")
+    assert_msg(match oom { Err(SqlPoolErr[DemoErr].OutOfMemory) => true, _ => false }, "OOM while enqueueing")
     assert_eq(pool.stats().waiting, 0)
     let start = monotonic_now_ns()
-    assert_msg(match pool.acquire() { Err(PoolErr[DemoErr].AcquireTimeout) => true, _ => false }, "queued timeout")
+    assert_msg(match pool.acquire() { Err(SqlPoolErr[DemoErr].AcquireTimeout) => true, _ => false }, "queued timeout")
     assert_msg(monotonic_now_ns() - start >= 25000000, "deadline did not elapse")
     assert_eq(pool.stats().waiting, 0)
     pool.release(held)?
@@ -477,14 +477,14 @@ fn verify_timeout() -> Result[void, PoolErr[DemoErr]] {
     return Ok(void)
 }
 
-fn verify_arena() -> Result[void, PoolErr[DemoErr]] {
+fn verify_arena() -> Result[void, SqlPoolErr[DemoErr]] {
     let manager = DemoManager.create()
     defer manager.destroy()
     let arena = ArenaMgr.create(ByteSize.b(65536))
     defer arena.destroy()
     let initial = arena.used()
     with (mem: arena) {
-        let pool = DemoPool.open[DemoManager](manager, PoolConfig.create(2))?
+        let pool = SqlConnPool[TestConnection, DemoErr].open[DemoManager](manager, PoolConfig.create(2))?
         for i in 0..2500 {
             let lease = pool.acquire()?
             if i % 10 == 0 { pool.discard(lease)? } else { pool.release(lease)? }
@@ -496,7 +496,7 @@ fn verify_arena() -> Result[void, PoolErr[DemoErr]] {
     return Ok(void)
 }
 
-fn verify_oom() -> Result[void, PoolErr[DemoErr]] {
+fn verify_oom() -> Result[void, SqlPoolErr[DemoErr]] {
     let manager = DemoManager.create()
     defer manager.destroy()
     let mut config = PoolConfig.create(2)
@@ -507,7 +507,7 @@ fn verify_oom() -> Result[void, PoolErr[DemoErr]] {
     let mut successes = 0
     for n in 0..20 {
         unsafe { keel_rt_audit_oom_arm(n) }
-        let result = DemoPool.open[DemoManager](manager, config)
+        let result = SqlConnPool[TestConnection, DemoErr].open[DemoManager](manager, config)
         hits += unsafe { keel_rt_audit_oom_hits() }
         unsafe { keel_rt_audit_oom_disarm() }
         match result {
@@ -517,9 +517,8 @@ fn verify_oom() -> Result[void, PoolErr[DemoErr]] {
                 pool.destroy()?
             },
             Err(error) => assert_msg(match error {
-                PoolErr[DemoErr].OutOfMemory => true,
-                PoolErr[DemoErr].Driver(c) => c == DemoErr.OutOfMemory,
-                _ => false,
+                SqlPoolErr[DemoErr].OutOfMemory => true,
+                other => match other.driver_error() { Some(DemoErr.OutOfMemory) => true, _ => false },
             }, "pool open returned allocation failure"),
         }
         assert_eq(unsafe { keel_rt_audit_live_bytes() }, bytes)
@@ -527,12 +526,12 @@ fn verify_oom() -> Result[void, PoolErr[DemoErr]] {
     }
     assert_msg(hits >= 5 && successes > 0, "OOM sweep covered allocations and success")
 
-    let pool = DemoPool.open[DemoManager](manager, PoolConfig.create(1))?
+    let pool = SqlConnPool[TestConnection, DemoErr].open[DemoManager](manager, PoolConfig.create(1))?
     unsafe { keel_rt_audit_oom_arm(0) }
     let failed = pool.acquire()
     unsafe { keel_rt_audit_oom_disarm() }
     assert_msg(match failed {
-        Err(err) => match err { PoolErr[DemoErr].Driver(c) => c == DemoErr.OutOfMemory, _ => false },
+        Err(err) => match err.driver_error() { Some(DemoErr.OutOfMemory) => true, _ => false },
         Ok(_) => false,
     }, "connect OOM")
     assert_eq(pool.stats().active, 0)

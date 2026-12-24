@@ -66,6 +66,14 @@ if [[ $(uname -s) == Linux ]]; then
     kova_libc_flags+=(--libc=gnu)
 fi
 
+# Kova 0.5.0 file-mode runs/tests need explicit linkage for imported native code.
+mkdir -p "$scratch/driver_obj"
+for source in x/sqlite/native/rt_sqlite_dyn.c x/pg/native/batch_copy.c x/sql/native/uuid.c x/columnar/native/columnar.c x/columnar/native/arrow.c; do
+    "${CC:-cc}" -std=gnu11 -O2 -c "$source" -o "$scratch/driver_obj/$(basename "$source" .c).o"
+done
+"${AR:-ar}" rcs "$scratch/libdrivers_native.a" "$scratch/driver_obj"/*.o
+kova_link_flags=("--link-lib=$scratch/libdrivers_native.a")
+
 for model_source in "$issue_dir"/*.kova.in; do
     printf 'Deriving SQL row models from %s\n' "$model_source"
     derived="${model_source%.in}"
@@ -106,7 +114,7 @@ done
 run_fixture() {
     local name=$1
     printf '\nRunning %s\n' "$name"
-    "$kova_bin" run ${kova_libc_flags[@]+"${kova_libc_flags[@]}"} "tests/fixtures/$name.kova"
+    "$kova_bin" run ${kova_libc_flags[@]+"${kova_libc_flags[@]}"} "${kova_link_flags[@]}" "tests/fixtures/$name.kova"
     printf 'PASS %s\n' "$name"
 }
 
@@ -137,9 +145,9 @@ for fixture in "$issue_dir"/*.kova; do
         continue
     fi
     printf '\nRunning %s\n' "$fixture"
-    "$kova_bin" test ${kova_libc_flags[@]+"${kova_libc_flags[@]}"} "$fixture"
+    "$kova_bin" test ${kova_libc_flags[@]+"${kova_libc_flags[@]}"} "${kova_link_flags[@]}" "$fixture"
     printf 'Running %s with memory sanitizer\n' "$fixture"
-    "$kova_bin" test ${kova_libc_flags[@]+"${kova_libc_flags[@]}"} "$fixture" --sanitize=mem
+    "$kova_bin" test ${kova_libc_flags[@]+"${kova_libc_flags[@]}"} "${kova_link_flags[@]}" "$fixture" --sanitize=mem
     issue_tests=$((issue_tests + 1))
 done
 if [[ $issue_tests -eq 0 ]]; then

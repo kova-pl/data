@@ -18,7 +18,7 @@ TOKENS = re.compile(
 IMPORTS = """import std.json
 import std.collections.{Vec}
 import x.sql.{SqlRowModel, SqlRowField, SqlValue, ScanErr, sql_scan_value,
-    sql_scan_optional, sql_decode_json, sql_decode_optional_json}
+    sql_scan_optional, sql_json_text, sql_optional_json_text}
 """
 MARKER = "sql_row_derive_marker"
 MARKER_DECL = f"\n@annotation(targets: [.struct])\nstruct {MARKER} {{}}\n"
@@ -48,15 +48,159 @@ def replace_derive(source, marker):
     return TOKENS.sub(replace, source)
 
 
+def _strip_comments(source):
+    def repl(match):
+        text = match[0]
+        if text.startswith("//") or text.startswith("/*"):
+            return re.sub(r"[^\n]", " ", text)
+        return text
+
+    return re.sub(
+        r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
+        repl,
+        source,
+    )
+
+
+def _split_top_level(text, sep=","):
+    parts, start, depth, in_str, esc = [], 0, 0, None, False
+    for idx, ch in enumerate(text):
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == in_str:
+                in_str = None
+        elif ch in ('"', "'"):
+            in_str = ch
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == sep and depth == 0:
+            part = text[start:idx].strip()
+            if part:
+                parts.append(part)
+            start = idx + 1
+    tail = text[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _parse_annotations(text):
+    anns = []
+    pos = 0
+    while pos < len(text):
+        match = re.match(r"\s*@([A-Za-z_][A-Za-z0-9_.]*)", text[pos:])
+        if not match:
+            break
+        qname = match.group(1)
+        pos += match.end()
+        args = []
+        if pos < len(text) and text[pos] == "(":
+            depth, in_str, esc, start = 0, None, False, pos + 1
+            while pos < len(text):
+                ch = text[pos]
+                if in_str:
+                    if esc:
+                        esc = False
+                    elif ch == "\\":
+                        esc = True
+                    elif ch == in_str:
+                        in_str = None
+                elif ch in ('"', "'"):
+                    in_str = ch
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        raw_args = text[start:pos]
+                        pos += 1
+                        break
+                pos += 1
+            for item in _split_top_level(raw_args):
+                if ":" in item:
+                    k, v = item.split(":", 1)
+                    args.append({"name": k.strip(), "source": v.strip()})
+                else:
+                    args.append({"name": "", "source": item.strip()})
+        anns.append({"name": qname.rsplit(".", 1)[-1], "qualified_name": qname, "arguments": args})
+    return anns, text[pos:]
+
+
+def _parse_structs_from_source(source):
+    clean = _strip_comments(source)
+    structs = []
+    pos = 0
+    header_re = re.compile(
+        r"(?P<anns>(?:\s*@[A-Za-z_][A-Za-z0-9_.]*(?:\([^)]*\))?)*)\s*"
+        r"(?:pub\s+)?struct\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)"
+        r"(?P<gen>\[[^\]]*\])?\s*\{"
+    )
+    while True:
+        match = header_re.search(clean, pos)
+        if not match:
+            break
+        anns, _ = _parse_annotations(match.group("anns") or "")
+        body_start = match.end()
+        depth, idx, in_str, esc = 1, body_start, None, False
+        while idx < len(clean) and depth > 0:
+            ch = clean[idx]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == in_str:
+                    in_str = None
+            elif ch in ('"', "'"):
+                in_str = ch
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            idx += 1
+        body = clean[body_start : idx - 1]
+        pos = idx
+        fields = []
+        for raw_field in _split_top_level(body, ","):
+            f_anns, rest = _parse_annotations(raw_field)
+            f_match = re.match(r"\s*(?:pub\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.+)\s*$", rest, re.S)
+            if not f_match:
+                continue
+            fname = f_match.group(1)
+            ftype = re.sub(r"\s+", " ", f_match.group(2).strip())
+            fields.append({
+                "name": fname,
+                "type": ftype,
+                "type_ref": ftype,
+                "annotations": f_anns,
+            })
+        name = match.group("name")
+        structs.append({
+            "link_name": name,
+            "type_ref": name,
+            "is_generic": bool(match.group("gen")),
+            "annotations": anns,
+            "fields": fields,
+        })
+    return structs
+
+
 def analyze(source, directory, compiler):
-    with tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", suffix=".kova", prefix="sql_row_input_", dir=directory
-    ) as probe, tempfile.TemporaryDirectory() as scratch:
-        probe.write(source)
-        probe.flush()
+    with tempfile.TemporaryDirectory(
+        prefix=".sql_row_probe_", dir=directory
+    ) as probe_dir, tempfile.TemporaryDirectory() as scratch:
+        probe = Path(probe_dir) / "sql_row_input.kova"
+        probe.write_text(source, encoding="utf-8")
         evidence = Path(scratch) / "analysis.json"
-        subprocess.run([compiler, "check", probe.name, f"--emit-analysis={evidence}"], check=True)
-        return json.loads(evidence.read_text(encoding="utf-8"))["structs"]
+        subprocess.run([compiler, "check", str(probe), f"--emit-analysis={evidence}"], check=True)
+        if evidence.is_file():
+            return json.loads(evidence.read_text(encoding="utf-8"))["structs"]
+        return _parse_structs_from_source(source)
 
 
 def field_options(field):
@@ -98,12 +242,24 @@ def emit_model(model, structs):
                 cell = f"read(col_{slot})?"
                 if as_json:
                     target = nullable[2] if nullable else ty
-                    helper = "sql_decode_optional_json" if nullable else "sql_decode_json"
-                    scan = f"{helper}({cell}, |text: String| {target}.from_json(text))?"
-                    if nullable and nullable[1] == "Null":
-                        scan = f"{ty}.from_option({scan})"
+                    if nullable and nullable[1] == "Option":
+                        scan = (
+                            f"match sql_optional_json_text({cell})? {{ "
+                            f"None => None, "
+                            f"Some(text) => Some({target}.from_json(text) catch {{ return Err(ScanErr.InvalidValue) }}) }}"
+                        )
+                    elif nullable and nullable[1] == "Null":
+                        scan = (
+                            f"match sql_optional_json_text({cell})? {{ "
+                            f"None => {ty}.none(), "
+                            f"Some(text) => {ty}.some({target}.from_json(text) catch {{ return Err(ScanErr.InvalidValue) }}) }}"
+                        )
+                    else:
+                        scan = f"{target}.from_json(sql_json_text({cell})?) catch {{ return Err(ScanErr.InvalidValue) }}"
                 elif nullable and nullable[1] == "Option":
                     scan = f"sql_scan_optional[{nullable[2]}]({cell})?"
+                elif nullable and nullable[1] == "Null":
+                    scan = f"{ty}.from_option(sql_scan_optional[{nullable[2]}]({cell})?)"
                 else:
                     scan = f"sql_scan_value[{ty}]({cell})?"
                 value = f"field_{slot}"

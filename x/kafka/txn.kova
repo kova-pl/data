@@ -130,7 +130,7 @@ impl KafkaTransaction {
         let name = own_text(topic)?
         state.touched = true
         self.state.set(state)
-        self.exchange(producer, |peer| { add_partition_to_txn(producer, peer, self.id, topic, partition) }) catch error {
+        self.exchange_op(producer, KafkaTxnExchangeOp.AddPartition(topic, partition)) catch error {
             free_text(name)
             self.remember_failure(error)
             return Err(error)
@@ -148,7 +148,7 @@ impl KafkaTransaction {
         if offsets.len() == 0 { return Ok(void) }
         state.touched = true
         self.state.set(state)
-        self.exchange(producer, |peer| { add_offsets_to_txn(producer, peer, self.id, group.group_id) }) catch error {
+        self.exchange_op(producer, KafkaTxnExchangeOp.AddOffsets(group.group_id)) catch error {
             self.remember_failure(error)
             return Err(error)
         }
@@ -197,7 +197,7 @@ impl KafkaTransaction {
         if state.touched {
             state.ending = Some(commit)
             self.state.set(state)
-            self.exchange(producer, |peer| { end_txn(producer, peer, self.id, commit) }) catch error {
+            self.exchange_op(producer, KafkaTxnExchangeOp.End(commit)) catch error {
                 if !retry_transaction(error) && error.kind != KafkaErrorKind.AmbiguousDelivery {
                     self.remember_failure(error)
                 }
@@ -216,8 +216,7 @@ impl KafkaTransaction {
 
     // Transaction calls hold the transaction gate across coordinator exchange
     // to serialize enlistment, offset registration, and the final decision.
-    fn exchange(self, producer: AsyncProducer,
-                operation: fn(KafkaPoolPeer) -> Result[void, KafkaError]) -> Result[void, KafkaError] {
+    fn exchange_op(self, producer: AsyncProducer, op: KafkaTxnExchangeOp) -> Result[void, KafkaError] {
         let mut failure = disconnected()
         for attempt in 0..(producer.config.retries + 1) {
             let peer = self.coordinator(producer.pool) catch error {
@@ -226,7 +225,12 @@ impl KafkaTransaction {
                 txn_backoff(producer)
                 continue
             }
-            operation(peer) catch error {
+            let res = match op {
+                KafkaTxnExchangeOp.AddPartition(topic, partition) => add_partition_to_txn(producer, peer, self.id, topic, partition),
+                KafkaTxnExchangeOp.AddOffsets(group_id) => add_offsets_to_txn(producer, peer, self.id, group_id),
+                KafkaTxnExchangeOp.End(commit) => end_txn(producer, peer, self.id, commit),
+            }
+            res catch error {
                 if !retry_transaction(error) { return Err(error) }
                 failure = error
                 if error.code == 15 || error.code == 16 || retry_transport(error) {
@@ -344,11 +348,32 @@ fn initialize_async_producer(pool: KafkaBrokerPool, config: AsyncProducerConfig)
         return Err(failure)
     }
     let identity = if config.idempotent {
-        pool_discover(pool, KafkaInitIdentity {
+        discover_producer_id(pool, KafkaInitIdentity {
             transactional_id: "", timeout_ms: pool.request_timeout_ms,
-        }, init_producer_on)?
+        })?
     } else { KafkaProducerId { id: -1, epoch: -1 } }
     return Ok(KafkaProducerInit { identity: identity, transaction: None })
+}
+
+enum KafkaTxnExchangeOp {
+    AddPartition(String, i32),
+    AddOffsets(String),
+    End(bool),
+}
+
+fn discover_producer_id(pool: KafkaBrokerPool, input: KafkaInitIdentity) -> Result[KafkaProducerId, KafkaError] {
+    let metadata = pool.metadata()?
+    let mut failure = disconnected()
+    for index in 0..metadata.brokers.len() {
+        let peer = pool.broker(metadata.brokers.index_get(index).id) catch error { failure = error; continue }
+        let response = init_producer_on(peer, pool, input) catch error {
+            if !retry_transport(error) && error.code != 35 { return Err(error) }
+            failure = error
+            continue
+        }
+        return Ok(response)
+    }
+    return Err(failure)
 }
 
 fn retry_transaction(error: KafkaError) -> bool {

@@ -2,7 +2,7 @@
 
 package x.redis
 
-import x.sql.{ConnManager, PoolConfig, PoolErr, PoolStats, Pooled, RecycleAction, SqlConnPool, SqlObserver}
+import x.sql.{ConnManager, PoolConfig, PoolErr, PoolStats, Pooled, RecycleAction, SqlConnPool, SqlObserver, sql_pool_with_conn_sync, sql_pool_with_conn_observed_sync}
 import std.tls.{TlsClientConfig}
 
 // Cross-package trait specialization requires public manager methods.
@@ -75,6 +75,18 @@ impl RedisPool {
         return self.pool.with_conn[R](lease, use_conn)
     }
 
+    // Select the synchronous callback ABI explicitly for non-suspending
+    // visitors or named functions.
+    @io
+    pub fn with_conn_sync[R](self, lease: RedisLease, use_conn: @no_suspend fn(RedisClient) -> R) -> Result[R, PoolErr[RedisError]] {
+        if let Some(observer) = self.pool.observer() {
+            let wait = lease.pool_wait_ns()
+            return sql_pool_with_conn_observed_sync[RedisClient, RedisError, R](
+                self.pool, lease, observer, wait, redis_observe_lease, use_conn)
+        }
+        return sql_pool_with_conn_sync[RedisClient, RedisError, R](self.pool, lease, use_conn)
+    }
+
     @io
     pub fn release(self, lease: RedisLease) -> Result[void, PoolErr[RedisError]] { return self.pool.release(lease) }
     @io
@@ -87,4 +99,8 @@ impl RedisPool {
     pub fn close(self) -> Result[void, PoolErr[RedisError]] { return self.pool.close() }
     @io
     pub fn destroy(self) -> Result[void, PoolErr[RedisError]] { return self.pool.destroy() }
+}
+
+fn redis_observe_lease(client: RedisClient, observer: SqlObserver, wait_ns: i64) -> RedisClient {
+    return client.observed_lease(observer, wait_ns)
 }

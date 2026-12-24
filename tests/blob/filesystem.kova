@@ -7,8 +7,9 @@ import std.collections.{Vec}
 import std.fs.{FsErr, OsFs}
 import std.sync.{Completion, Mutex, SyncErr, WaitGroup}
 import std.task.{SpawnErr, TaskMgr, TaskScope, monotonic_now_ns}
+import std.time.{Deadline}
 
-import x.blob.{BlobErr, BlobOperator, FsBlob, PutOpts}
+import x.blob.{BlobErr, FsBlob, PutOpts}
 
 extern "C" fn keel_blob_fs_open(root: String) -> i64
 extern "C" fn keel_blob_fs_close(fd: i64) -> void
@@ -16,15 +17,15 @@ extern "C" fn keel_blob_fs_open_dir(parent: i64, name: String) -> i64
 extern "C" fn keel_blob_fs_next_record(dir: i64, name: *mut u8) -> i64
 extern "C" fn keel_blob_fs_close_dir(dir: i64) -> void
 
-fn test_read_buffer(values: []u8) -> Bytes {
-    let out = Bytes.owned_with_capacity(values.len) catch {
+fn fs_test_read_buffer(values: []u8) -> Bytes {
+    let mut out = Bytes.try_with_capacity(values.len()) catch {
         assert_msg(false, "blob test allocation failed")
-        return test_read_buffer([])
+        return fs_test_read_buffer([])
     }
     for byte in values {
         out.push_byte(byte) catch { assert(false) }
     }
-    return out
+    return move out
 }
 
 // Kova resolves patterns for the first union member by variant name.
@@ -42,6 +43,7 @@ fn error_name(error: BytesErr | BlobErr | FsErr | SpawnErr | SyncErr) -> String 
         BytesErr.OutOfBounds => "BytesErr.OutOfBounds",
         BytesErr.InvalidText => "BytesErr.InvalidText",
         BytesErr.OutOfMemory => "BytesErr.OutOfMemory",
+        BytesErr.CapacityExceeded => "BytesErr.CapacityExceeded",
         FsErr.NotFound => "FsErr.NotFound",
         FsErr.PermissionDenied => "FsErr.PermissionDenied",
         FsErr.InvalidPath => "FsErr.InvalidPath",
@@ -56,11 +58,15 @@ fn error_name(error: BytesErr | BlobErr | FsErr | SpawnErr | SyncErr) -> String 
         SyncErr.Canceled => "SyncErr.Canceled",
         SyncErr.Empty => "SyncErr.Empty",
         SyncErr.Other => "SyncErr.Other",
+        _ => "other",
     }
 }
 
 fn with_operation[T, E](move result: Result[T, E], operation: String) -> Result[T, String] {
-    return Ok(result catch error { return Err(operation + " failed with " + error_name(error)) })
+    return match move result {
+        Ok(move value) => Ok(move value),
+        Err(error) => Err(operation + " failed with " + error_name(error)),
+    }
 }
 
 fn remove_fs_fixture(cwd: OsFs, root: String) -> void {
@@ -70,13 +76,11 @@ fn remove_fs_fixture(cwd: OsFs, root: String) -> void {
     let dir = unsafe { keel_blob_fs_open_dir(fd, ".") }
     assert_msg(dir >= 0, "open fixture directory for cleanup")
     defer { unsafe { keel_blob_fs_close_dir(dir) } }
-    let buffer = with_operation(Bytes.owned_with_capacity(255), "allocate entry buffer") catch error {
+    let mut buffer = with_operation(Bytes.try_with_capacity(255), "allocate entry buffer") catch error {
         assert_msg(false, error)
         return
     }
-    defer buffer.destroy()
-    let names = Vec[String].create()
-    defer names.destroy()
+    let mut names = Vec[String].new()
     while true {
         let size = unsafe { keel_blob_fs_next_record(dir, buffer.as_mut_ptr()) }
         assert_msg(size >= 0, "list records and tombstones for cleanup")
@@ -98,8 +102,8 @@ fn remove_fs_fixture(cwd: OsFs, root: String) -> void {
     with_operation(cwd.remove(root), "remove filesystem fixture") catch error { assert_msg(false, error) }
 }
 
-fn expect_error[T](result: Result[T, BlobErr], expected: BlobErr, operation: String) -> void {
-    match result {
+fn fs_expect_error[T](move result: Result[T, BlobErr], expected: BlobErr, operation: String) -> void {
+    match move result {
         Err(error) => assert_msg(error == expected,
             operation + " returned " + error_name(error) + ", expected " + error_name(expected)),
         Ok(_) => assert_msg(false, operation + " succeeded, expected " + error_name(expected)),
@@ -129,22 +133,21 @@ fn filesystem_behaviour() -> Result[void, String] {
     let b = with_operation(FsBlob.open(root), "open second operator")?
     defer b.destroy()
 
-    let range = with_operation(Bytes.owned_from_str("0123456789"), "allocate range fixture")?
-    defer range.destroy()
+    let range = with_operation(Bytes.from_str("0123456789"), "allocate range fixture")?
     let range_tag = with_operation(a.put("range", range), "write range fixture")?
     let range_info = with_operation(b.stat("range"), "stat range fixture")?
     assert_eq(range_info.size, 10)
     assert_eq(range_info.etag, range_tag)
 
-    let destination = test_read_buffer([0, 0, 0, 0])
-    defer destination.destroy()
-    let count = with_operation(b.read_range_into("range", 3, destination, destination.len()), "read interior range into buffer")?
+    let mut destination = fs_test_read_buffer([0, 0, 0, 0])
+    let dest_len = destination.len()
+    let count = with_operation(b.read_range_into("range", 3, destination.as_mut_slice(), dest_len), "read interior range into buffer")?
     assert_eq(builtin.lossy_to[i64](count), 4)
     assert(destination.at(0) == Some(51))
     assert(destination.at(3) == Some(54))
-    let tail = test_read_buffer([0, 0, 255, 255])
-    defer tail.destroy()
-    let tail_count = with_operation(b.read_range_into("range", 8, tail, tail.len()), "read short tail into buffer")?
+    let mut tail = fs_test_read_buffer([0, 0, 255, 255])
+    let tail_len = tail.len()
+    let tail_count = with_operation(b.read_range_into("range", 8, tail.as_mut_slice(), tail_len), "read short tail into buffer")?
     assert_eq(builtin.lossy_to[i64](tail_count), 2)
     assert(tail.at(0) == Some(56))
     assert(tail.at(1) == Some(57))
@@ -152,47 +155,41 @@ fn filesystem_behaviour() -> Result[void, String] {
     assert(tail.at(3) == Some(255))
 
     let suffix = with_operation(a.read_range("range", 7, 100), "read suffix")?
-    defer suffix.destroy()
     assert_eq(suffix.len(), 3)
     assert_eq(with_operation(suffix.to_str(), "decode suffix")?, "789")
 
     let past = with_operation(a.read_range("range", 10, 3), "read at EOF")?
-    defer past.destroy()
     assert_eq(past.len(), 0)
 
-    expect_error(a.read_range("missing", -1, 1), BlobErr.Corrupt, "read missing key with negative offset")
-    expect_error(a.read_range("missing", 0, -1), BlobErr.Corrupt, "read missing key with negative limit")
-    expect_error(b.read_range_into("missing", -1, destination, destination.len()), BlobErr.Corrupt,
+    fs_expect_error(a.read_range("missing", -1, 1), BlobErr.Corrupt, "read missing key with negative offset")
+    fs_expect_error(a.read_range("missing", 0, -1), BlobErr.Corrupt, "read missing key with negative limit")
+    fs_expect_error(b.read_range_into("missing", -1, destination.as_mut_slice(), dest_len), BlobErr.Corrupt,
         "read missing key into buffer with negative offset")
-    expect_error(a.read_range("", -1, -1), BlobErr.PermissionDenied, "read invalid key with negative range")
-    expect_error(b.read_range_into("", -1, destination, destination.len()), BlobErr.PermissionDenied,
+    fs_expect_error(a.read_range("", -1, -1), BlobErr.PermissionDenied, "read invalid key with negative range")
+    fs_expect_error(b.read_range_into("", -1, destination.as_mut_slice(), dest_len), BlobErr.PermissionDenied,
         "read invalid key into buffer with negative offset")
 
-    let payload = with_operation(Bytes.owned_from_str("new payload"), "allocate multipart payload")?
-    defer payload.destroy()
-    using let mut writer = with_operation(a.open_multipart_writer("visible", "text/plain"), "open multipart writer")?
+    let payload = with_operation(Bytes.from_str("new payload"), "allocate multipart payload")?
+    let mut writer = with_operation(a.open_multipart_writer("visible", "text/plain"), "open multipart writer")?
     with_operation(writer.write_part(payload), "stage multipart payload")?
-    expect_error(b.stat("visible"), BlobErr.NotFound, "staged bytes must stay private")
+    fs_expect_error(b.stat("visible"), BlobErr.NotFound, "staged bytes must stay private")
     let visible_tag = with_operation(writer.complete(), "complete multipart publication")?
     let visible = with_operation(b.read("visible", 11), "read published payload")?
-    defer visible.destroy()
-    assert_msg(visible.eq(payload), "publication must expose the complete payload")
+    assert_msg(visible.eq(payload.as_slice()), "publication must expose the complete payload")
     let visible_info = with_operation(b.stat("visible"), "stat published payload")?
     assert_eq(visible_info.etag, visible_tag)
 
-    let first = with_operation(Bytes.owned_from_str("alpha"), "allocate first conditional payload")?
-    defer first.destroy()
-    let second = with_operation(Bytes.owned_from_str("beta"), "allocate second conditional payload")?
-    defer second.destroy()
+    let first = with_operation(Bytes.from_str("alpha"), "allocate first conditional payload")?
+    let second = with_operation(Bytes.from_str("beta"), "allocate second conditional payload")?
     let created = with_operation(a.put_with("conditional", first, PutOpts.create_only("text/plain")),
         "create conditional object")?
-    expect_error(b.put_with("conditional", second, PutOpts.create_only("text/plain")),
+    fs_expect_error(b.put_with("conditional", second, PutOpts.create_only("text/plain")),
         BlobErr.PreconditionFailed, "create-only existing object",
     )
-    expect_error(a.put_with("missing", first, PutOpts.create("", false, Some(created))),
+    fs_expect_error(a.put_with("missing", first, PutOpts.create("", false, Some(created))),
         BlobErr.PreconditionFailed, "If-Match requires an existing object",
     )
-    expect_error(b.put_with("conditional", second, PutOpts.create("", false, Some("stale"))),
+    fs_expect_error(b.put_with("conditional", second, PutOpts.create("", false, Some("stale"))),
         BlobErr.PreconditionFailed, "stale If-Match",
     )
     let replaced = with_operation(
@@ -205,8 +202,7 @@ fn filesystem_behaviour() -> Result[void, String] {
     assert_eq(current.size, 4)
     assert_eq(current.content_type, "text/html")
 
-    let seed = with_operation(Bytes.owned_from_str("seed"), "allocate race seed")?
-    defer seed.destroy()
+    let seed = with_operation(Bytes.from_str("seed"), "allocate race seed")?
     let race_tag = with_operation(a.put("race", seed), "write race seed")?
 
     let ready = WaitGroup.create()
@@ -218,12 +214,12 @@ fn filesystem_behaviour() -> Result[void, String] {
     defer counts.destroy()
     let workers = TaskMgr.isolated(2, 2)
     defer workers.destroy()
-    let scope = TaskScope.create(workers, monotonic_now_ns() + 5000000000)
-    defer scope.destroy()
+    let scope = TaskScope.new(workers, Deadline.at_ns(monotonic_now_ns() + 5000000000))
 
     // Supported concurrency domain: cooperating in-process tasks using
     // independent FsBlob handles opened on the same root directory.
     with_operation(scope.spawn(move || {
+        let first_payload = Bytes.from_str("alpha") catch { return }
         ready.done()
         with_operation(start.wait(), "wait for first writer's start signal") catch error {
             eprintln(error)
@@ -231,7 +227,7 @@ fn filesystem_behaviour() -> Result[void, String] {
         }
         let outcome = race_outcome(a.put_with(
             "race",
-            first,
+            first_payload,
             PutOpts.create("", false, Some(race_tag)),
         ), "first writer's conditional put")
         let _ = counts.update(|current| {
@@ -243,6 +239,7 @@ fn filesystem_behaviour() -> Result[void, String] {
         })
     }), "spawn first race writer")?
     with_operation(scope.spawn(move || {
+        let second_payload = Bytes.from_str("beta") catch { return }
         ready.done()
         with_operation(start.wait(), "wait for second writer's start signal") catch error {
             eprintln(error)
@@ -250,7 +247,7 @@ fn filesystem_behaviour() -> Result[void, String] {
         }
         let outcome = race_outcome(b.put_with(
             "race",
-            second,
+            second_payload,
             PutOpts.create("", false, Some(race_tag)),
         ), "second writer's conditional put")
         let _ = counts.update(|current| {
@@ -264,14 +261,13 @@ fn filesystem_behaviour() -> Result[void, String] {
 
     with_operation(ready.wait(), "wait for race writers to be ready")?
     start.complete()
-    assert_eq(scope.join(), 0)
+    with_operation(scope.join(), "join race scope")?
     let outcome = counts.get()
     assert_eq(outcome.accepted, 1)
     assert_eq(outcome.rejected, 1)
     assert_eq(outcome.other, 0)
     let winner = with_operation(a.read("race", 6), "read winning race payload")?
-    defer winner.destroy()
-    assert_msg(winner.eq(first) || winner.eq(second), "one complete payload must win")
+    assert_msg(winner.eq(first.as_slice()) || winner.eq(second.as_slice()), "one complete payload must win")
     let after = with_operation(b.stat("race"), "stat winning race payload")?
     assert_msg(after.etag != race_tag, "successful CAS must invalidate the old ETag")
     return Ok(void)

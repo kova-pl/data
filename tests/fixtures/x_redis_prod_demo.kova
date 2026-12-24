@@ -613,21 +613,36 @@ fn serve_pool_connection(stream: TcpStream, id: i64) -> void {
     }
 }
 
-fn serve_pool(listener: TcpListener, scope: TaskScope, count: i64) -> void {
+fn serve_pool(listener: TcpListener, tasks: TaskMgr, count: i64) -> void {
+    let done = WaitGroup.new()
+    defer done.destroy()
+    done.add(count)
     for i in 0..count {
         let peer = checked(listener.accept(), "accept pooled Redis connection")
         let id = i + 1
-        checked(scope.spawn(move || serve_pool_connection(peer, id)), "spawn pooled RESP peer")
+        checked(tasks.spawn(move || {
+            defer done.done()
+            serve_pool_connection(peer, id)
+        }), "spawn pooled RESP peer")
     }
+    checked(done.wait(), "join pooled RESP peers")
+}
+
+fn redis_get_peer(client: RedisClient) -> Result[Option[String], RedisErr] {
+    return client.get("peer")
+}
+
+fn redis_get_drop(client: RedisClient) -> Result[Option[String], RedisErr] {
+    return client.get("drop")
 }
 
 fn pool_peer_id(pool: RedisPool, lease: RedisLease) -> i64 {
-    let reply = checked(pool.with_conn[Result[Option[String], RedisErr]](lease, |client: RedisClient| client.get("peer")), "borrow pooled Redis connection")
+    let reply = checked(pool.with_conn_sync[Result[Option[String], RedisErr]](lease, redis_get_peer), "borrow pooled Redis connection")
     let id = checked(move reply, "GET peer ID") ?? { return fail_fixture[i64]("missing connection ID") }
     return parse_i64(id) ?? { return fail_fixture[i64]("parse connection ID") }
 }
 
-fn pool_worker(pool: RedisPool, max_open: i64, acquired: Channel, proceed: Channel) -> void {
+fn pool_worker(pool: RedisPool, max_open: i64, acquired: Channel[i64], proceed: Channel[i64]) -> void {
     for round in 0..24 {
         let lease = checked(pool.acquire(), "acquire contended Redis lease")
         defer { checked(pool.release(lease), "release contended Redis lease") }
@@ -657,9 +672,11 @@ fn exercise_pool(tasks: TaskMgr) -> void {
     let worker_count = 32
     let mut listener = listen()
     defer listener.close()
-    let peers = TaskScope.new(tasks, Deadline.at_ns(monotonic_now_ns() + 15000000000))
+    let server_tasks = TaskMgr.isolated(max_open + 2, max_open + 4)
+    defer server_tasks.destroy()
+    let peers = TaskScope.new(server_tasks, Deadline.at_ns(monotonic_now_ns() + 15000000000))
     defer peers.destroy()
-    checked(peers.spawn(move || serve_pool(listener, peers, max_open + 1)), "spawn Redis pool acceptor")
+    checked(peers.spawn(move || serve_pool(listener, server_tasks, max_open + 1)), "spawn Redis pool acceptor")
     let mut config = PoolConfig.create(max_open)
     config.acquire_timeout_ms = 10000
     let pool = checked(RedisPool.open("127.0.0.1", builtin.to[i64](listener.port), config), "open Redis pool")
@@ -676,9 +693,9 @@ fn exercise_pool(tasks: TaskMgr) -> void {
     assert_eq(full.idle, 0)
     assert_eq(full.max_size, max_open)
 
-    let acquired = Channel.create(worker_count)
+    let acquired = Channel[i64].create(worker_count)
     defer acquired.destroy()
-    let proceed = Channel.create(worker_count)
+    let proceed = Channel[i64].create(worker_count)
     defer proceed.destroy()
     let workers = TaskScope.new(tasks, Deadline.at_ns(monotonic_now_ns() + 12000000000))
     defer workers.destroy()
@@ -688,7 +705,7 @@ fn exercise_pool(tasks: TaskMgr) -> void {
     wait_for_pool_waiters(pool, worker_count)
 
     let broken = held.as_slice()[0]
-    let result = checked(pool.with_conn[Result[Option[String], RedisErr]](broken, |client: RedisClient| client.get("drop")), "borrow connection to drop")
+    let result = checked(pool.with_conn_sync[Result[Option[String], RedisErr]](broken, redis_get_drop), "borrow connection to drop")
     assert_msg(match result {
         Err(RedisErr.Network(_)) => true,
         _ => false,

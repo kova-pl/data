@@ -22,6 +22,8 @@ if [[ $(uname -s) == Linux ]]; then
     libc+=(--libc=gnu)
 fi
 "$kova_bin" build x/arrow -o "$scratch/libarrow.a"
+"${CC:-cc}" -std=c11 -O2 -c x/arrow/native/interop.c -o "$scratch/interop.o"
 "${CC:-cc}" -std=c11 -c tests/arrow/foreign.c -o "$scratch/foreign.o"
-"${AR:-ar}" rcs "$scratch/libarrow_fixture.a" "$scratch/foreign.o"
+"${AR:-ar}" rcs "$scratch/libarrow_fixture.a" "$scratch/interop.o" "$scratch/foreign.o"
 "$kova_bin" test ${libc[@]+"${libc[@]}"} tests/arrow/interop.kova "--link-lib=$scratch/libarrow_fixture.a"
+"$kova_bin" test ${libc[@]+"${libc[@]}"} --sanitize=mem tests/arrow/interop.kova "--link-lib=$scratch/libarrow_fixture.a"

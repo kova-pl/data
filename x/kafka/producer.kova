@@ -13,7 +13,10 @@ import txn
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.sync.{Completion, Semaphore}
-import std.task.{TaskMgr, monotonic_now_ns, with_cancel_shield}
+import std.task.{TaskMgr, monotonic_now_ns}
+
+extern "C" fn keel_cancel_shield_enter(timeout_ns: u64) -> u64
+extern "C" fn keel_cancel_shield_leave(previous_deadline_ns: u64) -> void
 import std.text.scan.{byte_len}
 import std.time.{Deadline, Duration, unix_now_ms}
 
@@ -302,7 +305,9 @@ impl AsyncProducer {
         defer done.destroy()
         self.start_drain(done, stopping)
         // Drain owns the completion until the dispatcher detaches it.
-        with_cancel_shield(Duration.from_ms(2147483647), || { done.wait() }) catch {}
+        let shield_prev = unsafe { keel_cancel_shield_enter(builtin.bitcast[u64](Duration.from_ms(2147483647).as_ns())) }
+        done.wait() catch {}
+        unsafe { keel_cancel_shield_leave(shield_prev) }
         self.gate.acquire()
         defer self.gate.release()
         if let Some(error) = self.state.get().fatal { return Err(error) }

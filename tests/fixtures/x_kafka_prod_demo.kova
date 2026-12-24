@@ -6,9 +6,12 @@ import std.bytes.bytesize.{ByteSize}
 import std.collections.{Vec}
 import std.net.{TcpListener, TcpStream, NetErr}
 import std.sync.{Completion, Mutex}
-import std.task.{TaskMgr, TaskScope, monotonic_now_ns, with_cancel_shield}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
 import std.text.scan.{byte_len}
 import std.time.{Deadline, Duration}
+
+extern "C" fn keel_cancel_shield_enter(timeout_ns: u64) -> u64
+extern "C" fn keel_cancel_shield_leave(previous_deadline_ns: u64) -> void
 
 extern "C" fn keel_rt_audit_live_bytes() -> i64
 extern "C" fn keel_rt_audit_live_handles() -> i64
@@ -788,7 +791,10 @@ fn try_wait_for_third(mock: KafkaProdMock, stream: TcpStream) -> void {
     mock.third_produce_queued.wait_until(Deadline.at_ns(monotonic_now_ns() + 1000000000)) catch {
         require(false, "third Produce queued before earlier replies")
     }
-    match with_cancel_shield(Duration.from_ms(30), || { stream.recv_bytes(ByteSize.b(1)) }) {
+    let prev = unsafe { keel_cancel_shield_enter(builtin.bitcast[u64](Duration.from_ms(30).as_ns())) }
+    let peek = stream.recv_bytes(ByteSize.b(1))
+    unsafe { keel_cancel_shield_leave(prev) }
+    match peek {
         Ok(_) => { require(false, "producer exceeded max_in_flight") },
         Err(_) => {},
     }
@@ -1084,7 +1090,10 @@ fn stall_bootstrap(listener: TcpListener) -> void {
     // Keep the socket open until the connection attempt closes it. The guard
     // keeps this fixture bounded if the client misses its own deadline.
     let tcp = stream
-    let _tail = with_cancel_shield(Duration.from_ms(800), || { tcp.recv_bytes(ByteSize.b(1)) }) catch { return }
+    let prev = unsafe { keel_cancel_shield_enter(builtin.bitcast[u64](Duration.from_ms(800).as_ns())) }
+    let tail = tcp.recv_bytes(ByteSize.b(1))
+    unsafe { keel_cancel_shield_leave(prev) }
+    let _tail = tail catch { return }
 }
 
 fn expect_delivery(future: ProduceFuture, offset: i64) -> Result[void, KafkaError] {

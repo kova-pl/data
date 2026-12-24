@@ -2,7 +2,7 @@
 
 package x.mysql
 
-import x.sql.{ConnManager, PoolConfig, PoolErr, PoolStats, Pooled, RecycleAction, SqlConnPool, SqlObserver, SqlWireResult}
+import x.sql.{ConnManager, PoolConfig, PoolErr, PoolStats, Pooled, RecycleAction, SqlConnPool, SqlObserver, SqlWireResult, sql_pool_with_conn_sync, sql_pool_with_conn_observed_sync, sql_pool_with_wire_sync, sql_pool_with_wire_observed_sync}
 import std.tls.{TlsClientConfig}
 
 // Cross-package trait specialization requires public manager methods.
@@ -93,6 +93,16 @@ impl MysqlPool {
         return self.pool.with_conn[R](lease, use_conn)
     }
 
+    @io
+    pub fn with_conn_sync[R](self, lease: MysqlLease, use_conn: @no_suspend fn(MysqlClient) -> R) -> Result[R, PoolErr[MysqlError]] {
+        if let Some(observer) = self.pool.observer() {
+            let wait = lease.pool_wait_ns()
+            return sql_pool_with_conn_observed_sync[MysqlClient, MysqlError, R](
+                self.pool, lease, observer, wait, mysql_observe_lease, use_conn)
+        }
+        return sql_pool_with_conn_sync[MysqlClient, MysqlError, R](self.pool, lease, use_conn)
+    }
+
     // Report synchronization only after consuming the final response packet of the exchange.
     @io
     pub fn with_wire[R](self, lease: MysqlLease,
@@ -102,6 +112,17 @@ impl MysqlPool {
             return self.pool.with_wire[R](lease, |client: MysqlClient| exchange(client.observed_lease(observer, wait)))
         }
         return self.pool.with_wire[R](lease, exchange)
+    }
+
+    @io
+    pub fn with_wire_sync[R](self, lease: MysqlLease,
+                             exchange: @no_suspend fn(MysqlClient) -> SqlWireResult[R]) -> Result[R, PoolErr[MysqlError]] {
+        if let Some(observer) = self.pool.observer() {
+            let wait = lease.pool_wait_ns()
+            return sql_pool_with_wire_observed_sync[MysqlClient, MysqlError, R](
+                self.pool, lease, observer, wait, mysql_observe_lease, exchange)
+        }
+        return sql_pool_with_wire_sync[MysqlClient, MysqlError, R](self.pool, lease, exchange)
     }
 
     @io
@@ -116,4 +137,8 @@ impl MysqlPool {
     pub fn close(self) -> Result[void, PoolErr[MysqlError]] { return self.pool.close() }
     @io
     pub fn destroy(self) -> Result[void, PoolErr[MysqlError]] { return self.pool.destroy() }
+}
+
+fn mysql_observe_lease(client: MysqlClient, observer: SqlObserver, wait_ns: i64) -> MysqlClient {
+    return client.observed_lease(observer, wait_ns)
 }

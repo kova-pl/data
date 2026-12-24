@@ -269,27 +269,30 @@ fn serve_hook_pg(listener: TcpListener) -> void {
     let _ = pg_recv(peer, 88)
 }
 
+fn hook_pg_queries(client: PgClient) -> void {
+    let tag = checked(client.exec("INSERT INTO t VALUES ('private-data')"), "PostgreSQL exec")
+    assert_eq(tag, "INSERT 0 2")
+    assert_msg(match client.query("SELECT ARRAY['secret]leak', 'more_secret']") {
+        Err(error) => error.kind == PgErrorKind.Server,
+        Ok(rows) => { rows.destroy(); false },
+    }, "PostgreSQL server error")
+    let mut params = Vec[PgParam].new()
+    let direct = checked(client.query_binary("SELECT 'private-data' AS direct_binary", mut params), "direct binary query")
+    assert_eq(direct.command_tag(), "SELECT 1")
+    direct.destroy()
+    let stmt = checked(client.prepare("binary", "SELECT 'private-data' AS prepared_binary"), "prepare binary query")
+    let prepared = checked(stmt.query_binary(mut params), "prepared binary query")
+    assert_eq(prepared.command_tag(), "SELECT 2")
+    prepared.destroy()
+}
+
 fn exercise_hook_pg(port: i64, observer: SqlObserver) -> void {
     let pool = checked(PgPool.open("127.0.0.1", port, PgConfig.create("test", "test", ""),
         pool_options("postgresql", observer)), "open PostgreSQL pool")
     defer checked(pool.destroy(), "destroy PostgreSQL pool")
     let lease = checked(pool.acquire(), "acquire PostgreSQL lease")
     assert_msg(match pool.acquire() { Err(PoolErr[PgError].AcquireTimeout) => true, _ => false }, "PostgreSQL queue timeout")
-    checked(pool.with_conn[void](lease, |client| {
-        assert_eq(checked(client.exec("INSERT INTO t VALUES ('private-data')"), "PostgreSQL exec"), "INSERT 0 2")
-        assert_msg(match client.query("SELECT ARRAY['secret]leak', 'more_secret']") {
-            Err(error) => error.kind == PgErrorKind.Server,
-            Ok(rows) => { rows.destroy(); false },
-        }, "PostgreSQL server error")
-        let mut params = Vec[PgParam].new()
-        let direct = checked(client.query_binary("SELECT 'private-data' AS direct_binary", mut params), "direct binary query")
-        assert_eq(direct.command_tag(), "SELECT 1")
-        direct.destroy()
-        let stmt = checked(client.prepare("binary", "SELECT 'private-data' AS prepared_binary"), "prepare binary query")
-        let prepared = checked(stmt.query_binary(mut params), "prepared binary query")
-        assert_eq(prepared.command_tag(), "SELECT 2")
-        prepared.destroy()
-    }), "use PostgreSQL lease")
+    checked(pool.with_conn_sync[void](lease, hook_pg_queries), "use PostgreSQL lease")
     checked(pool.discard(lease), "discard PostgreSQL lease")
 }
 
@@ -310,20 +313,22 @@ fn serve_hook_mysql(listener: TcpListener) -> void {
     assert_eq(eof.len(), 0)
 }
 
+fn hook_mysql_queries(client: MysqlClient) -> void {
+    let result = checked(client.exec("INSERT INTO t VALUES ('private-data')"), "MySQL exec")
+    assert_eq(result.affected_rows, 2)
+    assert_msg(match client.query("SELECT missing") {
+        Err(error) => { let server = error.kind == MysqlErrorKind.Server; error.destroy(); server },
+        Ok(rows) => { rows.destroy(); false },
+    }, "MySQL server error")
+}
+
 fn exercise_hook_mysql(port: i64, observer: SqlObserver) -> void {
     let pool = checked(MysqlPool.open("127.0.0.1", port, MysqlConfig.create("test", "", "test"),
         pool_options("mysql", observer)), "open MySQL pool")
     defer checked(pool.destroy(), "destroy MySQL pool")
     let lease = checked(pool.acquire(), "acquire MySQL lease")
     assert_msg(match pool.acquire() { Err(PoolErr[MysqlError].AcquireTimeout) => true, _ => false }, "MySQL queue timeout")
-    checked(pool.with_conn[void](lease, |client| {
-        let result = checked(client.exec("INSERT INTO t VALUES ('private-data')"), "MySQL exec")
-        assert_eq(result.affected_rows, 2)
-        assert_msg(match client.query("SELECT missing") {
-            Err(error) => { let server = error.kind == MysqlErrorKind.Server; error.destroy(); server },
-            Ok(rows) => { rows.destroy(); false },
-        }, "MySQL server error")
-    }), "use MySQL lease")
+    checked(pool.with_conn_sync[void](lease, hook_mysql_queries), "use MySQL lease")
     checked(pool.discard(lease), "discard MySQL lease")
 }
 
@@ -334,25 +339,40 @@ fn serve_hook_redis(listener: TcpListener) -> void {
     resp_exchange(peer, "*1\r\n$4\r\nPING\r\n", "-ERR private-data\r\n")
 }
 
+fn hook_redis_commands(client: RedisClient) -> void {
+    let mut args = Vec[RedisArg].new()
+    args.push(RedisArg.Text("aUtH"))
+    args.push(RedisArg.Text("alice"))
+    args.push(RedisArg.Text("private-data"))
+    let reply = client.command(mut args) catch { fail_fixture[RedisValue]("Redis AUTH") }
+    let data = (move reply).data()
+    assert_msg(match move data {
+        RedisValue.Simple(text) => text == "OK",
+        _ => false,
+    }, "Redis AUTH reply")
+    assert_msg(match client.ping() { Err(RedisErr.Server(_)) => true, _ => false }, "Redis server error")
+}
+
 fn exercise_hook_redis(port: i64, observer: SqlObserver) -> void {
     let pool = checked(RedisPool.open("127.0.0.1", port, pool_options("redis", observer)), "open Redis pool")
     defer checked(pool.destroy(), "destroy Redis pool")
     let lease = checked(pool.acquire(), "acquire Redis lease")
     assert_msg(match pool.acquire() { Err(PoolErr[RedisErr].AcquireTimeout) => true, _ => false }, "Redis queue timeout")
-    checked(pool.with_conn[void](lease, |client| {
-        let mut args = Vec[RedisArg].new()
-        args.push(RedisArg.Text("aUtH"))
-        args.push(RedisArg.Text("alice"))
-        args.push(RedisArg.Text("private-data"))
-        let reply = client.command(mut args) catch { fail_fixture[RedisValue]("Redis AUTH") }
-        let data = (move reply).data()
-        assert_msg(match move data {
-            RedisValue.Simple(text) => text == "OK",
-            _ => false,
-        }, "Redis AUTH reply")
-        assert_msg(match client.ping() { Err(RedisErr.Server(_)) => true, _ => false }, "Redis server error")
-    }), "use Redis lease")
+    checked(pool.with_conn_sync[void](lease, hook_redis_commands), "use Redis lease")
     checked(pool.release(lease), "discard Redis session after AUTH")
+}
+
+fn hook_sqlite_queries(db: SqliteDb) -> void {
+    let _ = checked(db.exec("CREATE TABLE t(value TEXT)"), "SQLite exec")
+    let stmt = checked(db.prepare("SELECT ?1, 'private-data'"), "prepare SQLite statement")
+    defer checked(stmt.close(), "close SQLite statement")
+    checked(stmt.bind_text(1, "bound-secret"), "bind SQLite statement")
+    assert_eq(checked(stmt.step(), "SQLite row step"), true)
+    assert_eq(checked(stmt.step(), "SQLite final step"), false)
+    assert_msg(match db.query("SELECT * FROM missing") {
+        Err(error) => error.kind == SqliteErrorKind.Syntax,
+        Ok(rows) => { rows.destroy(); false },
+    }, "SQLite query error")
 }
 
 fn exercise_hook_sqlite(observer: SqlObserver) -> void {
@@ -374,27 +394,21 @@ fn exercise_hook_sqlite(observer: SqlObserver) -> void {
     assert_msg(match pool.acquire_writer() {
         Err(PoolErr[SqliteError].AcquireTimeout) => true, _ => false,
     }, "SQLite queue timeout")
-    checked(pool.with_writer[void](lease, |db| {
-        let _ = checked(db.exec("CREATE TABLE t(value TEXT)"), "SQLite exec")
-        let stmt = checked(db.prepare("SELECT ?1, 'private-data'"), "prepare SQLite statement")
-        defer checked(stmt.close(), "close SQLite statement")
-        checked(stmt.bind_text(1, "bound-secret"), "bind SQLite statement")
-        assert_eq(checked(stmt.step(), "SQLite row step"), true)
-        assert_eq(checked(stmt.step(), "SQLite final step"), false)
-        assert_msg(match db.query("SELECT * FROM missing") {
-            Err(error) => error.kind == SqliteErrorKind.Syntax,
-            Ok(rows) => { rows.destroy(); false },
-        }, "SQLite query error")
-    }), "use SQLite lease")
+    checked(pool.with_writer_sync[void](lease, hook_sqlite_queries), "use SQLite lease")
     checked(pool.discard_writer(lease), "discard SQLite lease")
 }
 
-fn verify_hook(system: String, test: fn(SqlObserver) -> void) -> void {
+fn verify_hook_case(system: String, mode: i64, pg_port: i64, mysql_port: i64, redis_port: i64) -> void {
     let first = CountingHook.create(system)
     defer first.counts.destroy()
     let second = CountingHook.create(system)
     defer second.counts.destroy()
-    test(SqlObserver.create(SqlHookChain.create(first, second)))
+    let observer = SqlObserver.create(SqlHookChain.create(first, second).as_hook())
+    if mode == 0 { exercise_db(observer) }
+    else if mode == 1 { exercise_hook_sqlite(observer) }
+    else if mode == 2 { exercise_hook_pg(pg_port, observer) }
+    else if mode == 3 { exercise_hook_mysql(mysql_port, observer) }
+    else { exercise_hook_redis(redis_port, observer) }
     first.verify(2)
     second.verify(2)
 }
@@ -413,11 +427,14 @@ fn main() -> i64 {
     checked(scope.spawn(move || serve_hook_pg(pg)), "spawn PostgreSQL mock")
     checked(scope.spawn(move || serve_hook_mysql(mysql)), "spawn MySQL mock")
     checked(scope.spawn(move || serve_hook_redis(redis)), "spawn Redis mock")
-    verify_hook("sql", exercise_db)
-    verify_hook("sqlite", exercise_hook_sqlite)
-    verify_hook("postgresql", |observer| exercise_hook_pg(builtin.to[i64](pg.port), observer))
-    verify_hook("mysql", |observer| exercise_hook_mysql(builtin.to[i64](mysql.port), observer))
-    verify_hook("redis", |observer| exercise_hook_redis(builtin.to[i64](redis.port), observer))
+    let pg_port = builtin.to[i64](pg.port)
+    let mysql_port = builtin.to[i64](mysql.port)
+    let redis_port = builtin.to[i64](redis.port)
+    verify_hook_case("sql", 0, pg_port, mysql_port, redis_port)
+    verify_hook_case("sqlite", 1, pg_port, mysql_port, redis_port)
+    verify_hook_case("postgresql", 2, pg_port, mysql_port, redis_port)
+    verify_hook_case("mysql", 3, pg_port, mysql_port, redis_port)
+    verify_hook_case("redis", 4, pg_port, mysql_port, redis_port)
     checked(scope.join(), "join hook mocks")
     println("x.sql hooks PASS")
     return 0

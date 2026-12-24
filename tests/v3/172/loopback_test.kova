@@ -4,10 +4,11 @@ import std.bytes.{Bytes, BytesErr}
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
 import std.io.{Reactor}
-import std.mem.{ArenaMgr}
+import std.mem.{ArenaMgr, ByteSize}
 import std.net.{TcpListener, TcpStream}
 import std.sync.{Channel}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.time.{Deadline, Duration}
 
 import interop.{EchoRequest, EchoResponse}
 import protobuf.{ProtoError, ProtoString}
@@ -86,44 +87,43 @@ fn response_payload(arena: ArenaMgr, text: String, sequence: u32,
 }
 
 fn response_text(payload: Bytes) -> String {
-    let arena = ArenaMgr.create(8192)
+    let arena = ArenaMgr.create(ByteSize.b(8192))
     defer arena.destroy()
     let response = EchoResponse.unmarshal(payload, arena) catch { return "" }
     return response.text.as_str() ?? ""
 }
 
 fn response_delivered(payload: Bytes) -> u64 {
-    let arena = ArenaMgr.create(8192)
+    let arena = ArenaMgr.create(ByteSize.b(8192))
     defer arena.destroy()
     let response = EchoResponse.unmarshal(payload, arena) catch { return 0 }
     return response.delivered
 }
 
 fn server_unary(call: ServerCall) -> void {
-    let mut call = call
     let request_metadata = call.remote_metadata()
     require(request_metadata.len() == 2, "custom request metadata forwarded")
     require(request_metadata.index_get(0).name == "x-test" &&
         request_metadata.index_get(0).value == "one", "ASCII metadata value",
     )
     require(request_metadata.index_get(1).name == "x-trace-bin", "binary metadata name")
-    request_metadata.destroy()
     let payload = call.recv() catch {
         call.finish(StatusCode.Internal, "request read failed") catch {}
         return
     }
-    let bytes = payload ?? {
-        call.finish(StatusCode.InvalidArgument, "missing request") catch {}
-        return
+    let bytes = match move payload {
+        Some(move b) => move b,
+        None => {
+            call.finish(StatusCode.InvalidArgument, "missing request") catch {}
+            return
+        },
     }
-    let arena = ArenaMgr.create(65536)
+    let arena = ArenaMgr.create(ByteSize.b(65536))
     defer arena.destroy()
     let request = EchoRequest.unmarshal(bytes, arena) catch {
-        bytes.destroy()
         call.finish(StatusCode.InvalidArgument, "bad request") catch {}
         return
     }
-    bytes.destroy()
     let text = request.text.as_str() ?? ""
     if text == "missing" {
         call.finish(StatusCode.NotFound, "record not found") catch {}
@@ -141,19 +141,15 @@ fn server_unary(call: ServerCall) -> void {
         return
     }
     call.send(out) catch {
-        out.destroy()
         return
     }
-    out.destroy()
     call.finish(StatusCode.Ok, "") catch {}
 }
 
 fn server_stream(call: ServerCall) -> void {
-    let mut call = call
     let payload = call.recv() catch { return }
-    let bytes = payload ?? { return }
-    bytes.destroy()
-    let arena = ArenaMgr.create(65536)
+    if payload == None { return }
+    let arena = ArenaMgr.create(ByteSize.b(65536))
     defer arena.destroy()
     for index in 0..3 {
         let text = "part-" + fmt_i64(index)
@@ -162,89 +158,74 @@ fn server_stream(call: ServerCall) -> void {
             return
         }
         call.send(out) catch {
-            out.destroy()
             return
         }
-        out.destroy()
     }
     call.finish(StatusCode.Ok, "") catch {}
 }
 
 fn server_client_stream(call: ServerCall) -> void {
-    let mut call = call
     let mut count: u64 = 0
     while true {
         let payload = call.recv() catch { return }
-        let bytes = payload ?? { break }
-        bytes.destroy()
+        if payload == None { break }
         count += 1
     }
-    let arena = ArenaMgr.create(65536)
+    let arena = ArenaMgr.create(ByteSize.b(65536))
     defer arena.destroy()
     let out = response_payload(arena, "accepted", 0, count) catch {
         call.finish(StatusCode.Internal, "response marshal") catch {}
         return
     }
     call.send(out) catch {
-        out.destroy()
         return
     }
-    out.destroy()
     call.finish(StatusCode.Ok, "") catch {}
 }
 
 fn server_bidi(call: ServerCall) -> void {
-    let mut call = call
-    let arena = ArenaMgr.create(65536)
+    let arena = ArenaMgr.create(ByteSize.b(65536))
     defer arena.destroy()
     while true {
         let payload = call.recv() catch { return }
-        let bytes = payload ?? { break }
+        let bytes = match move payload {
+            Some(move b) => move b,
+            None => { break },
+        }
         let request = EchoRequest.unmarshal(bytes, arena) catch {
-            bytes.destroy()
             return
         }
-        bytes.destroy()
         let out = response_payload(arena, request.text.as_str() ?? "",
             request.sequence, request.sequence as u64,
         ) catch { return }
         call.send(out) catch {
-            out.destroy()
             return
         }
-        out.destroy()
     }
     call.finish(StatusCode.Ok, "") catch {}
 }
 
 fn server_missing(call: ServerCall) -> void {
-    let mut call = call
     call.finish(StatusCode.NotFound, "record not found") catch {}
 }
 
 fn server_slow(call: ServerCall) -> void {
-    let mut call = call
-    let payload = call.recv() catch { return }
-    if let Some(bytes) = payload { bytes.destroy() }
+    let _payload = call.recv() catch { return }
     let reactor = Reactor.create()
     defer reactor.destroy()
-    reactor.sleep_ns(200000000) catch {}
+    reactor.sleep(Duration.from_ns(200000000)) catch {}
     call.finish(StatusCode.Ok, "") catch {}
 }
 
 fn server_cancel(call: ServerCall) -> void {
-    let mut call = call
     let first = call.recv() catch { return }
-    let bytes = first ?? { return }
-    bytes.destroy()
-    let arena = ArenaMgr.create(8192)
+    if first == None { return }
+    let arena = ArenaMgr.create(ByteSize.b(8192))
     defer arena.destroy()
     let out = response_payload(arena, "working", 1, 1) catch { return }
     call.send(out) catch {
-        out.destroy()
         return
     }
-    out.destroy()
     match call.recv() {
         Err(GrpcError.Cancelled) => {
             require(call.is_reset(), "server observed RST_STREAM CANCEL")
@@ -253,7 +234,8 @@ fn server_cancel(call: ServerCall) -> void {
     }
 }
 
-fn serve(mut server: Server, count: i64) -> void {
+fn serve(move server: Server, count: i64) -> void {
+    let mut server = move server
     server.register(UNARY, server_unary)
     server.register_server_streaming(SERVER_STREAM, server_stream)
     server.register_client_streaming(CLIENT_STREAM, server_client_stream)
@@ -267,15 +249,13 @@ fn serve(mut server: Server, count: i64) -> void {
 }
 
 fn custom_metadata() -> Result[Vec[Metadata], MetadataError] {
-    let values = Vec[Metadata].create()
+    let mut values = Vec[Metadata].new()
     values.push(metadata("x-test", "one")?)
-    let raw = Bytes.owned_from_str("abc") catch {
-        values.destroy()
+    let raw = Bytes.from_str("abc") catch {
         return Err(MetadataError.OutOfMemory)
     }
-    defer raw.destroy()
     values.push(binary_metadata("x-trace-bin", raw)?)
-    return Ok(values)
+    return Ok(move values)
 }
 
 fn test_unary(port: i64) -> void {
@@ -283,7 +263,7 @@ fn test_unary(port: i64) -> void {
         require(false, "unary client connect")
         return
     }
-    let arena = ArenaMgr.create(65536)
+    let arena = ArenaMgr.create(ByteSize.b(65536))
     defer arena.destroy()
     let request = request_payload(arena, "hello", 1) catch {
         require(false, "unary request marshal")
@@ -291,16 +271,12 @@ fn test_unary(port: i64) -> void {
     }
     let extras = custom_metadata() catch {
         require(false, "custom metadata")
-        request.destroy()
         return
     }
     let response = client.unary(UNARY, request, 5000000000, extras) catch error {
         require(false, "unary call: " + error_name(error))
-        request.destroy()
         return
     }
-    defer response.destroy()
-    request.destroy()
     require(response_text(response) == "hello", "unary response text")
     require(response_delivered(response) == 1, "unary delivered")
 }
@@ -310,20 +286,19 @@ fn test_server_streaming(port: i64) -> void {
         require(false, "server-stream client")
         return
     }
-    let arena = ArenaMgr.create(65536)
+    let arena = ArenaMgr.create(ByteSize.b(65536))
     defer arena.destroy()
     let request = request_payload(arena, "stream", 1) catch {
         require(false, "stream request")
         return
     }
+    let empty_meta = Vec[Metadata].new()
     let mut call = client.server_streaming(SERVER_STREAM, request, 5000000000,
-        Vec[Metadata].create(),
+        empty_meta,
     ) catch {
         require(false, "server-stream start")
-        request.destroy()
         return
     }
-    request.destroy()
     let mut count = 0
     while true {
         let payload = call.recv() catch error {
@@ -331,10 +306,12 @@ fn test_server_streaming(port: i64) -> void {
             call.close()
             return
         }
-        let bytes = payload ?? { break }
+        let bytes = match move payload {
+            Some(move b) => move b,
+            None => { break },
+        }
         require(response_text(bytes) == "part-" + fmt_i64(count), "server-stream text")
         require(response_delivered(bytes) == builtin.bitcast[u64](count + 1), "server-stream delivered")
-        bytes.destroy()
         count += 1
     }
     require(count == 3, "server-stream message count")
@@ -346,13 +323,14 @@ fn test_client_streaming(port: i64) -> void {
         require(false, "client-stream client")
         return
     }
+    let empty_meta = Vec[Metadata].new()
     let mut call = client.client_streaming(CLIENT_STREAM, 5000000000,
-        Vec[Metadata].create(),
+        empty_meta,
     ) catch {
         require(false, "client-stream start")
         return
     }
-    let arena = ArenaMgr.create(65536)
+    let arena = ArenaMgr.create(ByteSize.b(65536))
     defer arena.destroy()
     for index in 0..3 {
         let payload = request_payload(arena, "item", builtin.truncate[u32](index)) catch {
@@ -362,11 +340,9 @@ fn test_client_streaming(port: i64) -> void {
         }
         call.send(payload) catch {
             require(false, "client-stream send")
-            payload.destroy()
             call.close()
             return
         }
-        payload.destroy()
     }
     call.close_send() catch {
         require(false, "client-stream half close")
@@ -378,14 +354,16 @@ fn test_client_streaming(port: i64) -> void {
         call.close()
         return
     }
-    let bytes = response ?? {
-        require(false, "client-stream missing response")
-        call.close()
-        return
+    let bytes = match move response {
+        Some(move b) => move b,
+        None => {
+            require(false, "client-stream missing response")
+            call.close()
+            return
+        },
     }
     require(response_text(bytes) == "accepted", "client-stream text")
     require(response_delivered(bytes) == 3, "client-stream delivered")
-    bytes.destroy()
     match call.recv() {
         Ok(None) => {},
         _ => require(false, "client-stream terminal"),
@@ -398,13 +376,14 @@ fn test_bidi(port: i64) -> void {
         require(false, "bidi client")
         return
     }
+    let empty_meta = Vec[Metadata].new()
     let mut call = client.bidi_streaming(BIDI_STREAM, 5000000000,
-        Vec[Metadata].create(),
+        empty_meta,
     ) catch {
         require(false, "bidi start")
         return
     }
-    let arena = ArenaMgr.create(65536)
+    let arena = ArenaMgr.create(ByteSize.b(65536))
     defer arena.destroy()
     for index in 0..2 {
         let payload = request_payload(arena, "q" + fmt_i64(index), builtin.truncate[u32](index)) catch {
@@ -413,23 +392,23 @@ fn test_bidi(port: i64) -> void {
             return
         }
         call.send(payload) catch {
-            payload.destroy()
             call.close()
             return
         }
-        payload.destroy()
         let response = call.recv() catch {
             require(false, "bidi receive")
             call.close()
             return
         }
-        let bytes = response ?? {
-            require(false, "bidi missing response")
-            call.close()
-            return
+        let bytes = match move response {
+            Some(move b) => move b,
+            None => {
+                require(false, "bidi missing response")
+                call.close()
+                return
+            },
         }
         require(response_text(bytes) == "q" + fmt_i64(index), "bidi echo")
-        bytes.destroy()
     }
     call.close_send() catch {}
     let terminal = call.recv() catch {
@@ -446,12 +425,9 @@ fn test_trailers_only(port: i64) -> void {
         require(false, "trailers-only client")
         return
     }
-    let empty = Bytes.owned_with_capacity(0) catch {
-        require(false, "trailers-only request")
-        return
-    }
-    defer empty.destroy()
-    match client.unary(MISSING, empty, 5000000000, Vec[Metadata].create()) {
+    let empty = Bytes.new()
+    let empty_meta = Vec[Metadata].new()
+    match client.unary(MISSING, empty, 5000000000, empty_meta) {
         Err(GrpcError.Remote(status, message)) => {
             require(status == StatusCode.NotFound, "trailers-only status")
             require(message == "record not found", "trailers-only grpc-message")
@@ -465,27 +441,21 @@ fn test_deadline(port: i64) -> void {
         require(false, "deadline client")
         return
     }
-    let mut call = client.start_call(SLOW, 50000000, Vec[Metadata].create()) catch {
+    let empty_meta = Vec[Metadata].new()
+    let mut call = client.start_call(SLOW, 50000000, empty_meta) catch {
         require(false, "deadline start")
         return
     }
-    let empty = Bytes.owned_with_capacity(0) catch {
-        require(false, "deadline request")
-        return
-    }
+    let empty = Bytes.new()
     call.send(empty) catch { require(false, "deadline send") }
-    empty.destroy()
     call.close_send() catch {}
-    match call.recv() {
+    let res = call.recv()
+    match move res {
         Err(GrpcError.DeadlineExceeded) => {},
         Err(error) => require(false, "deadline status: " + error_name(error)),
-        Ok(maybe) => {
-            let detail = match maybe {
-                Some(payload) => {
-                    let text = response_text(payload)
-                    payload.destroy()
-                    text
-                },
+        Ok(move maybe) => {
+            let detail = match move maybe {
+                Some(move payload) => response_text(payload),
                 None => "<terminal>",
             }
             require(false, "deadline unexpectedly returned a message: " + detail)
@@ -500,37 +470,39 @@ fn test_cancel(port: i64) -> void {
         require(false, "cancel client")
         return
     }
+    let empty_meta = Vec[Metadata].new()
     let mut call = client.bidi_streaming(CANCELLABLE, 5000000000,
-        Vec[Metadata].create(),
+        empty_meta,
     ) catch {
         require(false, "cancel start")
         return
     }
-    let arena = ArenaMgr.create(8192)
+    let arena = ArenaMgr.create(ByteSize.b(8192))
     defer arena.destroy()
     let payload = request_payload(arena, "cancel", 1) catch {
         require(false, "cancel request")
         return
     }
     call.send(payload) catch { require(false, "cancel send") }
-    payload.destroy()
     let response = call.recv() catch {
         require(false, "cancel first response")
         call.close()
         return
     }
-    let bytes = response ?? {
-        require(false, "cancel missing response")
-        call.close()
-        return
+    let bytes = match move response {
+        Some(move b) => move b,
+        None => {
+            require(false, "cancel missing response")
+            call.close()
+            return
+        },
     }
     require(response_text(bytes) == "working", "cancel response")
-    bytes.destroy()
     call.cancel() catch { require(false, "local cancel") }
     require(call.status() == StatusCode.Cancelled, "local cancel status")
     let reactor = Reactor.create()
     defer reactor.destroy()
-    reactor.sleep_ns(50000000) catch {}
+    reactor.sleep(Duration.from_ns(50000000)) catch {}
     call.close()
 }
 
@@ -542,33 +514,34 @@ fn test_backpressure(port: i64) -> void {
         require(false, "backpressure client")
         return
     }
-    let arena = ArenaMgr.create(65536)
+    let arena = ArenaMgr.create(ByteSize.b(65536))
     defer arena.destroy()
     let request = request_payload(arena, "stream", 1) catch {
         require(false, "backpressure request")
         return
     }
+    let empty_meta = Vec[Metadata].new()
     let mut call = client.server_streaming(SERVER_STREAM, request, 5000000000,
-        Vec[Metadata].create(),
+        empty_meta,
     ) catch {
         require(false, "backpressure start")
-        request.destroy()
         return
     }
-    request.destroy()
     for index in 0..2 {
         let response = call.recv() catch {
             require(false, "backpressure initial response")
             call.close()
             return
         }
-        let bytes = response ?? {
-            require(false, "backpressure missing initial response")
-            call.close()
-            return
+        let bytes = match move response {
+            Some(move b) => move b,
+            None => {
+                require(false, "backpressure missing initial response")
+                call.close()
+                return
+            },
         }
         require(response_text(bytes) == "part-" + fmt_i64(index), "backpressure initial text")
-        bytes.destroy()
     }
     let paused = call.recv_with_deadline(monotonic_now_ns() + 100000000)
     require(match paused {
@@ -586,13 +559,15 @@ fn test_backpressure(port: i64) -> void {
         call.close()
         return
     }
-    let bytes = resumed ?? {
-        require(false, "backpressure missing resumed response")
-        call.close()
-        return
+    let bytes = match move resumed {
+        Some(move b) => move b,
+        None => {
+            require(false, "backpressure missing resumed response")
+            call.close()
+            return
+        },
     }
     require(response_text(bytes) == "part-2", "backpressure resumed text")
-    bytes.destroy()
     let terminal = call.recv() catch {
         require(false, "backpressure terminal")
         call.close()
@@ -606,52 +581,39 @@ fn test_wire_frame(kind: u8, flags: u8, stream: u8,
     payload: Bytes,
 ) -> Result[Bytes, BytesErr] {
     require(payload.len() < 256, "test frame length")
-    let frame = Bytes.owned_with_capacity(9 + payload.len())?
+    let mut frame = Bytes.try_with_capacity(9 + payload.len())?
     let header: [9]u8 = [0, 0, builtin.truncate[u8](payload.len()), kind, flags, 0, 0, 0, stream]
     for byte in header {
-        frame.push_byte(byte) catch error {
-            frame.destroy()
-            return Err(error)
-        }
+        frame.push_byte(byte)?
     }
-    frame.append_bytes(payload) catch error {
-        frame.destroy()
-        return Err(error)
-    }
-    return Ok(frame)
+    frame.append_bytes(payload.as_slice())?
+    return Ok(move frame)
 }
 
 fn send_test_fragment(stream: TcpStream, frame: Bytes, start: i64, end: i64) -> void {
-    let part = frame.slice(start, end) catch {
+    let mut part = frame.slice_copy(start, end) catch {
         require(false, "test fragment")
         return
     }
-    defer part.destroy()
     let sent = stream.send_bytes(part) catch { -1 }
     require(sent == part.len(), "short test fragment write")
 }
 
-fn serve_fragmented_headers(mut listener: TcpListener, advance: Channel) -> void {
+fn serve_fragmented_headers(mut listener: TcpListener, advance: Channel[i64]) -> void {
     defer listener.close()
     let mut stream = listener.accept() catch {
         require(false, "fragmented peer accept")
         return
     }
     defer stream.close()
-    let empty = Bytes.owned_with_capacity(0) catch {
-        require(false, "test empty payload")
-        return
-    }
-    defer empty.destroy()
+    let empty = Bytes.new()
     let settings = test_wire_frame(http2_settings_frame, 0, 0, empty) catch {
         require(false, "test SETTINGS")
         return
     }
-    defer settings.destroy()
     send_test_fragment(stream, settings, 0, settings.len())
 
-    let headers = Vec[Metadata].create()
-    defer headers.destroy()
+    let mut headers = Vec[Metadata].new()
     headers.push(Metadata { name: ":status", value: "200" })
     headers.push(Metadata { name: "content-type", value: "application/grpc+proto" })
     headers.push(Metadata { name: "grpc-status", value: "0" })
@@ -659,27 +621,22 @@ fn serve_fragmented_headers(mut listener: TcpListener, advance: Channel) -> void
         require(false, "test header block")
         return
     }
-    defer block.destroy()
-    let first = block.slice(0, 2) catch {
+    let first = block.slice_copy(0, 2) catch {
         require(false, "test first header block fragment")
         return
     }
-    defer first.destroy()
-    let rest = block.slice(2, block.len()) catch {
+    let rest = block.slice_copy(2, block.len()) catch {
         require(false, "test continuation fragment")
         return
     }
-    defer rest.destroy()
     let initial = test_wire_frame(http2_headers_frame, http2_end_stream, 1, first) catch {
         require(false, "test HEADERS")
         return
     }
-    defer initial.destroy()
     let continuation = test_wire_frame(http2_continuation_frame, http2_end_headers, 1, rest) catch {
         require(false, "test CONTINUATION")
         return
     }
-    defer continuation.destroy()
 
     send_test_fragment(stream, initial, 0, 4)
     advance.recv() catch { return }
@@ -697,15 +654,14 @@ fn test_receive_timeout_preserves_fragments() -> void {
         require(false, "fragmented peer listen")
         return
     }
-    let port = listener.port
-    let advance = Channel.create(1)
+    let port = listener.port as i64
+    let advance = Channel[i64].create(1)
     defer advance.destroy()
     let tasks = TaskMgr.isolated(1, 1)
     defer tasks.destroy()
-    defer advance.close()
     let token = advance.task_arg()
     tasks.spawn(move || {
-        let gate = Channel.from_task_arg(token) ?? {
+        let gate = Channel[i64].from_task_arg(token) ?? {
             require(false, "fragmented peer gate")
             return
         }
@@ -715,7 +671,8 @@ fn test_receive_timeout_preserves_fragments() -> void {
         require(false, "fragmented test client")
         return
     }
-    let mut call = client.start_call(MISSING, 5000000000, Vec[Metadata].create()) catch {
+    let empty_meta = Vec[Metadata].new()
+    let mut call = client.start_call(MISSING, 5000000000, empty_meta) catch {
         require(false, "fragmented test call")
         return
     }
@@ -738,7 +695,7 @@ fn test_receive_timeout_preserves_fragments() -> void {
     }
     require(terminal == None, "resume and complete fragmented trailers-only response")
     advance.send(1) catch { require(false, "release fragmented test peer") }
-    require(tasks.join(monotonic_now_ns() + 2000000000), "fragmented peer joined")
+    require(tasks.join(Deadline.at_ns(monotonic_now_ns() + 2000000000)), "fragmented peer joined")
 }
 
 fn serve_full_receive_queue(mut listener: TcpListener) -> void {
@@ -753,29 +710,27 @@ fn serve_full_receive_queue(mut listener: TcpListener) -> void {
     defer transport.close()
     transport.set_io_deadline(monotonic_now_ns() + 5000000000)
     match transport.recv_event() {
-        Ok(Http2Event.Headers(headers, _)) => headers.destroy(),
+        Ok(Http2Event.Headers(_headers, _)) => {},
         _ => require(false, "queue overflow request HEADERS"),
     }
-    match transport.recv_event() {
-        Ok(Http2Event.Data(data, end_stream)) => {
+    let ev2 = transport.recv_event()
+    match move ev2 {
+        Ok(Http2Event.Data(move data, end_stream)) => {
             require(data.len() == 3 && !end_stream, "peer received only a partial gRPC prefix")
-            data.destroy()
         },
         _ => require(false, "queue overflow request DATA"),
     }
 
-    let headers = Vec[Metadata].create()
-    defer headers.destroy()
+    let mut headers = Vec[Metadata].new()
     headers.push(Metadata { name: ":status", value: "200" })
     headers.push(Metadata { name: "content-type", value: "application/grpc" })
     transport.send_headers(headers, false) catch {
         require(false, "queue overflow response HEADERS")
     }
-    let chunk = Bytes.owned_from_str("x") catch {
+    let chunk = Bytes.from_str("x") catch {
         require(false, "queue overflow response chunk")
         return
     }
-    defer chunk.destroy()
     for _ in 0..64 {
         transport.send_data(chunk, false) catch {
             require(false, "queue overflow response DATA")
@@ -792,7 +747,7 @@ fn test_send_queue_overflow_resets_call() -> void {
         require(false, "queue overflow listen")
         return
     }
-    let port = listener.port
+    let port = listener.port as i64
     let tasks = TaskMgr.isolated(1, 1)
     defer tasks.destroy()
     tasks.spawn(move || { serve_full_receive_queue(listener) }) catch {
@@ -802,18 +757,20 @@ fn test_send_queue_overflow_resets_call() -> void {
         require(false, "queue overflow client")
         return
     }
-    let mut call = client.start_call(BIDI_STREAM, 5000000000, Vec[Metadata].create()) catch {
+    let empty_meta = Vec[Metadata].new()
+    let mut call = client.start_call(BIDI_STREAM, 5000000000, empty_meta) catch {
         require(false, "queue overflow call")
         return
     }
     defer call.close()
-    let request = Bytes.owned_from_str("request") catch {
+    let request = Bytes.from_str("request") catch {
         require(false, "queue overflow request")
         return
     }
-    defer request.destroy()
     match call.send(request) {
-        Err(GrpcError.Http2(Http2Error.RecvBackpressure)) => {},
+        Err(GrpcError.Http2(err)) => {
+            require(err == Http2Error.RecvBackpressure, "full queue must fail the blocked send")
+        },
         _ => require(false, "full queue must fail the blocked send"),
     }
     require(call.is_finished(), "queue overflow must end the call")
@@ -825,7 +782,7 @@ fn test_send_queue_overflow_resets_call() -> void {
         Err(GrpcError.Cancelled) => {},
         _ => require(false, "queue overflow receive must report cancellation"),
     }
-    require(tasks.join(monotonic_now_ns() + 2000000000), "queue overflow peer joined")
+    require(tasks.join(Deadline.at_ns(monotonic_now_ns() + 2000000000)), "queue overflow peer joined")
 }
 
 fn serve_invalid_terminal_headers(mut listener: TcpListener, bad_content_type: bool) -> void {
@@ -836,17 +793,16 @@ fn serve_invalid_terminal_headers(mut listener: TcpListener, bad_content_type: b
     let mut done = false
     while !done {
         let event = transport.recv_event() catch { break }
-        match event {
-            Http2Event.Headers(headers, _end) => headers.destroy(),
-            Http2Event.Data(data, end_stream) => {
-                data.destroy()
+        match move event {
+            Http2Event.Headers(_headers, _end) => {},
+            Http2Event.Data(_data, end_stream) => {
                 done = end_stream
             },
             Http2Event.Reset(_) => { done = true },
             Http2Event.Closed => { done = true },
         }
     }
-    let headers = Vec[Metadata].create()
+    let mut headers = Vec[Metadata].new()
     headers.push(Metadata { name: ":status", value: "200" })
     if bad_content_type {
         headers.push(Metadata { name: "content-type", value: "text/plain" })
@@ -855,7 +811,6 @@ fn serve_invalid_terminal_headers(mut listener: TcpListener, bad_content_type: b
         headers.push(Metadata { name: "content-type", value: "application/grpc+proto" })
     }
     transport.send_headers(headers, true) catch {}
-    headers.destroy()
     transport.close()
     listener.close()
 }
@@ -865,7 +820,7 @@ fn test_terminal_header_error_replay(bad_content_type: bool) -> void {
         require(false, "terminal headers listener")
         return
     }
-    let port = listener.port
+    let port = listener.port as i64
     let tasks = TaskMgr.isolated(1, 1)
     defer tasks.destroy()
     tasks.spawn(move || { serve_invalid_terminal_headers(listener, bad_content_type) }) catch {
@@ -876,29 +831,25 @@ fn test_terminal_header_error_replay(bad_content_type: bool) -> void {
         require(false, "terminal headers client")
         return
     }
-    let mut call = client.start_call(MISSING, 5000000000, Vec[Metadata].create()) catch {
+    let empty_meta = Vec[Metadata].new()
+    let mut call = client.start_call(MISSING, 5000000000, empty_meta) catch {
         require(false, "terminal headers start")
         return
     }
-    let empty = Bytes.owned_with_capacity(0) catch {
-        require(false, "terminal headers request")
-        call.close()
-        return
-    }
+    let empty = Bytes.new()
     call.send(empty) catch { require(false, "terminal headers send") }
-    empty.destroy()
     call.close_send() catch {}
     for _ in 0..2 {
         match call.recv() {
             Err(GrpcError.MissingStatus) => require(!bad_content_type, "missing grpc-status error"),
-            Err(GrpcError.Metadata(MetadataError.InvalidContentType)) => {
-                require(bad_content_type, "invalid trailers-only content-type error")
+            Err(GrpcError.Metadata(err)) => {
+                require(bad_content_type && err == MetadataError.InvalidContentType, "invalid trailers-only content-type error")
             },
             _ => require(false, "terminal header error must persist across receives"),
         }
     }
     call.close()
-    require(tasks.join(monotonic_now_ns() + 5000000000), "terminal headers server joined")
+    require(tasks.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)), "terminal headers server joined")
 }
 
 fn serve_stalled_handshake(mut listener: TcpListener) -> void {
@@ -908,7 +859,7 @@ fn serve_stalled_handshake(mut listener: TcpListener) -> void {
     }
     let reactor = Reactor.create()
     defer reactor.destroy()
-    reactor.sleep_ns(500000000) catch {}
+    reactor.sleep(Duration.from_ns(500000000)) catch {}
     stream.close()
     listener.close()
 }
@@ -918,13 +869,15 @@ fn test_connect_deadline() -> void {
         require(false, "connect-deadline listener")
         return
     }
-    let port = listener.port
-    match Http2Transport.connect_deadline("127.0.0.1", port, Http2Config.create(),
+    let port = listener.port as i64
+    let connect_res = Http2Transport.connect_deadline("127.0.0.1", port, Http2Config.create(),
         monotonic_now_ns(),
-    ) {
+    )
+    match move connect_res {
         Err(Http2Error.Timeout) => {},
         Err(_) => require(false, "expired TCP connect must return Timeout"),
-        Ok(mut transport) => {
+        Ok(move transport) => {
+            let mut transport = move transport
             transport.close()
             require(false, "expired TCP connect opened a transport")
         },
@@ -940,42 +893,42 @@ fn test_connect_deadline() -> void {
         return
     }
     let started = monotonic_now_ns()
-    match client.start_call(UNARY, 50000000, Vec[Metadata].create()) {
+    let empty_meta = Vec[Metadata].new()
+    let call_res = client.start_call(UNARY, 50000000, empty_meta)
+    match move call_res {
         Err(GrpcError.DeadlineExceeded) => {},
         Err(error) => require(false, "connect deadline: " + error_name(error)),
-        Ok(mut call) => {
+        Ok(move call) => {
+            let mut call = move call
             call.close()
             require(false, "connect deadline unexpectedly opened a call")
         },
     }
     let elapsed = monotonic_now_ns() - started
     require(elapsed < 400000000, "connect deadline did not bound the handshake")
-    require(tasks.join(monotonic_now_ns() + 2000000000), "connect-deadline server joined")
+    require(tasks.join(Deadline.at_ns(monotonic_now_ns() + 2000000000)), "connect-deadline server joined")
 }
 
 fn require_peer_eof(stream: TcpStream, message: String) -> void {
     while true {
-        let chunk = stream.recv_owned_bytes(128) catch {
+        let chunk = stream.recv_bytes(ByteSize.b(128)) catch {
             require(false, message)
             return
         }
-        let eof = chunk.is_empty()
-        chunk.destroy()
-        if eof { return }
+        if chunk.is_empty() { return }
     }
 }
 
 fn send_bad_preface(port: i64) -> void {
-    let mut stream = TcpStream.connect("127.0.0.1", port) catch {
+    let mut stream = TcpStream.connect("127.0.0.1", builtin.truncate[u16](port)) catch {
         require(false, "handshake cleanup client")
         return
     }
     defer stream.close()
-    let malformed = Bytes.owned_with_capacity(24) catch {
+    let mut malformed = Bytes.try_with_capacity(24) catch {
         require(false, "invalid preface allocation")
         return
     }
-    defer malformed.destroy()
     malformed.set_len(24)
     send_test_fragment(stream, malformed, 0, malformed.len())
     require_peer_eof(stream, "server must close TCP after rejecting the preface")
@@ -986,11 +939,10 @@ fn test_accept_handshake_cleanup() -> void {
         require(false, "handshake-cleanup listener")
         return
     }
-    let port = listener.port
+    let port = listener.port as i64
     let tasks = TaskMgr.isolated(1, 2)
     defer tasks.destroy()
-    let scope = TaskScope.create(tasks, monotonic_now_ns() + 2000000000)
-    defer scope.destroy()
+    let scope = TaskScope.new(tasks, Deadline.at_ns(monotonic_now_ns() + 2000000000))
     scope.spawn(move || {
         defer listener.close()
         match Http2Transport.accept(listener, Http2Config.create()) {
@@ -1005,7 +957,7 @@ fn test_accept_handshake_cleanup() -> void {
         require(false, "handshake-cleanup client spawn")
         return
     }
-    require(scope.join() == 0, "accept handshake cleanup completed")
+    require(match scope.join() { Ok(_) => true, Err(_) => false }, "accept handshake cleanup completed")
 }
 
 fn serve_bad_settings(mut listener: TcpListener) -> void {
@@ -1015,16 +967,14 @@ fn serve_bad_settings(mut listener: TcpListener) -> void {
         return
     }
     defer stream.close()
-    let malformed = Bytes.owned_from_str("x") catch {
+    let malformed = Bytes.from_str("x") catch {
         require(false, "invalid SETTINGS allocation")
         return
     }
-    defer malformed.destroy()
     let settings = test_wire_frame(http2_settings_frame, 0, 0, malformed) catch {
         require(false, "invalid SETTINGS frame")
         return
     }
-    defer settings.destroy()
     send_test_fragment(stream, settings, 0, settings.len())
     require_peer_eof(stream, "client must close TCP after rejecting SETTINGS")
 }
@@ -1034,12 +984,11 @@ fn test_connect_handshake_cleanup() -> void {
         require(false, "invalid SETTINGS listen")
         return
     }
-    let port = listener.port
+    let port = listener.port as i64
     let tasks = TaskMgr.isolated(1, 1)
     defer tasks.destroy()
     let deadline = monotonic_now_ns() + 2000000000
-    let scope = TaskScope.create(tasks, deadline)
-    defer scope.destroy()
+    let scope = TaskScope.new(tasks, Deadline.at_ns(deadline))
     scope.spawn(move || { serve_bad_settings(listener) }) catch {
         require(false, "invalid SETTINGS spawn")
         return
@@ -1048,7 +997,7 @@ fn test_connect_handshake_cleanup() -> void {
         Err(Http2Error.Protocol) => {},
         _ => require(false, "invalid SETTINGS must fail the client handshake"),
     }
-    require(scope.join() == 0, "connect handshake cleanup completed")
+    require(match scope.join() { Ok(_) => true, Err(_) => false }, "connect handshake cleanup completed")
 }
 
 fn main() -> i64 {
@@ -1059,7 +1008,7 @@ fn main() -> i64 {
     let port = server.port()
     let tasks = TaskMgr.isolated(1, 1)
     defer tasks.destroy()
-    tasks.spawn(move || { serve(server, 8) }) catch {
+    tasks.spawn(move || { serve(move server, 8) }) catch {
         require(false, "server spawn")
         return 2
     }
@@ -1071,7 +1020,7 @@ fn main() -> i64 {
     test_deadline(port)
     test_cancel(port)
     test_backpressure(port)
-    require(tasks.join(monotonic_now_ns() + 10000000000), "server joined")
+    require(tasks.join(Deadline.at_ns(monotonic_now_ns() + 10000000000)), "server joined")
     test_terminal_header_error_replay(false)
     test_terminal_header_error_replay(true)
     test_receive_timeout_preserves_fragments()

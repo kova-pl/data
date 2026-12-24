@@ -63,7 +63,7 @@ fn mem_box_read_range(object: MemObject, offset: i64, max_bytes: i64) -> Result[
     return Ok(move data)
 }
 
-fn mem_box_read_into(object: MemObject, offset: i64, mut dst: Bytes, max_bytes: i64) -> Result[usize, BlobErr] {
+fn mem_box_read_into(object: MemObject, offset: i64, dst: []mut u8, max_bytes: i64) -> Result[usize, BlobErr] {
     if offset < 0 || max_bytes < 0 || max_bytes > dst.len() { return Err(BlobErr.Corrupt) }
     let ptr = mem_box_ptr(object)
     let slen = unsafe { (*ptr).data.len() }
@@ -73,7 +73,7 @@ fn mem_box_read_into(object: MemObject, offset: i64, mut dst: Bytes, max_bytes: 
     let mut i = 0
     while i < count {
         let byte = unsafe { (*ptr).data.at(offset + i) } ?? { return Err(BlobErr.Corrupt) }
-        dst.set(i, byte) catch { return Err(BlobErr.Corrupt) }
+        dst[i] = byte
         i += 1
     }
     return Ok(builtin.lossy_to[usize](count))
@@ -103,15 +103,15 @@ fn mem_lookup(objects_ptr: *mut HashMap[String, MemObject], key: String) -> Opti
     return Some(entry.value)
 }
 
-fn mem_data_etag(mut data: Bytes) -> String {
+fn mem_data_etag(data: Bytes) -> String {
     return blob_etag(data.as_slice())
 }
 
 // The caller transfers the payload on successful publication.
 @io
-fn mem_publish(self: MemBlob, key: String, move mut data: Bytes, opts: PutOpts) -> Result[String, BlobErr] {
+fn mem_publish(self: MemBlob, key: String, move data: Bytes, opts: PutOpts) -> Result[String, BlobErr] {
     if is_canceled() { return Err(BlobErr.Canceled) }
-    let hash = mem_data_etag(mut data)
+    let hash = mem_data_etag(data)
     self.gate.acquire()
     defer self.gate.release()
     if is_canceled() { return Err(BlobErr.Canceled) }
@@ -123,7 +123,7 @@ fn mem_publish(self: MemBlob, key: String, move mut data: Bytes, opts: PutOpts) 
         if mem_box_etag(existing) != expected { return Err(BlobErr.PreconditionFailed) }
     }
     if self.revision.get() == 18446744073709551615 { return Err(BlobErr.Corrupt) }
-    let box_addr = unsafe { keel_blob_alloc_state(sizeof[MemObjectBox]()) }
+    let box_addr = unsafe { keel_blob_alloc_state(builtin.size_of[MemObjectBox]()) }
     if box_addr == 0 { return Err(BlobErr.Corrupt) }
     let revision = self.revision.update(|value| value + 1)
     let etag = fmt_u64(revision) + "-" + hash
@@ -149,7 +149,7 @@ fn mem_publish(self: MemBlob, key: String, move mut data: Bytes, opts: PutOpts) 
 }
 
 @io
-fn mem_put(self: MemBlob, key: String, mut data: Bytes, opts: PutOpts) -> Result[String, BlobErr] {
+fn mem_put(self: MemBlob, key: String, data: Bytes, opts: PutOpts) -> Result[String, BlobErr] {
     blob_check_put(mem_capability(), opts)?
     if !blob_valid_key(key) { return Err(BlobErr.PermissionDenied) }
     if is_canceled() { return Err(BlobErr.Canceled) }
@@ -159,7 +159,7 @@ fn mem_put(self: MemBlob, key: String, mut data: Bytes, opts: PutOpts) -> Result
 
 @io
 fn mem_read_range_into(self: MemBlob, key: String, offset: i64,
-                       mut dst: Bytes, max_bytes: i64) -> Result[usize, BlobErr] {
+                       dst: []mut u8, max_bytes: i64) -> Result[usize, BlobErr] {
     if !mem_capability().read_range { return Err(BlobErr.UnsupportedCapability) }
     if !blob_valid_key(key) { return Err(BlobErr.PermissionDenied) }
     if offset < 0 || max_bytes < 0 || max_bytes > dst.len() { return Err(BlobErr.Corrupt) }
@@ -168,7 +168,7 @@ fn mem_read_range_into(self: MemBlob, key: String, offset: i64,
     defer self.gate.release()
     if is_canceled() { return Err(BlobErr.Canceled) }
     let object = mem_lookup(self.objects_ptr, key) ?? { return Err(BlobErr.NotFound) }
-    return mem_box_read_into(object, offset, mut dst, max_bytes)
+    return mem_box_read_into(object, offset, dst, max_bytes)
 }
 
 @io
@@ -202,8 +202,8 @@ struct MemReadSource { object: MemObject }
 
 impl BlobReadSource for MemReadSource {
     @io
-    fn read_into(self, offset: i64, mut dst: Bytes, max_bytes: i64) -> Result[usize, BlobErr] {
-        return mem_box_read_into(self.object, offset, mut dst, max_bytes)
+    fn read_into(self, offset: i64, dst: []mut u8, max_bytes: i64) -> Result[usize, BlobErr] {
+        return mem_box_read_into(self.object, offset, dst, max_bytes)
     }
 
     @io
@@ -247,11 +247,11 @@ struct MemUpload {
 
 impl BlobUploadStage for MemUpload {
     @io
-    fn append(self, mut part: Bytes) -> Result[void, BlobErr] {
+    fn append(self, part: []u8) -> Result[void, BlobErr] {
         let alive_ptr = unsafe { ptr.from_addr[*mut bool](self.alive_addr) }
         if !(unsafe { *alive_ptr }) { return Err(BlobErr.Corrupt) }
         let data_ptr = unsafe { ptr.from_addr[*mut Bytes](self.data_addr) }
-        unsafe { (*data_ptr).append_bytes(part.as_slice()) } catch { return Err(BlobErr.Corrupt) }
+        unsafe { (*data_ptr).append_bytes(part) } catch { return Err(BlobErr.Corrupt) }
         return Ok(void)
     }
 
@@ -285,9 +285,9 @@ fn mem_open_writer(self: MemBlob, key: String, content_type: String,
     blob_check_multipart(mem_capability(), opts)?
     if !blob_valid_key(key) { return Err(BlobErr.PermissionDenied) }
     if is_canceled() { return Err(BlobErr.Canceled) }
-    let data_addr = unsafe { keel_blob_alloc_state(sizeof[Bytes]()) }
+    let data_addr = unsafe { keel_blob_alloc_state(builtin.size_of[Bytes]()) }
     if data_addr == 0 { return Err(BlobErr.Corrupt) }
-    let alive_addr = unsafe { keel_blob_alloc_state(sizeof[bool]()) }
+    let alive_addr = unsafe { keel_blob_alloc_state(builtin.size_of[bool]()) }
     if alive_addr == 0 {
         unsafe { keel_blob_free_state(data_addr) }
         return Err(BlobErr.Corrupt)
@@ -357,7 +357,7 @@ pub struct MemBlob {
 impl MemBlob {
     @io
     pub fn create() -> MemBlob {
-        let objects_addr = unsafe { keel_blob_alloc_state(sizeof[HashMap[String, MemObject]]()) }
+        let objects_addr = unsafe { keel_blob_alloc_state(builtin.size_of[HashMap[String, MemObject]]()) }
         assert_msg(objects_addr != 0, "cannot allocate MemBlob state")
         let objects_ptr = unsafe { ptr.from_addr[*mut HashMap[String, MemObject]](objects_addr) }
         unsafe { *objects_ptr = HashMap[String, MemObject].new() }
@@ -372,7 +372,8 @@ impl MemBlob {
     @io
     pub fn new() -> MemBlob { return MemBlob.create() }
 
-    pub fn capability(self) -> BlobCapability { return mem_capability() }
+    pub fn as_operator(self) -> dyn BlobOperator { return self }
+    pub fn operator(self) -> Operator { return Operator.from(self) }
 
     @io
     pub fn object_count(self) -> i64 {
@@ -406,8 +407,8 @@ impl BlobOperator for MemBlob {
 
     @io
     pub fn read_range_into(self, key: String, offset: i64,
-                           mut dst: Bytes, max_bytes: i64) -> Result[usize, BlobErr] {
-        return mem_read_range_into(self, key, offset, mut dst, max_bytes)
+                           dst: []mut u8, max_bytes: i64) -> Result[usize, BlobErr] {
+        return mem_read_range_into(self, key, offset, dst, max_bytes)
     }
 
     @io
@@ -436,13 +437,13 @@ impl BlobOperator for MemBlob {
     }
 
     @io
-    pub fn put(self, key: String, mut data: Bytes) -> Result[String, BlobErr] {
-        return mem_put(self, key, mut data, PutOpts.plain())
+    pub fn put(self, key: String, data: Bytes) -> Result[String, BlobErr] {
+        return mem_put(self, key, data, PutOpts.plain())
     }
 
     @io
-    pub fn put_with(self, key: String, mut data: Bytes, opts: PutOpts) -> Result[String, BlobErr] {
-        return mem_put(self, key, mut data, opts)
+    pub fn put_with(self, key: String, data: Bytes, opts: PutOpts) -> Result[String, BlobErr] {
+        return mem_put(self, key, data, opts)
     }
 
     @io

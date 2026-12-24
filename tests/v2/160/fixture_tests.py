@@ -66,32 +66,26 @@ def emit_case(kind, index, case):
         unknown = case["unknown_fields_hex"]
 
     lines = [
-        "let arena = ArenaMgr.create(1048576)",
+        "let arena = ArenaMgr.create(ByteSize.b(1048576))",
         "defer arena.destroy()",
-        f"let input = try input_hex({literal(source)})",
-        f"let msg = {cls}.unmarshal(input, arena) catch error {{",
-        "    input.destroy()",
-        "    return Err(error)",
-        "}",
-        "input.destroy()",
+        f"let input = input_hex({literal(source)})?",
+        f"let msg = {cls}.unmarshal(input, arena)?",
     ]
     for name, value in decoded.items():
         lines.extend(scalar_checks(name, value))
 
     lines.extend([
         f'assert(hex_encode_bytes(msg.unknown_fields.wire()) == "{"".join(unknown)}")',
-        "let wire = try msg.marshal()",
-        "defer wire.destroy()",
+        "let wire = msg.marshal()?",
         f"assert(hex_encode_bytes(ByteString.from_bytes(wire)) == {literal(expected)})",
-        f"let decoded = try {cls}.unmarshal(wire, arena)",
-        "let second = try decoded.marshal()",
-        "defer second.destroy()",
-        "assert(second.eq(wire))",
+        f"let decoded = {cls}.unmarshal(wire, arena)?",
+        "let second = decoded.marshal()?",
+        "assert(second.eq(wire.as_slice()))",
         "return Ok(void)",
     ])
     if case["id"] == "v1-preserves-v2-fields":
         lines[-1:-1] = [
-            "let upgraded = try EvolutionV2.unmarshal(wire, arena)",
+            "let upgraded = EvolutionV2.unmarshal(wire, arena)?",
             'assert((upgraded.label ?? { return Err(ProtoError.InvalidReference) }).as_str() == Some("canary"))',
             "assert(upgraded.shards.len() == 3)",
             "assert(upgraded.archived == Some(true))",
@@ -109,14 +103,14 @@ def main():
     print(f"PASS frozen reference verifier ({sum(counts.values())} fixtures)", file=sys.stderr)
     print('''import interop.{Presence, EvolutionV1, EvolutionV2, UnknownEnvelope}
 import protobuf.{ProtoError}
-import std.bytes.{ByteBuffer}
+import std.bytes.{Bytes}
 import std.encoding.{ByteString, hex_decode, hex_encode_bytes}
-import std.mem.{ArenaMgr}
+import std.mem.{ArenaMgr, ByteSize}
 
-fn input_hex(text: String) -> Result[ByteBuffer, ProtoError] {
+fn input_hex(text: String) -> Result[Bytes, ProtoError] {
     let bytes = hex_decode(text) catch { return Err(ProtoError.InvalidLength) }
     let input = bytes.to_bytes() catch { return Err(ProtoError.OutOfMemory) }
-    return Ok(input)
+    return Ok(move input)
 }
 ''')
     cases = []

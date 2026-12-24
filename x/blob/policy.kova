@@ -127,7 +127,7 @@ impl BlobPolicy {
     // all policy operations, readers, and upload stages have finished.
     @io
     pub fn create(inner: dyn BlobOperator, config: BlobPolicyConfig) -> BlobPolicy {
-        let state_addr = unsafe { keel_blob_alloc_state(sizeof[BlobPolicyState]()) }
+        let state_addr = unsafe { keel_blob_alloc_state(builtin.size_of[BlobPolicyState]()) }
         assert_msg(state_addr != 0, "cannot allocate BlobPolicy state")
         let state_ptr = unsafe { ptr.from_addr[*mut BlobPolicyState](state_addr) }
         let cap = if config.burst > 0 { config.burst } else { 0 }
@@ -150,6 +150,9 @@ impl BlobPolicy {
             reactor: Reactor.create(), workers: workers, state_addr: state_addr,
         }
     }
+
+    pub fn as_operator(self) -> dyn BlobOperator { return self }
+    pub fn operator(self) -> Operator { return Operator.from(self) }
 
     @io
     pub fn stats(self) -> BlobPolicyStats {
@@ -421,7 +424,6 @@ fn blob_race_attempt(race_addr: usize, primary: bool, request: BlobReadRequest) 
 fn blob_race_run(race_addr: usize, workers: TaskMgr, race: BlobReadRace,
                  policy: BlobPolicy, request: BlobReadRequest) -> Result[void, BlobErr] {
     let scope = TaskScope.new(workers, Deadline.none())
-    defer scope.destroy()
     let delay = blob_policy_hedge_delay(policy)
     scope.spawn(move || { blob_race_attempt(race_addr, true, request) }) catch {
         return Err(BlobErr.RateLimited)
@@ -451,14 +453,14 @@ fn blob_race_run(race_addr: usize, workers: TaskMgr, race: BlobReadRace,
 
 @io
 fn blob_policy_hedged_read(self: BlobPolicy, workers: TaskMgr, request: BlobReadRequest) -> Result[Bytes, BlobErr] {
-    let race_addr = unsafe { keel_blob_alloc_state(sizeof[BlobReadRace]()) }
+    let race_addr = unsafe { keel_blob_alloc_state(builtin.size_of[BlobReadRace]()) }
     if race_addr == 0 { return blob_policy_owned_read(self, request) }
-    let pdata_addr = unsafe { keel_blob_alloc_state(sizeof[Bytes]()) }
+    let pdata_addr = unsafe { keel_blob_alloc_state(builtin.size_of[Bytes]()) }
     if pdata_addr == 0 {
         unsafe { keel_blob_free_state(race_addr) }
         return blob_policy_owned_read(self, request)
     }
-    let hdata_addr = unsafe { keel_blob_alloc_state(sizeof[Bytes]()) }
+    let hdata_addr = unsafe { keel_blob_alloc_state(builtin.size_of[Bytes]()) }
     if hdata_addr == 0 {
         unsafe {
             keel_blob_free_state(pdata_addr)
@@ -541,8 +543,8 @@ struct PolicyReadSource {
 
 impl BlobReadSource for PolicyReadSource {
     @io
-    fn read_into(self, offset: i64, mut dst: Bytes, max_bytes: i64) -> Result[usize, BlobErr] {
-        return blob_policy_range_into(self.policy, PolicyRangeTarget.Snapshot(self.inner), offset, mut dst, max_bytes)
+    fn read_into(self, offset: i64, dst: []mut u8, max_bytes: i64) -> Result[usize, BlobErr] {
+        return blob_policy_range_into(self.policy, PolicyRangeTarget.Snapshot(self.inner), offset, dst, max_bytes)
     }
 
     @io
@@ -567,10 +569,10 @@ struct PolicyUploadStage {
 
 impl BlobUploadStage for PolicyUploadStage {
     @io
-    fn append(self, mut part: Bytes) -> Result[void, BlobErr] {
+    fn append(self, part: []u8) -> Result[void, BlobErr] {
         blob_policy_admit(self.policy, part.len())?
         defer blob_policy_release(self.policy)
-        return self.inner.append(mut part)
+        return self.inner.append(part)
     }
 
     @io
@@ -584,13 +586,15 @@ impl BlobUploadStage for PolicyUploadStage {
 
 impl BlobReader {
     fn apply_policy(mut self, policy: BlobPolicy) -> void {
-        self.source = PolicyReadSource { inner: self.source, policy: policy }
+        let wrapped: dyn BlobReadSource = PolicyReadSource { inner: self.source, policy: policy }
+        self.source = wrapped
     }
 }
 
 impl MultipartWriter {
     fn apply_policy(mut self, policy: BlobPolicy) -> void {
-        self.stage = PolicyUploadStage { inner: self.stage, policy: policy }
+        let wrapped: dyn BlobUploadStage = PolicyUploadStage { inner: self.stage, policy: policy }
+        self.stage = wrapped
     }
 }
 
@@ -601,13 +605,13 @@ enum PolicyRangeTarget {
 
 @io
 fn blob_policy_range_attempt(self: BlobPolicy, target: PolicyRangeTarget, offset: i64,
-                             mut dst: Bytes, max_bytes: i64) -> Result[usize, BlobErr] {
+                             dst: []mut u8, max_bytes: i64) -> Result[usize, BlobErr] {
     blob_policy_admit(self, max_bytes)?
     defer blob_policy_release(self)
     return match target {
-        PolicyRangeTarget.Object(key) => self.inner.read_range_into(key, offset, mut dst, max_bytes),
+        PolicyRangeTarget.Object(key) => self.inner.read_range_into(key, offset, dst, max_bytes),
         PolicyRangeTarget.Snapshot(source) => {
-            let count = source.read_into(offset, mut dst, max_bytes)?
+            let count = source.read_into(offset, dst, max_bytes)?
             if builtin.lossy_to[i64](count) != max_bytes { return Err(BlobErr.Corrupt) }
             Ok(count)
         },
@@ -618,11 +622,11 @@ fn blob_policy_range_attempt(self: BlobPolicy, target: PolicyRangeTarget, offset
 // contents unspecified.
 @io
 fn blob_policy_range_into(self: BlobPolicy, target: PolicyRangeTarget, offset: i64,
-                          mut dst: Bytes, max_bytes: i64) -> Result[usize, BlobErr] {
+                          dst: []mut u8, max_bytes: i64) -> Result[usize, BlobErr] {
     if max_bytes < 0 || max_bytes > dst.len() { return Err(BlobErr.Corrupt) }
     let mut attempt = 0
     while true {
-        match blob_policy_range_attempt(self, target, offset, mut dst, max_bytes) {
+        match blob_policy_range_attempt(self, target, offset, dst, max_bytes) {
             Ok(count) => { return Ok(count) },
             Err(error) => blob_policy_retry(self, error, attempt, true)?,
         }
@@ -635,9 +639,9 @@ impl BlobOperator for BlobPolicy {
     pub fn capability(self) -> BlobCapability { return self.inner.capability() }
 
     @io
-    pub fn read_range_into(self, key: String, offset: i64, mut dst: Bytes, max_bytes: i64) -> Result[usize, BlobErr] {
+    pub fn read_range_into(self, key: String, offset: i64, dst: []mut u8, max_bytes: i64) -> Result[usize, BlobErr] {
         if !self.inner.capability().read_range { return Err(BlobErr.UnsupportedCapability) }
-        return blob_policy_range_into(self, PolicyRangeTarget.Object(key), offset, mut dst, max_bytes)
+        return blob_policy_range_into(self, PolicyRangeTarget.Object(key), offset, dst, max_bytes)
     }
 
     @io
@@ -671,12 +675,12 @@ impl BlobOperator for BlobPolicy {
     }
 
     @io
-    pub fn put(self, key: String, mut data: Bytes) -> Result[String, BlobErr] {
-        return self.put_with(key, mut data, PutOpts.plain())
+    pub fn put(self, key: String, data: Bytes) -> Result[String, BlobErr] {
+        return self.put_with(key, data, PutOpts.plain())
     }
 
     @io
-    pub fn put_with(self, key: String, mut data: Bytes, opts: PutOpts) -> Result[String, BlobErr] {
+    pub fn put_with(self, key: String, data: Bytes, opts: PutOpts) -> Result[String, BlobErr] {
         let capability = self.inner.capability()
         if (opts.if_none_match_star && !capability.write_if_none_match) ||
            (opts.if_match_etag != None && !capability.write_if_match) {
@@ -685,7 +689,7 @@ impl BlobOperator for BlobPolicy {
         let mut attempt = 0
         while true {
             blob_policy_admit(self, data.len())?
-            let res = self.inner.put_with(key, mut data, opts)
+            let res = self.inner.put_with(key, data, opts)
             blob_policy_release(self)
             match res {
                 Ok(tag) => { return Ok(tag) },

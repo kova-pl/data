@@ -9,7 +9,10 @@ import client
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.sync.{Channel, Completion, Semaphore}
-import std.task.{TaskMgr, TaskScope, monotonic_now_ns, with_cancel_shield, worker_index}
+import std.task.{TaskMgr, TaskScope, TaskScopeHandle, monotonic_now_ns, worker_index}
+
+extern "C" fn keel_cancel_shield_enter(timeout_ns: u64) -> u64
+extern "C" fn keel_cancel_shield_leave(previous_deadline_ns: u64) -> void
 import std.time.{Deadline, Duration}
 
 pub struct KafkaPoolConfig {
@@ -56,6 +59,7 @@ pub struct KafkaBrokerPool {
     refresh_gate: Semaphore,
     cluster: OwnedSlot[Option[CachedClusterMetadata]],
     stop: Completion,
+    spawner: Channel[KafkaScopeSpawnReq],
     manager: TaskMgr,
     maintenance: TaskMgr,
     client_id: String,
@@ -100,11 +104,18 @@ struct KafkaMultiplex {
     pending: OwnedVec[KafkaPendingReply],
     failed: OwnedSlot[Option[KafkaError]],
     ready: Channel[i64],
-    scope: TaskScope,
+    scope_handle: OwnedSlot[Option[TaskScopeHandle]],
+    joined: Completion,
 }
 
 struct KafkaReplyOutcome {
     value: Result[Bytes, KafkaError],
+}
+
+struct KafkaScopeSpawnReq {
+    connection: KafkaMultiplex,
+    done: Completion,
+    ok: OwnedSlot[bool],
 }
 
 struct KafkaPendingReply {
@@ -150,10 +161,15 @@ impl KafkaBrokerPool {
             peers: peers, next_peer_id: next_peer_id, seeds: seeds, cluster: cluster,
             registry: Semaphore.new(1), discovery: Semaphore.new(1), refresh_gate: Semaphore.new(1),
             stop: Completion.new(),
+            spawner: Channel[KafkaScopeSpawnReq].new(16),
             manager: TaskMgr.isolated(2, 0), maintenance: TaskMgr.isolated(1, 1),
             client_id: name, request_timeout_ms: config.client.request_timeout_ms,
             metadata_max_age_ms: config.metadata_max_age_ms, reconnect_backoff_ms: config.reconnect_backoff_ms,
             max_in_flight: config.max_in_flight_requests_per_connection,
+        }
+        pool.manager.spawn(move || { pool.run_spawner() }) catch {
+            pool.close()
+            return Err(memory())
         }
         pool.refresh_metadata() catch error { pool.close(); return Err(error) }
         pool.maintenance.spawn(move || { pool.refresh_periodically() }) catch {
@@ -166,6 +182,7 @@ impl KafkaBrokerPool {
     @io
     pub fn close(self) -> void {
         let stop = self.stop
+        let spawner = self.spawner
         let maintenance = self.maintenance
         let peers = self.peers
         let next_peer_id = self.next_peer_id
@@ -182,8 +199,10 @@ impl KafkaBrokerPool {
         for index in 0..peers.len() { peers.index_get(index).peer.destroy() }
         peers.destroy()
         next_peer_id.destroy()
+        spawner.close()
         let _joined = manager.join(Deadline.at_ns(0))
         manager.destroy()
+        spawner.destroy()
         if let Some(snapshot) = cluster.get() { snapshot.destroy() }
         cluster.destroy()
         registry.destroy()
@@ -192,6 +211,19 @@ impl KafkaBrokerPool {
         stop.destroy()
         seeds.destroy()
         free_text(client_id)
+    }
+
+    fn run_spawner(self) -> void {
+        while let Ok(req) = self.spawner.recv() {
+            let mgr = self.manager
+            let conn = req.connection
+            let done = req.done
+            let ok = req.ok
+            mgr.spawn(move || { run_connection_scope(mgr, conn, done, ok) }) catch {
+                ok.set(false)
+                done.complete()
+            }
+        }
     }
 
     @io
@@ -485,7 +517,7 @@ impl KafkaPeer {
             if let Some(connection) = self.state.get().connection {
                 if connection.generation == generation {
                     connection.fail(kafka_error(KafkaErrorKind.Timeout, "Kafka broker request timed out"))
-                    connection.scope.cancel()
+                    connection.cancel_scope()
                 }
             }
         }
@@ -513,7 +545,7 @@ impl KafkaPeer {
         let status = broker_write_io(pool, wire, bytes_addr_mut(mut frame), frame.len())
         status catch error {
             connection.fail(error)
-            connection.scope.cancel()
+            connection.cancel_scope()
             // The reader can have completed this request concurrently.
             return Ok(connection.generation)
         }
@@ -578,17 +610,47 @@ fn dial_kafka_broker(broker: KafkaBroker, client_id: String) -> Result[KafkaOpen
     return Ok(KafkaOpenedBroker { wire: wire, versions: versions })
 }
 
+fn timed_broker_write(timeout: i64, wire: KafkaWire, addr: usize, total_len: i64) -> Result[void, KafkaError] {
+    let deadline = monotonic_now_ns() + timeout * 1000000
+    let timeout_ns = builtin.bitcast[u64](Duration.from_ms(timeout).as_ns())
+    let previous = unsafe { keel_cancel_shield_enter(timeout_ns) }
+    let res = wire.write_all_raw(addr, total_len)
+    unsafe { keel_cancel_shield_leave(previous) }
+    res catch error {
+        if retry_transport(error) && monotonic_now_ns() >= deadline {
+            return Err(kafka_error(KafkaErrorKind.Timeout, "Kafka broker I/O timed out"))
+        }
+        return Err(error)
+    }
+    return Ok(void)
+}
+
+fn timed_broker_dial(timeout: i64, broker: KafkaBroker, client_id: String) -> Result[KafkaOpenedBroker, KafkaError] {
+    let deadline = monotonic_now_ns() + timeout * 1000000
+    let timeout_ns = builtin.bitcast[u64](Duration.from_ms(timeout).as_ns())
+    let previous = unsafe { keel_cancel_shield_enter(timeout_ns) }
+    let res = dial_kafka_broker(broker, client_id)
+    unsafe { keel_cancel_shield_leave(previous) }
+    let opened = res catch error {
+        if retry_transport(error) && monotonic_now_ns() >= deadline {
+            return Err(kafka_error(KafkaErrorKind.Timeout, "Kafka broker I/O timed out"))
+        }
+        return Err(error)
+    }
+    return Ok(opened)
+}
+
 fn broker_write_io(pool: KafkaBrokerPool, wire: KafkaWire, addr: usize, total_len: i64) -> Result[void, KafkaError] {
     let timeout = pool.request_timeout_ms
     if worker_index() >= 0 {
-        return timed_broker_io(timeout, || { wire.write_all_raw(addr, total_len) })
+        return timed_broker_write(timeout, wire, addr, total_len)
     }
     let result = OwnedSlot[KafkaBrokerIoOutcome[void]].create(KafkaBrokerIoOutcome[void] { result: Err(disconnected()) })?
     defer result.destroy()
     let done = Completion.new()
     defer done.destroy()
     pool.manager.spawn(move || {
-        result.set(KafkaBrokerIoOutcome[void] { result: timed_broker_io(timeout, || { wire.write_all_raw(addr, total_len) }) })
+        result.set(KafkaBrokerIoOutcome[void] { result: timed_broker_write(timeout, wire, addr, total_len) })
         done.complete()
     }) catch { return Err(memory()) }
     done.wait() catch { return Err(closed()) }
@@ -598,28 +660,18 @@ fn broker_write_io(pool: KafkaBrokerPool, wire: KafkaWire, addr: usize, total_le
 fn broker_dial_io(pool: KafkaBrokerPool, broker: KafkaBroker, client_id: String) -> Result[KafkaOpenedBroker, KafkaError] {
     let timeout = pool.request_timeout_ms
     if worker_index() >= 0 {
-        return timed_broker_io(timeout, || { dial_kafka_broker(broker, client_id) })
+        return timed_broker_dial(timeout, broker, client_id)
     }
     let result = OwnedSlot[KafkaBrokerIoOutcome[KafkaOpenedBroker]].create(KafkaBrokerIoOutcome[KafkaOpenedBroker] { result: Err(disconnected()) })?
     defer result.destroy()
     let done = Completion.new()
     defer done.destroy()
     pool.manager.spawn(move || {
-        result.set(KafkaBrokerIoOutcome[KafkaOpenedBroker] { result: timed_broker_io(timeout, || { dial_kafka_broker(broker, client_id) }) })
+        result.set(KafkaBrokerIoOutcome[KafkaOpenedBroker] { result: timed_broker_dial(timeout, broker, client_id) })
         done.complete()
     }) catch { return Err(memory()) }
     done.wait() catch { return Err(closed()) }
     return result.get().result
-}
-
-fn timed_broker_io[T](timeout: i64, operation: fn() -> Result[T, KafkaError]) -> Result[T, KafkaError] {
-    let deadline = monotonic_now_ns() + timeout * 1000000
-    return Ok(with_cancel_shield(Duration.from_ms(timeout), operation) catch error {
-        if retry_transport(error) && monotonic_now_ns() >= deadline {
-            return Err(kafka_error(KafkaErrorKind.Timeout, "Kafka broker I/O timed out"))
-        }
-        return Err(error)
-    })
 }
 
 fn pooled_versions(wire: KafkaWire, client_id: String, version: i16) -> Result[OwnedVec[KafkaApiVersion], KafkaError] {
@@ -650,29 +702,69 @@ fn start_multiplex(wire: KafkaWire, versions: OwnedVec[KafkaApiVersion], pool: K
         next_id.destroy()
         return Err(error)
     }
+    let scope_handle = OwnedSlot[Option[TaskScopeHandle]].create(None) catch error {
+        pending.destroy()
+        next_id.destroy()
+        failed.destroy()
+        return Err(error)
+    }
     let connection = KafkaMultiplex {
         wire: wire, versions: versions, generation: generation, next_id: next_id,
         pending: pending, failed: failed, lock: Semaphore.new(1), ready: Channel[i64].new(pool.max_in_flight),
-        // Scope creation consults ambient cancellation. Mask it while creating
-        // this scope so its lifetime belongs to the connection.
-        scope: with_cancel_shield(Duration.from_ms(2147483647), || { TaskScope.new(pool.manager, Deadline.none()) }),
+        scope_handle: scope_handle, joined: Completion.new(),
     }
-    connection.scope.spawn(move || { connection.read_replies() }) catch {
+    let ok_slot = OwnedSlot[bool].create(false) catch error {
+        connection.destroy_state()
+        return Err(error)
+    }
+    defer ok_slot.destroy()
+    let scope_ready = Completion.new()
+    defer scope_ready.destroy()
+    pool.spawner.send(KafkaScopeSpawnReq { connection: connection, done: scope_ready, ok: ok_slot }) catch {
+        connection.destroy_state()
+        return Err(closed())
+    }
+    let shield_prev = unsafe { keel_cancel_shield_enter(builtin.bitcast[u64](Duration.from_ms(2147483647).as_ns())) }
+    scope_ready.wait() catch {}
+    unsafe { keel_cancel_shield_leave(shield_prev) }
+    if !ok_slot.get() {
         connection.destroy_state()
         return Err(memory())
     }
     return Ok(connection)
 }
 
+fn run_connection_scope(manager: TaskMgr, connection: KafkaMultiplex, started: Completion, ok: OwnedSlot[bool]) -> void {
+    let mut scope = TaskScope.new(manager, Deadline.none())
+    let h = scope.handle()
+    match scope.spawn(move || { connection.read_replies() }) {
+        Ok(_) => {
+            connection.scope_handle.set(Some(h))
+            ok.set(true)
+            started.complete()
+            scope.join() catch {}
+            scope.destroy()
+            connection.joined.complete()
+        },
+        Err(_) => {
+            scope.destroy()
+            ok.set(false)
+            started.complete()
+        },
+    }
+}
+
 impl KafkaMultiplex {
     fn destroy_state(self) -> void {
-        let scope = self.scope
+        let scope_handle = self.scope_handle
+        let joined = self.joined
         let ready = self.ready
         let lock = self.lock
         let pending = self.pending
         let failed = self.failed
         let next_id = self.next_id
-        scope.destroy()
+        scope_handle.destroy()
+        joined.destroy()
         ready.destroy()
         lock.destroy()
         pending.destroy()
@@ -680,10 +772,20 @@ impl KafkaMultiplex {
         next_id.destroy()
     }
 
+    fn cancel_scope(self) -> void {
+        if let Some(h) = self.scope_handle.get() { h.cancel() }
+    }
+
+    fn join_scope(self) -> void {
+        let shield_prev = unsafe { keel_cancel_shield_enter(builtin.bitcast[u64](Duration.from_ms(2147483647).as_ns())) }
+        self.joined.wait() catch {}
+        unsafe { keel_cancel_shield_leave(shield_prev) }
+    }
+
     fn destroy(self) -> void {
         self.fail(closed())
-        self.scope.cancel()
-        self.scope.join() catch {}
+        self.cancel_scope()
+        self.join_scope()
         self.wire.close()
         self.versions.destroy()
         self.destroy_state()
@@ -775,7 +877,7 @@ impl KafkaPeer {
         let wire = connection.wire
         broker_write_io(pool, wire, bytes_addr_mut(mut frame), frame.len()) catch error {
             connection.fail(error)
-            connection.scope.cancel()
+            connection.cancel_scope()
             return Err(error)
         }
         return Ok(void)

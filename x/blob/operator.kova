@@ -149,7 +149,7 @@ pub struct BlobEntry {
 // the key must not change bytes observed through this source.
 pub trait BlobReadSource: NoDrop {
     @io
-    fn read_into(self, offset: i64, mut dst: Bytes, max_bytes: i64) -> Result[usize, BlobErr]
+    fn read_into(self, offset: i64, dst: []mut u8, max_bytes: i64) -> Result[usize, BlobErr]
     @io
     fn read_bytes(self, offset: i64, count: i64) -> Result[Bytes, BlobErr]
     @io
@@ -167,6 +167,7 @@ pub struct BlobReader {
     etag: String,
     size: i64,
     offset: i64,
+    closed: bool,
 }
 
 impl BlobReader {
@@ -177,7 +178,7 @@ impl BlobReader {
         if remaining < 0 { return Err(BlobErr.Corrupt) }
         let count = if dst.len() < remaining { dst.len() } else { remaining }
         if count == 0 { return Ok(0) }
-        let actual = self.source.read_into(self.offset, mut dst, count)?
+        let actual = self.source.read_into(self.offset, dst.as_mut_slice(), count)?
         if builtin.lossy_to[i64](actual) != count { return Err(BlobErr.Corrupt) }
         self.offset += count
         return Ok(actual)
@@ -204,14 +205,25 @@ impl BlobReader {
     pub fn key(self) -> String { return self.key }
 
     @io
-    pub fn close(move self) -> void { self.destroy() }
+    pub fn close(move mut self) -> void {
+        if !self.closed {
+            self.closed = true
+            self.source.close()
+        }
+    }
     @io
-    pub fn destroy(move self) -> void { self.source.close() }
+    pub fn destroy(move mut self) -> void { self.close() }
+}
+
+impl Drop for BlobReader {
+    fn drop(move self) -> void {
+        if !self.closed { self.source.close() }
+    }
 }
 
 pub trait BlobUploadStage: NoDrop {
     @io
-    fn append(self, mut part: Bytes) -> Result[void, BlobErr]
+    fn append(self, part: []u8) -> Result[void, BlobErr]
     @io
     fn commit(self) -> Result[String, BlobErr]
     @io
@@ -237,7 +249,7 @@ impl MultipartWriter {
     }
 
     @io
-    pub fn write_part(mut self, mut data: Bytes) -> Result[void, BlobErr] {
+    pub fn write_part(mut self, data: Bytes) -> Result[void, BlobErr] {
         if self.closed { return Err(BlobErr.Canceled) }
         if is_canceled() {
             self.close_stage()
@@ -256,7 +268,7 @@ impl MultipartWriter {
             self.close_stage()
             return Err(BlobErr.Corrupt)
         }
-        self.stage.append(mut data) catch error {
+        self.stage.append(data.as_slice()) catch error {
             self.close_stage()
             return Err(error)
         }
@@ -272,33 +284,50 @@ impl MultipartWriter {
     pub fn max_bytes(self) -> i64 { return self.max_bytes }
 
     @io
-    pub fn complete(move self) -> Result[String, BlobErr] {
-        let stage = self.stage
-        let closed = self.closed
-        defer { if !closed { stage.abort() } }
-        if closed || is_canceled() { return Err(BlobErr.Canceled) }
-        return stage.commit()
+    pub fn complete(move mut self) -> Result[String, BlobErr] {
+        if self.closed || is_canceled() {
+            if !self.closed {
+                self.closed = true
+                self.stage.abort()
+            }
+            return Err(BlobErr.Canceled)
+        }
+        let result = self.stage.commit()
+        self.closed = true
+        self.stage.abort()
+        return result
     }
 
     @io
-    pub fn abort(move self) -> void { self.destroy() }
+    pub fn abort(move mut self) -> void { self.destroy() }
 
     @io
-    pub fn destroy(move self) -> void {
-        if !self.closed { self.stage.abort() }
+    pub fn destroy(move mut self) -> void {
+        if !self.closed {
+            self.closed = true
+            self.stage.abort()
+        }
     }
 
     @io
     fn close_stage(mut self) -> void {
-        self.closed = true
-        self.stage.abort()
+        if !self.closed {
+            self.closed = true
+            self.stage.abort()
+        }
+    }
+}
+
+impl Drop for MultipartWriter {
+    fn drop(move self) -> void {
+        if !self.closed { self.stage.abort() }
     }
 }
 
 pub trait BlobOperator: NoDrop {
     fn capability(self) -> BlobCapability
     @io
-    fn read_range_into(self, key: String, offset: i64, mut dst: Bytes, max_bytes: i64) -> Result[usize, BlobErr]
+    fn read_range_into(self, key: String, offset: i64, dst: []mut u8, max_bytes: i64) -> Result[usize, BlobErr]
     @io
     fn read_range(self, key: String, offset: i64, max_bytes: i64) -> Result[Bytes, BlobErr]
     @io
@@ -310,9 +339,9 @@ pub trait BlobOperator: NoDrop {
     @io
     fn read(self, key: String, max_bytes: i64) -> Result[Bytes, BlobErr]
     @io
-    fn put(self, key: String, mut data: Bytes) -> Result[String, BlobErr]
+    fn put(self, key: String, data: Bytes) -> Result[String, BlobErr]
     @io
-    fn put_with(self, key: String, mut data: Bytes, opts: PutOpts) -> Result[String, BlobErr]
+    fn put_with(self, key: String, data: Bytes, opts: PutOpts) -> Result[String, BlobErr]
     @io
     fn open_multipart_writer(self, key: String, content_type: String) -> Result[MultipartWriter, BlobErr]
     @io
@@ -324,6 +353,70 @@ pub trait BlobOperator: NoDrop {
     fn list_prefix(self, prefix: String) -> Result[Vec[BlobEntry], BlobErr]
     @io
     fn presign(self, key: String, ttl_seconds: i64) -> Result[String, BlobErr]
+}
+
+// Concrete operator facade keeping dynamic dispatch inside `x.blob`.
+pub struct Operator {
+    inner: dyn BlobOperator,
+}
+
+impl Operator {
+    pub fn from(inner: dyn BlobOperator) -> Operator { return Operator { inner: inner } }
+    pub fn as_operator(self) -> dyn BlobOperator { return self.inner }
+    pub fn capability(self) -> BlobCapability { return self.inner.capability() }
+    @io
+    pub fn read_range_into(self, key: String, offset: i64, dst: []mut u8, max_bytes: i64) -> Result[usize, BlobErr] {
+        return self.inner.read_range_into(key, offset, dst, max_bytes)
+    }
+    @io
+    pub fn read_range(self, key: String, offset: i64, max_bytes: i64) -> Result[Bytes, BlobErr] {
+        return self.inner.read_range(key, offset, max_bytes)
+    }
+    @io
+    pub fn stat(self, key: String) -> Result[BlobStat, BlobErr] {
+        return self.inner.stat(key)
+    }
+    @io
+    pub fn get_reader(self, key: String) -> Result[BlobReader, BlobErr] {
+        return self.inner.get_reader(key)
+    }
+    @io
+    pub fn get_reader_bounded(self, key: String, max_bytes: i64) -> Result[BlobReader, BlobErr] {
+        return self.inner.get_reader_bounded(key, max_bytes)
+    }
+    @io
+    pub fn read(self, key: String, max_bytes: i64) -> Result[Bytes, BlobErr] {
+        return self.inner.read(key, max_bytes)
+    }
+    @io
+    pub fn put(self, key: String, data: Bytes) -> Result[String, BlobErr] {
+        return self.inner.put(key, data)
+    }
+    @io
+    pub fn put_with(self, key: String, data: Bytes, opts: PutOpts) -> Result[String, BlobErr] {
+        return self.inner.put_with(key, data, opts)
+    }
+    @io
+    pub fn open_multipart_writer(self, key: String, content_type: String) -> Result[MultipartWriter, BlobErr] {
+        return self.inner.open_multipart_writer(key, content_type)
+    }
+    @io
+    pub fn open_multipart_writer_with(self, key: String, content_type: String,
+                                      opts: PutOpts) -> Result[MultipartWriter, BlobErr] {
+        return self.inner.open_multipart_writer_with(key, content_type, opts)
+    }
+    @io
+    pub fn delete(self, key: String) -> Result[void, BlobErr] {
+        return self.inner.delete(key)
+    }
+    @io
+    pub fn list_prefix(self, prefix: String) -> Result[Vec[BlobEntry], BlobErr] {
+        return self.inner.list_prefix(prefix)
+    }
+    @io
+    pub fn presign(self, key: String, ttl_seconds: i64) -> Result[String, BlobErr] {
+        return self.inner.presign(key, ttl_seconds)
+    }
 }
 
 pub fn blob_copy_text(text: String) -> String {
@@ -421,7 +514,7 @@ pub fn blob_sort_entries(mut entries: Vec[BlobEntry]) -> void {
 }
 
 pub fn blob_reader(source: dyn BlobReadSource, key: String, etag: String, size: i64) -> BlobReader {
-    return BlobReader { source: source, key: key, etag: etag, size: size, offset: 0 }
+    return BlobReader { source: source, key: key, etag: etag, size: size, offset: 0, closed: false }
 }
 
 pub fn blob_multipart_writer(stage: dyn BlobUploadStage, min_part_bytes: i64) -> MultipartWriter {
@@ -465,7 +558,7 @@ pub fn blob_bytes_ptr_read_range(source: *mut Bytes, offset: i64, max_bytes: i64
     return Ok(move data)
 }
 
-pub fn blob_bytes_ptr_read_into(source: *mut Bytes, offset: i64, mut dst: Bytes, max_bytes: i64) -> Result[usize, BlobErr] {
+pub fn blob_bytes_ptr_read_into(source: *mut Bytes, offset: i64, dst: []mut u8, max_bytes: i64) -> Result[usize, BlobErr] {
     if offset < 0 || max_bytes < 0 || max_bytes > dst.len() { return Err(BlobErr.Corrupt) }
     let slen = unsafe { (*source).len() }
     if offset >= slen { return Ok(0) }
@@ -474,20 +567,20 @@ pub fn blob_bytes_ptr_read_into(source: *mut Bytes, offset: i64, mut dst: Bytes,
     let mut i = 0
     while i < count {
         let byte = unsafe { (*source).at(offset + i) } ?? { return Err(BlobErr.Corrupt) }
-        dst.set(i, byte) catch { return Err(BlobErr.Corrupt) }
+        dst[i] = byte
         i += 1
     }
     return Ok(builtin.lossy_to[usize](count))
 }
 
-pub fn blob_bytes_read_into(source: []u8, offset: i64, mut dst: Bytes, max_bytes: i64) -> Result[usize, BlobErr] {
+pub fn blob_bytes_read_into(source: []u8, offset: i64, dst: []mut u8, max_bytes: i64) -> Result[usize, BlobErr] {
     if offset < 0 || max_bytes < 0 || max_bytes > dst.len() { return Err(BlobErr.Corrupt) }
     if offset >= source.len() { return Ok(0) }
     let available = source.len() - offset
     let count = if max_bytes < available { max_bytes } else { available }
     let mut i = 0
     while i < count {
-        dst.set(i, source[offset + i]) catch { return Err(BlobErr.Corrupt) }
+        dst[i] = source[offset + i]
         i += 1
     }
     return Ok(builtin.lossy_to[usize](count))

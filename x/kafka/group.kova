@@ -881,13 +881,28 @@ struct KafkaCoordinatorLookup {
 
 fn find_pool_coordinator(pool: KafkaBrokerPool, key: String, kind: u8) -> Result[KafkaPoolPeer, KafkaError] {
     let lookup = KafkaCoordinatorLookup { key: key, kind: kind }
-    let address = pool_discover(pool, lookup, discover_pool_coordinator) catch error {
+    let address = discover_coordinator_loop(pool, lookup) catch error {
         if !retry_transport(error) { return Err(error) }
         pool.refresh_metadata()?
-        pool_discover(pool, lookup, discover_pool_coordinator)?
+        discover_coordinator_loop(pool, lookup)?
     }
     defer address.destroy()
     return pool.peer(address)
+}
+
+fn discover_coordinator_loop(pool: KafkaBrokerPool, lookup: KafkaCoordinatorLookup) -> Result[KafkaBroker, KafkaError] {
+    let metadata = pool.metadata()?
+    let mut failure = disconnected()
+    for index in 0..metadata.brokers.len() {
+        let peer = pool.broker(metadata.brokers.index_get(index).id) catch error { failure = error; continue }
+        let response = discover_pool_coordinator(peer, pool, lookup) catch error {
+            if !retry_transport(error) && error.code != 35 { return Err(error) }
+            failure = error
+            continue
+        }
+        return Ok(response)
+    }
+    return Err(failure)
 }
 
 fn discover_pool_coordinator(peer: KafkaPoolPeer, pool: KafkaBrokerPool,

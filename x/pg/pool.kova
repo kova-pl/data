@@ -2,7 +2,7 @@
 
 package x.pg
 
-import x.sql.{reconnect_policy, wait_reconnect, ConnManager, PoolConfig, PoolErr, PoolStats, Pooled, RecycleAction, SqlConnPool, SqlObserver, SqlWireResult}
+import x.sql.{reconnect_policy, wait_reconnect, ConnManager, PoolConfig, PoolErr, PoolStats, Pooled, RecycleAction, SqlConnPool, SqlObserver, SqlWireResult, sql_pool_with_conn_sync, sql_pool_with_conn_observed_sync, sql_pool_with_wire_sync, sql_pool_with_wire_observed_sync}
 import std.tls.{TlsClientConfig}
 
 // Cross-package trait specialization requires public manager methods.
@@ -111,7 +111,12 @@ impl PgPool {
     // visitors. Keep with_conn available for suspending task closures.
     @io
     pub fn with_conn_sync[R](self, lease: PgLease, use_conn: @no_suspend fn(PgClient) -> R) -> Result[R, PoolErr[PgError]] {
-        return self.with_conn[R](lease, use_conn)
+        if let Some(observer) = self.pool.observer() {
+            let wait = lease.pool_wait_ns()
+            return sql_pool_with_conn_observed_sync[PgClient, PgError, R](
+                self.pool, lease, observer, wait, pg_observe_lease, use_conn)
+        }
+        return sql_pool_with_conn_sync[PgClient, PgError, R](self.pool, lease, use_conn)
     }
 
     // Report synchronization only after the exchange consumes its ReadyForQuery frame.
@@ -122,6 +127,17 @@ impl PgPool {
             return self.pool.with_wire[R](lease, |client: PgClient| exchange(client.observed_lease(observer, wait)))
         }
         return self.pool.with_wire[R](lease, exchange)
+    }
+
+    @io
+    pub fn with_wire_sync[R](self, lease: PgLease,
+                             exchange: @no_suspend fn(PgClient) -> SqlWireResult[R]) -> Result[R, PoolErr[PgError]] {
+        if let Some(observer) = self.pool.observer() {
+            let wait = lease.pool_wait_ns()
+            return sql_pool_with_wire_observed_sync[PgClient, PgError, R](
+                self.pool, lease, observer, wait, pg_observe_lease, exchange)
+        }
+        return sql_pool_with_wire_sync[PgClient, PgError, R](self.pool, lease, exchange)
     }
 
     @io
@@ -136,4 +152,8 @@ impl PgPool {
     pub fn close(self) -> Result[void, PoolErr[PgError]] { return self.pool.close() }
     @io
     pub fn destroy(self) -> Result[void, PoolErr[PgError]] { return self.pool.destroy() }
+}
+
+fn pg_observe_lease(client: PgClient, observer: SqlObserver, wait_ns: i64) -> PgClient {
+    return client.observed_lease(observer, wait_ns)
 }

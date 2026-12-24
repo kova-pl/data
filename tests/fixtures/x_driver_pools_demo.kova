@@ -47,7 +47,7 @@ fn checked_mysql[T](value: Result[T, MysqlError], label: String) -> T {
 
 fn checked_mysql_pool[T](value: Result[T, PoolErr[MysqlError]], label: String) -> T {
     return value catch error {
-        if let PoolErr[MysqlError].Driver(driver) = error {
+        if let Some(driver) = error.driver_error() {
             println(driver.message)
             driver.destroy()
         }
@@ -150,9 +150,28 @@ fn serve_pg(listener: TcpListener) -> void {
     }
 }
 
+fn pg_begin_tx(client: PgClient) -> Result[void, PgError] {
+    return client.begin_tx(PgTxOptions.create())
+}
+
+fn pg_listen_demo(client: PgClient) -> void {
+    checked(client.listen("demo"), "listen on borrowed PostgreSQL client")
+    assert_eq(client.transaction_status(), PgTxStatus.Idle)
+}
+
+fn pg_check_no_notifications(client: PgClient) -> void {
+    let notifications = client.drain_notifications()
+    assert_eq(notifications.len(), 0)
+}
+
+fn pg_tx_status(client: PgClient) -> PgTxStatus {
+    return client.transaction_status()
+}
+
 fn checked_out_pg(pool: PgPool, lease: PgLease) -> void {
-    checked(checked(pool.with_conn[Result[void, PgError]](lease, |client| client.begin_tx(PgTxOptions.create())),
-        "borrow PostgreSQL client"), "begin PostgreSQL transaction")
+    let tx = checked(pool.with_conn_sync[Result[void, PgError]](lease, pg_begin_tx),
+        "borrow PostgreSQL client")
+    checked(tx, "begin PostgreSQL transaction")
 }
 
 fn exercise_pg(port: i64, config: PoolConfig, scope: TaskScope) -> void {
@@ -163,22 +182,16 @@ fn exercise_pg(port: i64, config: PoolConfig, scope: TaskScope) -> void {
         checked(pool.release(lease), "return PostgreSQL client")
     })
     let listener = checked(pool.acquire(), "borrow PostgreSQL listener")
-    checked(pool.with_conn[void](listener, |client| {
-        checked(client.listen("demo"), "listen on borrowed PostgreSQL client")
-        assert_eq(client.transaction_status(), PgTxStatus.Idle)
-    }), "borrow PostgreSQL client for LISTEN")
+    checked(pool.with_conn_sync[void](listener, pg_listen_demo), "borrow PostgreSQL client for LISTEN")
     checked(pool.release(listener), "reset idle PostgreSQL listener")
     let first = checked(pool.acquire(), "acquire PostgreSQL client")
-    checked(pool.with_conn[void](first, |client| {
-        let notifications = client.drain_notifications()
-        assert_eq(notifications.len(), 0)
-    }), "check PostgreSQL notifications after reuse")
+    checked(pool.with_conn_sync[void](first, pg_check_no_notifications), "check PostgreSQL notifications after reuse")
     checked_out_pg(pool, first)
-    let done = Channel.create(1)
+    let done = Channel[i64].create(1)
     defer done.destroy()
     checked(scope.spawn(move || {
         let lease = checked(pool.acquire(), "queued PostgreSQL acquire")
-        let status = checked(pool.with_conn[PgTxStatus](lease, |client| client.transaction_status()), "check PostgreSQL status")
+        let status = checked(pool.with_conn_sync[PgTxStatus](lease, pg_tx_status), "check PostgreSQL status")
         assert_eq(status, PgTxStatus.Idle)
         checked(pool.discard(lease), "discard reused PostgreSQL client")
         checked(done.send(1), "signal PostgreSQL waiter")
@@ -243,9 +256,22 @@ fn serve_mysql(listener: TcpListener) -> void {
     }
 }
 
+fn mysql_begin_tx(client: MysqlClient) -> Result[void, MysqlError] {
+    return client.begin_tx(MysqlTxOptions.create())
+}
+
+fn mysql_disable_autocommit(client: MysqlClient) -> void {
+    let _ = checked_mysql(client.exec("SET autocommit=0"), "disable MySQL autocommit")
+    assert_eq(client.transaction_status(), MysqlTxStatus.Idle)
+}
+
+fn mysql_tx_status(client: MysqlClient) -> MysqlTxStatus {
+    return client.transaction_status()
+}
+
 fn checked_out_mysql(pool: MysqlPool, lease: MysqlLease) -> void {
-    let result = checked_mysql_pool(pool.with_conn[Result[void, MysqlError]](lease,
-        |client| client.begin_tx(MysqlTxOptions.create())), "borrow MySQL client")
+    let result = checked_mysql_pool(pool.with_conn_sync[Result[void, MysqlError]](lease,
+        mysql_begin_tx), "borrow MySQL client")
     checked_mysql(move result, "begin MySQL transaction")
 }
 
@@ -257,15 +283,12 @@ fn exercise_mysql(port: i64, config: PoolConfig, scope: TaskScope) -> void {
         checked_mysql_pool(pool.release(lease), "return MySQL client")
     })
     let first = checked_mysql_pool(pool.acquire(), "acquire MySQL client")
-    checked_mysql_pool(pool.with_conn[void](first, |client| {
-        let _ = checked_mysql(client.exec("SET autocommit=0"), "disable MySQL autocommit")
-        assert_eq(client.transaction_status(), MysqlTxStatus.Idle)
-    }), "change idle MySQL session")
-    let done = Channel.create(1)
+    checked_mysql_pool(pool.with_conn_sync[void](first, mysql_disable_autocommit), "change idle MySQL session")
+    let done = Channel[i64].create(1)
     defer done.destroy()
     checked(scope.spawn(move || {
         let lease = checked_mysql_pool(pool.acquire(), "queued MySQL acquire")
-        let status = checked_mysql_pool(pool.with_conn[MysqlTxStatus](lease, |client| client.transaction_status()), "check MySQL status")
+        let status = checked_mysql_pool(pool.with_conn_sync[MysqlTxStatus](lease, mysql_tx_status), "check MySQL status")
         assert_eq(status, MysqlTxStatus.Idle)
         checked_mysql_pool(pool.discard(lease), "discard reused MySQL client")
         checked(done.send(1), "signal MySQL waiter")
@@ -329,6 +352,14 @@ fn redis_subscribe(client: RedisClient) -> bool {
     }
 }
 
+fn redis_ping(client: RedisClient) -> Result[String, RedisErr] {
+    return client.ping()
+}
+
+fn redis_close(client: RedisClient) -> void {
+    client.close()
+}
+
 fn exercise_redis(port: i64, config: PoolConfig, scope: TaskScope) -> void {
     let pool = checked(RedisPool.open("127.0.0.1", port, config), "open Redis pool")
     defer { checked(pool.destroy(), "destroy Redis pool") }
@@ -337,12 +368,13 @@ fn exercise_redis(port: i64, config: PoolConfig, scope: TaskScope) -> void {
         checked(pool.release(lease), "return Redis client")
     })
     let first = checked(pool.acquire(), "acquire Redis client")
-    let done = Channel.create(1)
+    let done = Channel[i64].create(1)
     defer done.destroy()
     checked(scope.spawn(move || {
         let lease = checked(pool.acquire(), "queued Redis acquire")
-        assert_eq(checked(checked(pool.with_conn[Result[String, RedisErr]](lease, |client| client.ping()), "borrow Redis client"), "Redis PING"), "PONG")
-        checked(pool.with_conn[void](lease, redis_multi), "dirty Redis client")
+        let ping = checked(pool.with_conn_sync[Result[String, RedisErr]](lease, redis_ping), "borrow Redis client")
+        assert_eq(checked(ping, "Redis PING"), "PONG")
+        checked(pool.with_conn_sync[void](lease, redis_multi), "dirty Redis client")
         checked(pool.release(lease), "discard Redis transaction")
         checked(done.send(1), "signal Redis waiter")
     }), "spawn Redis waiter")
@@ -351,15 +383,15 @@ fn exercise_redis(port: i64, config: PoolConfig, scope: TaskScope) -> void {
     assert_eq(checked(done.recv(), "join Redis waiter"), 1)
     assert_eq(pool.stats().idle, 0)
     let second = checked(pool.acquire(), "replace Redis transaction")
-    assert_eq(checked(pool.with_conn[bool](second, redis_subscribe), "subscribe with RESP2 client"), false)
+    assert_eq(checked(pool.with_conn_sync[bool](second, redis_subscribe), "subscribe with RESP2 client"), false)
     checked(pool.release(second), "discard RESP2 pubsub session")
     assert_eq(pool.stats().idle, 0)
     let third = checked(pool.acquire(), "replace RESP2 pubsub session")
-    assert_eq(checked(pool.with_conn[bool](third, redis_subscribe), "subscribe with RESP3 client"), true)
+    assert_eq(checked(pool.with_conn_sync[bool](third, redis_subscribe), "subscribe with RESP3 client"), true)
     checked(pool.release(third), "discard RESP3 pubsub session")
     assert_eq(pool.stats().idle, 0)
     let fourth = checked(pool.acquire(), "replace RESP3 pubsub session")
-    checked(pool.with_conn[void](fourth, |client| client.close()), "close borrowed Redis client")
+    checked(pool.with_conn_sync[void](fourth, redis_close), "close borrowed Redis client")
     checked(pool.release(fourth), "discard closed Redis client")
     assert_eq(pool.stats().idle, 0)
     checked(pool.close(), "close Redis pool")
@@ -393,22 +425,50 @@ fn sqlite_count(db: SqliteDb) -> i64 {
     return rows.get_i64(0, 0) ?? { assert_msg(false, "missing SQLite count"); return -1 }
 }
 
-fn sqlite_reader(pool: SqlitePool, ready: Channel, check: Channel) -> void {
+fn sqlite_reader_begin(db: SqliteDb) -> void {
+    let _ = checked(db.exec("BEGIN"), "begin SQLite reader transaction")
+    assert_eq(sqlite_count(db), 1)
+}
+
+fn sqlite_reader_check_readonly(db: SqliteDb) -> void {
+    assert_eq(sqlite_count(db), 1)
+    db.exec("INSERT INTO events VALUES (99)") catch error {
+        assert_eq(error.code, 8)
+        return
+    }
+    assert_msg(false, "SQLite reader accepted a write")
+}
+
+fn sqlite_writer_init(db: SqliteDb) -> void {
+    let _ = checked(db.exec("CREATE TABLE events(id INTEGER); INSERT INTO events VALUES (1)"), "initialize WAL database")
+}
+
+fn sqlite_writer_dirty(db: SqliteDb) -> void {
+    let _ = checked(db.exec("INSERT INTO events VALUES (2); BEGIN; INSERT INTO events VALUES (3)"), "commit amid WAL readers, then dirty writer")
+}
+
+fn sqlite_writer_change_pragmas(db: SqliteDb) -> void {
+    let _ = checked(db.exec("CREATE TABLE parents(id INTEGER PRIMARY KEY); " +
+        "CREATE TABLE children(parent_id INTEGER REFERENCES parents(id)); " +
+        "PRAGMA foreign_keys=OFF; PRAGMA busy_timeout=0; PRAGMA synchronous=OFF; " +
+        "PRAGMA cache_size=-16; PRAGMA temp_store=FILE; PRAGMA wal_autocheckpoint=0"), "change SQLite session pragmas")
+    assert_eq(checked(db.autocommit(), "check SQLite autocommit"), true)
+}
+
+fn sqlite_writer_check_fk(db: SqliteDb) -> void {
+    db.exec("INSERT INTO children VALUES (99)") catch error {
+        assert_eq(error.kind, SqliteErrorKind.Constraint)
+        return
+    }
+    assert_msg(false, "recycled SQLite writer accepted an orphan row")
+}
+
+fn sqlite_reader(pool: SqlitePool, ready: Channel[i64], check: Channel[i64]) -> void {
     let lease = checked(pool.acquire_reader(), "acquire WAL reader")
-    checked(pool.with_reader[void](lease, |db| {
-        let _ = checked(db.exec("BEGIN"), "begin SQLite reader transaction")
-        assert_eq(sqlite_count(db), 1)
-    }), "bind reader snapshot")
+    checked(pool.with_reader_sync[void](lease, sqlite_reader_begin), "bind reader snapshot")
     checked(ready.send(1), "signal reader snapshot")
     assert_eq(checked(check.recv(), "wait for SQLite writer commit"), 1)
-    checked(pool.with_reader[void](lease, |db| {
-        assert_eq(sqlite_count(db), 1)
-        db.exec("INSERT INTO events VALUES (99)") catch error {
-            assert_eq(error.code, 8)
-            return
-        }
-        assert_msg(false, "SQLite reader accepted a write")
-    }), "check WAL snapshot and read-only access")
+    checked(pool.with_reader_sync[void](lease, sqlite_reader_check_readonly), "check WAL snapshot and read-only access")
     checked(pool.release_reader(lease), "recycle SQLite reader transaction")
 }
 
@@ -435,7 +495,7 @@ fn exercise_sqlite(tasks: TaskMgr) -> void {
     options.temp_store_memory = Some(true)
     options.wal_autocheckpoint = Some(32)
     let pool = SqlitePool.open(options, 2) catch error {
-        if let PoolErr[SqliteError].Driver(driver) = error { assert_msg(false, driver.message) }
+        if let Some(driver) = error.driver_error() { assert_msg(false, driver.message) }
         return fail_fixture[void]("open split SQLite pool")
     }
     defer { checked(pool.destroy(), "destroy split SQLite pool") }
@@ -444,24 +504,20 @@ fn exercise_sqlite(tasks: TaskMgr) -> void {
         Err(PoolErr[SqliteError].PoolExhausted) => true,
         _ => false,
     }, "only one WAL writer")
-    checked(pool.with_writer[void](writer, |db| {
-        let _ = checked(db.exec("CREATE TABLE events(id INTEGER); INSERT INTO events VALUES (1)"), "initialize WAL database")
-    }), "initialize with SQLite writer")
+    checked(pool.with_writer_sync[void](writer, sqlite_writer_init), "initialize with SQLite writer")
 
     let scope = TaskScope.new(tasks, Deadline.at_ns(monotonic_now_ns() + 10000000000))
     defer scope.destroy()
-    let ready = Channel.create(2)
+    let ready = Channel[i64].create(2)
     defer ready.destroy()
-    let check = Channel.create(2)
+    let check = Channel[i64].create(2)
     defer check.destroy()
     for _ in 0..2 {
         checked(scope.spawn(move || sqlite_reader(pool, ready, check)), "spawn WAL reader")
     }
     for _ in 0..2 { assert_eq(checked(ready.recv(), "wait for WAL reader"), 1) }
     assert_eq(pool.stats().readers.active, 2)
-    checked(pool.with_writer[void](writer, |db| {
-        let _ = checked(db.exec("INSERT INTO events VALUES (2); BEGIN; INSERT INTO events VALUES (3)"), "commit amid WAL readers, then dirty writer")
-    }), "write amid reader snapshots")
+    checked(pool.with_writer_sync[void](writer, sqlite_writer_dirty), "write amid reader snapshots")
     checked(pool.release_writer(writer), "rollback SQLite writer on release")
     for _ in 0..2 { checked(check.send(1), "wake WAL reader") }
     checked(scope.join(), "join WAL readers")
@@ -474,30 +530,18 @@ fn exercise_sqlite(tasks: TaskMgr) -> void {
     })
     let first = checked(pool.acquire_reader(), "read after reset")
     let second = checked(pool.acquire_reader(), "read after second reset")
-    assert_eq(checked(pool.with_reader[i64](first, sqlite_count), "first new WAL snapshot"), 2)
-    assert_eq(checked(pool.with_reader[i64](second, sqlite_count), "second new WAL snapshot"), 2)
+    assert_eq(checked(pool.with_reader_sync[i64](first, sqlite_count), "first new WAL snapshot"), 2)
+    assert_eq(checked(pool.with_reader_sync[i64](second, sqlite_count), "second new WAL snapshot"), 2)
     checked(pool.release_reader(first), "return first WAL reader")
     checked(pool.discard_reader(second), "discard second WAL reader")
 
     let dirty = checked(pool.acquire_writer(), "borrow SQLite writer to change pragmas")
-    checked(pool.with_writer[void](dirty, |db| {
-        let _ = checked(db.exec("CREATE TABLE parents(id INTEGER PRIMARY KEY); " +
-            "CREATE TABLE children(parent_id INTEGER REFERENCES parents(id)); " +
-            "PRAGMA foreign_keys=OFF; PRAGMA busy_timeout=0; PRAGMA synchronous=OFF; " +
-            "PRAGMA cache_size=-16; PRAGMA temp_store=FILE; PRAGMA wal_autocheckpoint=0"), "change SQLite session pragmas")
-        assert_eq(checked(db.autocommit(), "check SQLite autocommit"), true)
-    }), "change pragmas on borrowed SQLite writer")
+    checked(pool.with_writer_sync[void](dirty, sqlite_writer_change_pragmas), "change pragmas on borrowed SQLite writer")
     checked(pool.release_writer(dirty), "restore SQLite writer pragmas")
     assert_eq(pool.stats().writer.idle, 1)
     let last = checked(pool.acquire_writer(), "writer after reset")
-    assert_eq(checked(pool.with_writer[i64](last, sqlite_count), "verify rolled-back write"), 2)
-    checked(pool.with_writer[void](last, |db| {
-        db.exec("INSERT INTO children VALUES (99)") catch error {
-            assert_eq(error.kind, SqliteErrorKind.Constraint)
-            return
-        }
-        assert_msg(false, "recycled SQLite writer accepted an orphan row")
-    }), "verify foreign-key enforcement after reuse")
+    assert_eq(checked(pool.with_writer_sync[i64](last, sqlite_count), "verify rolled-back write"), 2)
+    checked(pool.with_writer_sync[void](last, sqlite_writer_check_fk), "verify foreign-key enforcement after reuse")
     checked(pool.discard_writer(last), "discard SQLite writer")
     checked(pool.close(), "close split SQLite pool")
 }

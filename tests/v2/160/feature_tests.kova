@@ -4,12 +4,12 @@ import interop.{UnknownEnvelope}
 import protobuf.{ProtoError, ProtoRef, ProtoString, WireWriter, protobuf_max_depth}
 import std.bytes.{Bytes}
 import std.encoding.{ByteString, hex_decode, hex_encode_bytes}
-import std.mem.{ArenaMgr}
+import std.mem.{ArenaMgr, ByteSize}
 
 fn input_hex(text: String) -> Result[Bytes, ProtoError] {
     let bytes = hex_decode(text) catch { return Err(ProtoError.InvalidLength) }
     let input = bytes.to_bytes() catch { return Err(ProtoError.OutOfMemory) }
-    return Ok(input)
+    return Ok(move input)
 }
 
 fn text(value: String) -> Result[ProtoString, ProtoError] { return ProtoString.from_str(value) }
@@ -28,7 +28,7 @@ fn scalar_round_trip(arena: ArenaMgr) -> Result[void, ProtoError] {
         "7a0e0a017810feffffffffffffffff018201009a010c080112080a066b697474656e" +
         "a2010408091014aa01036f6e65aa010374776fb20110000000000000f83f00000000000002c0" +
         "b801ffffffffffffffffff01c201056669656c64ca0104626f6479"
-    let i32_min: i32 = -2147483647 - 1
+    let i32_min: i32 = (-2147483647 as i32) - 1
     let i64_min = -9223372036854775807 - 1
     let zero: u64 = 0
     let u64_max = ~zero
@@ -67,7 +67,6 @@ fn scalar_round_trip(arena: ArenaMgr) -> Result[void, ProtoError] {
     built.pb_type = text("field")?
     built.pb_unknown_fields = text("body")?
     let encoded = built.marshal()?
-    defer encoded.destroy()
     assert(hex_encode_bytes(ByteString.from_bytes(encoded)) == expected)
 
     let msg = Packet.unmarshal(encoded, arena)?
@@ -109,14 +108,12 @@ fn scalar_round_trip(arena: ArenaMgr) -> Result[void, ProtoError] {
     assert(msg.pb_unknown_fields.as_str() == Some("body"))
     assert(Status_ALSO_READY() == Status_READY())
     let round_trip = msg.marshal()?
-    defer round_trip.destroy()
-    assert(round_trip.eq(encoded))
+    assert(round_trip.eq(encoded.as_slice()))
     return Ok(void)
 }
 
 fn packed_mix(arena: ArenaMgr) -> Result[void, ProtoError] {
     let mixed = input_hex("08010a020400080615785634121204ffffffff15010000006a01026863")?
-    defer mixed.destroy()
     let msg = Packet.unmarshal(mixed, arena)?
     assert(msg.packed.len() == 4)
     assert(msg.packed.get(0) == Some(-1))
@@ -130,7 +127,6 @@ fn packed_mix(arena: ArenaMgr) -> Result[void, ProtoError] {
     assert(msg.flavors.get(0) == Some(2))
     assert(msg.flavors.get(1) == Some(99))
     let wire = msg.marshal()?
-    defer wire.destroy()
     assert(hex_encode_bytes(ByteString.from_bytes(wire)) == "0a0401040006157856341215ffffffff15010000006a020263")
     return Ok(void)
 }
@@ -151,16 +147,13 @@ fn maps_and_merging(arena: ArenaMgr) -> Result[void, ProtoError] {
     first.selection = Some(Packet_selection.serial(0))
     second.selection = Some(Packet_selection.serial(0))
     let one = first.marshal()?
-    defer one.destroy()
     let two = second.marshal()?
-    defer two.destroy()
-    assert(one.eq(two))
+    assert(one.eq(two.as_slice()))
     assert(hex_encode_bytes(ByteString.from_bytes(one)) == "7a050a016110017a050a017a1002900100a2010408031001a2010408061004")
 
     // Duplicate map key uses the latest value and keeps both unknown slices.
     // Multiple embedded segments merge. A new oneof case replaces the old case.
     let mixed = input_hex("7a070a016b100118017a070a016b1002200272007204200778018201008a01030a01788a01022008")?
-    defer mixed.destroy()
     let msg = Packet.unmarshal(mixed, arena)?
     let k = text("k")?
     assert(msg.labels.get(k) == Some(2))
@@ -176,7 +169,6 @@ fn maps_and_merging(arena: ArenaMgr) -> Result[void, ProtoError] {
     assert(selected.name.as_str() == Some("x"))
     assert(selected.count == 8)
     let reencoded = msg.marshal()?
-    defer reencoded.destroy()
     assert(hex_encode_bytes(ByteString.from_bytes(reencoded)) == "7204200778017a090a016b1002180120028a01050a01782008")
     return Ok(void)
 }
@@ -185,26 +177,22 @@ fn enum_fields(arena: ArenaMgr) -> Result[void, ProtoError] {
     let mut built = EnumFields.create(arena)?
     assert(built.status == Status_STATUS_UNSPECIFIED())
     let empty = built.marshal()?
-    defer empty.destroy()
     assert(empty.len() == 0)
 
     built.status = Status_READY()
     built.by_id.put(2, Status_STATUS_UNSPECIFIED())?
     built.by_id.put(1, Status_READY())?
     let encoded = built.marshal()?
-    defer encoded.destroy()
     assert(hex_encode_bytes(ByteString.from_bytes(encoded)) == "0801120408011001120408021000")
     let decoded = EnumFields.unmarshal(encoded, arena)?
     assert(decoded.status == Status_READY())
     assert(decoded.by_id.get(1) == Some(Status_READY()))
     assert(decoded.by_id.get(2) == Some(Status_STATUS_UNSPECIFIED()))
     let round_trip = decoded.marshal()?
-    defer round_trip.destroy()
-    assert(round_trip.eq(encoded))
+    assert(round_trip.eq(encoded.as_slice()))
 
     // A map entry with no value uses the enum's zero value.
     let missing_value = input_hex("12020802")?
-    defer missing_value.destroy()
     let defaulted = EnumFields.unmarshal(missing_value, arena)?
     assert(defaulted.by_id.get(2) == Some(Status_STATUS_UNSPECIFIED()))
     return Ok(void)
@@ -214,21 +202,18 @@ fn unknown_round_trip(arena: ArenaMgr) -> Result[void, ProtoError] {
     // Includes nonminimal varints and tags, nested groups, and the highest legal field number.
     let raw = "b80081003b4b0881004c3cf8ffffff0f01"
     let input = input_hex(raw + "0a03700071")?
-    defer input.destroy()
     let msg = UnknownEnvelope.unmarshal(input, arena)?
     assert(msg.name.len() == 3)
     assert(hex_encode_bytes(msg.name.bytes()) == "700071")
     assert(msg.name.as_str() == None)
     assert(hex_encode_bytes(msg.unknown_fields.wire()) == raw)
     let output = msg.marshal()?
-    defer output.destroy()
     assert(hex_encode_bytes(ByteString.from_bytes(output)) == "0a03700071" + raw)
     return Ok(void)
 }
 
 fn expect_envelope_error(arena: ArenaMgr, hex: String, expected: ProtoError) -> Result[void, ProtoError] {
     let input = input_hex(hex)?
-    defer input.destroy()
     assert_msg(match UnknownEnvelope.unmarshal(input, arena) {
         Err(actual) => actual == expected,
         _ => false,
@@ -238,7 +223,6 @@ fn expect_envelope_error(arena: ArenaMgr, hex: String, expected: ProtoError) -> 
 
 fn expect_packet_error(arena: ArenaMgr, hex: String, expected: ProtoError) -> Result[void, ProtoError] {
     let input = input_hex(hex)?
-    defer input.destroy()
     assert_msg(match Packet.unmarshal(input, arena) {
         Err(actual) => actual == expected,
         _ => false,
@@ -277,55 +261,43 @@ fn malformed(arena: ArenaMgr) -> Result[void, ProtoError] {
     expect_packet_error(arena, "7202200172022002", ProtoError.DuplicateScalar)?
     expect_packet_error(arena, "820100820100", ProtoError.DuplicateScalar)?
 
-    let groups = WireWriter.create()?
-    defer groups.destroy()
+    let mut groups = WireWriter.create()?
     for _index in 0..100 { groups.write_tag(2, 3)? }
     for _index in 0..100 { groups.write_tag(2, 4)? }
-    let msg = Empty.unmarshal(groups.buffer(), arena)?
+    let groups_bytes = groups.into_bytes()
+    let msg = Empty.unmarshal(groups_bytes, arena)?
     let encoded = msg.marshal()?
-    defer encoded.destroy()
-    assert(encoded.eq(groups.buffer()))
-    let deeper = WireWriter.create()?
-    defer deeper.destroy()
+    assert(encoded.eq(groups_bytes.as_slice()))
+    let mut deeper = WireWriter.create()?
     for _index in 0..101 { deeper.write_tag(2, 3)? }
     for _index in 0..101 { deeper.write_tag(2, 4)? }
-    assert(match Empty.unmarshal(deeper.buffer(), arena) {
+    let deeper_bytes = deeper.into_bytes()
+    assert(match Empty.unmarshal(deeper_bytes, arena) {
         Err(ProtoError.DepthLimit) => true,
         _ => false,
     })
     return Ok(void)
 }
 
-fn nested_message_wire(depth: i64) -> Result[WireWriter, ProtoError] {
+fn nested_message_wire(depth: i64) -> Result[Bytes, ProtoError] {
     let mut inner = WireWriter.create()?
     for _index in 0..depth {
-        let outer = WireWriter.create() catch error {
-            inner.destroy()
-            return Err(error)
-        }
-        outer.write_delimited(2, inner) catch error {
-            outer.destroy()
-            inner.destroy()
-            return Err(error)
-        }
-        inner.destroy()
-        inner = outer
+        let mut outer = WireWriter.create()?
+        outer.write_delimited(2, inner)?
+        inner = move outer
     }
-    return Ok(inner)
+    return Ok(inner.into_bytes())
 }
 
 fn message_depth(arena: ArenaMgr) -> Result[void, ProtoError] {
     let limit = protobuf_max_depth()
     let wire = nested_message_wire(limit)?
-    defer wire.destroy()
-    let msg = Packet_Item.unmarshal(wire.buffer(), arena)?
+    let msg = Packet_Item.unmarshal(wire, arena)?
     let encoded = msg.marshal()?
-    defer encoded.destroy()
-    assert(encoded.eq(wire.buffer()))
+    assert(encoded.eq(wire.as_slice()))
 
     let deeper = nested_message_wire(limit + 1)?
-    defer deeper.destroy()
-    assert(match Packet_Item.unmarshal(deeper.buffer(), arena) {
+    assert(match Packet_Item.unmarshal(deeper, arena) {
         Err(ProtoError.DepthLimit) => true,
         _ => false,
     })
@@ -333,7 +305,7 @@ fn message_depth(arena: ArenaMgr) -> Result[void, ProtoError] {
 }
 
 fn main() -> void {
-    let arena = ArenaMgr.create(4194304)
+    let arena = ArenaMgr.create(ByteSize.b(4194304))
     defer arena.destroy()
     with (mem: arena) {
         scalar_round_trip(arena) catch { assert_msg(false, "scalar and nested protoc interop") }

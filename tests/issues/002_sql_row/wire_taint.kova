@@ -111,14 +111,22 @@ fn read_partial(conn: WireTestConn, started: Completion) -> Result[i64, NetErr] 
     return Ok(conn.serial)
 }
 
-fn read_ready(conn: WireTestConn) -> SqlWireResult[Result[i64, NetErr]] {
-    conn.socket.send("Q") catch error { return SqlWireResult.Incomplete(Err(error)) }
+fn conn_serial(conn: WireTestConn) -> i64 {
+    return conn.serial
+}
+
+fn assert_conn_serial_2(conn: WireTestConn) -> void {
+    assert_eq(conn.serial, 2)
+}
+
+fn read_ready(conn: WireTestConn) -> SqlWireResult[i64] {
+    conn.socket.send("Q") catch { return SqlWireResult.Incomplete(-1) }
     for byte in [90, 0, 0, 0, 5, 73] {
-        let next = tag(conn.socket) catch error { return SqlWireResult.Incomplete(Err(error)) }
+        let next = tag(conn.socket) catch { return SqlWireResult.Incomplete(-1) }
         assert_eq(next as i64, byte)
     }
     cancel_current()
-    return SqlWireResult.Synchronized(Ok(conn.serial))
+    return SqlWireResult.Synchronized(conn.serial)
 }
 
 @test("pool discards a canceled partial exchange and keeps a synchronized exchange")
@@ -173,7 +181,7 @@ fn __test_tests_issues_002_sql_row_wire_taint_0_20() -> void {
         Err(_) => {},
         Ok(_) => assert_msg(false, "expected canceled partial scope"),
     }
-    match pool.with_conn[i64](first, |conn: WireTestConn| conn.serial) {
+    match pool.with_conn_sync[i64](first, conn_serial) {
         Err(PoolErr.InvalidLease) => {},
         _ => assert_msg(false, "tainted lease accepted another exchange"),
     }
@@ -187,16 +195,13 @@ fn __test_tests_issues_002_sql_row_wire_taint_0_20() -> void {
 
     let replacement = pool.acquire() catch { assert_msg(false, "acquire replacement connection"); return }
     ready.spawn(move || {
-        match pool.with_wire[Result[i64, NetErr]](replacement, read_ready) {
-            Ok(inner) => match inner {
-                Ok(serial) => assert_eq(serial, 2),
-                Err(_) => assert_msg(false, "replacement exchange did not reach ReadyForQuery"),
-            },
+        match pool.with_wire_sync[i64](replacement, read_ready) {
+            Ok(serial) => assert_eq(serial, 2),
             Err(_) => assert_msg(false, "replacement exchange did not reach ReadyForQuery"),
         }
     }) catch { assert_msg(false, "spawn synchronized query") }
     ready.join() catch {}
-    pool.with_conn[void](replacement, |conn: WireTestConn| { assert_eq(conn.serial, 2) })
+    pool.with_conn_sync[void](replacement, assert_conn_serial_2)
         catch { assert_msg(false, "use a void lease callback") }
     pool.release(replacement) catch { assert_msg(false, "release synchronized lease") }
     assert_eq(opened.get(), 2)

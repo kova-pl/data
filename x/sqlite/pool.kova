@@ -2,7 +2,7 @@
 
 package x.sqlite
 
-import x.sql.{reconnect_policy, wait_reconnect, ConnManager, PoolConfig, PoolErr, SqlPoolErr, PoolStats, Pooled, RecycleAction, SqlConnPool, SqlObserver, sql_pool_open, sql_pool_with_conn}
+import x.sql.{reconnect_policy, wait_reconnect, ConnManager, PoolConfig, PoolErr, SqlPoolErr, PoolStats, Pooled, RecycleAction, SqlConnPool, SqlObserver, sql_pool_open, sql_pool_with_conn, sql_pool_with_conn_sync, sql_pool_with_conn_observed_sync}
 
 // Cross-package trait specialization requires public manager methods.
 pub struct SqlitePoolManager {
@@ -149,7 +149,12 @@ impl SqlitePool {
     // visitors. Keep with_writer available for suspending task closures.
     @io
     pub fn with_writer_sync[R](self, lease: SqliteLease, use_db: @no_suspend fn(SqliteDb) -> R) -> Result[R, PoolErr[SqliteError]] {
-        return self.with_writer[R](lease, use_db)
+        if let Some(observer) = self.writer.observer() {
+            let wait = lease.pool_wait_ns()
+            return sql_pool_with_conn_observed_sync[SqliteDb, SqliteError, R](
+                self.writer, lease, observer, wait, sqlite_observe_lease, use_db)
+        }
+        return sql_pool_with_conn_sync[SqliteDb, SqliteError, R](self.writer, lease, use_db)
     }
 
     @io
@@ -173,7 +178,12 @@ impl SqlitePool {
     // visitors. Keep with_reader available for suspending task closures.
     @io
     pub fn with_reader_sync[R](self, lease: SqliteLease, use_db: @no_suspend fn(SqliteDb) -> R) -> Result[R, PoolErr[SqliteError]] {
-        return self.with_reader[R](lease, use_db)
+        if let Some(observer) = self.readers.observer() {
+            let wait = lease.pool_wait_ns()
+            return sql_pool_with_conn_observed_sync[SqliteDb, SqliteError, R](
+                self.readers, lease, observer, wait, sqlite_observe_lease, use_db)
+        }
+        return sql_pool_with_conn_sync[SqliteDb, SqliteError, R](self.readers, lease, use_db)
     }
 
     @io
@@ -208,4 +218,8 @@ impl SqlitePool {
         }
         return writer.destroy()
     }
+}
+
+fn sqlite_observe_lease(db: SqliteDb, observer: SqlObserver, wait_ns: i64) -> SqliteDb {
+    return db.observed_lease(observer, wait_ns)
 }

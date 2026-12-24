@@ -5,8 +5,9 @@ import std.bytes.{Bytes}
 import std.fmt.{fmt_i64}
 import std.fs.{OsFs}
 import std.io.{Reactor}
-import std.mem.{ArenaMgr}
+import std.mem.{ArenaMgr, ByteSize}
 import std.os.{args}
+import std.time.{Duration}
 
 import interop.{EchoRequest, EchoResponse}
 import protobuf.{ProtoError, ProtoString}
@@ -35,30 +36,29 @@ fn response_payload(arena: ArenaMgr, text: String, sequence: u32,
 }
 
 fn server_unary(call: ServerCall) -> void {
-    let mut call = call
     let metadata = call.remote_metadata()
     require(metadata.len() == 2, "Python interop metadata count")
     require(metadata.index_get(0).name == "x-peer" &&
         metadata.index_get(0).value == "python", "Python interop ASCII metadata",
     )
     require(metadata.index_get(1).name == "x-peer-bin", "Python interop binary metadata")
-    metadata.destroy()
     let payload = call.recv() catch {
         call.finish(StatusCode.Internal, "request read failed") catch {}
         return
     }
-    let bytes = payload ?? {
-        call.finish(StatusCode.InvalidArgument, "missing request") catch {}
-        return
+    let bytes = match move payload {
+        Some(move b) => move b,
+        None => {
+            call.finish(StatusCode.InvalidArgument, "missing request") catch {}
+            return
+        },
     }
-    let arena = ArenaMgr.create(65536)
+    let arena = ArenaMgr.create(ByteSize.b(65536))
     defer arena.destroy()
     let request = EchoRequest.unmarshal(bytes, arena) catch {
-        bytes.destroy()
         call.finish(StatusCode.InvalidArgument, "bad request") catch {}
         return
     }
-    bytes.destroy()
     let text = request.text.as_str() ?? ""
     if text == "missing" {
         call.finish(StatusCode.NotFound, "record not found") catch {}
@@ -76,15 +76,12 @@ fn server_unary(call: ServerCall) -> void {
         return
     }
     call.send(out) catch {
-        out.destroy()
         return
     }
-    out.destroy()
     call.finish(StatusCode.Ok, "") catch {}
 }
 
 fn server_stream(call: ServerCall) -> void {
-    let mut call = call
     let metadata = call.remote_metadata()
     let mut flow_control = false
     let mut metadata_index = 0
@@ -93,11 +90,9 @@ fn server_stream(call: ServerCall) -> void {
         if item.name == "x-flow" && item.value == "1" { flow_control = true }
         metadata_index += 1
     }
-    metadata.destroy()
     let payload = call.recv() catch { return }
-    let bytes = payload ?? { return }
-    bytes.destroy()
-    let arena = ArenaMgr.create(65536)
+    if payload == None { return }
+    let arena = ArenaMgr.create(ByteSize.b(65536))
     defer arena.destroy()
     let prefix = if flow_control { "lease-" } else { "part-" }
     for index in 0..3 {
@@ -109,19 +104,16 @@ fn server_stream(call: ServerCall) -> void {
             return
         }
         call.send(out) catch {
-            out.destroy()
             return
         }
-        out.destroy()
     }
     call.finish(StatusCode.Ok, "") catch {}
 }
 
-fn server_blocked_send(mut call: ServerCall) -> void {
+fn server_blocked_send(call: ServerCall) -> void {
     match call.recv() {
         Ok(None) => {},
-        Ok(Some(bytes)) => {
-            bytes.destroy()
+        Ok(Some(_bytes)) => {
             require(false, "blocked-send peer sent unexpected request data")
             return
         },
@@ -132,8 +124,7 @@ fn server_blocked_send(mut call: ServerCall) -> void {
     }
     let mut chunk = "x"
     for _ in 0..12 { chunk = chunk + chunk }
-    let response = Bytes.owned_with_capacity(4194304) catch { return }
-    defer response.destroy()
+    let mut response = Bytes.try_with_capacity(4194304) catch { return }
     for _ in 0..1024 {
         response.append_str(chunk) catch { return }
     }
@@ -148,72 +139,69 @@ fn server_blocked_send(mut call: ServerCall) -> void {
 }
 
 fn server_client_stream(call: ServerCall) -> void {
-    let mut call = call
     let mut count: u64 = 0
     while true {
         let payload = call.recv() catch error {
             match error {
-                GrpcError.Frame(FrameError.Truncated) => {
-                    match call.recv() {
-                        Err(GrpcError.Frame(FrameError.Truncated)) => {},
-                        _ => require(false, "truncated request must stay an error"),
+                GrpcError.Frame(frame_err) => {
+                    if frame_err == FrameError.Truncated {
+                        match call.recv() {
+                            Err(GrpcError.Frame(second_err)) => {
+                                require(second_err == FrameError.Truncated, "truncated request must stay an error")
+                            },
+                            _ => require(false, "truncated request must stay an error"),
+                        }
+                        call.finish(StatusCode.Internal, "truncated request") catch {}
+                    } else {
+                        call.finish(StatusCode.Internal, "receive failed") catch {}
                     }
-                    call.finish(StatusCode.Internal, "truncated request") catch {}
                 },
                 _ => { call.finish(StatusCode.Internal, "receive failed") catch {} },
             }
             return
         }
-        let bytes = payload ?? { break }
-        bytes.destroy()
+        if payload == None { break }
         count += 1
     }
-    let arena = ArenaMgr.create(65536)
+    let arena = ArenaMgr.create(ByteSize.b(65536))
     defer arena.destroy()
     let out = response_payload(arena, "accepted", 0, count) catch {
         call.finish(StatusCode.Internal, "response marshal") catch {}
         return
     }
     call.send(out) catch {
-        out.destroy()
         return
     }
-    out.destroy()
     call.finish(StatusCode.Ok, "") catch {}
 }
 
 fn server_bidi(call: ServerCall) -> void {
-    let mut call = call
-    let arena = ArenaMgr.create(65536)
+    let arena = ArenaMgr.create(ByteSize.b(65536))
     defer arena.destroy()
     while true {
         let payload = call.recv() catch { return }
-        let bytes = payload ?? { break }
+        let bytes = match move payload {
+            Some(move b) => move b,
+            None => { break },
+        }
         let request = EchoRequest.unmarshal(bytes, arena) catch {
-            bytes.destroy()
             return
         }
-        bytes.destroy()
         let out = response_payload(arena, request.text.as_str() ?? "",
             request.sequence, request.sequence as u64,
         ) catch { return }
         call.send(out) catch {
-            out.destroy()
             return
         }
-        out.destroy()
     }
     call.finish(StatusCode.Ok, "") catch {}
 }
 
 fn server_slow(call: ServerCall) -> void {
-    let mut call = call
-    let payload = call.recv() catch { return }
-    let bytes = payload ?? { return }
-    bytes.destroy()
+    let _payload = call.recv() catch { return }
     let reactor = Reactor.create()
     defer reactor.destroy()
-    reactor.sleep_ns(200000000) catch {}
+    reactor.sleep(Duration.from_ns(200000000)) catch {}
     match call.recv() {
         Err(GrpcError.DeadlineExceeded) => {
             call.finish(StatusCode.DeadlineExceeded, "deadline exceeded") catch {}
@@ -225,18 +213,14 @@ fn server_slow(call: ServerCall) -> void {
 }
 
 fn server_cancel(call: ServerCall) -> void {
-    let mut call = call
     let first = call.recv() catch { return }
-    let bytes = first ?? { return }
-    bytes.destroy()
-    let arena = ArenaMgr.create(8192)
+    if first == None { return }
+    let arena = ArenaMgr.create(ByteSize.b(8192))
     defer arena.destroy()
     let out = response_payload(arena, "working", 1, 1) catch { return }
     call.send(out) catch {
-        out.destroy()
         return
     }
-    out.destroy()
     match call.recv() {
         Err(GrpcError.Cancelled) => {
             require(call.is_reset(), "interop peer observed RST_STREAM")
@@ -254,18 +238,16 @@ fn publish_ready(path: String, port: i64) -> bool {
 
 fn main() -> i64 {
     let argv = args()
-    defer argv.destroy()
     if argv.len() < 2 {
         println("usage: interop_peer.keel <ready-file>")
         return 2
     }
-    let ready_path = argv.get(1) ?? ""
-    let server = Server.bind("127.0.0.1", 0) catch {
+    let ready_path = argv.get_copy(1) ?? ""
+    let mut server = Server.bind("127.0.0.1", 0) catch {
         println("interop peer bind failed")
         return 3
     }
     let port = server.port()
-    let mut server = server
     server.register(UNARY, server_unary)
     server.register_server_streaming(SERVER_STREAM, server_stream)
     server.register_client_streaming(CLIENT_STREAM, server_client_stream)

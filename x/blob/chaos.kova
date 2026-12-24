@@ -63,10 +63,10 @@ struct ChaosReadSource {
 
 impl BlobReadSource for ChaosReadSource {
     @io
-    fn read_into(self, offset: i64, mut dst: Bytes, max_bytes: i64) -> Result[usize, BlobErr] {
+    fn read_into(self, offset: i64, dst: []mut u8, max_bytes: i64) -> Result[usize, BlobErr] {
         let limit = blob_chaos_before(self.chaos, true)?
         let count = if limit < max_bytes { limit } else { max_bytes }
-        return self.inner.read_into(offset, mut dst, count)
+        return self.inner.read_into(offset, dst, count)
     }
 
     @io
@@ -86,9 +86,9 @@ struct ChaosUploadStage {
 
 impl BlobUploadStage for ChaosUploadStage {
     @io
-    fn append(self, mut part: Bytes) -> Result[void, BlobErr] {
+    fn append(self, part: []u8) -> Result[void, BlobErr] {
         let _ = blob_chaos_before(self.chaos, false)?
-        return self.inner.append(mut part)
+        return self.inner.append(part)
     }
 
     @io
@@ -103,13 +103,15 @@ impl BlobUploadStage for ChaosUploadStage {
 
 impl BlobReader {
     fn inject_faults(mut self, chaos: ChaosBlob) -> void {
-        self.source = ChaosReadSource { inner: self.source, chaos: chaos }
+        let wrapped: dyn BlobReadSource = ChaosReadSource { inner: self.source, chaos: chaos }
+        self.source = wrapped
     }
 }
 
 impl MultipartWriter {
     fn inject_faults(mut self, chaos: ChaosBlob) -> void {
-        self.stage = ChaosUploadStage { inner: self.stage, chaos: chaos }
+        let wrapped: dyn BlobUploadStage = ChaosUploadStage { inner: self.stage, chaos: chaos }
+        self.stage = wrapped
     }
 }
 
@@ -135,6 +137,9 @@ impl ChaosBlob {
         return ChaosBlob { inner: inner, config: config, sequence: Mutex[u64].create(0), reactor: Reactor.create() }
     }
 
+    pub fn as_operator(self) -> dyn BlobOperator { return self }
+    pub fn operator(self) -> Operator { return Operator.from(self) }
+
     @io
     pub fn destroy(self) -> void {
         let sequence = self.sequence
@@ -148,11 +153,11 @@ impl BlobOperator for ChaosBlob {
     pub fn capability(self) -> BlobCapability { return self.inner.capability() }
 
     @io
-    pub fn read_range_into(self, key: String, offset: i64, mut dst: Bytes, max_bytes: i64) -> Result[usize, BlobErr] {
+    pub fn read_range_into(self, key: String, offset: i64, dst: []mut u8, max_bytes: i64) -> Result[usize, BlobErr] {
         if !self.inner.capability().read_range { return Err(BlobErr.UnsupportedCapability) }
         let limit = blob_chaos_before(self, true)?
         let count = if limit < max_bytes { limit } else { max_bytes }
-        return self.inner.read_range_into(key, offset, mut dst, count)
+        return self.inner.read_range_into(key, offset, dst, count)
     }
 
     @io
@@ -188,19 +193,19 @@ impl BlobOperator for ChaosBlob {
     }
 
     @io
-    pub fn put(self, key: String, mut data: Bytes) -> Result[String, BlobErr] {
-        return self.put_with(key, mut data, PutOpts.plain())
+    pub fn put(self, key: String, data: Bytes) -> Result[String, BlobErr] {
+        return self.put_with(key, data, PutOpts.plain())
     }
 
     @io
-    pub fn put_with(self, key: String, mut data: Bytes, opts: PutOpts) -> Result[String, BlobErr] {
+    pub fn put_with(self, key: String, data: Bytes, opts: PutOpts) -> Result[String, BlobErr] {
         let capability = self.inner.capability()
         if (opts.if_none_match_star && !capability.write_if_none_match) ||
            (opts.if_match_etag != None && !capability.write_if_match) {
             return Err(BlobErr.UnsupportedCapability)
         }
         let _ = blob_chaos_before(self, false)?
-        return self.inner.put_with(key, mut data, opts)
+        return self.inner.put_with(key, data, opts)
     }
 
     @io
